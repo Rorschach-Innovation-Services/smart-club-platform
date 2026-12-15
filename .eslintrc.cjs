@@ -1,3 +1,13 @@
+const TEST_FILES = ['**/*.test.{ts,tsx}', '**/__fixtures__/**', 'src/test-utils.{ts,tsx}'];
+const FIXTURES = {
+  group: ['**/__fixtures__/**', '**/__fixtures__'],
+  message: 'Test fixtures (invented data) are for tests only.',
+};
+const NO_API = ['../api', './api', '../../api'].map((name) => ({
+  name,
+  message: 'Scouting reads its data from its provider (src/scouting/data.tsx), not the api.',
+}));
+
 module.exports = {
   root: true,
   env: { browser: true, es2022: true },
@@ -67,6 +77,30 @@ module.exports = {
       // matches the *.config.js ignore pattern).
       files: ['vite.config.ts'],
       env: { node: true, browser: false },
+    },
+    {
+      // Test fixtures (invented sample data) are for tests only: no production file may
+      // import them.
+      files: ['src/**/*.{js,jsx,ts,tsx}'],
+      excludedFiles: TEST_FILES,
+      rules: {
+        'no-restricted-imports': ['error', { patterns: [FIXTURES] }],
+      },
+    },
+    {
+      // Operator scouting gets its data only from its provider (src/scouting/data.tsx), whose
+      // loaders the host passes in — never from the platform api module directly.
+      files: ['src/scouting/**/*.{ts,tsx}'],
+      excludedFiles: TEST_FILES,
+      rules: {
+        'no-restricted-imports': ['error', { paths: NO_API, patterns: [FIXTURES] }],
+      },
+    },
+    {
+      files: TEST_FILES.map((f) => `src/scouting/${f.replace(/^\*\*\//, '**/')}`),
+      rules: {
+        'no-restricted-imports': ['error', { paths: NO_API }],
+      },
     },
   ],
 };
