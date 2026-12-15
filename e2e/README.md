@@ -5,13 +5,13 @@ The specs in this folder (`*.e2e.ts`) drive the real vite app against the real l
 
 ## Running
 
-| Command | What it does |
-| --- | --- |
-| `npm run test:e2e` | Whole suite on the default ports (web :3201, API :3333). Reuses a demo stack already running from this checkout, otherwise boots `npm run dev:local:demo`. |
-| `npm run test:e2e -- e2e/<name>.e2e.ts` | One spec on the default ports. |
-| `npm run test:e2e:scouting` | The two operator-scouting specs (`operator-scouting.e2e.ts`, `operator-scouting-edge.e2e.ts`) by explicit path. |
-| `npm run test:e2e:alt` | Whole suite on an isolated stack (web :3301, API :3433, dynalite :4767, stub medicoach :4899), so it can run while another stack holds the default ports. Always boots its own stack. |
-| `npm run test:e2e:alt -- e2e/<name>.e2e.ts` | One spec on the isolated stack. |
+| Command                                     | What it does                                                                                                                                                                          |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run test:e2e`                          | Whole suite on the default ports (web :3201, API :3333). Reuses a demo stack already running from this checkout, otherwise boots `npm run dev:local:demo`.                            |
+| `npm run test:e2e -- e2e/<name>.e2e.ts`     | One spec on the default ports.                                                                                                                                                        |
+| `npm run test:e2e:scouting`                 | The two operator-scouting specs (`operator-scouting.e2e.ts`, `operator-scouting-edge.e2e.ts`) by explicit path.                                                                       |
+| `npm run test:e2e:alt`                      | Whole suite on an isolated stack (web :3301, API :3433, dynalite :4767, stub medicoach :4899), so it can run while another stack holds the default ports. Always boots its own stack. |
+| `npm run test:e2e:alt -- e2e/<name>.e2e.ts` | One spec on the isolated stack.                                                                                                                                                       |
 
 `test:e2e:alt` sets `NODE_OPTIONS="--import <repo>/e2e/support/port-remap.mjs"`, a test-only
 preload that remaps the fixed ports in every Node process (runner, workers, API, vite).
