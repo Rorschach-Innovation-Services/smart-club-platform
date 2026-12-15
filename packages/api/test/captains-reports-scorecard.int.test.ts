@@ -661,9 +661,10 @@ describe('payloads', () => {
       batters: i.batters.map((b) => ({ ...b, dots: 12 })),
       bowlers: i.bowlers.map((b) => ({ ...b, dots: 9 })),
       perOver: [[1, 7, 0] as [number, number, number]],
-      balls: [[0, 1, 'A Batter', 'C Bowler', 4, '', 0, 0, 2]] as NonNullable<
-        NonNullable<StoredFixtureScorecard['innings']>[number]['balls']
-      >,
+      balls: [
+        [0, 1, 1, 1, 4, '', 0, 0, 2],
+        [0, 2, 0, 0, 0, 'pen', 5, 0, -1],
+      ] as NonNullable<NonNullable<StoredFixtureScorecard['innings']>[number]['balls']>,
     }));
     await repo.putFixtureScorecard(T, card({ innings: v2 }));
     const body = (await (await linkGet('umzinto')).json()) as Record<string, unknown>;
@@ -675,7 +676,7 @@ describe('payloads', () => {
     });
     // The stored card keeps them (operator scouting reads them).
     const stored = await repo.getFixtureScorecard(T, S, 'f1');
-    assert.equal(stored?.innings?.[0].balls?.length, 1);
+    assert.equal(stored?.innings?.[0].balls?.length, 2);
     assert.equal(stored?.innings?.[0].batters[0].dots, 12);
   });
 

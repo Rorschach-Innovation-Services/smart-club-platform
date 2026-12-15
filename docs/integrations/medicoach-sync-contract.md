@@ -231,6 +231,9 @@ Response 200 — otherwise (example: `scorecard-live-match.json`):
   record (blank, or an email in the name slot) reads `"Unknown"`.
 
 ### Ball-level detail (2026-12-15, additive)
+Changelog: added 2026-12-15; the per-ball batter and bowler became `order` numbers (were names)
+before release. Neither repo had shipped the earlier shape, so the contract stays v1.
+
 Four OPTIONAL fields, sent only when the match was scored ball by ball (example:
 `scorecard-ball-detail.json`). A match recorded as a summary scorecard has no deliveries, so they are
 ABSENT (never `0`, never `null`, never `[]`). Absent always means unknown. A receiver that does not
@@ -240,37 +243,61 @@ batters[].dots?: number   // legal balls faced with 0 runs off the bat (a bye / 
                           // ball is a dot to the batter; a wide or no-ball never is)
 bowlers[].dots?: number   // legal balls with 0 runs charged to the bowler (byes / leg-byes are not
                           // charged, so they are dots; a wicket ball with 0 off it is a dot)
-innings[].perOver?: Array<[overNumber: number,   // 1-based
+innings[].perOver?: Array<[overNumber: number,   // 1-based (NOT the same base as balls[].over)
                            runs: number,         // every run added to the total in the over: off the
                                                  // bat, extras, batting-side penalties
-                           wickets: number]>     // wickets that fell to a delivery of the over
-                                                 // (bowler's wickets and run outs alike)
-innings[].balls?: Array<[over: number,           // 0-based, the same over as perOver[over]
-                         ballInOver: number,     // 1-based, counting EVERY delivery (wides and
-                                                 // no-balls included)
-                         batterName: string,     // the striker, exactly as in batters[].name
-                         bowlerName: string,     // exactly as in bowlers[].name
+                           wickets: number]>     // every wicket of the over, on a delivery or not
+innings[].balls?: Array<[over: number,           // 0-based: perOver's over n holds the entries whose
+                                                 // over is n - 1
+                         ballInOver: number,     // 1-based position in the over, counting EVERY
+                                                 // entry (wides, no-balls and the non-delivery
+                                                 // entries below included)
+                         batterOrder: number,    // batters[].order of the striker; 0 = none
+                         bowlerOrder: number,    // bowlers[].order of the bowler; 0 = not a delivery
                          runsOffBat: number,
                          extraType: "" | "wd" | "nb" | "b" | "lb" | "pen",
-                         extraRuns: number,      // all non-bat runs of the delivery (a wide's or
+                         extraRuns: number,      // all non-bat runs of the entry (a wide's or
                                                  // no-ball's own run included)
                          wicket: 0 | 1,
                          zone: number]>          // 0–7, or -1 (below)
 ```
-- `balls` is in delivery order. `perOver` and `balls` are sent together or not at all.
-- Invariants, checked before sending: `sum(perOver runs) === totalRuns`,
-  `sum(perOver wickets) === wickets`, and per over `sum(runsOffBat + extraRuns)` equals its `perOver`
-  runs. If an innings fails any of them, its `perOver` and `balls` are left out (Medicoach logs a
-  warning) and its `dots` are still sent. Known causes: a fielding-side penalty awarded during the
-  OTHER innings (it is added to this innings' total but belongs to no over), a wicket recorded
-  between deliveries, or a delivery with no striker or bowler on record.
+- Numbering: `perOver` over numbers are 1-based and `balls[].over` is 0-based, so the entries of
+  `perOver[k]` (over number `k + 1`) are the `balls` entries whose `over` is `k`. `ballInOver` is
+  1-based.
+- `balls` is in the order the scorer recorded it. `perOver` and `balls` are sent together or not at
+  all. `perOver` lists exactly the overs with at least one delivery: the card's complete overs, plus
+  one for an over in progress (even one that so far holds only wides or no-balls, while `overs`
+  still reads e.g. `"1.0"`).
+- Players are identified by their `order` in the SAME innings' `batters[]` / `bowlers[]` (1-based,
+  unique within the innings), never by name, so two players with the same name (or two `"Unknown"`)
+  stay distinct. Every batter who faced a delivery (a wide included) is listed in `batters[]`, and
+  every bowler of a delivery in `bowlers[]`.
+- Not every entry is a delivery. A delivery always has a bowler, so `bowlerOrder` is 0 exactly when
+  the entry is NOT a delivery: it is no legal ball, nobody faced it, and it never counts towards
+  balls faced, dots or the bowler's figures. There are two kinds:
+  - a penalty awarded to the batting side between deliveries:
+    `[over, ballInOver, 0, 0, 0, "pen", runs, 0, -1]` (batter 0 as well);
+  - a wicket that fell off the ball (retired out, or a Mankad: the non-striker run out before the
+    ball is bowled): `[over, ballInOver, batterOrder, 0, 0, "", 0, 1, -1]`, where `batterOrder` is the
+    DISMISSED batter (0 if not on record).
+  A non-delivery entry sits in the over of the delivery recorded before it, at that over's next
+  `ballInOver` (in over 1, before its first delivery, when none came before). A penalty between overs
+  or after the innings' last ball therefore never opens an over of its own. A fielding-side award is
+  the other innings' runs and never appears.
+- `wicket: 1` on a delivery means a wicket fell to it. The dismissed batter is not necessarily the
+  striker (a run out at the non-striker's end): take the batter from `fallOfWickets`, whose entries
+  are in the same order as the `wicket: 1` entries of `balls` (a wicket recorded with no batter has
+  no `fallOfWickets` entry).
+- Medicoach checks before sending: the `perOver` runs add up to `totalRuns` less any penalty runs
+  carried in from the other innings (a fielding-side penalty awarded during the OTHER innings is
+  added to this innings' `totalRuns` and `extras.penalties` but belongs to no over, so
+  `totalRuns - sum(perOver runs)` is that carried-in amount), and the `perOver` wickets add up to
+  `wickets`. Each `perOver` row is the sum of its `balls` entries (`runsOffBat + extraRuns`, and
+  `wicket`). If an innings fails a check, or a delivery has no striker or bowler on record, its
+  `perOver` and `balls` are left out (Medicoach reports it) and its `dots` are still sent.
 - `extraType`, when a delivery has more than one kind of extra, is the first of `wd`, `nb`, `b`,
   `lb`, `pen` that applies (a no-ball run as byes is `nb`, with `extraRuns` = 1 + the byes).
-  `pen` alone is a batting-side penalty on an otherwise clean ball.
-- A penalty awarded to the batting side BETWEEN deliveries is an entry of its own:
-  `[over, ballInOver, "", "", 0, "pen", runs, 0, -1]`. It takes the next `ballInOver` position and its
-  names are empty (nobody faced or bowled it). A fielding-side award is the other innings' runs and
-  does not appear.
+  `pen` on a delivery (`bowlerOrder` > 0) is a batting-side penalty on an otherwise clean ball.
 - `zone`, for a ball scored off the bat with a recorded shot position: 0 third man and slips, 1 gully
   and point, 2 cover, 3 extra cover and mid-off, 4 mid-on and long-on, 5 mid-wicket, 6 square leg,
   7 fine leg and leg slip. These are 45° sectors measured from the keeper round the batter's off side,

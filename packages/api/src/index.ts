@@ -27,6 +27,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  CopyObjectCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
   CreateMultipartUploadCommand,
@@ -91,10 +92,9 @@ import {
   type ScoutPresignRequest,
   type ScoutPresignResponse,
   type ScoutSettings,
-  type SourcePage,
+  type ScoutSettingsResponse,
   type SourcePart,
   type SourceRegisterEntry,
-  type SourceScorecard,
   type StoredScoutFile,
 } from './scouting-source.js';
 import { auditMiddleware, auditStartedMiddleware } from './audit-middleware.js';
@@ -10135,16 +10135,37 @@ async function linkedDocRequest(c: Context<HonoEnv>) {
 const localUploadPathForKey = (objectKey: string) =>
   localUploadFilePath(`/local-uploads/${objectKey}`);
 
-/** Best-effort delete of an uploaded object (S3, or the dev:local sink). Never throws. */
-async function deleteUploadedObject(objectKey: string): Promise<void> {
-  try {
-    if (objectKey.startsWith('local/')) {
-      if (isLocalUploadsMode()) await unlink(localUploadPathForKey(objectKey));
-      return;
+/**
+ * Delete an uploaded object (S3, or the dev:local sink) and THROW when that fails. An object
+ * already gone counts as deleted (S3 DeleteObject is idempotent; a missing local file is
+ * ENOENT), so a retry after a partial failure succeeds.
+ */
+async function deleteUploadedObjectOrThrow(objectKey: string): Promise<void> {
+  if (objectKey.startsWith('local/')) {
+    if (!isLocalUploadsMode()) return;
+    try {
+      await unlink(localUploadPathForKey(objectKey));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
-    await s3.send(new DeleteObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
+    return;
+  }
+  await s3.send(new DeleteObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
+}
+
+/**
+ * Best-effort delete of an uploaded object (S3, or the dev:local sink). Never throws: a
+ * failure is logged under the caller's `tag` and the object is left behind.
+ */
+async function deleteUploadedObject(objectKey: string, tag = 'upload'): Promise<void> {
+  try {
+    await deleteUploadedObjectOrThrow(objectKey);
   } catch (err) {
-    console.warn('doc-request: best-effort object delete failed', (err as Error)?.name);
+    console.warn(
+      `${tag}: best-effort object delete failed`,
+      (err as Error)?.name,
+      (err as Error)?.message,
+    );
   }
 }
 
@@ -10225,7 +10246,7 @@ app.post('/doc-request-link/:token/complete', async (c) => {
     {
       repo,
       headObject: headUploadedObject,
-      deleteObject: deleteUploadedObject,
+      deleteObject: (objectKey) => deleteUploadedObject(objectKey, 'doc-request'),
       now,
       isVersionConflict: (err) => err instanceof VersionConflictError,
     },
@@ -13463,9 +13484,21 @@ async function scoutingTenant(c: Context<HonoEnv>): Promise<{ slug: string; cfg:
   return { slug, cfg };
 }
 
-/** A scouting CSV's object key — S3, or the dev:local sink's `local/` twin (doc-intake's rule). */
+/**
+ * A committed scouting CSV's object key — S3, or the dev:local sink's `local/` twin
+ * (doc-intake's rule). Only a commit ever writes here; browsers upload to the pending key.
+ */
 const scoutObjectKey = (slug: string, kind: ScoutFileKind, fileId: string) =>
   `${isLocalUploadsMode() ? 'local/' : ''}${slug}/scouting/${kind}/${fileId}.csv`;
+
+/**
+ * Where a presigned PUT lands before its commit: `scouting-pending/<slug>/<kind>/<fileId>.csv`.
+ * Top-level, so ONE bucket lifecycle rule (sst.config.ts) expires every tenant's uncommitted
+ * uploads after a day; the commit copies the bytes it hashed to the final key. The presigned
+ * URL can only ever overwrite a pending object, never a committed one.
+ */
+const scoutPendingKey = (slug: string, kind: ScoutFileKind, fileId: string) =>
+  `${isLocalUploadsMode() ? 'local/' : ''}${repo.scoutPendingPrefix(slug)}${kind}/${fileId}.csv`;
 
 const isScoutKind = (v: unknown): v is ScoutFileKind =>
   typeof v === 'string' && (SCOUT_FILE_KINDS as readonly string[]).includes(v);
@@ -13478,25 +13511,60 @@ function scoutFileName(v: unknown): string {
   return name;
 }
 
-/** The stored bytes of an uploaded scouting CSV, or null when there is no object. */
-async function readScoutObject(objectKey: string): Promise<Buffer | null> {
+/**
+ * The stored bytes of an uploaded scouting CSV (with its S3 ETag), or null when there is no
+ * object. Any other failure (permissions, a bad disk) throws.
+ */
+async function readScoutObject(
+  objectKey: string,
+): Promise<{ bytes: Buffer; etag?: string } | null> {
   if (objectKey.startsWith('local/')) {
     if (!isLocalUploadsMode()) return null;
     try {
-      return await readFile(localUploadPathForKey(objectKey));
-    } catch {
-      return null;
+      return { bytes: await readFile(localUploadPathForKey(objectKey)) };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+      throw err;
     }
   }
   try {
     const res = await s3.send(new GetObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
     if (!res.Body) return null;
-    return Buffer.from(await res.Body.transformToByteArray());
+    return { bytes: Buffer.from(await res.Body.transformToByteArray()), etag: res.ETag };
   } catch (err) {
     const name = (err as { name?: string })?.name;
     if (name === 'NotFound' || name === 'NoSuchKey') return null;
     throw err;
   }
+}
+
+/**
+ * Copy the pending object to its final key. S3: CopyObject pinned to the ETag of the bytes
+ * the commit hashed (CopySourceIfMatch), so a re-PUT through the still-live presigned URL
+ * between the read and the copy fails the copy instead of storing bytes nobody hashed.
+ * Local: the bytes already read are written (the sink has no copy).
+ */
+async function promoteScoutObject(
+  pendingKey: string,
+  finalKey: string,
+  read: { bytes: Buffer; etag?: string },
+): Promise<void> {
+  if (finalKey.startsWith('local/')) {
+    const target = localUploadPathForKey(finalKey);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, read.bytes);
+    return;
+  }
+  await s3.send(
+    new CopyObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: finalKey,
+      CopySource: `${UPLOADS_BUCKET}/${pendingKey}`,
+      ...(read.etag ? { CopySourceIfMatch: read.etag } : {}),
+      ContentType: 'text/csv',
+      MetadataDirective: 'REPLACE',
+    }),
+  );
 }
 
 /** A short-lived download URL for a stored scouting CSV (local: the unauthenticated sink GET). */
@@ -13514,14 +13582,25 @@ async function scoutFileUrl(c: Context<HonoEnv>, objectKey: string): Promise<str
   );
 }
 
-/** POST …/scouting/files/presign — a 300 s presigned PUT for one CSV (nothing is stored yet). */
+const SCOUT_FILE_SIZE_MESSAGE = `a file must be non-empty and ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`;
+
+/**
+ * POST …/scouting/files/presign — a 300 s presigned PUT for one CSV, to the pending key
+ * (nothing is stored yet). The declared `bytes` is signed into the URL as Content-Length, so
+ * S3 refuses a body of any other size.
+ */
 app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
   const { slug } = await scoutingTenant(c);
   const body = (await c.req.json().catch(() => ({}))) as Partial<ScoutPresignRequest>;
   if (!isScoutKind(body.kind))
     throw new HttpError(400, `kind must be one of ${SCOUT_FILE_KINDS.join(', ')}`);
   scoutFileName(body.name);
-  if (typeof body.bytes !== 'number' || !Number.isFinite(body.bytes) || body.bytes <= 0)
+  if (
+    typeof body.bytes !== 'number' ||
+    !Number.isInteger(body.bytes) ||
+    !Number.isFinite(body.bytes) ||
+    body.bytes <= 0
+  )
     throw new HttpError(400, 'the file is empty');
   if (body.bytes > SCOUT_FILE_MAX_BYTES)
     throw new HttpError(
@@ -13529,12 +13608,17 @@ app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
       `a file must be ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
     );
   const fileId = randomBytes(18).toString('base64url');
-  const objectKey = scoutObjectKey(slug, body.kind, fileId);
+  const objectKey = scoutPendingKey(slug, body.kind, fileId);
   const uploadUrl = isLocalUploadsMode()
     ? `${new URL(c.req.url).origin}/local-uploads/${objectKey}`
     : await getSignedUrl(
         s3,
-        new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: 'text/csv' }),
+        new PutObjectCommand({
+          Bucket: UPLOADS_BUCKET,
+          Key: objectKey,
+          ContentType: 'text/csv',
+          ContentLength: body.bytes,
+        }),
         { expiresIn: 300 },
       );
   const res: ScoutPresignResponse = { fileId, uploadUrl };
@@ -13542,9 +13626,14 @@ app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
 });
 
 /**
- * POST …/scouting/files — commit an uploaded CSV to the manifest. The object must exist; its
- * size and sha256 come from the stored bytes (anything the browser claims is ignored). The same
- * content already in this client's manifest is a 409 and the new copy is removed.
+ * POST …/scouting/files — commit an uploaded CSV to the manifest. The pending object must
+ * exist; its size (HEAD, before anything is read) and sha256 come from the stored bytes
+ * (anything the browser claims is ignored). Then: copy to the final key → drop the pending
+ * object → one transaction writes the manifest row and claims the sha256. A crash part-way
+ * leaves at most a pending object (expires within a day) or a final object whose manifest
+ * write failed (removed here on a thrown error; tenant erasure purges the prefix). The same
+ * content already in this client's manifest is a 409 `duplicate` and the new copy is removed.
+ * Re-committing a stored fileId answers the stored file.
  */
 app.post('/platform/tenants/:slug/scouting/files', async (c) => {
   const { slug } = await scoutingTenant(c);
@@ -13564,22 +13653,50 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
   const { fileId, kind } = body;
   const existing = await repo.getScoutFile(slug, kind, fileId);
   if (existing) return c.json(toScoutFile(existing));
+  const pendingKey = scoutPendingKey(slug, kind, fileId);
   const objectKey = scoutObjectKey(slug, kind, fileId);
-  const bytes = await readScoutObject(objectKey);
-  if (!bytes) throw new HttpError(400, 'no uploaded file for this fileId — upload it first');
-  if (bytes.length === 0 || bytes.length > SCOUT_FILE_MAX_BYTES) {
-    await deleteUploadedObject(objectKey);
-    throw new HttpError(
-      400,
-      `a file must be non-empty and ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
-    );
+  const noUpload = async () => {
+    // A concurrent commit of this fileId may have just promoted (and removed) the pending
+    // object: answer its stored file rather than a 400.
+    const stored = await repo.getScoutFile(slug, kind, fileId);
+    if (stored) return c.json(toScoutFile(stored));
+    throw new HttpError(400, 'no uploaded file for this fileId — upload it first');
+  };
+  // Size first, from the object's metadata: an oversized object is never read into memory.
+  const head = await headUploadedObject(pendingKey);
+  if (!head) return noUpload();
+  if (head.size <= 0 || head.size > SCOUT_FILE_MAX_BYTES) {
+    await deleteUploadedObject(pendingKey, 'scouting');
+    throw new HttpError(400, SCOUT_FILE_SIZE_MESSAGE);
   }
-  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const read = await readScoutObject(pendingKey);
+  if (!read) return noUpload();
+  // Re-checked on the bytes read: the presigned URL can replace the object after the HEAD.
+  if (read.bytes.length === 0 || read.bytes.length > SCOUT_FILE_MAX_BYTES) {
+    await deleteUploadedObject(pendingKey, 'scouting');
+    throw new HttpError(400, SCOUT_FILE_SIZE_MESSAGE);
+  }
+  const sha256 = createHash('sha256').update(read.bytes).digest('hex');
+  try {
+    await promoteScoutObject(pendingKey, objectKey, read);
+  } catch (err) {
+    const name = (err as { name?: string })?.name;
+    // The pending object vanished: a concurrent commit of this fileId promoted it.
+    if (name === 'NoSuchKey') return noUpload();
+    if (name === 'PreconditionFailed')
+      throw new HttpError(409, 'the upload changed while it was being saved — upload it again', {
+        code: 'upload_changed',
+        message: 'the upload changed while it was being saved — upload it again',
+      });
+    throw err;
+  }
+  // The pending copy has served its purpose; left behind, it expires within a day.
+  await deleteUploadedObject(pendingKey, 'scouting');
   const file: StoredScoutFile = {
     fileId,
     kind,
     name,
-    bytes: bytes.length,
+    bytes: read.bytes.length,
     sha256,
     summary,
     uploadedAt: now(),
@@ -13589,9 +13706,16 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
   // One transaction writes the manifest row and claims the sha256 (repo.commitScoutFile): the
   // duplicate check costs the same at 3 files as at 3,000, and two concurrent commits of the
   // same bytes cannot both land.
-  const committed = await repo.commitScoutFile(slug, file);
+  let committed: repo.ScoutFileCommit;
+  try {
+    committed = await repo.commitScoutFile(slug, file);
+  } catch (err) {
+    // No manifest row names the object just copied: remove it rather than orphan it.
+    await deleteUploadedObject(objectKey, 'scouting');
+    throw err;
+  }
   if (!committed.ok && committed.reason === 'duplicate') {
-    await deleteUploadedObject(objectKey);
+    await deleteUploadedObject(objectKey, 'scouting');
     const dup = committed.existing;
     throw new HttpError(409, `this file is already uploaded as "${dup.name}"`, {
       code: 'duplicate',
@@ -13599,8 +13723,15 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
     });
   }
   if (!committed.ok) {
+    // `exists`: a concurrent commit of this fileId landed first (same final key — keep it).
     const stored = await repo.getScoutFile(slug, kind, fileId);
     if (stored) return c.json(toScoutFile(stored));
+    // …and the row is already gone again (deleted in between). Nothing of ours was stored.
+    await deleteUploadedObject(objectKey, 'scouting');
+    throw new HttpError(409, 'the file changed at the same time — reload and try again', {
+      code: 'commit_conflict',
+      message: 'the file changed at the same time — reload and try again',
+    });
   }
   auditTarget({
     type: 'scouting-file',
@@ -13624,7 +13755,11 @@ app.get('/platform/tenants/:slug/scouting/files', async (c) => {
   return c.json({ files });
 });
 
-/** DELETE …/scouting/files/:fileId — the stored object and its manifest row. */
+/**
+ * DELETE …/scouting/files/:fileId — the stored object, then its manifest row. The object goes
+ * first and must go: if storage refuses, the row stays (so the file is still listed and the
+ * delete can be retried) and the answer is a 503 `storage_unavailable`.
+ */
 app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
   const { slug } = await scoutingTenant(c);
   const fileId = c.req.param('fileId');
@@ -13634,7 +13769,22 @@ app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
   const ownKey = [`${slug}/`, `local/${slug}/`].some(
     (p) => file.objectKey === `${p}scouting/${file.kind}/${file.fileId}.csv`,
   );
-  if (ownKey) await deleteUploadedObject(file.objectKey);
+  if (ownKey) {
+    try {
+      await deleteUploadedObjectOrThrow(file.objectKey);
+    } catch (err) {
+      console.error('scouting: stored file delete failed', {
+        tenant: slug,
+        fileId: file.fileId,
+        name: (err as Error)?.name,
+        message: (err as Error)?.message,
+      });
+      throw new HttpError(503, 'the file could not be deleted right now — try again', {
+        code: 'storage_unavailable',
+        message: 'the file could not be deleted right now — try again',
+      });
+    }
+  }
   await repo.deleteScoutFile(slug, file);
   auditTarget({
     type: 'scouting-file',
@@ -13646,12 +13796,23 @@ app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
   return c.json({ ok: true });
 });
 
+/** GET …/scouting/settings — the settings and their `version` (send it back as `ifVersion`). */
 app.get('/platform/tenants/:slug/scouting/settings', async (c) => {
   const { slug } = await scoutingTenant(c);
-  const settings: ScoutSettings = await repo.getScoutSettings(slug);
-  return c.json(settings);
+  const { settings, version } = await repo.getScoutSettingsVersioned(slug);
+  const res: ScoutSettingsResponse = { ...settings, version };
+  return c.json(res);
 });
 
+const SETTINGS_CONFLICT_MESSAGE =
+  'the settings were changed by someone else — reload them and make your change again';
+
+/**
+ * PUT …/scouting/settings — replace the settings. With `ifVersion` (the `version` a GET
+ * answered) the write lands only while the stored settings are still at that version, else a
+ * 409 `settings_conflict`; without it the last writer wins (older clients). Answers the stored
+ * settings and their new `version`.
+ */
 app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
   const { slug, cfg } = await scoutingTenant(c);
   const body: unknown = await c.req.json().catch(() => null);
@@ -13662,16 +13823,43 @@ app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
     if (err instanceof ScoutValidationError) throw new HttpError(400, err.message);
     throw err;
   }
-  const previous = await repo.getScoutSettings(slug);
-  await repo.putScoutSettings(slug, settings, c.get('auth')?.email ?? 'operator');
-  auditTarget({
-    type: 'scouting-settings',
-    id: slug,
-    label: cfg.branding?.name,
-    op: 'update',
-    changes: scoutSettingsChanges(previous, settings),
-  });
-  return c.json(settings);
+  const rawIfVersion = (body as { ifVersion?: unknown } | null)?.ifVersion;
+  if (
+    rawIfVersion !== undefined &&
+    (typeof rawIfVersion !== 'number' || !Number.isInteger(rawIfVersion) || rawIfVersion < 0)
+  )
+    throw new HttpError(400, 'ifVersion must be a whole number of 0 or more');
+  const ifVersion = rawIfVersion as number | undefined;
+  const conflict = () =>
+    new HttpError(409, SETTINGS_CONFLICT_MESSAGE, {
+      code: 'settings_conflict',
+      message: SETTINGS_CONFLICT_MESSAGE,
+    });
+  // Without ifVersion a write that loses a race re-reads and writes again (last writer wins,
+  // but the audit diff is always against the row actually replaced).
+  for (let attempt = 0; ; attempt++) {
+    const { settings: previous, version } = await repo.getScoutSettingsVersioned(slug);
+    if (ifVersion !== undefined && ifVersion !== version) throw conflict();
+    const stored = await repo.putScoutSettings(
+      slug,
+      settings,
+      c.get('auth')?.email ?? 'operator',
+      version,
+    );
+    if (stored === null) {
+      if (ifVersion !== undefined || attempt >= 2) throw conflict();
+      continue;
+    }
+    auditTarget({
+      type: 'scouting-settings',
+      id: slug,
+      label: cfg.branding?.name,
+      op: 'update',
+      changes: scoutSettingsChanges(previous, settings),
+    });
+    const res: ScoutSettingsResponse = { ...settings, version: stored };
+    return c.json(res);
+  }
 });
 
 /** GET …/scouting/lists — every entry of the client's shared watchlist, shortlist and tracking. */
@@ -13684,13 +13872,16 @@ app.get('/platform/tenants/:slug/scouting/lists', async (c) => {
   return c.json(res);
 });
 
+const LIST_CONFLICT_MESSAGE = 'The list changed at the same time — reload and try again.';
+
 /**
  * POST …/scouting/lists/:list — one change to one shared list: add a key (or set a tracking
  * entry's status) or remove one. One item per entry, so two operators adding at once never
  * overwrite each other. Add answers the stored entry; remove answers `{ removed: key }` and is
  * idempotent. A list holds at most SCOUT_LIST_MAX_ENTRIES (409 `list_full`): each list keeps a
  * count row updated in the same transaction as the entry, so the cap holds under concurrency
- * and an add costs the same at any list size.
+ * and an add costs the same at any list size. An add that loses two races in a row is a 409
+ * `list_conflict` (reload and retry).
  */
 app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
   const { slug } = await scoutingTenant(c);
@@ -13726,25 +13917,31 @@ app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
     by: c.get('auth')?.email ?? 'operator',
   };
   // Two rounds at most: a concurrent add or remove of the same key can move it between the read
-  // and the write once; the second round sees where it landed.
+  // and the write once; the second round sees where it landed. Losing both rounds is a 409
+  // `list_conflict` (nothing of ours was written, so nothing is audited).
   let replaced: ScoutListEntry | null = null;
-  for (let round = 0; ; round++) {
+  let added = false;
+  for (let round = 0; round < 2 && !replaced && !added; round++) {
     const existing = await repo.getScoutListEntry(slug, list, change.key);
     // Already there with the same status: nothing changes (no new `at`/`by`, no audit target).
     if (existing && existing.status === change.status) return c.json(toScoutListEntry(existing));
     if (existing) {
       replaced = await repo.replaceScoutListEntry(slug, entry);
-      if (replaced || round > 0) break;
       continue;
     }
-    const added = await repo.addScoutListEntry(slug, entry, SCOUT_LIST_MAX_ENTRIES);
-    if (added === 'full')
+    const outcome = await repo.addScoutListEntry(slug, entry, SCOUT_LIST_MAX_ENTRIES);
+    if (outcome === 'full')
       throw new HttpError(409, `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`, {
         code: 'list_full',
         message: `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`,
       });
-    if (added === 'added' || round > 0) break;
+    added = outcome === 'added';
   }
+  if (!replaced && !added)
+    throw new HttpError(409, LIST_CONFLICT_MESSAGE, {
+      code: 'list_conflict',
+      message: LIST_CONFLICT_MESSAGE,
+    });
   auditTarget({
     type: 'scouting-list',
     id: auditId,
@@ -13755,14 +13952,21 @@ app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
   return c.json(toScoutListEntry(entry), replaced ? 200 : 201);
 });
 
-/** DynamoDB page size for the scorecards part (cards are a few KB; the byte budget decides). */
-const SCOUT_SCORECARD_QUERY_LIMIT = 100;
+/**
+ * DynamoDB page size for the scorecards part. The Query filters on `available`, and DynamoDB
+ * applies Limit BEFORE the filter, so a small Limit means many round trips on a tenant with
+ * many unavailable cards; cards are a few KB, so 250 read items (≤ 1 MB, DynamoDB's own page
+ * cap) is a single round trip for most budgets. The byte budget still decides the page.
+ */
+const SCOUT_SCORECARD_QUERY_LIMIT = 250;
 
 /**
  * GET …/scouting/source?part=&cursor= — one client's own platform data, projected through
  * allowlists (scouting-source.ts) and paged by serialized size. Scorecards page through
- * DynamoDB (the cursor carries the sk to resume after plus how many items of that page were
- * already sent); every other part is built in memory and offset-paged.
+ * DynamoDB: the cursor carries the sk of the last row handled (sent or filtered out), and the
+ * next request resumes strictly after it, so a DynamoDB page cut short by the byte budget is
+ * re-read only from the first card not sent. Every other part is built in memory and
+ * offset-paged.
  */
 app.get('/platform/tenants/:slug/scouting/source', async (c) => {
   const { slug, cfg } = await scoutingTenant(c);
@@ -13814,12 +14018,14 @@ app.get('/platform/tenants/:slug/scouting/source', async (c) => {
       );
     case 'scorecards': {
       const budget = sourcePageBytes();
-      const items: SourceScorecard[] = [];
+      // Each card is serialised once: the JSON measured against the budget is the JSON sent.
+      const items: string[] = [];
       let used = 2;
+      let next: string | undefined;
       // Resume strictly after the last scorecard row already handled (rebuilt under this
       // client's pk by the repo — a cursor can only name an sk).
       let afterSk = cursor?.sk;
-      for (;;) {
+      paging: for (;;) {
         const page = await repo.listFixtureScorecardsPage(
           slug,
           afterSk,
@@ -13828,24 +14034,26 @@ app.get('/platform/tenants/:slug/scouting/source', async (c) => {
         for (let i = 0; i < page.items.length; i++) {
           const card = toSourceScorecard(page.items[i]);
           if (!card) continue;
-          const size = Buffer.byteLength(JSON.stringify(card)) + 1;
+          const json = JSON.stringify(card);
+          const size = Buffer.byteLength(json) + 1;
           if (items.length > 0 && used + size > budget) {
+            // The row before this card is the last one handled (sent, or skipped as
+            // unprojectable); at the head of a DynamoDB page it is that page's start key.
             const resumeSk = i > 0 ? page.skOf[i - 1] : afterSk;
-            const res: SourcePage<SourceScorecard> = {
-              part,
-              items,
-              next: encodeSourceCursor({ p: part, ...(resumeSk ? { sk: resumeSk } : {}) }),
-            };
-            return c.json(res);
+            next = encodeSourceCursor({ p: part, ...(resumeSk ? { sk: resumeSk } : {}) });
+            break paging;
           }
           used += size;
-          items.push(card);
+          items.push(json);
         }
         if (!page.nextSk) break;
         afterSk = page.nextSk;
       }
-      const res: SourcePage<SourceScorecard> = { part, items };
-      return c.json(res);
+      // SourcePage<SourceScorecard>, assembled from the already-serialised cards.
+      c.header('Content-Type', 'application/json; charset=UTF-8');
+      return c.body(
+        `{"part":"scorecards","items":[${items.join(',')}]${next ? `,"next":${JSON.stringify(next)}` : ''}}`,
+      );
     }
   }
 });

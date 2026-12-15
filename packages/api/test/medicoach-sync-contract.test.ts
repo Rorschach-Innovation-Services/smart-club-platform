@@ -11,6 +11,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { toSourceScorecard } from '../src/scouting-source.js';
+import type { StoredFixtureScorecard } from '../src/types.js';
 import {
   ChangesResponseSchema,
   FixtureSquadResponseSchema,
@@ -65,21 +67,22 @@ const schemaFor = (file: string) =>
     : file.startsWith('fixture-squad-') && file.endsWith('-request.json')
       ? FixtureSquadPushMirror
       : file.startsWith('changes-')
-    ? ChangesResponseSchema
-    : file === 'schedule-push-request.json' || file === 'schedule-push-create-delete-request.json'
-      ? SchedulePushRequestSchema
-      : file === 'schedule-push-response.json' ||
-          file === 'schedule-push-create-delete-response.json'
-        ? SchedulePushResponseSchema
-        : file === 'player-push-request.json'
-          ? PlayerPushRequestSchema
-          : file === 'player-push-response.json'
-            ? PlayerPushResponseSchema
-            : file.startsWith('scorecard-')
-              ? ScorecardResponseSchema
-              : file.startsWith('live-')
-                ? LiveResponseSchema
-                : null;
+        ? ChangesResponseSchema
+        : file === 'schedule-push-request.json' ||
+            file === 'schedule-push-create-delete-request.json'
+          ? SchedulePushRequestSchema
+          : file === 'schedule-push-response.json' ||
+              file === 'schedule-push-create-delete-response.json'
+            ? SchedulePushResponseSchema
+            : file === 'player-push-request.json'
+              ? PlayerPushRequestSchema
+              : file === 'player-push-response.json'
+                ? PlayerPushResponseSchema
+                : file.startsWith('scorecard-')
+                  ? ScorecardResponseSchema
+                  : file.startsWith('live-')
+                    ? LiveResponseSchema
+                    : null;
 
 describe('contract examples', () => {
   const files = readdirSync(EXAMPLES).filter((f) => f.endsWith('.json'));
@@ -222,7 +225,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      '8ff3c95a05f6bc25b692a40db293fa1068b369d45862c24890fe5596037f2758',
+      '038004d7b9d14e93a0b53baf28371f209c4a73a0c012118873f45129acf24fec',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
@@ -258,7 +261,7 @@ describe('shared contract checksum', () => {
     'medicoach-sync-examples/schedule-push-response.json':
       '866e6f3d00ba1f2de54d7f0e56f201d53d62f1dd51d5ccf6892a3baf583713aa',
     'medicoach-sync-examples/scorecard-ball-detail.json':
-      'cf17c3830631a96160edbb99f64c8a9c3f623d738300f1882299e4787bc02f97',
+      'e49c04793c070170b660815bdd1ad0343af5ba9d81d84150ad33890c3e06b053',
     'medicoach-sync-examples/scorecard-live-match.json':
       'a65e2ae06a10de53a59b33a441a297d568ceb51a00e81e98e00c6c2e93d311af',
   };
@@ -551,5 +554,56 @@ describe('scorecard contract', () => {
     assert.equal(verify(pathAndQuery), true);
     // Swapping the tenant breaks the signature.
     assert.equal(verify(pathAndQuery.replace('tenant=dolphins', 'tenant=titans')), false);
+  });
+});
+
+describe('ball-level detail → scouting source (orders resolved to names)', () => {
+  const raw = JSON.parse(
+    readFileSync(path.join(EXAMPLES, 'scorecard-ball-detail.json'), 'utf8'),
+  ) as { innings: NonNullable<StoredFixtureScorecard['innings']> };
+  const stored = (innings: unknown): StoredFixtureScorecard => ({
+    seriesId: 's1',
+    fixtureId: 'f1',
+    medicoachMatchId: 'pma-1',
+    medicoachTournamentId: 't1',
+    schemaVersion: 1,
+    fetchedAt: '2026-12-15T10:00:00.000Z',
+    available: true,
+    innings: innings as StoredFixtureScorecard['innings'],
+  });
+
+  /** Index of the example's non-delivery entry (bowlerOrder 0) of that kind. */
+  const k = (inn: (typeof raw.innings)[number], kind: 'pen' | 'offBall') =>
+    inn.balls!.findIndex((b) => b[3] === 0 && (kind === 'pen' ? b[5] === 'pen' : b[7] === 1));
+
+  test('every entry of the shared example resolves; non-delivery entries keep bowler empty', () => {
+    const inn = raw.innings[0];
+    const got = toSourceScorecard(stored(raw.innings))!.innings[0];
+    assert.equal(got.balls!.length, inn.balls!.length);
+    const bat = new Map(inn.batters.map((b) => [b.order, b.name]));
+    const bowl = new Map(inn.bowlers.map((b) => [b.order, b.name]));
+    got.balls!.forEach((b, k) => {
+      const w = inn.balls![k];
+      assert.deepEqual(b, [
+        w[0],
+        w[1],
+        w[2] ? bat.get(w[2]) : '',
+        w[3] ? bowl.get(w[3]) : '',
+        ...w.slice(4),
+      ]);
+    });
+    // The example's batting-side penalty and off-ball wicket (contract §3).
+    assert.deepEqual(got.balls![k(inn, 'pen')], [1, 2, '', '', 0, 'pen', 5, 0, -1]);
+    assert.deepEqual(got.balls![k(inn, 'offBall')], [1, 4, 'B. Jones', '', 0, '', 0, 1, -1]);
+  });
+
+  test("an order not in batters[] / bowlers[] drops that innings' balls (perOver kept)", () => {
+    for (const slot of [2, 3] as const) {
+      const copy = structuredClone(raw.innings);
+      copy[0].balls![0][slot] = 99;
+      const got = toSourceScorecard(stored(copy))!.innings[0];
+      assert.equal(got.balls, undefined, `slot ${slot}`);
+      assert.deepEqual(got.perOver, raw.innings[0].perOver);
+    }
   });
 });

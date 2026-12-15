@@ -10,8 +10,10 @@
  *   - eraseTenantData drops the manifest, the shared lists, the settings and the stored CSVs
  *   - source: each part's allowlist projection, no forbidden fields anywhere, multi-page cursors;
  *     register lists a player moving under an open clearance at the origin club
- *   - scorecard v2 (dots / perOver / balls): stored by the fetch and projected; malformed lists
- *     dropped; an oversized card is stored without balls; a v1 card is unchanged
+ *   - scorecard v2 (dots / perOver / balls): stored by the fetch and projected; ball batter /
+ *     bowler orders resolved to names (penalty and off-ball wicket entries included), an
+ *     unresolvable order drops the balls; malformed lists dropped; an oversized card is stored
+ *     without balls; a v1 card is unchanged; erasure resolves to the placeholder name
  *   - shared lists: round trip, concurrent adds, idempotent remove, tracking status audited
  *     old → new, validation, list_full, gates, player erasure of entries naming the person
  *
@@ -23,7 +25,7 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -199,7 +201,8 @@ async function upload(
   assert.equal(pre.status, 200, await pre.clone().text());
   const { fileId, uploadUrl } = (await pre.json()) as { fileId: string; uploadUrl: string };
   const url = new URL(uploadUrl);
-  assert.equal(url.pathname, `/local-uploads/local/${slug}/scouting/${kind}/${fileId}.csv`);
+  // Browsers upload to the staging prefix; only a commit writes under `<slug>/scouting/`.
+  assert.equal(url.pathname, `/local-uploads/local/scouting-pending/${slug}/${kind}/${fileId}.csv`);
   const put = await req(url.pathname, { method: 'PUT', body });
   assert.equal(put.status, 200);
   return fileId;
@@ -365,6 +368,20 @@ describe('scouting files', () => {
       to: '2026-10-01',
     });
     assert.equal('objectKey' in file, false, 'the object key never leaves the server');
+    // Promoted: the final object exists and the pending upload is gone.
+    assert.equal(
+      (
+        await readFile(path.join(uploadsDir, TENANT, 'scouting', 'pro', `${fileId}.csv`))
+      ).toString(),
+      csv,
+    );
+    await assert.rejects(
+      stat(path.join(uploadsDir, 'scouting-pending', TENANT, 'pro', `${fileId}.csv`)),
+    );
+    // Committing the same fileId again answers the stored file (200, nothing new).
+    const again = await commit(TENANT, fileId, { name: 'renamed.csv' });
+    assert.equal(again.status, 200);
+    assert.deepEqual(await again.json(), file);
 
     const list = await req(`${base()}/files`, { headers: headers() });
     assert.equal(list.status, 200);
@@ -428,6 +445,55 @@ describe('scouting files', () => {
   test('commit without an uploaded object is a 400', async () => {
     const res = await commit(TENANT, 'AAAAAAAAAAAAAAAAAAAAAAAA');
     assert.equal(res.status, 400);
+  });
+
+  test('an empty or oversized upload is refused at commit (by its size) and removed', async () => {
+    const pendingPath = (fileId: string) =>
+      path.join(uploadsDir, 'scouting-pending', TENANT, 'pro', `${fileId}.csv`);
+    // Presign refuses 0 bytes, but S3 (or the sink) can still be sent an empty body.
+    const empty = 'EEEEEEEEEEEEEEEEEEEEEEEE';
+    await mkdir(path.dirname(pendingPath(empty)), { recursive: true });
+    await writeFile(pendingPath(empty), '');
+    const res = await commit(TENANT, empty);
+    assert.equal(res.status, 400);
+    assert.match(((await res.json()) as { error: string }).error, /non-empty/);
+    await assert.rejects(stat(pendingPath(empty)), 'the empty upload is removed');
+
+    // Larger than the cap (written straight to the sink dir: its PUT route caps at 12 MB too).
+    const big = 'BBBBBBBBBBBBBBBBBBBBBBBB';
+    await mkdir(path.dirname(pendingPath(big)), { recursive: true });
+    await writeFile(pendingPath(big), Buffer.alloc(12 * 1024 * 1024 + 1, 0x61));
+    const res2 = await commit(TENANT, big);
+    assert.equal(res2.status, 400);
+    await assert.rejects(stat(pendingPath(big)), 'the oversized upload is removed');
+    assert.equal(
+      (await repo.listScoutFiles(TENANT)).some((f) => f.fileId === big || f.fileId === empty),
+      false,
+    );
+  });
+
+  test('a stored object that cannot be deleted: 503, the file stays listed, a retry succeeds', async () => {
+    const fileId = await upload(TENANT, 'match,team\n7,Delta\n');
+    assert.equal((await commit(TENANT, fileId)).status, 201);
+    const finalPath = path.join(uploadsDir, TENANT, 'scouting', 'pro', `${fileId}.csv`);
+    // A directory where the file was: unlink fails with something other than ENOENT.
+    await rm(finalPath);
+    await mkdir(finalPath);
+    const del = () => req(`${base()}/files/${fileId}`, { method: 'DELETE', headers: headers() });
+    const res = await del();
+    assert.equal(res.status, 503);
+    assert.equal(((await res.json()) as { code: string }).code, 'storage_unavailable');
+    assert.ok(
+      (await repo.listScoutFiles(TENANT)).some((f) => f.fileId === fileId),
+      'the manifest row is kept, so the delete can be retried',
+    );
+    await rm(finalPath, { recursive: true });
+    // The object is already gone: the retry removes the row.
+    assert.equal((await del()).status, 200);
+    assert.equal(
+      (await repo.listScoutFiles(TENANT)).some((f) => f.fileId === fileId),
+      false,
+    );
   });
 
   test('presign validates kind, name and size (> 12 MB is a 400)', async () => {
@@ -503,6 +569,7 @@ describe('scouting settings', () => {
       tierKeywords: { highSchool: [], premier: [] },
       schoolCompetitions: [],
       websportsMinLeagueGames: 10,
+      version: 0,
     });
   });
 
@@ -544,8 +611,52 @@ describe('scouting settings', () => {
       body: JSON.stringify({ ...settings, evil: 'x' }),
     });
     assert.equal(res.status, 200);
+    const { version, ...saved } = (await res.json()) as typeof settings & { version: number };
+    assert.deepEqual(saved, settings);
     const got = await req(`${base()}/settings`, { headers: headers() });
-    assert.deepEqual(await got.json(), settings);
+    assert.deepEqual(await got.json(), { ...settings, version });
+  });
+
+  test('ifVersion: a stale write is a 409 settings_conflict and changes nothing', async () => {
+    const slug = 'scoutcfgver';
+    await repo.putTenantConfig(tenantConfig(slug, true));
+    const put = (body: unknown) =>
+      req(`${base(slug)}/settings`, {
+        method: 'PUT',
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+    const read = async () =>
+      (await (await req(`${base(slug)}/settings`, { headers: headers() })).json()) as {
+        unions: string[];
+        version: number;
+      };
+    assert.equal((await read()).version, 0);
+
+    // Two operators read version 0; the first save lands, the second is refused.
+    let res = await put({ unions: ['First'], ifVersion: 0 });
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { version: number }).version, 1);
+    res = await put({ unions: ['Second'], ifVersion: 0 });
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { code: string; message: string };
+    assert.equal(body.code, 'settings_conflict');
+    assert.ok(body.message.length > 0);
+    assert.deepEqual((await read()).unions, ['First']);
+
+    // With the current version it lands; without ifVersion the last writer still wins.
+    res = await put({ unions: ['Second'], ifVersion: 1 });
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { version: number }).version, 2);
+    res = await put({ unions: ['Third'] });
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { version: number }).version, 3);
+    const last = await read();
+    assert.deepEqual(last.unions, ['Third']);
+    assert.equal(last.version, 3);
+
+    for (const ifVersion of [-1, 1.5, '3', null])
+      assert.equal((await put({ unions: [], ifVersion })).status, 400, String(ifVersion));
   });
 });
 
@@ -680,6 +791,11 @@ describe('eraseTenantData', () => {
     assert.equal((await repo.listScoutListEntries(ERASE)).length, 2);
     const filePath = path.join(uploadsDir, ERASE, 'scouting', 'websports', `${fileId}.csv`);
     await stat(filePath); // present before
+    // An upload never committed: only the staging prefix holds it.
+    const pendingId = await upload(ERASE, 'match\n6\n', 'pro', 'pending.csv');
+    const pendingPath = path.join(uploadsDir, 'scouting-pending', ERASE, 'pro', `${pendingId}.csv`);
+    await stat(pendingPath);
+    const otherPending = await upload(OTHER, 'match\n6\n', 'pro', 'pending.csv');
 
     await repo.eraseTenantData(ERASE);
 
@@ -690,6 +806,9 @@ describe('eraseTenantData', () => {
     assert.deepEqual(settings.unions, []);
     await assert.rejects(stat(filePath));
     await assert.rejects(stat(path.join(uploadsDir, ERASE, 'scouting')));
+    await assert.rejects(stat(pendingPath));
+    await assert.rejects(stat(path.join(uploadsDir, 'scouting-pending', ERASE)));
+    await stat(path.join(uploadsDir, 'scouting-pending', OTHER, 'pro', `${otherPending}.csv`));
     // Another client's files are untouched.
     assert.equal((await repo.listScoutFiles(OTHER)).length, 1);
   });
@@ -946,6 +1065,26 @@ describe('scouting source', () => {
         .status,
       400,
     );
+    // A forged sk (not a scorecard key, or on a part that pages by offset) is refused before it
+    // can reach DynamoDB as an ExclusiveStartKey (a ValidationException, i.e. a 500).
+    const cursorOf = (c: unknown) => Buffer.from(JSON.stringify(c)).toString('base64url');
+    for (const [part, c] of [
+      ['scorecards', { p: 'scorecards', sk: 'TENANT#other#CLUB' }],
+      ['scorecards', { p: 'scorecards', sk: '' }],
+      ['clubs', { p: 'clubs', sk: 'FIXSCORECARD#s1#f1' }],
+    ] as const)
+      assert.equal(
+        (await req(`${base()}/source?part=${part}&cursor=${cursorOf(c)}`, { headers: headers() }))
+          .status,
+        400,
+        JSON.stringify(c),
+      );
+    // A real scorecard sk still resumes.
+    const ok = await req(
+      `${base()}/source?part=scorecards&cursor=${cursorOf({ p: 'scorecards', sk: 'FIXSCORECARD#s1#f0' })}`,
+      { headers: headers() },
+    );
+    assert.equal(ok.status, 200);
   });
 
   test('multi-page cursors (small page budget) return every item exactly once', async () => {
@@ -988,11 +1127,12 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
     perOver?: unknown;
     balls?: unknown;
   };
+  /** A delivery as Medicoach sends it: batter 1 (Thabo Nkosi), bowler 1 (Pieter Jones). */
   const ball = (over: number, n: number): unknown[] => [
     over,
     n,
-    'Thabo Nkosi',
-    'Pieter Jones',
+    1,
+    1,
     n % 4,
     n === 6 ? 'wd' : '',
     n === 6 ? 1 : 0,
@@ -1052,8 +1192,19 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
     await repo.putTenantConfig(tenantConfig(SLUG, true));
   });
 
+  /** `ball(...)` with the orders resolved to the names the projection sends. */
+  const named = (b: unknown[]): unknown[] => [
+    b[0],
+    b[1],
+    b[2] === 1 ? 'Thabo Nkosi' : '',
+    b[3] === 1 ? 'Pieter Jones' : '',
+    ...b.slice(4),
+  ];
+
   test('a v2 card is stored as sent and projected with dots, perOver and balls', async () => {
-    const balls = [ball(0, 1), ball(0, 2), ball(0, 6)];
+    const penalty = [0, 3, 0, 0, 0, 'pen', 5, 0, -1];
+    const offBallWicket = [0, 4, 1, 0, 0, '', 0, 1, -1];
+    const balls = [ball(0, 1), ball(0, 2), penalty, offBallWicket, ball(0, 6)];
     const body = {
       available: true,
       matchId: 'mm-v2',
@@ -1071,7 +1222,37 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
       [1, 6, 0],
       [2, 11, 1],
     ]);
-    assert.deepEqual(inn.balls, balls);
+    // Orders → that innings' names, server-side; non-delivery entries keep bowler ''.
+    assert.deepEqual(inn.balls, [
+      named(ball(0, 1)),
+      named(ball(0, 2)),
+      [0, 3, '', '', 0, 'pen', 5, 0, -1],
+      [0, 4, 'Thabo Nkosi', '', 0, '', 0, 1, -1],
+      named(ball(0, 6)),
+    ]);
+  });
+
+  test('a ball whose order resolves to no (or two) batters / bowlers drops the balls only', async () => {
+    const put = async (fixtureId: string, inn: ReturnType<typeof v2Innings>) =>
+      repo.putFixtureScorecard(SLUG, {
+        ...scorecard(fixtureId, true, 's1'),
+        innings: [inn],
+      } as unknown as StoredFixtureScorecard);
+    // Bowler 2 is not in bowlers[].
+    await put('unres', v2Innings('Alpha CC', [ball(0, 1), [0, 2, 1, 2, 0, '', 0, 0, -1]]));
+    // Batter order 1 listed twice: ambiguous, never guessed.
+    const dup = v2Innings('Alpha CC', [ball(0, 1)]);
+    const twin = { ...dup.batters[0], name: 'Other' } as (typeof dup.batters)[number];
+    await put('dup', { ...dup, batters: [dup.batters[0], twin] });
+    for (const id of ['unres', 'dup']) {
+      const got = (await projected(id)).innings[0];
+      assert.equal('balls' in got, false, id);
+      assert.deepEqual(got.perOver, [
+        [1, 6, 0],
+        [2, 11, 1],
+      ]);
+      assert.equal(got.batters[0].dots, 17);
+    }
   });
 
   test('a v1 card (no v2 fields) parses, stores and projects unchanged', async () => {
@@ -1093,6 +1274,14 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
     };
     assert.equal(await fetchCard('bad', body), 'error');
     assert.equal(await repo.getFixtureScorecard(SLUG, 's1', 'bad'), null);
+    // Names in the batter / bowler slots (orders only) fail it too.
+    const named = {
+      available: true,
+      matchId: 'mm-named',
+      innings: [v2Innings('Alpha CC', [[0, 1, 'Thabo Nkosi', 'Pieter Jones', 1, '', 0, 0, 3]])],
+    };
+    assert.equal(await fetchCard('named', named), 'error');
+    assert.equal(await repo.getFixtureScorecard(SLUG, 's1', 'named'), null);
   });
 
   test('projection drops malformed stored dots / perOver / balls (absent, never a partial list)', async () => {
@@ -1121,7 +1310,7 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
   test('an oversized card is stored without balls (dots and perOver kept) and logged', async () => {
     const { SCORECARD_ITEM_MAX_BYTES } = await import('../src/medicoach-sync/scorecard-fetch.js');
     const balls: unknown[][] = [];
-    for (let o = 0; balls.length < 9000; o++) for (let n = 1; n <= 6; n++) balls.push(ball(o, n));
+    for (let o = 0; balls.length < 20000; o++) for (let n = 1; n <= 6; n++) balls.push(ball(o, n));
     const body = { available: true, matchId: 'mm-big', innings: [v2Innings('Alpha CC', balls)] };
     assert.ok(Buffer.byteLength(JSON.stringify(body)) > SCORECARD_ITEM_MAX_BYTES);
     logs.length = 0;
@@ -1139,15 +1328,33 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
     assert.equal(logs[0].includes('Thabo'), false, 'no player name in the log');
   });
 
-  test('player erasure scrubs the person out of the deliveries too', async () => {
+  test('player erasure: ball orders resolve to the placeholder; legacy ball names are scrubbed', async () => {
+    // A dev-only row from before the order shape: names in the batter / bowler slots.
+    const legacy = v2Innings('Alpha CC', []);
+    await repo.putFixtureScorecard(SLUG, {
+      ...scorecard('legacy', true, 's1'),
+      innings: [{ ...legacy, balls: [[0, 1, 'Thabo Nkosi', 'Pieter Jones', 4, '', 0, 0, 2]] }],
+    } as unknown as StoredFixtureScorecard);
+    const before = (await repo.getFixtureScorecard(SLUG, 's1', 'v2'))!.innings![0].balls;
+
     await repo.createClub(SLUG, baseClub('alpha', 'Alpha CC'));
     await repo.createPlayer(SLUG, player('alpha', '9801015009080', 'Thabo', 'Nkosi'));
     await repo.erasePlayerData(SLUG, '9801015009080', { by: 'operator@platform' });
+
     const stored = (await repo.getFixtureScorecard(SLUG, 's1', 'v2'))!;
-    const names = (stored.innings![0].balls ?? []).map((b) => b[2]);
-    assert.ok(names.length > 0);
-    assert.ok(names.every((n) => n === repo.ERASED_NAME));
+    assert.equal(stored.innings![0].batters[0].name, repo.ERASED_NAME);
+    assert.deepEqual(stored.innings![0].balls, before, 'orders are not names: left as they are');
     assert.equal(JSON.stringify(stored).includes('Thabo'), false);
+    const batters = (await projected('v2')).innings[0].balls as unknown[][];
+    const faced = batters.filter((b) => b[2] !== '').map((b) => b[2]);
+    assert.ok(faced.length > 0);
+    assert.ok(faced.every((n) => n === repo.ERASED_NAME));
+
+    const old = (await repo.getFixtureScorecard(SLUG, 's1', 'legacy'))!;
+    assert.deepEqual(old.innings![0].balls, [
+      [0, 1, repo.ERASED_NAME, 'Pieter Jones', 4, '', 0, 0, 2],
+    ]);
+    assert.equal(JSON.stringify(old).includes('Thabo'), false);
   });
 });
 
@@ -1439,9 +1646,28 @@ describe('shared scouting lists', () => {
     );
     assert.equal((await history('watchlist:Lerato Mokoena|Gauteng')).length, 1);
 
+    // One entry naming the person both as a player and in a watchlist target: both erasure
+    // passes scrub it, and it counts once.
+    const a = await import('../src/audit.js');
+    const scope = a.newAuditScope({
+      tenant: SLUG,
+      actor: { kind: 'user', key: 'op-1', sub: 'op-1', email: 'operator@platform', via: 'console' },
+    });
+    a.runAudited(scope, () => {
+      a.auditTarget({ type: 'player', id: nk, label: 'Lerato Mokoena', op: 'update' });
+      a.auditTarget({
+        type: 'scouting-list',
+        id: 'watchlist:Lerato Mokoena|Gauteng',
+        label: 'Lerato Mokoena|Gauteng',
+        op: 'update',
+      });
+    });
+    await repo.putAuditEntry(a.buildEntry(scope, { status: 200 }));
+
     const counts = await repo.erasePlayerData(SLUG, nk, { by: 'operator@platform' });
     assert.equal(counts?.scoutListEntries, 3);
-    assert.ok((counts?.auditEntries ?? 0) >= 5, JSON.stringify(counts));
+    // Four list adds and one removal naming the person, plus the seeded entry: six, not seven.
+    assert.equal(counts?.auditEntries, 6, JSON.stringify(counts));
 
     const left = (await entries()).map((e) => `${e.list}:${e.key}`);
     for (const gone of [

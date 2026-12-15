@@ -1,5 +1,11 @@
 /**
- * DynamoDB cost of the operator Scouting routes (ADR 0025), measured against dynalite on a
+ * COST GUARDRAIL, not a correctness test. It pins how many DynamoDB calls, items read and
+ * read units each operator Scouting route (ADR 0025) spends, so a change that makes a route
+ * read whole partitions or fan out unbounded fails here. It runs on dynalite, which has no
+ * TransactWriteItems: the transaction paths AWS runs are covered by scouting-transact.test.ts
+ * and scouting-races.test.ts, not here.
+ *
+ * DynamoDB cost of the operator Scouting routes, measured against dynalite on a
  * realistic tenant: 40 clubs × 50 players, 300 fixtures in 10 series, 120 results, 200
  * scorecards, 100 clearances, 300 uploaded files, 1,500 entries on one shared list.
  *

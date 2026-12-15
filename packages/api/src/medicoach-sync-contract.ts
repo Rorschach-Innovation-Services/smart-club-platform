@@ -251,15 +251,19 @@ export const ScorecardPerOverWireSchema = z.tuple([
 ]);
 
 /**
- * One delivery (scorecard v2, additive): [over (0-based), ball in over (1-based, legal and
- * illegal), batter, bowler, runs off the bat, extra type, extra runs, wicket 0|1, zone]. Zone is
- * 0–7 in medicoach's order (third man … fine leg), -1 when no scoring shot.
+ * One ball-by-ball entry (scorecard v2, additive): [over (0-based), ball in over (1-based, every
+ * entry counted), batterOrder, bowlerOrder, runs off the bat, extra type, extra runs, wicket 0|1,
+ * zone]. batterOrder / bowlerOrder are the 1-based `order` in the SAME innings' batters[] /
+ * bowlers[] (never names), 0 = none. bowlerOrder 0 means the entry is NOT a delivery: a
+ * batting-side penalty `[o, s, 0, 0, 0, 'pen', runs, 0, -1]` or an off-ball wicket (retired out,
+ * Mankad) `[o, s, dismissedBatterOrder, 0, 0, '', 0, 1, -1]`. Zone is 0–7 in medicoach's order
+ * (third man … fine leg), -1 when no scoring shot. Contract §3 "Ball-level detail".
  */
 export const ScorecardBallWireSchema = z.tuple([
   z.number().int().nonnegative(),
   z.number().int().min(1),
-  z.string(),
-  z.string(),
+  z.number().int().nonnegative(),
+  z.number().int().nonnegative(),
   z.number().int().nonnegative(),
   z.enum(['', 'wd', 'nb', 'b', 'lb', 'pen']),
   z.number().int().nonnegative(),

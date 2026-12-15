@@ -127,11 +127,20 @@ export interface SourceScorecardInnings {
    */
   perOver?: [number, number, number][];
   /**
-   * Optional (Medicoach scorecard v2, additive): every delivery, in order —
-   * [over (0-based), ball in over (1-based, legal and illegal), batter, bowler, runs off the bat,
-   *  extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs, wicket 0|1, zone].
+   * Optional (Medicoach scorecard v2, additive): every ball-by-ball entry, in order —
+   * [over (0-based), ball in over (1-based, every entry counted), batter, bowler, runs off the
+   *  bat, extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs, wicket 0|1, zone].
    * Zone is 0–7 in Medicoach's order (third man … fine leg), -1 when no scoring shot.
    * The same tuple as ScoutInnings.balls (scouting-matches.ts). Absent = unknown.
+   *
+   * Medicoach sends batter / bowler as `order` numbers in this innings' batters[] / bowlers[];
+   * they are resolved to those NAMES here (server-side), '' for order 0 (none). An order that
+   * does not resolve to exactly one batter / bowler drops the whole list (absent, never a
+   * guessed name). Entries with bowler '' are NOT deliveries (no legal ball, nobody faced it,
+   * never in balls faced / dots / bowling figures):
+   *  - a batting-side penalty: [o, s, '', '', 0, 'pen', runs, 0, -1];
+   *  - an off-ball wicket (retired out, Mankad): [o, s, dismissedBatter, '', 0, '', 0, 1, -1]
+   *    (dismissedBatter '' when not on record) — not a bowler's wicket.
    */
   balls?: [number, number, string, string, number, string, number, number, number][];
 }
@@ -244,11 +253,18 @@ export interface ScoutSettings {
   websportsMinLeagueGames: number;
 }
 
+/**
+ * GET / PUT …/settings response: the settings plus their `version` (0 until first saved).
+ * A PUT may carry `ifVersion` (the version it read): when the stored settings have moved on it
+ * is a 409 `settings_conflict` and nothing is written. Without `ifVersion` the last writer wins.
+ */
+export type ScoutSettingsResponse = ScoutSettings & { version: number };
+
 /* ─── Shared lists: /platform/tenants/:slug/scouting/lists ─── */
 
 /**
  * Per-client lists every operator shares (they used to live in one browser's localStorage).
- * watchlist: player keys from Player scouting (`<hub>|<name>`, scouting-player.tsx watchKey);
+ * watchlist: player keys from Player scouting (`<name>|<hub>`, scouting-player.tsx watchKey);
  * shortlist: club keys from Schools / Pyramid (results-scouting.tsx);
  * tracking: pro player keys → status (pro-team-page.tsx).
  */
@@ -650,15 +666,56 @@ function toPerOverTuple(v: unknown): PerOverTuple | null {
   return [over, runs, wickets];
 }
 
-/** One delivery tuple rebuilt element by element (see SourceScorecardInnings.balls), or null. */
-function toBallTuple(v: unknown): BallTuple | null {
+/** A stored entry as Medicoach sends it: batter / bowler are `order` numbers (0 = none). */
+type StoredBallTuple = [number, number, number, number, number, string, number, number, number];
+
+/**
+ * One stored ball-by-ball entry rebuilt element by element (contract §3 "Ball-level detail"), or
+ * null when malformed. A name in the batter / bowler slot (a pre-order shape) is malformed too.
+ */
+function toStoredBallTuple(v: unknown): StoredBallTuple | null {
   if (!Array.isArray(v) || v.length !== 9) return null;
   const [over, ball, batter, bowler, runs, extra, extraRuns, wicket, zone] = v as unknown[];
-  if (!isInt(over, 0) || !isInt(ball, 1)) return null;
-  if (typeof batter !== 'string' || typeof bowler !== 'string') return null;
+  if (!isInt(over, 0) || !isInt(ball, 1) || !isInt(batter, 0) || !isInt(bowler, 0)) return null;
   if (!isInt(runs, 0) || typeof extra !== 'string' || !BALL_EXTRA_TYPES.has(extra)) return null;
   if (!isInt(extraRuns, 0) || !isInt(wicket, 0, 1) || !isInt(zone, -1, 7)) return null;
   return [over, ball, batter, bowler, runs, extra, extraRuns, wicket, zone];
+}
+
+/** order → name; an order listed twice is left out (ambiguous, so it never resolves). */
+function namesByOrder(people: { order: number; name: string }[]): Map<number, string> {
+  const out = new Map<number, string>();
+  const dup = new Set<number>();
+  for (const p of people) {
+    if (out.has(p.order)) dup.add(p.order);
+    out.set(p.order, p.name);
+  }
+  for (const o of dup) out.delete(o);
+  return out;
+}
+
+/**
+ * The stored ball-by-ball list with each batter / bowler order replaced by that innings' name
+ * ('' for order 0), or undefined when absent, any entry is malformed, or any non-zero order does
+ * not resolve to exactly one batter / bowler (absent = unknown; never a guessed name).
+ */
+function resolveBalls(
+  v: unknown,
+  batters: { order: number; name: string }[],
+  bowlers: { order: number; name: string }[],
+): BallTuple[] | undefined {
+  const list = tupleList(v, toStoredBallTuple);
+  if (!list) return undefined;
+  const batterNames = namesByOrder(batters);
+  const bowlerNames = namesByOrder(bowlers);
+  const out: BallTuple[] = [];
+  for (const [over, ball, batterOrder, bowlerOrder, ...rest] of list) {
+    const batter = batterOrder === 0 ? '' : batterNames.get(batterOrder);
+    const bowler = bowlerOrder === 0 ? '' : bowlerNames.get(bowlerOrder);
+    if (batter === undefined || bowler === undefined) return undefined;
+    out.push([over, ball, batter, bowler, ...rest]);
+  }
+  return out;
 }
 
 /**
@@ -732,7 +789,7 @@ export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard
   card.innings.forEach((inn, i) => {
     const perOver = tupleList(inn.perOver, toPerOverTuple);
     if (perOver) innings[i].perOver = perOver;
-    const balls = tupleList(inn.balls, toBallTuple);
+    const balls = resolveBalls(inn.balls, innings[i].batters, innings[i].bowlers);
     if (balls) innings[i].balls = balls;
   });
   const out: SourceScorecard = {
@@ -860,6 +917,9 @@ export function sourcePageBytes(): number {
   return Number.isFinite(env) && env > 0 ? env : SOURCE_PAGE_BYTES_DEFAULT;
 }
 
+/** Every scorecard sort key starts with this (keys.ts fixtureScorecardKey). */
+const SCORECARD_SK_PREFIX = 'FIXSCORECARD#';
+
 /** The opaque cursor: an offset (`o`, in-memory parts) or the last sk handled (scorecards). */
 export interface SourceCursor {
   p: SourcePart;
@@ -878,6 +938,10 @@ export function decodeSourceCursor(raw: string, part: SourcePart): SourceCursor 
     if (!c || typeof c !== 'object' || c.p !== part) return null;
     if (c.o !== undefined && (!Number.isInteger(c.o) || c.o < 0)) return null;
     if (c.sk !== undefined && (typeof c.sk !== 'string' || c.sk.length > 512)) return null;
+    // An sk only ever resumes the scorecards partition, and only one of its own keys: anything
+    // else as an ExclusiveStartKey is a DynamoDB ValidationException (a 500), not a page.
+    if (c.sk !== undefined && (part !== 'scorecards' || !c.sk.startsWith(SCORECARD_SK_PREFIX)))
+      return null;
     return c;
   } catch {
     return null;

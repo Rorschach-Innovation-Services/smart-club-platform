@@ -2048,8 +2048,13 @@ export async function getScoutFile(
   kind: string,
   fileId: string,
 ): Promise<StoredScoutFile | null> {
+  // Strongly consistent: the commit's idempotency check and its post-race re-read decide on it.
   const res = await ddb.send(
-    new GetCommand({ TableName: TABLE, Key: scoutFileKey(tenant, kind, fileId) }),
+    new GetCommand({
+      TableName: TABLE,
+      Key: scoutFileKey(tenant, kind, fileId),
+      ConsistentRead: true,
+    }),
   );
   return stripKeys<StoredScoutFile>(res.Item);
 }
@@ -2067,7 +2072,10 @@ export async function findScoutFile(
   );
   for (let attempt = 0; attempt < 3 && keys.length; attempt++) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, (50 + Math.random() * 100) * attempt));
-    const res = await ddb.send(new BatchGetCommand({ RequestItems: { [TABLE]: { Keys: keys } } }));
+    // Strongly consistent: the delete route acts on what it finds.
+    const res = await ddb.send(
+      new BatchGetCommand({ RequestItems: { [TABLE]: { Keys: keys, ConsistentRead: true } } }),
+    );
     const hit = res.Responses?.[TABLE]?.[0];
     if (hit) return stripKeys<StoredScoutFile>(hit);
     keys = res.UnprocessedKeys?.[TABLE]?.Keys ?? [];
@@ -2082,7 +2090,7 @@ async function getScoutFileBySha(
   sha256: string,
 ): Promise<{ fileId: string; name: string } | null> {
   const res = await ddb.send(
-    new GetCommand({ TableName: TABLE, Key: scoutShaKey(tenant, sha256) }),
+    new GetCommand({ TableName: TABLE, Key: scoutShaKey(tenant, sha256), ConsistentRead: true }),
   );
   return res.Item ? { fileId: String(res.Item.fileId), name: String(res.Item.name) } : null;
 }
@@ -2151,14 +2159,21 @@ export async function commitScoutFile(
       const codes = cancellationCodes(err);
       if (!codes) throw err;
       if (codes[0] === 'ConditionalCheckFailed') return { ok: false, reason: 'exists' };
+      const context = `commitScoutFile ${tenant}/${file.kind}/${file.fileId} (cancellation: ${codes.map((c) => c ?? '-').join(', ')})`;
       if (codes[1] === 'ConditionalCheckFailed') {
         const dup = await duplicate();
         if (dup) return dup;
-        // The claim names this fileId but its manifest row is gone: not reachable through the
-        // API (delete removes both in one transaction); refuse rather than guess.
-        throw err;
+        // The claim names this fileId (or vanished before the read) while its manifest row is
+        // absent: not reachable through the API (delete removes the manifest row with or
+        // before the claim); refuse rather than guess.
+        throw new Error(`${context}: the sha256 claim is taken but names no other file`, {
+          cause: err,
+        });
       }
-      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      if (!codes.includes('TransactionConflict') || attempt >= 2)
+        throw new Error(`${context}: transaction cancelled after ${attempt + 1} attempt(s)`, {
+          cause: err,
+        });
       await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
     }
   }
@@ -2166,7 +2181,8 @@ export async function commitScoutFile(
 
 /**
  * Delete a manifest row and its SCOUTSHA# claim together. The claim goes only while it still
- * names this fileId (a row with no claim deletes cleanly).
+ * names this fileId; when it names another file (or is absent) the manifest row is deleted on
+ * its own, so a mismatched claim can never wedge a delete. A TransactionConflict is retried.
  */
 export async function deleteScoutFile(tenant: string, file: StoredScoutFile): Promise<void> {
   const manifestDelete = { TableName: TABLE, Key: scoutFileKey(tenant, file.kind, file.fileId) };
@@ -2181,35 +2197,94 @@ export async function deleteScoutFile(tenant: string, file: StoredScoutFile): Pr
     await swallowCcf(() => ddb.send(new DeleteCommand(shaDelete)));
     return;
   }
-  await ddb.send(
-    new TransactWriteCommand({
-      TransactItems: [{ Delete: manifestDelete }, { Delete: shaDelete }],
-    }),
-  );
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({
+          TransactItems: [{ Delete: manifestDelete }, { Delete: shaDelete }],
+        }),
+      );
+      return;
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[1] === 'ConditionalCheckFailed') {
+        // The claim belongs to another file: leave it, remove this file's row.
+        await ddb.send(new DeleteCommand(manifestDelete));
+        return;
+      }
+      if (!codes.includes('TransactionConflict') || attempt >= 2)
+        throw new Error(
+          `deleteScoutFile ${tenant}/${file.kind}/${file.fileId} (cancellation: ${codes.map((c) => c ?? '-').join(', ')}): transaction cancelled after ${attempt + 1} attempt(s)`,
+          { cause: err },
+        );
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
 }
 
 /** The client's Scouting settings, defaults filled when none are stored. */
 export async function getScoutSettings(tenant: string): Promise<ScoutSettings> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: scoutSettingsKey(tenant) }));
-  return toScoutSettings(stripKeys<Partial<ScoutSettings>>(res.Item));
+  return (await getScoutSettingsVersioned(tenant)).settings;
 }
 
+/**
+ * The settings and their `version` (0 when none are stored, or for a row written before
+ * versions existed). Strongly consistent: the PUT reads it to check and to condition on.
+ */
+export async function getScoutSettingsVersioned(
+  tenant: string,
+): Promise<{ settings: ScoutSettings; version: number }> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutSettingsKey(tenant), ConsistentRead: true }),
+  );
+  const version = Number(res.Item?.version ?? 0);
+  return {
+    settings: toScoutSettings(stripKeys<Partial<ScoutSettings>>(res.Item)),
+    version: Number.isInteger(version) && version > 0 ? version : 0,
+  };
+}
+
+/**
+ * Store the settings as version `expectedVersion + 1`, only while the stored row is still at
+ * `expectedVersion` (0: no row, or a row with no version). Answers the new version, or null
+ * when another write landed first.
+ */
 export async function putScoutSettings(
   tenant: string,
   settings: ScoutSettings,
   by: string,
-): Promise<void> {
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...toScoutSettings(settings),
-        updatedAt: new Date().toISOString(),
-        updatedBy: by,
-        ...scoutSettingsKey(tenant),
-      },
-    }),
-  );
+  expectedVersion: number,
+): Promise<number | null> {
+  const version = expectedVersion + 1;
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...toScoutSettings(settings),
+          version,
+          updatedAt: new Date().toISOString(),
+          updatedBy: by,
+          ...scoutSettingsKey(tenant),
+        },
+        ...(expectedVersion > 0
+          ? {
+              ConditionExpression: '#v = :v',
+              ExpressionAttributeNames: { '#v': 'version' },
+              ExpressionAttributeValues: { ':v': expectedVersion },
+            }
+          : {
+              ConditionExpression: 'attribute_not_exists(#v)',
+              ExpressionAttributeNames: { '#v': 'version' },
+            }),
+      }),
+    );
+    return version;
+  } catch (err) {
+    if (isCcf(err)) return null;
+    throw err;
+  }
 }
 
 // ── Shared Scouting lists (watchlist / shortlist / tracking), one item per entry ──
@@ -2234,8 +2309,13 @@ export async function getScoutListEntry(
   list: ScoutListName,
   key: string,
 ): Promise<StoredScoutListEntry | null> {
+  // Strongly consistent: every caller reads it to decide a conditional write.
   const res = await ddb.send(
-    new GetCommand({ TableName: TABLE, Key: scoutListKey(tenant, list, key) }),
+    new GetCommand({
+      TableName: TABLE,
+      Key: scoutListKey(tenant, list, key),
+      ConsistentRead: true,
+    }),
   );
   return stripKeys<StoredScoutListEntry>(res.Item);
 }
@@ -2411,6 +2491,15 @@ async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: strin
 
 /** The Uploads prefix every scouting CSV of a tenant lives under (the local sink maps it too). */
 export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
+
+/**
+ * The Uploads prefix a tenant's presigned scouting PUTs land under before their commit
+ * (`scouting-pending/<tenant>/<kind>/<fileId>.csv`). Top-level so one bucket lifecycle rule
+ * (sst.config.ts, 1 day) expires every tenant's uncommitted uploads; the local sink maps it
+ * under its own dir. `scouting-pending` is a reserved tenant slug, so no tenant's own prefix
+ * can fall under that rule.
+ */
+export const scoutPendingPrefix = (tenant: string) => `scouting-pending/${tenant}/`;
 
 /** The puller's cursor, or null before the first pull (⇒ a full resync). */
 export async function getSyncCursor(tenant: string): Promise<string | null> {
@@ -10380,10 +10469,10 @@ export async function eraseTenantData(tenant: string): Promise<number> {
   // enumerate every month from the feature's launch.
   for (const k of await listAuditKeys(tenant)) keys.push(k);
   // Operator Scouting (ADR 0025): the uploaded-file manifest and settings partitions, and the
-  // raw CSVs under `<t>/scouting/` (in dev:local the same prefix resolves inside the sink dir,
-  // where `local/<t>/scouting/…` keys are stored).
+  // raw CSVs under `<t>/scouting/` and any uncommitted upload under `scouting-pending/<t>/` (in
+  // dev:local the same prefixes resolve inside the sink dir, where the `local/…` keys are stored).
   for (const k of await listScoutPartitionKeys(tenant)) keys.push(k);
-  prefixes.push(scoutObjectPrefix(tenant));
+  prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
 
   const unique = uniqueKeys(keys);
   await batchDelete(unique);
@@ -10901,8 +10990,10 @@ const normCell = (s: string | undefined | null) => {
 
 /**
  * A copy of `card` with every batter / bowler / fall-of-wicket name matching `hit` replaced by
- * {@link ERASED_NAME} — including the batter and bowler of every delivery (scorecard v2
- * `balls`) — or null when no name matched (nothing to write).
+ * {@link ERASED_NAME}, or null when no name matched (nothing to write). Scorecard v2 `balls`
+ * name nobody: batter / bowler are `order` numbers into the innings' batters[] / bowlers[], so
+ * a scrubbed player's order resolves to ERASED_NAME and the numbers are left as they are. A
+ * string in those slots (rows stored before the order shape, dev only) is scrubbed like a name.
  */
 function scrubScorecardNames(
   card: StoredFixtureScorecard,
@@ -10915,6 +11006,7 @@ function scrubScorecardNames(
     changed = true;
     return ERASED_NAME;
   };
+  const swapLegacy = (v: unknown) => (typeof v === 'string' ? swap(v) : v);
   const innings = card.innings.map((inn) => ({
     ...inn,
     batters: inn.batters.map((b) => ({ ...b, name: swap(b.name) })),
@@ -10923,7 +11015,14 @@ function scrubScorecardNames(
     ...(inn.balls
       ? {
           balls: inn.balls.map(
-            (b) => [b[0], b[1], swap(b[2]), swap(b[3]), ...b.slice(4)] as typeof b,
+            (b) =>
+              [
+                b[0],
+                b[1],
+                swapLegacy(b[2]),
+                swapLegacy(b[3]),
+                ...b.slice(4),
+              ] as unknown as typeof b,
           ),
         }
       : {}),
@@ -10961,7 +11060,7 @@ function scoutListAuditIdNamesPerson(id: string, nameHit: (s: string) => boolean
 async function eraseScoutListsNaming(
   tenant: string,
   nameHit: (s: string) => boolean,
-): Promise<{ entries: number; auditEntries: number }> {
+): Promise<{ entries: number; auditEntries: number; auditEntryKeys: string[] }> {
   const hits = (await listScoutListEntries(tenant)).filter(
     (e) => SCOUT_PERSON_LISTS.has(e.list) && scoutKeyNamesPerson(e.key, nameHit),
   );
@@ -10986,27 +11085,31 @@ async function eraseScoutListsNaming(
     else if (h >= 0) hashed.push(p);
   }
   const candidates = [...skHit, ...hashed];
-  if (!candidates.length) return { entries: removed, auditEntries: 0 };
+  if (!candidates.length) return { entries: removed, auditEntries: 0, auditEntryKeys: [] };
   const matched = new Set<string>();
-  const { changed } = await rewriteAuditEntries(tenant, candidates, (entry, detail) => {
-    const ids = new Set<string>();
-    for (const t of [...entry.targets, ...(detail?.targets ?? [])])
-      if (t.type === 'scouting-list' && t.id && scoutListAuditIdNamesPerson(t.id, nameHit))
-        ids.add(t.id);
-    if (!ids.size) return { entry, detail, changed: false };
-    for (const id of ids) matched.add(id);
-    return scrubAuditEntity(entry, detail, 'scouting-list', ids, {
-      placeholder: ERASED_NAME,
-      blankIds: true,
-    });
-  });
+  const { changed, changedKeys } = await rewriteAuditEntries(
+    tenant,
+    candidates,
+    (entry, detail) => {
+      const ids = new Set<string>();
+      for (const t of [...entry.targets, ...(detail?.targets ?? [])])
+        if (t.type === 'scouting-list' && t.id && scoutListAuditIdNamesPerson(t.id, nameHit))
+          ids.add(t.id);
+      if (!ids.size) return { entry, detail, changed: false };
+      for (const id of ids) matched.add(id);
+      return scrubAuditEntity(entry, detail, 'scouting-list', ids, {
+        placeholder: ERASED_NAME,
+        blankIds: true,
+      });
+    },
+  );
   const matchedPrefixes = [...matched].map((id) => auditEntityPointerPrefix('scouting-list', id));
   const drop = [
     ...skHit,
     ...hashed.filter((p) => matchedPrefixes.some((pre) => String(p.sk).startsWith(pre))),
   ];
   if (drop.length) await batchDelete(drop.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
-  return { entries: removed, auditEntries: changed };
+  return { entries: removed, auditEntries: changed, auditEntryKeys: changedKeys };
 }
 
 /**
@@ -11371,7 +11474,9 @@ export async function erasePlayerData(
     placeholder: ERASED_NAME,
     dropPointers: true,
   });
-  const auditEntries = audit.entries + scoutLists.auditEntries;
+  // Distinct entries: one that names the person both as a player and in a scouting-list target
+  // is scrubbed by both passes but counted once.
+  const auditEntries = new Set([...audit.entryKeys, ...scoutLists.auditEntryKeys]).size;
 
   // ── PLAYER# rows last (the re-run anchor) ──
   for (const p of rows) await deletePlayer(tenant, p);
@@ -13184,7 +13289,7 @@ async function rewriteAuditEntries(
   tenant: string,
   pointers: Record<string, unknown>[],
   fn: (entry: AuditEntry, detail: AuditDetail | null) => ScrubResult,
-): Promise<{ entries: number; changed: number }> {
+): Promise<{ entries: number; changed: number; changedKeys: string[]; foundKeys: string[] }> {
   const entries = new Map<string, { at: string; id: string }>();
   for (const p of pointers) {
     const at = p.at as string;
@@ -13199,16 +13304,22 @@ async function rewriteAuditEntries(
     ]),
   );
   const jobs: Array<() => Promise<void>> = [];
-  let found = 0;
+  // `<at>\u0000<id>` of each entry found / rewritten, so callers that scrub one erasure in
+  // several passes can count an entry once.
+  const foundKeys: string[] = [];
+  const changedKeys: string[] = [];
   for (const { at, id } of list) {
     const head = rows.get(auditRowRef(auditHeadlineKey(tenant, at, id)));
     const det = rows.get(auditRowRef(auditDetailKey(tenant, at, id)));
-    if (head || det) found++;
+    if (head || det) foundKeys.push(`${at}\u0000${id}`);
     const job = auditRewriteJob(tenant, at, id, head, det, fn);
-    if (job) jobs.push(job);
+    if (job) {
+      jobs.push(job);
+      changedKeys.push(`${at}\u0000${id}`);
+    }
   }
   await runBounded(jobs, AUDIT_REWRITE_CONCURRENCY);
-  return { entries: found, changed: jobs.length };
+  return { entries: foundKeys.length, changed: jobs.length, changedKeys, foundKeys };
 }
 
 /** The conditional puts that rewrite one entry, or null when `fn` changes nothing. */
@@ -13273,9 +13384,9 @@ export async function scrubAuditForEntity(
 }
 
 /**
- * {@link scrubAuditForEntity} with its counts: `entries` the pointers named (and that still
- * exist), `changed` the entries rewritten, `pointers` the pointer rows found (dropped with
- * `dropPointers`).
+ * {@link scrubAuditForEntity} with its counts: `entries` the distinct entries the pointers
+ * named (and that still exist; their keys in `entryKeys`), `changed` the entries rewritten,
+ * `pointers` the pointer rows found (dropped with `dropPointers`).
  *
  * Records are done {@link AUDIT_SCRUB_STEP} at a time — pointers read, entries rewritten,
  * pointers dropped — so work finished before a failure is not repeated by a re-run. With a
@@ -13288,9 +13399,9 @@ async function scrubAuditForEntityCounted(
   type: string,
   ids: Iterable<string>,
   opts: { placeholder: string; dropPointers?: boolean; now?: Date; deadline?: number },
-): Promise<{ entries: number; changed: number; pointers: number }> {
+): Promise<{ entries: number; changed: number; pointers: number; entryKeys: Set<string> }> {
   const all = [...new Set([...ids].filter(Boolean))];
-  const total = { entries: 0, changed: 0, pointers: 0 };
+  const total = { entries: 0, changed: 0, pointers: 0, entryKeys: new Set<string>() };
   const now = opts.now ?? new Date();
   for (let i = 0; i < all.length; i += AUDIT_SCRUB_STEP) {
     if (i > 0 && opts.deadline !== undefined && Date.now() > opts.deadline)
@@ -13303,7 +13414,7 @@ async function scrubAuditForEntityCounted(
       [...idSet].map((id) => auditEntityPointerPrefix(type, id)),
       now,
     );
-    const { entries, changed } = await rewriteAuditEntries(tenant, pointers, (entry, detail) =>
+    const { changed, foundKeys } = await rewriteAuditEntries(tenant, pointers, (entry, detail) =>
       scrubAuditEntity(entry, detail, type, idSet, {
         placeholder: opts.placeholder,
         blankIds: opts.dropPointers === true,
@@ -13311,10 +13422,12 @@ async function scrubAuditForEntityCounted(
     );
     if (opts.dropPointers && pointers.length)
       await batchDelete(pointers.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
-    total.entries += entries;
+    for (const k of foundKeys) total.entryKeys.add(k);
     total.changed += changed;
     total.pointers += pointers.length;
   }
+  // Unique entries: one naming ids from two steps is found by both.
+  total.entries = total.entryKeys.size;
   return total;
 }
 

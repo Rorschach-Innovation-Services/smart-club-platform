@@ -180,6 +180,7 @@ client's instruction. Questions for the client and its information officer:
 | Data                                    | Where                                                                                      | Personal information                                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
 | Uploaded CSVs (pro, results, WebSports) | Uploads bucket (private), `<slug>/scouting/<kind>/<fileId>.csv`                            | Player names in pro scorecards, ball-by-ball and WebSports files; results exports hold team names only |
+| Uploads not yet committed               | Uploads bucket (private), `scouting-pending/<slug>/<kind>/<fileId>.csv`                    | As above; deleted by a bucket lifecycle rule within a day of upload                                    |
 | File manifest                           | DynamoDB, `TENANT#<slug>#SCOUTFILE`                                                        | File name, size, sha256, parse counts, uploader's email                                                |
 | Settings                                | DynamoDB, `TENANT#<slug>#SCOUTCFG`                                                         | None (franchise, union names, keywords), plus the editor's email                                       |
 | Shared lists                            | DynamoDB, `TENANT#<slug>#SCOUTLIST` (one item per entry)                                   | Player names (watch list, pro tracking) and club or school names (shortlist), plus who added each      |
@@ -188,7 +189,8 @@ client's instruction. Questions for the client and its information officer:
 The derived projections send only: client slug and name; club id and name; fixtures (series,
 league, division, date, venue, side labels, club ids, overs, result); scorecards (batting team
 name, batters' and bowlers' names and figures, fall of wickets, and from Medicoach's newer
-cards dot balls, runs per over and each delivery's batter and bowler names); register entries
+cards dot balls, runs per over and each delivery's batter and bowler names, resolved on each
+load from the scorecard's batter and bowler lists); register entries
 (player name, club name, registration date, and the destination club of an open clearance);
 clearances (player name, from and to club, date, status). No ID numbers, dates of birth, contact details, player refs or Medicoach ids
 (`packages/api/src/scouting-source.ts`; tests check the forbidden fields are absent).
@@ -199,11 +201,12 @@ the server; the shared lists store only the names an operator chose to add.
 **Erasure.**
 
 - **Tenant erasure** (`eraseTenantData`) removes the manifest, the settings and every object
-  under `<slug>/scouting/`.
+  under `<slug>/scouting/` and `scouting-pending/<slug>/`.
 - **Tenant erasure** also removes every shared-list entry (`TENANT#<slug>#SCOUTLIST`).
 - **Player erasure** (`DELETE /admin/players/:nk`) removes the player from derived data: the
-  register and clearances are erased at source, synced scorecards are scrubbed (the
-  deliveries' batter and bowler names included), and Scouting re-reads them on every load. It
+  register and clearances are erased at source, synced scorecards are scrubbed (the stored
+  deliveries name players by batting / bowling order, not by name, so they show the scrubbed
+  name), and Scouting re-reads them on every load. It
   also removes the player's shared-list entries and scrubs the audit records of those
   entries.
 
@@ -224,6 +227,20 @@ the server; the shared lists store only the names an operator chose to add.
   entries stay there.
 - Uploaded files keep the uploader's email in the manifest until the file or the client is
   deleted.
+- **List entries naming people who are not the client's players.** The watch list and pro
+  tracking hold names typed or picked from uploaded pro and WebSports CSVs, and each change is
+  recorded in the audit trail (`scouting.list-change`, target id `<list>:<key>`). When that
+  person is not a registered player of the client, no player erasure matches them: there is
+  no player record to erase. The operator removes the entry by hand from the Scouting page;
+  the audit records of it stay until the client is erased.
+- **Spelling.** Player erasure matches list entries by name: a key segment equal to one of
+  the person's names as the platform holds them (trimmed, case- and space-insensitive). A key
+  that spells the person differently (a nickname, initials, a typo) is not matched, and
+  neither are its audit records. The operator checks the lists for such variants when passing
+  on an erase request.
+- **Uploads never committed.** A file uploaded but not committed (the tab closed mid-upload,
+  or the commit refused it) sits under `scouting-pending/<slug>/` until a bucket lifecycle
+  rule deletes it, within a day. Nothing lists it and no one can download it in that time.
 
 ## Umpire and scorer registers {#officials}
 
