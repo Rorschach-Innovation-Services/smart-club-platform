@@ -4,7 +4,14 @@ import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { Icon, Pill, KPI } from '../atoms';
 import { SCORECARD_ONLY, type ScoutMatch } from './scouting-matches';
-import { PlayerPanel, WatchlistCard, WatchButton, useWatchlist, REC_TONE } from './scouting-player';
+import {
+  PlayerPanel,
+  WatchlistCard,
+  WatchButton,
+  useWatchlist,
+  watchKey,
+  REC_TONE,
+} from './scouting-player';
 import type { Watchlist } from './scouting-player';
 import { MatchDashboard } from './scouting-match';
 import { TeamDetail } from './scouting-team';
@@ -12,9 +19,11 @@ import { ProTeamPage } from './pro-team-page';
 import { PathwaysPage } from './pathways-page';
 import { ResultsScouting } from './results-scouting';
 import { QuadrantMap, type MapPt, type Tone } from './pro-charts';
-import { focusEvents } from './scouting-focus';
+import { focusEvents, isOurFranchise } from './scouting-focus';
 import { useScoutingData } from './data';
 import { NoDataYet, ProvenanceBar } from './notices';
+import { ExportButton, PrintButton, PrintFoot, PrintFrame } from './export-actions';
+import { leaderboardSheets, watchShortlistSheets } from './export-sheets';
 import { ScoutListsNotice } from './scout-lists';
 import type { ScoutPlayer, ScoutingEvent, ScoutProfile } from './types';
 import {
@@ -361,6 +370,10 @@ function Leaderboards({
             </option>
           ))}
         </select>
+        <ExportButton
+          view={`Leaderboards – ${event.name}${hub ? ` – ${teamName(event, hub)}` : ''}`}
+          sheets={() => leaderboardSheets(event, hub)}
+        />
       </div>
       <div className="sc-board-note">
         {def.note}
@@ -679,7 +692,24 @@ function Shortlist({
   openPlayer: (p: ScoutPlayer) => void;
   openMatch: (m: ScoutMatch) => void;
 }) {
+  const { lists } = useScoutingData();
   const byName = (n: string) => event.players.find((p) => p.name === n);
+  const exportBtn = (
+    <div className="sc-export-row">
+      <ExportButton
+        view={`Shortlist – ${event.name}`}
+        sheets={() =>
+          watchShortlistSheets(
+            event,
+            watch.keys
+              .map((k) => event.players.find((p) => watchKey(p) === k))
+              .filter((p): p is ScoutPlayer => !!p),
+            lists.entries,
+          )
+        }
+      />
+    </div>
+  );
   const groups: [string, ScoutProfile[]][] = [
     ['Batters', event.profiles.filter((p) => p.kind === 'batter')],
     ['Bowlers', event.profiles.filter((p) => p.kind === 'bowler')],
@@ -687,6 +717,7 @@ function Shortlist({
   if (!event.profiles.length)
     return (
       <>
+        {exportBtn}
         <WatchlistCard event={event} watch={watch} openPlayer={openPlayer} openMatch={openMatch} />
         <div className="card">
           <div className="ss-empty">
@@ -698,6 +729,7 @@ function Shortlist({
     );
   return (
     <>
+      {exportBtn}
       <WatchlistCard event={event} watch={watch} openPlayer={openPlayer} openMatch={openMatch} />
       <div className="sc-board-note">
         Scout index (0–100) and recommendations from the group-stage scouting report. Add any player
@@ -962,9 +994,38 @@ export function OperatorScoutingPage() {
   const view: 'pro' | 'pathways' | 'schools' | 'scouting' =
     raw === 'pro' || raw === 'pathways' || raw === 'schools' ? raw : 'scouting';
   const pickView = (v: typeof view) => setParams(v === 'scouting' ? {} : { view: v });
+  // Where the client's data is: a count on each area's tab (0 muted), so nobody has to guess.
+  const counts = useMemo(() => {
+    const scouting = events.reduce((n, e) => n + e.matches.length, 0);
+    const schools = data.pathMatches.filter((m) => m.site === 'school').length;
+    const pro = focus.franchise
+      ? data.proMatches.filter(
+          (m) => isOurFranchise(focus, m.home) || isOurFranchise(focus, m.away),
+        ).length
+      : 0;
+    return {
+      scouting,
+      schools,
+      pro,
+      pathways: scouting + data.pathMatches.length + data.proMatches.length,
+    };
+  }, [events, data.pathMatches, data.proMatches, focus]);
+  const areas: [typeof view, string, string][] = [
+    ['scouting', 'Player scouting', `${counts.scouting} matches in ${events.length} competitions`],
+    ['schools', 'Schools', `${counts.schools} school matches`],
+    [
+      'pro',
+      'Professional team',
+      focus.franchise
+        ? `${counts.pro} franchise matches`
+        : `No franchise set — ${data.proMatches.length} professional matches uploaded`,
+    ],
+    ['pathways', 'Pathways', `${counts.pathways} matches across the stages`],
+  ];
 
   return (
-    <div>
+    <div className="sc-page">
+      <PrintFrame />
       <div className="page-head">
         <div className="ph-left">
           <div className="ph-crumb">{orgName} · Talent identification</div>
@@ -999,67 +1060,56 @@ export function OperatorScoutingPage() {
           <ProvenanceBar />
           <ScoutListsNotice />
         </div>
-        {view === 'scouting' && events.length > 0 && (
-          <div className="ph-actions sc-event">
-            <label className="field-label" htmlFor="sc-event">
-              Competition
-            </label>
-            <select
-              id="sc-event"
-              className="field-select sc-select"
-              value={eventId}
-              onChange={(e) => {
-                setParams({ event: e.target.value });
-                setTab('overview');
-              }}
-            >
-              {events.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+        <div className="ph-actions sc-head-actions">
+          {view === 'scouting' && events.length > 0 && (
+            <div className="sc-event">
+              <label className="field-label" htmlFor="sc-event">
+                Competition
+              </label>
+              <select
+                id="sc-event"
+                className="field-select sc-select"
+                value={eventId}
+                onChange={(e) => {
+                  setParams({ event: e.target.value });
+                  setTab('overview');
+                }}
+              >
+                {events.map((e) => (
+                  <option key={e.id} value={e.id}>
+                    {e.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+          {!data.loading && !data.empty && <PrintButton />}
+        </div>
       </div>
 
       <div className="pro-switch" role="tablist" aria-label="Scouting area">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={view === 'scouting'}
-          className={view === 'scouting' ? 'on' : ''}
-          onClick={() => pickView('scouting')}
-        >
-          Player scouting
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={view === 'schools'}
-          className={view === 'schools' ? 'on' : ''}
-          onClick={() => pickView('schools')}
-        >
-          Schools
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={view === 'pro'}
-          className={view === 'pro' ? 'on' : ''}
-          onClick={() => pickView('pro')}
-        >
-          Professional team
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={view === 'pathways'}
-          className={view === 'pathways' ? 'on' : ''}
-          onClick={() => pickView('pathways')}
-        >
-          Pathways
-        </button>
+        {areas.map(([k, label, title]) => {
+          const n = counts[k];
+          return (
+            <button
+              key={k}
+              type="button"
+              role="tab"
+              aria-selected={view === k}
+              className={view === k ? 'on' : ''}
+              title={data.loading ? undefined : title}
+              aria-description={data.loading ? undefined : title}
+              onClick={() => pickView(k)}
+            >
+              {label}
+              {!data.loading && (
+                <span className={`sc-tab-count${n ? '' : ' zero'}`} aria-hidden="true">
+                  {n.toLocaleString('en-GB')}
+                </span>
+              )}
+            </button>
+          );
+        })}
       </div>
 
       {data.loading ? (
@@ -1074,8 +1124,8 @@ export function OperatorScoutingPage() {
         <ResultsScouting site="school" />
       ) : !event ? (
         <div className="ss-empty">
-          No scorecards or WebSports uploads for {orgName} yet — the other areas may still have
-          data.
+          No synced scorecards or WebSports uploads for {orgName} yet. The counts on the tabs above
+          show where {orgName}&apos;s data is.
         </div>
       ) : (
         <>
@@ -1177,6 +1227,7 @@ export function OperatorScoutingPage() {
           )}
         </>
       )}
+      <PrintFoot />
     </div>
   );
 }

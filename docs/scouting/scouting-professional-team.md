@@ -184,9 +184,10 @@ One small system, after the national report:
 
 ## Tracking
 
-Track and Call up are stored per browser and per client (`localStorage`
-`smartclub.<slug>.pro.tracking.v1`), like the scouting watchlist. **Next step:** persist them through the API, so a franchise's staff share
-one list.
+Track and Call up are stored on the server per client, in the client's shared `tracking` list
+(`GET`/`POST /platform/tenants/:slug/scouting/lists`, ADR 0025), so every operator working on
+the client sees the same statuses. Entries a browser kept before the lists were shared can be
+moved across from the banner on the scouting page.
 
 ## Tests
 

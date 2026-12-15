@@ -671,7 +671,38 @@ const asLibrary = (
  * (shown to the operator) and the matches to save (new or improved). Nothing is saved here.
  */
 export function planImport(library: LibraryMatch[], files: ReadFile[]) {
-  const work = new Map(library.map((m) => [m.key, m]));
+  const work = new Map<string, LibraryMatch>();
+  // Only games on the same day and of the same gender can be the same game (sameGame), so the
+  // library is indexed by that: each lookup reads one day's games, not the whole library. Keys
+  // stay in the order they were first added, as iterating `work` would give them.
+  const firstAdded = new Map<string, number>();
+  const byDay = new Map<string, string[]>();
+  const dayOf = (m: ProMatch) => `${m.date}\u0000${m.gender}`;
+  const unindex = (day: string, key: string) => {
+    const keys = byDay.get(day);
+    const at = keys?.indexOf(key) ?? -1;
+    if (keys && at >= 0) keys.splice(at, 1);
+  };
+  const index = (day: string, key: string) => {
+    const keys = byDay.get(day) ?? [];
+    const n = firstAdded.get(key)!;
+    let at = keys.length;
+    while (at > 0 && firstAdded.get(keys[at - 1])! > n) at--;
+    keys.splice(at, 0, key);
+    byDay.set(day, keys);
+  };
+  const put = (key: string, m: LibraryMatch) => {
+    const prev = work.get(key);
+    if (!firstAdded.has(key)) firstAdded.set(key, firstAdded.size);
+    if (!prev) index(dayOf(m), key);
+    else if (dayOf(prev) !== dayOf(m)) {
+      unindex(dayOf(prev), key);
+      index(dayOf(m), key);
+    }
+    work.set(key, m);
+  };
+  const sameDay = (m: ProMatch) => (byDay.get(dayOf(m)) ?? []).map((k) => work.get(k)!);
+  for (const m of library) put(m.key, m);
   const changed = new Set<string>();
   const items: PlanItem[] = [];
   const freeKey = (m: ProMatch) => {
@@ -706,23 +737,24 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
         kind === 'ball-by-ball'
           ? Math.max(6, 0.08 * Math.max(x.innings?.[0]?.total ?? 0, m.innings?.[0]?.total ?? 0))
           : 6;
-      const existing = [...work.values()]
+      const candidates = sameDay(m);
+      const existing = candidates
         .filter((x) => sameGame(x, m, tolOf(x)))
         .sort(
           (x, y) =>
             Math.abs((x.innings?.[0]?.total ?? 0) - (m.innings?.[0]?.total ?? 0)) -
             Math.abs((y.innings?.[0]?.total ?? 0) - (m.innings?.[0]?.total ?? 0)),
         )[0];
-      const sameDay = [...work.values()].find((x) => sameGame(x, m, Infinity));
-      if (!existing && kind === 'ball-by-ball' && sameDay) {
+      const sameDayGame = candidates.find((x) => sameGame(x, m, Infinity));
+      if (!existing && kind === 'ball-by-ball' && sameDayGame) {
         items.push({
           name: f.name,
           kind: f.kind,
           outcome: 'conflict',
-          key: sameDay.key,
-          summary: describe(sameDay),
+          key: sameDayGame.key,
+          summary: describe(sameDayGame),
           warnings: [
-            `This ball-by-ball doesn't add up to the scorecard (${firstTotals(m).join(', ')} v ${firstTotals(sameDay).join(', ')}) — not attached. Check the export.`,
+            `This ball-by-ball doesn't add up to the scorecard (${firstTotals(m).join(', ')} v ${firstTotals(sameDayGame).join(', ')}) — not attached. Check the export.`,
           ],
         });
         continue;
@@ -730,7 +762,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
       if (!existing) {
         const key =
           (m as LibraryMatch).key && f.kind === 'standard' ? (m as LibraryMatch).key : freeKey(m);
-        work.set(
+        put(
           key,
           asLibrary(
             m,
@@ -757,7 +789,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
         const { match, warnings } = has('scorecard')
           ? mergeSources(existing, m)
           : { match: m, warnings: [] };
-        work.set(
+        put(
           existing.key,
           asLibrary(
             match,
@@ -779,7 +811,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
       }
       if (kind === 'scorecard' && !has('scorecard')) {
         const { match, warnings } = mergeSources(m, existing);
-        work.set(
+        put(
           existing.key,
           asLibrary(match, existing.key, [{ kind, name: f.name }, ...existing.sources], {
             competition: existing.competition,
@@ -818,3 +850,9 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
 
 const rank = (k: FileKind) =>
   k === 'standard' ? 0 : k === 'scorecard' ? 1 : k === 'ball-by-ball' ? 2 : 3;
+
+/**
+ * The planner's own helpers, for the reference planner in match-import.test.ts (the previous,
+ * whole-library-scan planImport, kept there to check the indexed one gives the same plans).
+ */
+export const planInternals = { describe, firstTotals, asLibrary, rank, identical };

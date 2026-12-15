@@ -1,5 +1,8 @@
 import { test, expect, type APIRequestContext, type Page, type Request } from '@playwright/test';
+import { mkdirSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
+import path from 'node:path';
+import ExcelJS from 'exceljs';
 import { MATCHES_PATH, verifySignature } from '../packages/api/src/medicoach-sync-contract';
 import {
   ballByBall,
@@ -33,6 +36,10 @@ import {
  *    the time from opening Scouting to the Professional team.
  *  - Client isolation (dolphins ↔ lions), the flag turned off over existing data, a deleted file
  *    leaving the dashboards, and a tenant admin kept out of the page and the API.
+ *  - Setting up and sharing: the settings first with names suggested from the uploads, a count
+ *    on each area's tab, a shortlist one operator makes seen by another after a reload, and its
+ *    Excel export (About sheet naming the client), plus the print view. With SCOUTING_SHOTS set
+ *    to a folder, these tests also save screenshots (and a print PDF) there.
  *
  * Every team and player name below is invented, for these tests only.
  */
@@ -102,6 +109,16 @@ async function wipeScouting(request: APIRequestContext, tenant: Tenant) {
       headers: opHeaders(tenant),
     });
     expect(del.ok(), `DELETE scouting file → ${del.status()}`).toBeTruthy();
+  }
+  // The shared lists are the client's, on the server: emptied too, so every run starts clean.
+  const lists = await request.get(`${scoutingApi(tenant)}/lists`, { headers: opHeaders(tenant) });
+  expect(lists.ok()).toBeTruthy();
+  for (const e of ((await lists.json()) as { entries: { list: string; key: string }[] }).entries) {
+    const rm = await request.post(`${scoutingApi(tenant)}/lists/${e.list}`, {
+      headers: opHeaders(tenant),
+      data: { op: 'remove', key: e.key },
+    });
+    expect(rm.ok(), `remove ${e.list} entry → ${rm.status()}`).toBeTruthy();
   }
   const reset = await request.put(`${scoutingApi(tenant)}/settings`, {
     headers: opHeaders(tenant),
@@ -659,7 +676,7 @@ test('malformed and mixed uploads are refused in the preview and never presigned
   // Only the good file is offered, and only it is presigned and stored.
   await page.getByRole('button', { name: 'Upload 1 file' }).click();
   await expect(row(good.name)).toContainText('Uploaded');
-  await expect(page.locator('.toast')).toContainText('Uploaded 1 file');
+  await expect(page.getByText('Uploaded 1 file — the dashboards now include them.')).toBeVisible();
   expect(presigned).toEqual([good.name]);
   const stored = page.getByRole('table', { name: 'Uploaded files' });
   await expect(stored.getByRole('row')).toHaveCount(2); // header + the good file
@@ -715,10 +732,11 @@ test('250 franchise scorecards upload in batches and the professional team opens
     });
     await expect(upload).toBeEnabled({ timeout: 60_000 });
     await upload.click();
-    await expect(page.locator('.toast')).toContainText(
-      `Uploaded ${batch.length} file${batch.length === 1 ? '' : 's'}`,
-      { timeout: 120_000 },
-    );
+    await expect(
+      page.getByText(
+        `Uploaded ${batch.length} file${batch.length === 1 ? '' : 's'} — the dashboards now include them.`,
+      ),
+    ).toBeVisible({ timeout: 120_000 });
   }
   const uploadMs = Date.now() - uploadStart;
   const list = await request.get(`${scoutingApi(DOLPHINS)}/files`, { headers: opHeaders() });
@@ -833,10 +851,11 @@ test('turning scouting off hides the data (403) and turning it on brings it back
 
   await signIn(page);
   await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}`);
-  await expect(provenance(page)).toContainText(pair.scorecard.name, { timeout: 30_000 });
+  await provenance(page).getByRole('button', { name: 'Show files (1)' }).click({ timeout: 30_000 });
+  await expect(provenance(page)).toContainText(pair.scorecard.name);
 
   // Off, from the client's settings in the same tab, then Back to the open Scouting page.
-  await page.getByRole('button', { name: 'Back to settings' }).click();
+  await page.getByRole('button', { name: 'Client settings' }).click();
   const flagRow = page
     .locator('div')
     .filter({ has: page.getByText('Scouting & Talent ID', { exact: true }) })
@@ -873,9 +892,10 @@ test('turning scouting off hides the data (403) and turning it on brings it back
     pair.scorecard.name,
     { timeout: 30_000 },
   );
-  await page.getByRole('button', { name: 'Open Scouting' }).click();
-  await expect(provenance(page)).toContainText(pair.scorecard.name, { timeout: 30_000 });
-  await expect(provenance(page)).toContainText('1 uploaded file');
+  await page.getByRole('button', { name: 'Open scouting' }).click();
+  await expect(provenance(page)).toContainText('1 uploaded file', { timeout: 30_000 });
+  await provenance(page).getByRole('button', { name: 'Show files (1)' }).click();
+  await expect(provenance(page)).toContainText(pair.scorecard.name);
 });
 
 /* ─── f. A deleted file leaves the dashboards ─── */
@@ -902,6 +922,7 @@ test('a deleted file’s matches are gone from the dashboards when navigating ba
   await expect(page.locator('.pro-note')).toContainText('Uploaded scorecards · 4 matches', {
     timeout: 30_000,
   });
+  await provenance(page).getByRole('button', { name: 'Show files (4)' }).click();
   await expect(provenance(page)).toContainText(extra.name);
   await expect(page.locator('body')).toContainText('Ibis');
 
@@ -911,10 +932,11 @@ test('a deleted file’s matches are gone from the dashboards when navigating ba
   await page.getByRole('button', { name: 'Yes, delete' }).click();
   await expect(page.locator('.toast')).toContainText(`Deleted ${extra.name}`);
   await expect(page.getByRole('table', { name: 'Uploaded files' })).not.toContainText(extra.name);
-  await page.getByRole('button', { name: 'Open Scouting' }).click();
+  await page.getByRole('button', { name: 'Open scouting' }).click();
   await page.getByRole('tab', { name: 'Professional team' }).click();
   await expect(page.locator('.pro-note')).toContainText('Uploaded scorecards · 3 matches');
   await expect(provenance(page)).toContainText('3 uploaded files');
+  await provenance(page).getByRole('button', { name: 'Show files (3)' }).click();
   await expect(provenance(page)).not.toContainText(extra.name);
   await expect(page.locator('body')).not.toContainText('Ibis');
   // And with the browser's Back, to the Professional team as it was before the delete
@@ -969,4 +991,203 @@ test('a tenant admin is kept out of the scouting page and the scouting API', asy
       })
     ).status(),
   ).toBe(403);
+});
+
+/* ─── h. Setting up, sharing and exporting ─── */
+
+/** Saves a full-page screenshot when SCOUTING_SHOTS names a folder (a review aid, not a check). */
+async function shot(page: Page, name: string) {
+  const dir = process.env.SCOUTING_SHOTS;
+  if (!dir) return;
+  mkdirSync(dir, { recursive: true });
+  await page.screenshot({ path: path.join(dir, `${name}.png`), fullPage: true });
+}
+
+const tabCount = (page: Page, area: string) =>
+  page
+    .getByRole('tablist', { name: 'Scouting area' })
+    .getByRole('tab', { name: area })
+    .locator('.sc-tab-count');
+
+test('settings come first and suggest names from the uploads; each area’s tab counts its data', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const name = prior.get(DOLPHINS)!.name;
+  await setScouting(request, DOLPHINS, true);
+  await signIn(page);
+
+  // Nothing yet: the empty card, and a muted 0 on every area.
+  await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}`);
+  await expect(
+    page.getByRole('heading', { name: `No scorecards or uploads for ${name} yet` }),
+  ).toBeVisible({ timeout: 30_000 });
+  for (const area of ['Player scouting', 'Schools', 'Professional team', 'Pathways']) {
+    await expect(tabCount(page, area)).toHaveText('0');
+    await expect(tabCount(page, area)).toHaveClass(/zero/);
+  }
+  await shot(page, '01-empty-card-tab-badges');
+
+  // Uploads, no franchise yet.
+  const pair = hawksPair();
+  for (const f of [pair.scorecard, ...pair.more])
+    await apiUpload(request, DOLPHINS, f, 'pro', { matches: 1, withBalls: 0 });
+  await apiUpload(request, DOLPHINS, pair.ballByBall, 'pro', { matches: 1, withBalls: 1 });
+  const results = resultsExport();
+  await apiUpload(request, DOLPHINS, results, 'results', { rows: 18 });
+
+  // Professional team says to set the franchise, and takes you to it.
+  await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}&view=pro`);
+  const cta = page.getByRole('region', { name: 'Set the franchise' });
+  await expect(cta).toContainText(`Set ${name}'s franchise first.`, { timeout: 30_000 });
+  await cta.getByRole('button', { name: 'Set the franchise' }).click();
+  await expect(page).toHaveURL(/\/scouting\/data#scouting-settings$/);
+
+  // The data page: set up first, the settings above the uploads, names found in the data.
+  await expect(page.getByRole('note')).toContainText(`Set up ${name} first.`);
+  await expect(page.locator('.card-title').first()).toHaveText('Scouting settings');
+  const franchise = page.getByLabel('Franchise', { exact: true });
+  await expect(franchise).toBeFocused();
+  const found = page.getByRole('group', {
+    name: 'Found in your data: the professional scorecards',
+  });
+  await expect(found.getByRole('button', { name: 'Use Hawks' })).toBeVisible({ timeout: 30_000 });
+  await expect(found.getByRole('button', { name: 'Use Kestrels' })).toBeVisible();
+  const premier = page.locator('.field').filter({ has: page.getByLabel('Premier league words') });
+  await expect(premier.getByRole('button', { name: 'Add Sunday One 25/26' })).toBeVisible();
+  // Each stored file's kind.
+  const stored = page.getByRole('table', { name: 'Uploaded files' });
+  await expect(stored.getByRole('row').filter({ hasText: pair.ballByBall.name })).toContainText(
+    'Professional · Ball by ball',
+  );
+  await expect(stored.getByRole('row').filter({ hasText: pair.scorecard.name })).toContainText(
+    'Professional · Scorecard',
+  );
+  await expect(stored.getByRole('row').filter({ hasText: results.name })).toContainText('Results');
+  await shot(page, '02-data-page-settings-first-suggestions-kinds');
+
+  await found.getByRole('button', { name: 'Use Hawks' }).click();
+  await expect(franchise).toHaveValue('Hawks');
+  await page.getByRole('button', { name: 'Save settings' }).click();
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Scouting settings saved' }),
+  ).toBeVisible();
+
+  // The dashboards: a count on each area, the files folded behind a toggle.
+  await page.getByRole('button', { name: 'Open scouting' }).click();
+  await expect(tabCount(page, 'Professional team')).toHaveText('3', { timeout: 30_000 });
+  await expect(tabCount(page, 'Player scouting')).toHaveText('0');
+  await expect(tabCount(page, 'Player scouting')).toHaveClass(/zero/);
+  await expect(tabCount(page, 'Pathways')).not.toHaveText('0');
+  const bar = provenance(page);
+  await expect(bar).toContainText('5 uploaded files (1 with ball-by-ball)');
+  await expect(bar).not.toContainText(pair.scorecard.name);
+  await page.getByRole('tab', { name: 'Professional team' }).click();
+  await expect(page.getByRole('tab', { name: /Hawks/ }).first()).toBeVisible();
+  await shot(page, '03-provenance-collapsed-pro');
+  await bar.getByRole('button', { name: 'Show files (5)' }).click();
+  for (const f of [pair.scorecard, ...pair.more, pair.ballByBall, results])
+    await expect(bar).toContainText(f.name);
+  await shot(page, '04-provenance-expanded');
+  await page.getByRole('tab', { name: 'Shortlist' }).click();
+  await page.getByRole('tab', { name: 'Exits' }).click();
+  await shot(page, '05-pro-exits');
+
+  // Print: the page alone, with whose data it is at the top and the confidentiality line.
+  await page.getByRole('tab', { name: 'Leaderboards' }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event('beforeprint')));
+  await page.emulateMedia({ media: 'print' });
+  await expect(page.locator('.sc-print-head')).toBeVisible();
+  await expect(page.locator('.sc-print-head')).toContainText(name);
+  await expect(page.locator('.sc-print-foot')).toContainText('Confidential — selection use');
+  await expect(page.getByRole('button', { name: 'Print / Save as PDF' })).toBeHidden();
+  await shot(page, '06-print-media');
+  if (process.env.SCOUTING_SHOTS)
+    await page.pdf({
+      path: path.join(process.env.SCOUTING_SHOTS, '07-print.pdf'),
+      format: 'A4',
+      printBackground: true,
+    });
+  await page.emulateMedia({ media: 'screen' });
+});
+
+test('a shortlist one operator makes is another’s after a reload, and exports with an About sheet', async ({
+  page,
+  browser,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  const name = prior.get(DOLPHINS)!.name;
+  await setScouting(request, DOLPHINS, true);
+  const results = resultsExport();
+  await apiUpload(request, DOLPHINS, results, 'results', { rows: 18 });
+  const pyramid = `/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}&view=pathways&pw=pyramid`;
+
+  // The first operator shortlists a side.
+  await signIn(page);
+  await page.goto(pyramid);
+  await expect(provenance(page)).toContainText('1 uploaded file', { timeout: 30_000 });
+  await page.getByRole('table', { name: 'Competitions' }).getByText('Sunday One 25/26').click();
+  const firstSide = page
+    .getByRole('table', { name: 'Sunday One 25/26 ladder' })
+    .getByRole('row')
+    .nth(1);
+  const sideName = (await firstSide.locator('td').nth(1).innerText()).split('\n')[0].trim();
+  const club = sideName.replace(/\s+SU1$/, '');
+  await firstSide.getByRole('button', { name: '☆ Shortlist' }).click();
+  await expect(page.getByRole('tab', { name: 'Shortlist (1)' })).toBeVisible();
+  // Stored on the server (not just shown).
+  await expect
+    .poll(async () => {
+      const res = await request.get(`${scoutingApi(DOLPHINS)}/lists`, { headers: opHeaders() });
+      return ((await res.json()) as { entries: { list: string }[] }).entries.filter(
+        (e) => e.list === 'shortlist',
+      ).length;
+    })
+    .toBe(1);
+
+  // A second operator, in a browser of their own: the same shortlist.
+  const second: DevIdentity = {
+    ...OPERATOR,
+    sub: 'dev-operator-2',
+    email: 'second-operator@platform.local',
+  };
+  const ctx = await browser.newContext();
+  const page2 = await ctx.newPage();
+  await signIn(page2, second);
+  await page2.goto(pyramid);
+  await expect(provenance(page2)).toContainText(name, { timeout: 30_000 });
+  await page2.reload();
+  await page2.getByRole('tab', { name: 'Shortlist (1)' }).click({ timeout: 30_000 });
+  await expect(page2.getByRole('main')).toContainText(club);
+
+  // Their export: an .xlsx whose About sheet names the client and them; the shortlist names
+  // who added the side.
+  const [download] = await Promise.all([
+    page2.waitForEvent('download'),
+    page2.getByRole('button', { name: 'Export to Excel: Pyramid & leagues – Shortlist' }).click(),
+  ]);
+  const fileName = download.suggestedFilename();
+  expect(fileName.startsWith(`${name} – Pyramid & leagues – Shortlist – `)).toBe(true);
+  expect(fileName).toMatch(/ – \d{4}-\d{2}-\d{2}\.xlsx$/);
+  const file = test.info().outputPath('shortlist.xlsx');
+  await download.saveAs(file);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(file);
+  expect(wb.worksheets.map((w) => w.name)).toEqual(['About', 'Shortlist']);
+  const about = wb.getWorksheet('About')!;
+  const rows = new Map<string, string>();
+  about.eachRow((r, i) => {
+    if (i > 1) rows.set(String(r.getCell(1).value), String(r.getCell(2).value));
+  });
+  expect(rows.get('Client')).toBe(name);
+  expect(rows.get('Exported by')).toBe('second-operator@platform.local');
+  expect(rows.get('Confidentiality')).toBe('Confidential — selection use');
+  expect(rows.get('Data sources')).toContain('1 uploaded file');
+  const sheet = wb.getWorksheet('Shortlist')!;
+  expect(sheet.getRow(2).getCell(1).value).toBe(club);
+  expect(sheet.getRow(2).getCell(9).value).toBe(OPERATOR.email);
+  if (process.env.SCOUTING_SHOTS) await shot(page2, '08-shared-shortlist-second-operator');
+  await ctx.close();
 });

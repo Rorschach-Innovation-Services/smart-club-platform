@@ -213,3 +213,27 @@ describe('season on season', () => {
     for (const n of departures) expect(b.players.get(n)?.bat.inns ?? 0).toBe(0);
   });
 });
+
+describe('scoring by phase, with a penalty entry among the deliveries', () => {
+  it('counts the penalty runs but not as a ball or a dot', async () => {
+    const { scoringByPhase, detectSquads } = await import('./pro-team');
+    const squad = detectSquads(ms).find((x) => x.gender === 'men')!;
+    const m = squad.matches.find((x) => x.format === 'T20')!;
+    type Ball = NonNullable<NonNullable<ProMatch['innings']>[number]['balls']>[number];
+    const deliveries: Ball[] = [
+      [1, 1, 'A', 'B', 0, '', 0, 0, -1],
+      [1, 2, '', '', 0, 'pen', 5, 0, -1],
+      [1, 2, 'A', 'B', 4, '', 0, 0, 3],
+    ];
+    const one: ProMatch = {
+      ...m,
+      innings: [{ ...m.innings![0], bat: squad.name, balls: deliveries }],
+    };
+    const r = scoringByPhase(squad, [one], 'T20');
+    const pp = r.rows[0].ours;
+    // 9 runs off 2 balls: the penalty's 5 are runs, not a ball; one dot (the first delivery).
+    expect(pp.balls).toBe(2);
+    expect(pp.rate).toBeCloseTo((9 / 2) * 6);
+    expect(pp.dot).toBeCloseTo(50);
+  });
+});

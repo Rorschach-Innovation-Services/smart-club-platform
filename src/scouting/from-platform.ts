@@ -320,6 +320,8 @@ export interface DerivedEvents {
   events: ScoutingEvent[];
   /** Scorecards turned into matches. */
   scorecards: number;
+  /** Of those, the ones with every delivery (`detail: 'balls'`). */
+  withBalls: number;
   /** Matches whose batting sides were set by innings order (no name or result signal). */
   guessedSides: number;
   /** Scorecards with no fixture to place them. */
@@ -346,6 +348,7 @@ export function eventsFromPlatform(input: {
   let guessedSides = 0;
   let orphans = 0;
   let used = 0;
+  let withBalls = 0;
   for (const sc of input.scorecards) {
     const f = fixtures.get(`${sc.seriesId}|${sc.fixtureId}`);
     if (!f || !sc.innings?.length) {
@@ -354,6 +357,7 @@ export function eventsFromPlatform(input: {
     }
     const { match, guessed } = scoutMatchFrom(f, sc, clubs);
     if (guessed) guessedSides++;
+    if (match.detail === 'balls') withBalls++;
     used++;
     bySeries.set(f.seriesId, [...(bySeries.get(f.seriesId) ?? []), { f, m: match }]);
   }
@@ -390,6 +394,7 @@ export function eventsFromPlatform(input: {
   return {
     events,
     scorecards: used,
+    withBalls,
     guessedSides,
     orphans,
     from: dates[0] ?? null,

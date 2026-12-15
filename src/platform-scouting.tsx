@@ -90,14 +90,17 @@ function ScoutingCrumb({ slug, name, data }: { slug: string; name: string; data:
           </Btn>
         )}
         <Btn tone="outline" size="sm" onClick={() => navigate(`/platform/tenants/${slug}`)}>
-          Back to settings
+          Client settings
         </Btn>
       </div>
     </div>
   );
 }
 
-export function ScoutingPage() {
+/** The data page's anchor for the scouting settings. */
+export const SETTINGS_ANCHOR = 'scouting-settings';
+
+export function ScoutingPage({ userEmail }: { userEmail?: string } = {}) {
   const { slug = '' } = useParams();
   const navigate = useNavigate();
   const name = useClientName(slug);
@@ -111,7 +114,10 @@ export function ScoutingPage() {
   });
   const loaders = useMemo(() => scoutingLoaders(slug), [slug]);
   const openData = useCallback(
-    () => navigate(`/platform/tenants/${slug}/scouting/data`),
+    (section?: 'settings') =>
+      navigate(
+        `/platform/tenants/${slug}/scouting/data${section === 'settings' ? `#${SETTINGS_ANCHOR}` : ''}`,
+      ),
     [navigate, slug],
   );
 
@@ -143,7 +149,12 @@ export function ScoutingPage() {
     <div>
       <ScoutingCrumb slug={slug} name={name} data />
       <Suspense fallback={<p style={MUTED}>Loading the scouting dashboards…</p>}>
-        <ScoutingApp slug={slug} loaders={loaders} onOpenData={openData} />
+        <ScoutingApp
+          slug={slug}
+          loaders={loaders}
+          onOpenData={openData}
+          operatorEmail={userEmail}
+        />
       </Suspense>
     </div>
   );

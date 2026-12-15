@@ -424,12 +424,17 @@ export interface Shot {
   bowler: string;
 }
 
-/** Scoring shots with a recorded zone (needs ball-by-ball data). */
+/**
+ * Scoring shots with a recorded zone (needs ball-by-ball data). Zone -1 is a delivery with no
+ * zone — no scoring shot, or a shot Medicoach holds only as a legacy section — and is skipped;
+ * so is a penalty entry (extra 'pen', no batter or bowler).
+ */
 export function shotsOf(inns: ScoutInnings[], filter: { batter?: string; bowler?: string } = {}) {
   const out: Shot[] = [];
   inns.forEach((inn) =>
-    (inn.balls ?? []).forEach(([, , batter, bowler, runs, , , , zone]) => {
+    (inn.balls ?? []).forEach(([, , batter, bowler, runs, extra, , , zone]) => {
       if (runs <= 0 || zone < 0 || zone > 7) return;
+      if (extra === 'pen' || !batter || !bowler) return;
       if (filter.batter && batter !== filter.batter) return;
       if (filter.bowler && bowler !== filter.bowler) return;
       out.push({ runs, zone, batter, bowler });

@@ -173,7 +173,12 @@ export async function renderScouting(
     extras = {},
     route = '/platform/tenants/testclub/scouting',
     onOpenData,
-  }: { source?: FakeSource; extras?: Extras; route?: string; onOpenData?: () => void } = {},
+  }: {
+    source?: FakeSource;
+    extras?: Extras;
+    route?: string;
+    onOpenData?: (section?: 'settings') => void;
+  } = {},
 ) {
   const loaders = fakeLoaders(source);
   const slug = (source.client ?? TEST_CLIENT).slug;

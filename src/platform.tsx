@@ -601,7 +601,10 @@ export function PlatformPortal({
                 path="/platform/tenants/:slug/medicoach"
                 element={<MedicoachConsolePage toast={toastShow} />}
               />
-              <Route path="/platform/tenants/:slug/scouting" element={<ScoutingPage />} />
+              <Route
+                path="/platform/tenants/:slug/scouting"
+                element={<ScoutingPage userEmail={userEmail} />}
+              />
               <Route
                 path="/platform/tenants/:slug/scouting/data"
                 element={

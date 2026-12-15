@@ -41,6 +41,8 @@ import { useScoutingData } from './data';
 import { useListKeys } from './scout-lists';
 import { isOurFranchise } from './scouting-focus';
 import { QuadrantMap, RankBars, Tile, type MapPt, type Tone } from './pro-charts';
+import { ExportButton } from './export-actions';
+import { clubShortlistSheet } from './export-sheets';
 
 type PwTab = 'overview' | 'matches' | 'leaders' | 'map' | 'teams' | 'shortlist';
 const TABS: [PwTab, string][] = [
@@ -408,7 +410,14 @@ export function ResultsScouting({ site }: { site?: Site } = {}) {
           }
         />
       )}
-      {tab === 'shortlist' && <ShortlistView ms={all} tracked={tracked} openClub={openClub} />}
+      {tab === 'shortlist' && (
+        <ShortlistView
+          ms={all}
+          tracked={tracked}
+          openClub={openClub}
+          area={site === 'school' ? 'Schools' : 'Pyramid & leagues'}
+        />
+      )}
     </div>
   );
 }
@@ -1482,11 +1491,15 @@ function ShortlistView({
   ms,
   tracked,
   openClub,
+  area,
 }: {
   ms: PathMatch[];
   tracked: Tracked;
   openClub: (k: string) => void;
+  /** Names the export: "Schools" or "Pyramid & leagues". */
+  area: string;
 }) {
+  const { client, lists } = useScoutingData();
   const rows = useMemo(() => pipeline(ms), [ms]);
   const byClub = useMemo(() => ladder(ms, 'club'), [ms]);
   const list = tracked.keys
@@ -1499,7 +1512,8 @@ function ShortlistView({
         <div className="card-body">
           <div className="ss-empty">
             Nothing shortlisted yet. Shortlist a club or school from a ladder, a leaderboard or its
-            card, and it stays here (on this browser) with its season so far.
+            card, and it stays here — shared with everyone working on {client.name} — with its
+            season so far.
           </div>
         </div>
       </div>
@@ -1509,6 +1523,27 @@ function ShortlistView({
       <Figure
         title="Shortlisted clubs and schools"
         sub="Followed across the whole season, whatever the filters · gold on every map"
+        aside={
+          <ExportButton
+            view={`${area} – Shortlist`}
+            sheets={() => [
+              clubShortlistSheet(
+                list.map(({ p, r }) => ({
+                  key: p.clubKey,
+                  club: p.club,
+                  site: p.site,
+                  topTier: TIER[p.topTier].label,
+                  breadth: p.breadth,
+                  matches: p.matches,
+                  winPct: p.winPct,
+                  nrr: r?.nrr,
+                  rungs: p.rungs.map((x) => `${x.age} ${pct(x.winPct)}`).join(' · '),
+                })),
+                lists.entries,
+              ),
+            ]}
+          />
+        }
       >
         <div className="pw-cards">
           {list.map(({ p, r }) => (

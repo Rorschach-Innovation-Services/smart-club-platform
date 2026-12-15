@@ -225,7 +225,7 @@ export interface ScoutSettings {
 
 /**
  * Per-client lists every operator shares (they used to live in one browser's localStorage).
- * watchlist: player keys from Player scouting (`<hub>|<name>`, scouting-player.tsx watchKey);
+ * watchlist: player keys from Player scouting (`<name>|<hub>`, scouting-player.tsx watchKey);
  * shortlist: club keys from Schools / Pyramid (results-scouting.tsx);
  * tracking: pro player keys → status (pro-team-page.tsx).
  */

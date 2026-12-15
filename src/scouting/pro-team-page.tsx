@@ -68,6 +68,9 @@ import {
 import type { ScoutingEvent } from './types';
 import { ProMatchView } from './pro-match';
 import { ExitsView } from './pro-exits-view';
+import { exitReport } from './pro-exits';
+import { ExportButton } from './export-actions';
+import { callupsSheet, exitsSheet, squadSheet } from './export-sheets';
 import type { ScoutPlayer } from './types';
 import { useWatchlist, watchKey } from './scouting-player';
 import type { PoolPlayer, PoolRole } from './scout-pool';
@@ -397,11 +400,15 @@ function ProTeamView() {
         {!all.length ? (
           <p>No professional-team scorecards for {data.client.name} yet.</p>
         ) : !focus.franchise ? (
-          <p>
-            No franchise is set for {data.client.name}, so none of the {allSquads.length} squad
-            {allSquads.length === 1 ? '' : 's'} in the uploaded scorecards is shown as theirs. Set
-            the franchise (as it appears in team names) in the Scouting settings.
-          </p>
+          <div className="sc-cta" role="region" aria-label="Set the franchise">
+            <p>
+              <strong>Set {data.client.name}&apos;s franchise first.</strong> The uploads hold{' '}
+              {allSquads.length} squad{allSquads.length === 1 ? '' : 's'}, but none is shown as{' '}
+              {data.client.name}&apos;s until the Scouting settings name the franchise as it appears
+              in team names (e.g. “Lions” for DP World Lions).
+            </p>
+            <AddDataLink section="settings" label="Set the franchise" tone="teal" />
+          </div>
         ) : franchiseMatches > 0 && franchiseMatches < MIN_SQUAD_MATCHES ? (
           <p>
             “{focus.franchise}” has {franchiseMatches} uploaded match
@@ -413,7 +420,7 @@ function ProTeamView() {
             {focus.franchise}”).
           </p>
         )}
-        <AddDataLink />
+        {(!all.length || focus.franchise) && <AddDataLink />}
       </div>
     );
   const openPlayer = players.find((p) => p.name === open) ?? null;
@@ -465,6 +472,24 @@ function ProTeamView() {
               </option>
             ))}
           </select>
+          <ExportButton
+            view={`Professional team – ${shortTeam(squad.name)} ${squad.gender === 'men' ? 'Men' : 'Women'}`}
+            sheets={() => [
+              squadSheet(players),
+              callupsSheet(
+                rankCandidates(candidates, tracking).map(({ c, idx }) => ({ ...c, index: idx })),
+                data.lists.entries,
+              ),
+              exitsSheet(
+                exitReport(squad, all, {
+                  pools,
+                  events,
+                  register: data.register,
+                  clearances: data.clearances,
+                }).rows,
+              ),
+            ]}
+          />
         </div>
       </div>
       <div className="pro-note">
@@ -2764,6 +2789,25 @@ const ROLE_FOR: Record<ProRole, PoolRole[]> = {
   'All-rounder': ['All-rounder', 'Bowler', 'Batter'],
 };
 
+/** The Call-ups pool as the page ranks it: tracked and watched first, then by role index. */
+function rankCandidates(
+  candidates: Candidate[],
+  tracking: Tracking,
+  role: PoolRole | '' = '',
+  union = '',
+) {
+  return candidates
+    .filter((c) => (!role || c.role === role) && (!union || c.union === union))
+    .map((c) => ({ c, idx: roleIndex(c) }))
+    .filter((x) => x.idx !== null)
+    .sort(
+      (a, b) =>
+        Number(!!tracking.status(b.c.key)) - Number(!!tracking.status(a.c.key)) ||
+        Number(!!b.c.watched) - Number(!!a.c.watched) ||
+        b.idx! - a.idx!,
+    );
+}
+
 function CallupsView({
   squad,
   players,
@@ -2788,16 +2832,7 @@ function CallupsView({
         Number(b.signal.kind === 'drop') - Number(a.signal.kind === 'drop') ||
         (primaryIdx(a, 'idx') ?? 0) - (primaryIdx(b, 'idx') ?? 0),
     );
-  const ranked = candidates
-    .filter((c) => (!role || c.role === role) && (!union || c.union === union))
-    .map((c) => ({ c, idx: roleIndex(c) }))
-    .filter((x) => x.idx !== null)
-    .sort(
-      (a, b) =>
-        Number(!!tracking.status(b.c.key)) - Number(!!tracking.status(a.c.key)) ||
-        Number(!!b.c.watched) - Number(!!a.c.watched) ||
-        b.idx! - a.idx!,
-    );
+  const ranked = rankCandidates(candidates, tracking, role, union);
   const unions = [...new Set(candidates.map((c) => c.union).filter(Boolean))].sort();
   const pools = [...new Set(candidates.map((c) => c.source))];
   if (!candidates.length)

@@ -114,6 +114,8 @@ export interface Provenance {
   clientName: string;
   /** Synced scorecards turned into matches, and their date range. */
   scorecards: number;
+  /** Of those, the ones with every delivery (Medicoach scorecard v2 `balls`). */
+  scorecardsWithBalls: number;
   from: string | null;
   to: string | null;
   /** Scorecards whose batting sides were set by innings order alone. */
@@ -150,8 +152,13 @@ export interface ScoutingData {
   errors: string[];
   /** Loaded, and nothing at all to show. */
   empty: boolean;
-  /** Opens the client's data page (uploads, settings), when the host provides one. */
-  onOpenData?: () => void;
+  /**
+   * Opens the client's data page (uploads, settings), when the host provides one; 'settings'
+   * opens it at the scouting settings.
+   */
+  onOpenData?: (section?: 'settings') => void;
+  /** The signed-in operator's email, when the host knows it (export "Exported by"). */
+  operatorEmail?: string;
   /** Names found in the client's data, for the settings to suggest (from-platform detectedNames). */
   detected: DetectedNames;
   /** The client's shared lists. Not part of `loading`: the dashboards don't wait for them. */
@@ -247,11 +254,13 @@ export function ScoutingDataProvider({
   slug,
   loaders,
   onOpenData,
+  operatorEmail,
   children,
 }: {
   slug: string;
   loaders: ScoutingLoaders;
-  onOpenData?: () => void;
+  onOpenData?: (section?: 'settings') => void;
+  operatorEmail?: string;
   children: ReactNode;
 }) {
   const queryClient = useQueryClient();
@@ -438,6 +447,7 @@ export function ScoutingDataProvider({
     const provenance: Provenance = {
       clientName: client.name,
       scorecards: derived.scorecards,
+      scorecardsWithBalls: derived.withBalls,
       from: derived.from,
       to: derived.to,
       guessedSides: derived.guessedSides,
@@ -466,11 +476,12 @@ export function ScoutingDataProvider({
       empty:
         !loading && !events.length && !proMatches.length && !pathMatches.length && !manifest.length,
       onOpenData,
+      operatorEmail,
       detected: detectedNames({ proMatches, results: parsed.results, fixtures, clubs }),
     };
     // The queries' results are captured by their update stamps and errors.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, stamp, errStamp, loading, manifest, onOpenData]);
+  }, [slug, stamp, errStamp, loading, manifest, onOpenData, operatorEmail]);
   // The lists change often and cheaply: kept out of the parse above.
   const value = useMemo<ScoutingData>(() => ({ ...base, lists }), [base, lists]);
 

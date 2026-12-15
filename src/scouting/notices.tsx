@@ -1,6 +1,7 @@
 /* ─── Whose data this is, where it came from, and what it can't show yet ─── */
 
-import { Btn } from '../atoms';
+import { useState } from 'react';
+import { Btn, Icon } from '../atoms';
 import { useScoutingData, type Provenance } from './data';
 
 const monthYear = (d: string) =>
@@ -12,7 +13,11 @@ const monthYear = (d: string) =>
 const hhmm = (ms: number) =>
   new Date(ms).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
 
-/** "Lions · 214 synced scorecards (Sep 2026–Dec 2026, scorecard detail) · 3 uploaded files (1 with ball-by-ball) · loaded 14:05" */
+/**
+ * "Lions · 214 synced scorecards (Sep 2026–Dec 2026, scorecard detail) · 3 uploaded files (1 with
+ * ball-by-ball) · loaded 14:05". Synced cards say "scorecard detail" only when none carries every
+ * delivery; otherwise how many do ("12 with ball-by-ball").
+ */
 export function provenanceLine(p: Provenance): string {
   const bits = [p.clientName];
   const range =
@@ -23,7 +28,13 @@ export function provenanceLine(p: Provenance): string {
       : null;
   bits.push(
     `${p.scorecards} synced scorecard${p.scorecards === 1 ? '' : 's'}${
-      p.scorecards ? ` (${range ? `${range}, ` : ''}scorecard detail)` : ''
+      p.scorecards
+        ? ` (${range ? `${range}, ` : ''}${
+            p.scorecardsWithBalls
+              ? `${p.scorecardsWithBalls} with ball-by-ball`
+              : 'scorecard detail'
+          })`
+        : ''
     }`,
   );
   bits.push(
@@ -35,23 +46,34 @@ export function provenanceLine(p: Provenance): string {
   return bits.join(' · ');
 }
 
-/** Uploaded file names listed on the bar before "and N more". */
-const FILES_SHOWN = 6;
-
 /** On every area's header: the client, the sources and any load errors. */
 export function ProvenanceBar() {
   const { provenance: p, loading } = useScoutingData();
+  const [showFiles, setShowFiles] = useState(false);
+  const n = p.fileNames.length;
   return (
     <div className="sc-provenance" role="status" aria-label="Data sources">
       <div>
         <strong>{p.clientName}</strong>
         {loading ? ' · loading…' : ` · ${provenanceLine(p).slice(p.clientName.length + 3)}`}
+        {!loading && n > 0 && (
+          <button
+            type="button"
+            className="sc-provenance-toggle"
+            aria-expanded={showFiles}
+            aria-controls="sc-provenance-files"
+            onClick={() => setShowFiles((v) => !v)}
+          >
+            {showFiles ? 'Hide files' : `Show files (${n})`}
+          </button>
+        )}
       </div>
-      {!loading && p.fileNames.length > 0 && (
-        <div className="sc-provenance-files">
-          Uploaded: {p.fileNames.slice(0, FILES_SHOWN).join(', ')}
-          {p.fileNames.length > FILES_SHOWN && ` and ${p.fileNames.length - FILES_SHOWN} more`}
-        </div>
+      {!loading && n > 0 && showFiles && (
+        <ul id="sc-provenance-files" className="sc-provenance-files" aria-label="Uploaded files">
+          {p.fileNames.map((f, i) => (
+            <li key={`${i}-${f}`}>{f}</li>
+          ))}
+        </ul>
       )}
       {p.errors.length > 0 && (
         <div className="sc-provenance-errors" role="alert">
@@ -75,23 +97,46 @@ export function ProvenanceBar() {
 }
 
 /** The link to the client's data page, when the host has one. */
-export function AddDataLink({ label = 'Add data' }: { label?: string }) {
+export function AddDataLink({
+  label = 'Add data',
+  section,
+  tone = 'ghost',
+}: {
+  label?: string;
+  /** 'settings': open the data page at the scouting settings. */
+  section?: 'settings';
+  tone?: 'ghost' | 'teal' | 'outline';
+}) {
   const { onOpenData } = useScoutingData();
   if (!onOpenData) return null;
   return (
-    <Btn tone="ghost" size="sm" type="button" onClick={onOpenData}>
+    <Btn
+      tone={tone}
+      size="sm"
+      type="button"
+      icon={section ? undefined : Icon.Upload}
+      onClick={() => onOpenData(section)}
+    >
       {label}
     </Btn>
   );
 }
 
-/** Nothing at all for the client yet. */
+/** Nothing at all for the client yet: what feeds each area, and the way to add it. */
 export function NoDataYet() {
   const { client } = useScoutingData();
   return (
-    <div className="ss-empty">
-      <p>No scorecards or uploads for {client.name} yet.</p>
-      <AddDataLink />
+    <div className="card sc-empty-card" role="region" aria-label="No data yet">
+      <div className="card-body">
+        <h2 className="sc-empty-title">No scorecards or uploads for {client.name} yet</h2>
+        <p className="sc-empty-line">
+          <strong>Player scouting</strong> reads the client&apos;s synced scorecards and WebSports
+          uploads · <strong>Schools</strong> the union&apos;s results export ·{' '}
+          <strong>Professional team</strong> franchise Scorecard and Ball-by-Ball uploads ·{' '}
+          <strong>Pathways</strong> all of them.
+        </p>
+        <AddDataLink tone="teal" />
+      </div>
     </div>
   );
 }

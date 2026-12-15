@@ -61,7 +61,9 @@ a manifest row at `TENANT#<slug>#SCOUTFILE` / `SCOUTFILE#<kind>#<fileId>`: name,
 sha256, a parse summary (matches, rows, date range), and who uploaded it when. The server
 recomputes size and sha256 from the stored object on commit and ignores what the browser
 claims. The same bytes already in the client's manifest are a `409` and the new copy is
-deleted. Files are capped at 12 MB, the same limit as the `dev:local` upload sink.
+deleted; a `SCOUTSHA#<sha256>` row written in the same transaction as the manifest row makes
+the check exact under concurrent commits. Files are capped at 12 MB, the same limit as the
+`dev:local` upload sink.
 
 Upload is three steps: `POST …/files/presign` (300 s presigned PUT), the browser PUTs the
 file, then `POST …/files` commits it. Reading is `GET …/files`: the manifest plus a 300 s
@@ -69,15 +71,21 @@ presigned GET per file.
 
 ### Settings per client
 
-One item, `TENANT#<slug>#SCOUTCFG` / `SCOUTCFG`, edited on the data page:
+One item, `TENANT#<slug>#SCOUTCFG` / `SCOUTCFG`, edited on the data page, where the settings
+card comes first (above the uploads): Professional team shows no squad until `franchise` is
+set, and an unset franchise puts a "Set up <client> first" note at the top of the page. Each
+field offers the names found in the client's own data ("Found in your data: …", from
+`detectedNames()` in `src/scouting/from-platform.ts`): franchises from the uploaded pro team
+names, and competition and division names for the keyword fields. `unions` has no source
+column in any export, so it stays free text.
 
-| Field                     | What it does                                                                                   |
-| ------------------------- | ---------------------------------------------------------------------------------------------- |
-| `franchise`               | One lowercase word naming the client's franchise in pro scorecards (`lions`). Unset = none.    |
-| `unions`                  | Union names as they appear in results and WebSports exports (`Gauteng`).                       |
-| `tierKeywords`            | Competition words that mark high-school and premier tiers.                                     |
-| `schoolCompetitions`      | Words that mark one of the client's own leagues as school cricket.                             |
-| `websportsMinLeagueGames` | League games a club or school needs in the results to count as the client's side (default 10). |
+| Field                     | What it does                                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `franchise`               | The franchise as pro team names write it (`Lions`, `Western Province`), matched as whole words in any case. 2–60 characters. Unset = none. |
+| `unions`                  | Union names as they appear in results and WebSports exports (`Gauteng`).                                                                   |
+| `tierKeywords`            | Competition words that mark high-school and premier tiers.                                                                                 |
+| `schoolCompetitions`      | Words that mark one of the client's own leagues as school cricket.                                                                         |
+| `websportsMinLeagueGames` | League games a club or school needs in the results to count as the client's side (default 10).                                             |
 
 These replace what the standalone app hard-coded for the Lions: `FOCUS_BY_TENANT` in
 `scouting-focus.ts` and the Gauteng competition names in `pathways.ts` (Johnny Waite, Gauteng
@@ -97,11 +105,31 @@ and the stored file is the original export.
 
 ### Scorecard-only data is shown as unknown, never zero
 
-The synced scorecard has batting, bowling and fall of wickets. It has no dot balls, no
+A v1 synced scorecard has batting, bowling and fall of wickets. It has no dot balls, no
 over-by-over record, no deliveries and no fielding team name. So derived matches carry
 `detail: 'scorecard'`, bowlers' `dots: null` and an empty `perOver`. Dot-ball figures render
 as "n/a — scorecard only". The worm, runs per over, phases and wagon wheels are hidden for
 those matches, with the reason shown. Nothing is zero-filled.
+
+Medicoach scorecard v2 adds three optional fields per innings, additively: `dots` on batters
+and bowlers, `perOver` (`[over, runs, wickets]`) and `balls` (every delivery, the tuple in
+`src/scouting/source-types.ts`). Each is used where a card has it and stays unknown where it
+doesn't; a match is `detail: 'balls'` only when every innings carries deliveries. Deliveries
+are heavy: a card whose serialized size passes 350 KB is stored without `balls` (dots and
+per-over stay; `SCORECARD_ITEM_MAX_BYTES` in `medicoach-sync/scorecard-fetch.ts`). The
+captain's report form never receives the v2 fields (`formInnings`, `captains-reports.ts`).
+
+Two things in `balls` are not ordinary deliveries. A batting-side penalty arrives between
+deliveries as `[over, ball, '', '', 0, 'pen', runs, 0, -1]`: its runs count to the over and the
+innings, but it is not a ball faced or bowled, not a dot and never a player
+(`isLegalBall` in `scouting-matches.ts`; players come from the card's batting and bowling
+tables only). Zone `-1` means no zone (no scoring shot, or a shot Medicoach holds only as a
+legacy section); wagon wheels skip it.
+
+Uploaded scorecards get the same caution: a Scorecard CSV whose innings stops short of the
+match's overs without being bowled out (and short of its target, for a chase) may be
+incomplete, and the upload preview says so as a warning. It does not block the upload; a
+rain-shortened game looks the same.
 
 Which side batted is matched to the fixture, not taken from the scorecard's batting team name
 (the scorer's label can differ from the club's). The rule is in the top comment of
@@ -111,8 +139,45 @@ are counted on the provenance bar.
 ### Every screen says whose data it is
 
 A provenance bar on every area names the client, the number of synced scorecards and their
-date range, the uploaded files and how many have ball-by-ball, and when it loaded. Anything
-that failed to load is listed there. Partial data is never shown as complete.
+date range ("scorecard detail" when none carries deliveries, else how many do), the number of
+uploaded files and how many have ball-by-ball, and when it loaded. The file names fold behind
+"Show files (N)". Anything that failed to load is listed there. Partial data is never shown as
+complete. Each area's tab carries a count of the client's matches it reads (a muted 0 when it
+has none), so an operator sees where the data is without opening each area.
+
+### Shared lists, per client
+
+The watch list (Player scouting), the club and school shortlist (Schools, Pathways → Pyramid)
+and pro tracking (Professional team → Call-ups) are stored per client on the server, shared
+by every operator working on that client: `TENANT#<slug>#SCOUTLIST`, one item per entry
+(`LIST#<list>#<sha1 of key>`), so two operators changing a list at once never overwrite each
+other. `GET …/scouting/lists` reads all three; `POST …/scouting/lists/:list` makes one change
+(add, a tracking status, or remove). A list holds at most 2,000 entries; a `COUNT#<list>` row
+updated in the same transaction as the entry makes the cap exact. Changes are audited as
+`scouting.list-change`. The page shows a change at once and undoes it, with the reason, if the
+server refuses it.
+
+These lists used to live in each operator's browser (`localStorage`, `smartclub.<slug>.*`).
+When a browser still holds entries under the old keys, a banner offers to move them to the
+client's shared lists or discard them; nothing is sent without the operator asking, and
+nothing new is written to the browser.
+
+### Pending clearances
+
+The `register` part marks a player with an open outbound clearance as
+`status: 'clearance-pending'` with `pendingTo`. Professional team → Exits shows such a player
+as "moving to <club> (clearance pending)", counted apart from those gone and those staying.
+
+### Exports and printing
+
+Operators can export what a view shows to Excel: Player scouting's Shortlist (watch list and
+selection shortlist) and Leaderboards, Professional team (squad leaderboard, Call-ups and
+Exits for the squad and filters shown), and the Schools or Pyramid shortlist. Each workbook is
+named `<client> – <view> – YYYY-MM-DD.xlsx` and opens on an About sheet: the client, the data
+sources (the provenance line), when and by whom it was exported, and "Confidential — selection
+use". exceljs is loaded on first export only (`src/scouting/export.ts`). "Print / Save as PDF"
+prints the page alone (no navigation or buttons) with the client, the sources and the date at
+the top of every page and the confidentiality line at the foot.
 
 ## Consequences
 
@@ -132,18 +197,25 @@ that failed to load is listed there. Partial data is never shown as complete.
   and clearances are erased at source and synced scorecards are scrubbed, and the browser
   re-reads them on every load. Names inside an uploaded CSV cannot be reached. The operator
   deletes or replaces the file. See [POPIA](../guides/popia-compliance.md#scouting).
-- **Browser storage.** Watch lists, shortlists and pro tracking are per browser, under
-  `smartclub.<slug>.*` keys in `localStorage`. They hold player names on operators' machines.
+- **Shared lists hold names on the server.** The watch list, shortlist and tracking entries
+  are player or club names. They are erased with the tenant and when a named player is erased
+  (the entries and their audit records). The old per-browser copies are gone once an operator
+  moves or discards them; until then they stay in that browser.
+- **Exports are files the operator holds.** An exported workbook or PDF leaves the platform:
+  no erasure reaches it. The About sheet and the printed footer say it is confidential.
 - **Tenant erasure** removes the manifest, the settings and every object under
   `<slug>/scouting/` (`eraseTenantData`).
 - **Bundle size.** The scouting code is a separate lazy-loaded chunk (`React.lazy` on the
   route), so the main bundle does not grow for anyone who never opens it.
-- **Audit.** Commit, delete and settings changes are audited as `scouting.file-upload`,
-  `scouting.file-delete` and `scouting.settings-update` (operator visibility, ADR 0023).
-  Presign is not audited (nothing is stored).
+- **Audit.** Commit, delete, settings and list changes are audited as
+  `scouting.file-upload`, `scouting.file-delete`, `scouting.settings-update` and
+  `scouting.list-change` (operator visibility, ADR 0023). Presign and exports are not audited
+  (nothing is stored).
 - **Load cost.** Every visit loads all of a client's scorecards and files into the browser.
-  That is fine for a few hundred matches and a handful of files. A client with thousands of
-  matches would need caching or server-side summaries.
+  `scripts/scouting-perf.ts` times the parse: about 1.9 s for 2,000 uploaded and 3,000 synced
+  scorecards and about 4.9 s for 6,000 and 9,000 on a developer laptop, after pairing uploads
+  by day rather than across the whole library. Beyond that, caching or server-side summaries
+  would be needed.
 
 ## Alternatives considered
 

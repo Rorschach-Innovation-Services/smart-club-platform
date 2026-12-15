@@ -170,10 +170,13 @@ describe('client settings: turning the flag off', () => {
     const user = userEvent.setup();
     // The dashboards are a lazy chunk: the same allowance as the page tests below.
     const bar = await screen.findByRole('status', { name: 'Data sources' }, { timeout: 10_000 });
+    await user.click(
+      await within(bar).findByRole('button', { name: 'Show files (1)' }, { timeout: 10_000 }),
+    );
     await within(bar).findByText(/Earlier scorecard\.csv/, undefined, { timeout: 10_000 });
 
     // The client's settings: Scouting & Talent ID off, saved.
-    await user.click(screen.getByRole('button', { name: 'Back to settings' }));
+    await user.click(screen.getByRole('button', { name: 'Client settings' }));
     let row = (await screen.findByText('Scouting & Talent ID', undefined, {
       timeout: 10_000,
     })) as HTMLElement;
@@ -204,9 +207,9 @@ describe('the scouting page', () => {
       await screen.findByText('Platform / Clients / Acme Union / Scouting'),
     ).toBeInTheDocument();
     expect(
-      await screen.findByText(
-        'No scorecards or uploads for Acme Union yet.',
-        {},
+      await screen.findByRole(
+        'heading',
+        { name: 'No scorecards or uploads for Acme Union yet' },
         { timeout: 10_000 },
       ),
     ).toBeInTheDocument();
@@ -232,10 +235,20 @@ describe('the scouting page', () => {
     );
     renderAt('/platform/tenants/acme/scouting?view=pro');
     const bar = await screen.findByRole('status', { name: 'Data sources' }, { timeout: 10_000 });
-    await waitFor(() =>
-      expect(bar).toHaveTextContent(`Uploaded: ${cards.map((c) => c.name).join(', ')}`),
+    // The file list is folded to a count; the client and the counts always show.
+    const toggle = await within(bar).findByRole(
+      'button',
+      { name: `Show files (${cards.length})` },
+      { timeout: 10_000 },
     );
     expect(bar).toHaveTextContent('3 uploaded files (0 with ball-by-ball)');
+    expect(within(bar).queryByRole('list', { name: 'Uploaded files' })).not.toBeInTheDocument();
+    await userEvent.setup().click(toggle);
+    expect(
+      within(within(bar).getByRole('list', { name: 'Uploaded files' }))
+        .getAllByRole('listitem')
+        .map((li) => li.textContent),
+    ).toEqual(cards.map((c) => c.name));
     // The professional team is built: the franchise's squad and its matches.
     expect(await screen.findByRole('tab', { name: /Hawks/ })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /Kestrels/ })).not.toBeInTheDocument();
@@ -267,13 +280,18 @@ describe('the data page', () => {
     });
     const { user, toast } = renderAt('/platform/tenants/acme/scouting/data');
     const input = await screen.findByLabelText('Choose CSV files');
+    // Settings come first; with no franchise set, the page says to set it up first.
+    expect(screen.getByRole('note')).toHaveTextContent('Set up Acme Union first.');
+    const cards = [...document.querySelectorAll('.card-title')].map((t) => t.textContent);
+    expect(cards.slice(0, 3)).toEqual(['Scouting settings', 'Upload CSVs', 'Uploaded files']);
     const file = csv(PAIR.scorecard.name, PAIR.scorecard.text);
     await user.upload(input, file);
 
     const table = await screen.findByRole('table', { name: 'Files to upload' });
     const row = within(table).getByText(PAIR.scorecard.name).closest('tr') as HTMLElement;
     expect(row).toHaveTextContent('Professional · Scorecard');
-    expect(row).toHaveTextContent('1 match · 12 Oct 2025 · 0 with ball by ball');
+    expect(row).toHaveTextContent('1 match · 12 Oct 2025');
+    expect(row).not.toHaveTextContent('with ball by ball');
     expect(row).toHaveTextContent('New match');
     expect(api.platformScoutingPresign).not.toHaveBeenCalled();
 
@@ -302,7 +320,9 @@ describe('the data page', () => {
       vi.mocked(api.platformScoutingCommit).mock.invocationCallOrder[0],
     ];
     expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(toast).toHaveBeenCalledWith('Uploaded 1 file');
+    // Said beside the upload list, not in a toast over the page.
+    expect(await screen.findByText(/^Uploaded 1 file — /)).toHaveAttribute('role', 'status');
+    expect(toast).not.toHaveBeenCalled();
     // The file list (and the dashboards) reload.
     await waitFor(() => expect(api.platformScoutingFiles).toHaveBeenCalledTimes(2));
   });
@@ -439,7 +459,9 @@ describe('the data page', () => {
     vi.mocked(api.platformScoutingDeleteFile).mockResolvedValue({ ok: true });
     const { user, toast } = renderAt('/platform/tenants/acme/scouting/data');
     const list = await screen.findByRole('table', { name: 'Uploaded files' });
-    expect(list).toHaveTextContent('1 match · 12 Oct 2025 · 0 with ball by ball');
+    expect(list).toHaveTextContent('Professional · Scorecard');
+    expect(list).toHaveTextContent('1 match · 12 Oct 2025');
+    expect(list).not.toHaveTextContent('with ball by ball');
     expect(list).toHaveTextContent('op@platform.test');
 
     await user.click(within(list).getByRole('button', { name: 'Delete Earlier scorecard.csv' }));
@@ -461,7 +483,8 @@ describe('the data page', () => {
   it('validates the franchise (a phrase is fine), then saves the settings', async () => {
     vi.mocked(api.platformSaveScoutingSettings).mockImplementation(async (_s, body) => body);
     const { user, toast } = renderAt('/platform/tenants/acme/scouting/data');
-    const franchise = await screen.findByLabelText('Franchise word');
+    const franchise = await screen.findByLabelText('Franchise');
+    expect(franchise).toHaveAttribute('placeholder', 'e.g. Lions or Western Province');
     await user.type(franchise, '#Hawks');
     await user.type(screen.getByLabelText('Union names'), 'Gauteng, Easterns');
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
@@ -480,7 +503,100 @@ describe('the data page', () => {
         websportsMinLeagueGames: 10,
       }),
     );
-    expect(toast).toHaveBeenCalledWith('Scouting settings saved');
+    expect(await screen.findByRole('status')).toHaveTextContent('Scouting settings saved');
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('names each stored file’s kind: scorecard, ball by ball, results, WebSports', async () => {
+    vi.mocked(api.platformScoutingFiles).mockResolvedValue({
+      files: [
+        storedFile(),
+        storedFile({
+          fileId: 'file-0000000000000002',
+          name: 'Balls.csv',
+          sha256: 'b'.repeat(64),
+          summary: { matches: 1, withBalls: 1, from: '2025-10-12', to: '2025-10-12' },
+        }),
+        storedFile({
+          fileId: 'file-0000000000000003',
+          kind: 'results',
+          name: 'Results.csv',
+          sha256: 'c'.repeat(64),
+          summary: { rows: 4, from: '2025-10-12', to: '2025-10-19' },
+        }),
+        storedFile({
+          fileId: 'file-0000000000000004',
+          kind: 'websports',
+          name: 'WebSports.csv',
+          sha256: 'd'.repeat(64),
+          summary: { matches: 2, withBalls: 2, from: '2025-10-12', to: '2025-10-13' },
+        }),
+      ],
+    });
+    vi.mocked(api.fetchScoutingFileText).mockResolvedValue(PAIR.scorecard.text);
+    renderAt('/platform/tenants/acme/scouting/data');
+    const list = await screen.findByRole('table', { name: 'Uploaded files' });
+    const kind = (name: string) =>
+      (within(list).getByText(name).closest('tr') as HTMLElement).querySelectorAll('td')[1]
+        .textContent;
+    expect(kind('Earlier scorecard.csv')).toBe('Professional · Scorecard');
+    expect(kind('Balls.csv')).toBe('Professional · Ball by ball');
+    expect(kind('Results.csv')).toBe('Results');
+    expect(kind('WebSports.csv')).toBe('WebSports');
+  });
+
+  it('suggests the names found in the client’s data, and a click uses one', async () => {
+    vi.mocked(api.platformScoutingFiles).mockResolvedValue({ files: [storedFile()] });
+    vi.mocked(api.fetchScoutingFileText).mockResolvedValue(PAIR.scorecard.text);
+    vi.mocked(api.platformScoutingSource).mockImplementation(async (_slug, part: SourcePart) => ({
+      part,
+      items:
+        part === 'client'
+          ? [{ slug: 'acme', name: 'Acme Union' }]
+          : part === 'fixtures'
+            ? [
+                {
+                  seriesId: 's1',
+                  seriesName: 'Invented Schools League',
+                  fixtureId: 'f1',
+                  date: '2026-10-04',
+                  homeName: 'A',
+                  awayName: 'B',
+                  result: null,
+                },
+              ]
+            : [],
+    }));
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    const found = await screen.findByRole(
+      'group',
+      { name: 'Found in your data: the professional scorecards' },
+      { timeout: 10_000 },
+    );
+    expect(within(found).getByRole('button', { name: 'Use Hawks' })).toBeInTheDocument();
+    await user.click(within(found).getByRole('button', { name: 'Use Kestrels' }));
+    expect(screen.getByLabelText('Franchise')).toHaveValue('Kestrels');
+    // Competition names for the keyword fields; a click adds a line.
+    const schools = screen
+      .getByLabelText('School competition words')
+      .closest('.field') as HTMLElement;
+    await user.click(within(schools).getByRole('button', { name: 'Add Invented Schools League' }));
+    expect(screen.getByLabelText('School competition words')).toHaveValue(
+      'Invented Schools League',
+    );
+    expect(
+      within(schools).queryByRole('button', { name: 'Add Invented Schools League' }),
+    ).not.toBeInTheDocument();
+    // Union names have no source column: free text, and the help says so.
+    const unions = screen.getByLabelText('Union names').closest('.field') as HTMLElement;
+    expect(within(unions).queryByRole('group')).not.toBeInTheDocument();
+    expect(unions).toHaveTextContent('nothing to suggest');
+  });
+
+  it('opens at the settings, the franchise field focused, from Professional team', async () => {
+    renderAt('/platform/tenants/acme/scouting/data#scouting-settings');
+    const franchise = await screen.findByLabelText('Franchise');
+    await waitFor(() => expect(franchise).toHaveFocus());
   });
 
   it('says scouting is off for the client when the flag is off', async () => {

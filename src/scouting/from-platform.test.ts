@@ -15,7 +15,8 @@ import {
 } from './from-platform';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { parseResults, tierOf } from './pathways';
-import { hasOvers } from './scouting-matches';
+import { hasOvers, isLegalBall } from './scouting-matches';
+import { shotsOf } from './scouting';
 import { focusEvents, focusOf } from './scouting-focus';
 import type {
   SourceClient,
@@ -318,6 +319,28 @@ describe('Medicoach scorecard v2: dots, overs and deliveries when the card has t
     expect(m.detail).toBe('scorecard');
     expect(m.innings![0].balls).toEqual(balls1);
     expect(m.innings![1].balls).toBeUndefined();
+  });
+
+  it('a penalty entry between deliveries: runs counted, never a player, a ball or a shot', () => {
+    // Medicoach v2 puts batting-side penalties among the deliveries: no batter, no bowler,
+    // zone -1. A legacy-section shot also comes with zone -1.
+    const pen: Ball = [0, 2, '', '', 0, 'pen', 5, 0, -1];
+    const legacyShot = ball(0, 3, 'Ann Medi', 'Cal River', 2);
+    legacyShot[8] = -1;
+    const withPen = [balls1[0], pen, legacyShot, balls1[1]];
+    const ev = matchOf([v2(i1, { balls: withPen }), v2(i2, { balls: balls2 })]);
+    const inn = ev.matches[0].innings![0];
+    expect(inn.balls).toEqual(withPen);
+    // The over's runs include the penalty: 4 + 5 + 2, and the wicket.
+    expect(inn.perOver).toEqual([[1, 11, 1]]);
+    // Nobody named "": players come from the card's batting and bowling only.
+    expect(inn.batting.map((b) => b.n)).not.toContain('');
+    expect(inn.bowling.map((b) => b.n)).not.toContain('');
+    expect(ev.players.map((p) => p.name)).not.toContain('');
+    // Not a ball in the over (so never a dot); and no wagon-wheel shot from it or zone -1.
+    expect(withPen.filter(([, , , , , extra]) => isLegalBall(extra)).length).toBe(3);
+    expect(shotsOf([inn])).toEqual([{ runs: 4, zone: 2, batter: 'Ann Medi', bowler: 'Cal River' }]);
+    expect(shotsOf([inn], { batter: '' })).toEqual(shotsOf([inn]));
   });
 
   it('dots alone: dot figures shown, no over charts', () => {

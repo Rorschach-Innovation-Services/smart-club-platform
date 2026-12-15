@@ -3942,3 +3942,261 @@ text.sc-tick {
   margin-top: 2px;
   overflow-wrap: anywhere;
 }
+.sc-provenance-toggle {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-weight: 600;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.sc-provenance-files {
+  list-style: none;
+  padding: 6px 10px;
+  margin-top: 6px;
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--white);
+  columns: 2 260px;
+  column-gap: 18px;
+}
+.sc-provenance-files li {
+  break-inside: avoid;
+  padding: 1px 0;
+}
+
+/* ── Shared lists: moving this browser's old entries, and list errors ── */
+.sc-lists-notice {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.sc-lists-move {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--viz-squad);
+  border-radius: 8px;
+  background: var(--white);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+.sc-lists-move span {
+  margin-right: auto;
+}
+.sc-lists-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--coral, #c0392b);
+  border-radius: 8px;
+  background: var(--white);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+/* ── Exits: a player with a clearance pending ── */
+.pro-moving {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--paper2);
+  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* ── Area tabs: how much data each holds ── */
+.sc-tab-count {
+  margin-left: 7px;
+  min-width: 20px;
+  display: inline-block;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+}
+.sc-tab-count.zero {
+  background: var(--paper3, var(--line));
+  color: var(--muted);
+}
+
+/* ── Empty states and calls to action ── */
+.sc-empty-card .card-body {
+  padding: 28px 24px;
+}
+.sc-empty-title {
+  margin: 0 0 6px;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.sc-empty-line {
+  margin: 0 0 14px;
+  max-width: 720px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.sc-cta {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+}
+.sc-cta p {
+  max-width: 560px;
+  margin: 0;
+}
+
+/* ── Page actions, exports ── */
+.sc-head-actions {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.sc-export {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sc-export-error {
+  font-size: 12px;
+  color: var(--coral, #c0392b);
+}
+.sc-export-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: 0 0 10px;
+}
+
+/* ── Data page: settings first, suggestions, upload done ── */
+.sc-anchor {
+  scroll-margin-top: 16px;
+}
+.sc-setup-first {
+  border-left: 3px solid var(--viz-squad);
+}
+.sc-suggest {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.sc-suggest-label {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-right: 2px;
+}
+.sc-suggest-chip {
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--white);
+  color: var(--ink);
+  cursor: pointer;
+}
+.sc-suggest-chip:hover {
+  border-color: var(--ink);
+}
+.sc-suggest-chip:focus-visible,
+.sc-suggest-more:focus-visible,
+.sc-provenance-toggle:focus-visible {
+  outline: 2px solid var(--viz-squad);
+  outline-offset: 2px;
+}
+.sc-suggest-more {
+  font: inherit;
+  font-size: 12px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.sc-suggest-wait {
+  font-size: 11.5px;
+  color: var(--muted-2, var(--muted));
+  margin: 6px 0 0;
+}
+.ml-done {
+  align-self: center;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--green, var(--ink));
+}
+
+/* ── Print / Save as PDF: the page alone, with whose data it is on every page ── */
+.sc-print-head,
+.sc-print-foot {
+  display: none;
+}
+@media print {
+  .app-header,
+  .nav,
+  .btn,
+  .toast,
+  .sc-tabs,
+  .pro-switch,
+  .pro-seg,
+  .sc-lists-notice,
+  .sc-provenance-toggle,
+  .sc-export,
+  .sc-export-row,
+  .sc-head-actions select,
+  .sc-head-actions label {
+    display: none !important;
+  }
+  .shell {
+    display: block !important;
+  }
+  .main {
+    padding: 0 !important;
+    overflow: visible !important;
+  }
+  .sc-print-head {
+    display: block;
+    margin: 0 0 10px;
+    padding: 0 0 6px;
+    border-bottom: 1px solid var(--line);
+    font-size: 10px;
+    color: var(--ink);
+  }
+  .sc-print-foot {
+    display: block;
+    margin-top: 16px;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+    font-size: 10px;
+    color: var(--ink);
+  }
+  .sc-page .card {
+    break-inside: avoid;
+  }
+  .sc-page .page-head {
+    display: block !important;
+  }
+}

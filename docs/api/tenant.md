@@ -506,8 +506,10 @@ any size or hash the browser sends is ignored.
         "existing": { fileId, name } }
 ```
 
-A `409` means the same bytes are already in this client's manifest. The new object is deleted.
-An empty or oversized object is deleted too.
+A `409` means the same bytes are already in this client's manifest. The check is exact: a
+`SCOUTSHA#<sha256>` row is written in the same DynamoDB transaction as the manifest row, so two
+commits of the same bytes racing each other can't both land. The new object is deleted. An
+empty or oversized object is deleted too.
 
 ### `GET /platform/tenants/:slug/scouting/files`
 
@@ -572,8 +574,9 @@ Body ScoutListChange { op: 'add' | 'remove', key, status? }
 ```
 
 A list holds at most 2,000 entries. The cap applies to new keys only: a status change or a
-remove on a full list still works. It is a soft cap: two adds racing at the limit can both
-land.
+remove on a full list still works. The cap is exact: each list keeps a count row that is
+updated in the same DynamoDB transaction as the entry, so two adds racing at the limit can't
+both land (the second gets the 409).
 
 Audit: `scouting.list-change`, one target `{ type: 'scouting-list', id: '<list>:<key>',
 label: key, op: create | update | delete }`. A tracking entry records `status` old → new in the

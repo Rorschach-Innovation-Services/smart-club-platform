@@ -43,6 +43,7 @@ const AUDIT_TYPE_LABELS: Record<string, string> = {
   tenant: 'Client',
   'scouting-file': 'Scouting file',
   'scouting-settings': 'Scouting settings',
+  'scouting-list': 'Scouting list',
 };
 
 /** Operator-only record types: never in an admin's entries, so not a filter choice. */
@@ -50,6 +51,7 @@ const OPERATOR_ONLY_TYPES: ReadonlySet<string> = new Set([
   'tenant',
   'scouting-file',
   'scouting-settings',
+  'scouting-list',
 ]);
 
 /** Record types an admin can filter by, in display order. */
@@ -205,6 +207,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'scouting.file-upload': 'Uploaded a scouting file',
   'scouting.file-delete': 'Deleted a scouting file',
   'scouting.settings-update': 'Edited scouting settings',
+  'scouting.list-change': 'Changed a scouting list',
   // Officials
   'umpire.create': 'Added umpire',
   'umpire.update': 'Edited umpire',
@@ -695,7 +698,7 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   'summary.withBalls': 'Matches with ball by ball',
   'summary.from': 'First match',
   'summary.to': 'Last match',
-  franchise: 'Franchise word',
+  franchise: 'Franchise',
   unions: 'Union names',
   'tierKeywords.highSchool': 'High-school competition words',
   'tierKeywords.premier': 'Premier league words',

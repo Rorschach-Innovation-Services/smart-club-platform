@@ -3,7 +3,7 @@
  * and git-ignored): the views render, tracking a scouted player carries through to Selection,
  * and the squad and the scouting pool are never drawn on one scale.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -265,9 +265,18 @@ describe('the client’s franchise', () => {
   });
 
   it('shows no squad as the client’s when no franchise is set, and says so', async () => {
-    await renderPage('', { files: [proFile(renamed)], settings: { unions: [] } });
+    const openData = vi.fn();
+    await renderScouting(<ProTeamPage />, {
+      source: { files: [proFile(renamed)], settings: { unions: [] } },
+      route: '/platform/tenants/testclub/scouting?view=pro',
+      onOpenData: openData,
+    });
     expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
-    expect(screen.getByText(/No franchise is set for Test Club/)).toBeTruthy();
+    const cta = screen.getByRole('region', { name: 'Set the franchise' });
+    expect(cta).toHaveTextContent(/Set Test Club's franchise first/);
+    // Straight to the settings on the data page.
+    await userEvent.setup().click(within(cta).getByRole('button', { name: 'Set the franchise' }));
+    expect(openData).toHaveBeenCalledWith('settings');
   });
 
   it('says how many matches the franchise has when there are too few for a squad', async () => {

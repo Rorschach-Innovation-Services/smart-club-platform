@@ -126,18 +126,20 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   await card(page, 'Scouting').getByRole('button', { name: 'Open scouting' }).click();
   await expect(page).toHaveURL(new RegExp(`/platform/tenants/${TENANT}/scouting$`));
   await expect(page.getByText(`Platform / Clients / ${crumbName} / Scouting`)).toBeVisible();
-  await expect(page.getByText(`No scorecards or uploads for ${clientName} yet.`)).toBeVisible({
-    timeout: 30_000,
-  });
+  await expect(
+    page.getByRole('heading', { name: `No scorecards or uploads for ${clientName} yet` }),
+  ).toBeVisible({ timeout: 30_000 });
   await expect(page.getByRole('status', { name: 'Data sources' })).toContainText(clientName);
   await expect(page.locator('body')).not.toContainText(/Hawks|Kestrels/);
 
-  // 3. The data page: franchise word, then the files.
+  // 3. The data page: the franchise first (settings come first), then the files.
   await page.getByRole('button', { name: 'Data & settings' }).click();
   await expect(page).toHaveURL(new RegExp(`/platform/tenants/${TENANT}/scouting/data$`));
-  await page.getByLabel('Franchise word').fill('hawks');
+  await page.getByLabel('Franchise', { exact: true }).fill('hawks');
   await page.getByRole('button', { name: 'Save settings' }).click();
-  await expect(page.locator('.toast')).toContainText('Scouting settings saved');
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Scouting settings saved' }),
+  ).toBeVisible();
 
   await page
     .getByLabel('Choose CSV files')
@@ -154,7 +156,10 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   );
   await page.getByRole('button', { name: 'Upload 4 files' }).click();
   for (const f of ALL_FILES) await expect(row(f.name)).toContainText('Uploaded');
-  await expect(page.locator('.toast')).toContainText('Uploaded 4 files');
+  await expect(page.getByText('Uploaded 4 files — the dashboards now include them.')).toBeVisible();
+  // A review aid: with SCOUTING_SHOTS set, where the upload's confirmation sits.
+  if (process.env.SCOUTING_SHOTS)
+    await page.screenshot({ path: `${process.env.SCOUTING_SHOTS}/09-upload-status-inline.png` });
   const stored = page.getByRole('table', { name: 'Uploaded files' });
   for (const f of ALL_FILES) await expect(stored).toContainText(f.name);
 
@@ -171,10 +176,11 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   );
 
   // 4. Professional team: the franchise squad, its matches, and the files named.
-  await page.getByRole('button', { name: 'Open Scouting' }).click();
+  await page.getByRole('button', { name: 'Open scouting' }).click();
   await page.getByRole('tab', { name: 'Professional team' }).click();
   const bar = page.getByRole('status', { name: 'Data sources' });
   await expect(bar).toContainText('4 uploaded files (1 with ball-by-ball)', { timeout: 30_000 });
+  await bar.getByRole('button', { name: `Show files (${ALL_FILES.length})` }).click();
   for (const f of ALL_FILES) await expect(bar).toContainText(f.name);
   await expect(page.getByRole('tab', { name: /Hawks/ })).toBeVisible();
   await expect(page.locator('.pro-note')).toContainText(

@@ -181,36 +181,47 @@ client's instruction. Questions for the client and its information officer:
 | --------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
 | Uploaded CSVs (pro, results, WebSports) | Uploads bucket (private), `<slug>/scouting/<kind>/<fileId>.csv`                            | Player names in pro scorecards, ball-by-ball and WebSports files; results exports hold team names only |
 | File manifest                           | DynamoDB, `TENANT#<slug>#SCOUTFILE`                                                        | File name, size, sha256, parse counts, uploader's email                                                |
-| Settings                                | DynamoDB, `TENANT#<slug>#SCOUTCFG`                                                         | None (franchise word, union names, keywords), plus the editor's email                                  |
+| Settings                                | DynamoDB, `TENANT#<slug>#SCOUTCFG`                                                         | None (franchise, union names, keywords), plus the editor's email                                       |
+| Shared lists                            | DynamoDB, `TENANT#<slug>#SCOUTLIST` (one item per entry)                                   | Player names (watch list, pro tracking) and club or school names (shortlist), plus who added each      |
 | Derived data                            | Not stored. Read from the client's own items on each load and projected through allowlists | See below                                                                                              |
 
 The derived projections send only: client slug and name; club id and name; fixtures (series,
 league, division, date, venue, side labels, club ids, overs, result); scorecards (batting team
-name, batters' and bowlers' names and figures, fall of wickets); register entries (player
-name, club name, registration date); clearances (player name, from and to club, date,
-status). No ID numbers, dates of birth, contact details, player refs or Medicoach ids
+name, batters' and bowlers' names and figures, fall of wickets, and from Medicoach's newer
+cards dot balls, runs per over and each delivery's batter and bowler names); register entries
+(player name, club name, registration date, and the destination club of an open clearance);
+clearances (player name, from and to club, date, status). No ID numbers, dates of birth, contact details, player refs or Medicoach ids
 (`packages/api/src/scouting-source.ts`; tests check the forbidden fields are absent).
 
-All analysis runs in the operator's browser. Nothing computed (ratings, signals, shortlists)
-is stored on the server.
+All analysis runs in the operator's browser. Nothing computed (ratings, signals) is stored on
+the server; the shared lists store only the names an operator chose to add.
 
 **Erasure.**
 
 - **Tenant erasure** (`eraseTenantData`) removes the manifest, the settings and every object
   under `<slug>/scouting/`.
+- **Tenant erasure** also removes every shared-list entry (`TENANT#<slug>#SCOUTLIST`).
 - **Player erasure** (`DELETE /admin/players/:nk`) removes the player from derived data: the
-  register and clearances are erased at source, synced scorecards are scrubbed, and Scouting
-  re-reads them on every load.
+  register and clearances are erased at source, synced scorecards are scrubbed (the
+  deliveries' batter and bowler names included), and Scouting re-reads them on every load. It
+  also removes the player's shared-list entries and scrubs the audit records of those
+  entries.
 
 **Residuals.**
 
 - **Names inside uploaded CSVs.** Player erasure cannot reach them. The operator deletes the
   file (or replaces it with a copy without the player) from the client's Scouting data page.
   The erase request should be passed to the operator for any client with Scouting on.
-- **Browser storage.** Watch lists, school shortlists and pro tracking are kept in the
-  operator's browser `localStorage` under `smartclub.<slug>.*` keys. They hold player names on
-  operators' machines and no server erasure reaches them. Operators clear them when a player
+- **Exports and printouts.** Excel exports and printed or saved PDFs are files operators
+  hold, outside the platform: no erasure reaches them. Each is marked "Confidential — selection
+  use" (the workbook's About sheet, the printed footer) and names the client, the sources and
+  who exported it. Operators keep them to the people selecting and delete them when a player
   is erased or a client leaves.
+- **Old browser lists (mostly gone).** Before the lists were shared, they lived in each
+  operator's browser `localStorage` (`smartclub.<slug>.*`). The scouting page offers to move
+  any such entries to the shared lists or discard them, and clears them either way; nothing
+  new is written to the browser. Until an operator opens the page on that browser, the old
+  entries stay there.
 - Uploaded files keep the uploader's email in the manifest until the file or the client is
   deleted.
 

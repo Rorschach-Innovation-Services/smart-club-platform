@@ -14,7 +14,7 @@
  */
 import { dismissalKind, fielderOf, isOut, partnershipByWicket, runSources } from './scouting';
 import type { DismissalKind } from './scouting';
-import type { ScoutInnings } from './scouting-matches';
+import { isLegalBall, type ScoutInnings } from './scouting-matches';
 import {
   oversToBalls,
   shortTeam,
@@ -815,7 +815,7 @@ export function scoringByPhase(squad: Squad, ms: ProMatch[], format: ProFormat) 
         const i = phases.findIndex((p) => over >= p.from && over <= p.to);
         if (i < 0) continue;
         const a = acc[side][i];
-        const legal = extra !== 'wd' && extra !== 'nb';
+        const legal = isLegalBall(extra);
         a.runs += bat + extraRuns;
         a.wkts += wicket;
         if (!legal) continue;

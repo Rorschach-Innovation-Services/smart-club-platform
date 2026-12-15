@@ -104,7 +104,15 @@ describe('a client with no data yet', () => {
   it('names the client, offers to add data, and shows nothing invented', async () => {
     const open = vi.fn();
     const loaders = renderApp({}, '', open);
-    expect(await screen.findByText('No scorecards or uploads for Test Club yet.')).toBeTruthy();
+    expect(
+      await screen.findByRole('heading', { name: 'No scorecards or uploads for Test Club yet' }),
+    ).toBeTruthy();
+    // Each area's tab says it has nothing (a muted 0), so nobody has to guess where data is.
+    const areas = within(screen.getByRole('tablist', { name: 'Scouting area' }));
+    for (const area of ['Player scouting', 'Schools', 'Professional team', 'Pathways'])
+      expect(
+        areas.getByRole('tab', { name: area }).querySelector('.sc-tab-count.zero'),
+      ).toHaveTextContent('0');
     const user = userEvent.setup();
     await user.click(screen.getByRole('button', { name: 'Add data' }));
     expect(open).toHaveBeenCalledTimes(1);

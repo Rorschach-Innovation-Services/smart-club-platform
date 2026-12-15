@@ -15,15 +15,24 @@ export function ScoutingApp({
   slug,
   loaders,
   onOpenData,
+  operatorEmail,
 }: {
   slug: string;
   loaders: ScoutingLoaders;
-  /** Opens the client's data page (uploads and settings). */
-  onOpenData?: () => void;
+  /** Opens the client's data page (uploads and settings; 'settings' at the settings). */
+  onOpenData?: (section?: 'settings') => void;
+  /** The signed-in operator, named on exports. */
+  operatorEmail?: string;
 }) {
   // Keyed by client: switching clients starts afresh (the shared lists are per client).
   return (
-    <ScoutingDataProvider key={slug} slug={slug} loaders={loaders} onOpenData={onOpenData}>
+    <ScoutingDataProvider
+      key={slug}
+      slug={slug}
+      loaders={loaders}
+      onOpenData={onOpenData}
+      operatorEmail={operatorEmail}
+    >
       <OperatorScoutingPage />
     </ScoutingDataProvider>
   );

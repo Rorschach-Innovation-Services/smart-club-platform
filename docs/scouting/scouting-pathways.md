@@ -233,5 +233,6 @@ tell sides apart, nothing is kept and the provenance bar says why.
 2. **Scouting reports.** The Scouted-club stage and the club players' report event need a
    `ScoutPool` upload.
 3. **Girls and women** have only the professional stage: no girls' event or women's report yet.
-4. **Shortlists and the watch list are per browser** (`smartclub.<slug>.*` in `localStorage`).
-   They need an API to be shared between operators.
+4. **Shortlists and the watch list are shared per client** on the server (the client's
+   `shortlist` and `watchlist` lists, ADR 0025); every operator working on the client sees the
+   same lists.

@@ -8,7 +8,7 @@
  */
 import { useState } from 'react';
 import { partnerships } from './scouting';
-import type { ScoutInnings } from './scouting-matches';
+import { isLegalBall, type ScoutInnings } from './scouting-matches';
 import { oversToBalls, shortTeam, type ProMatch } from './pro-scorecards';
 import { isUs, type Baseline, type Squad } from './pro-team';
 import type { ProFormat } from './pro-scorecards';
@@ -48,7 +48,7 @@ function wormFromBalls(inn: ScoutInnings): WormPt[] {
     if (o !== over && legal) pts.push({ over: legal / 6, runs, wkt: null });
     over = o;
     runs += bat + extraRuns;
-    if (extra !== 'wd' && extra !== 'nb') legal++;
+    if (isLegalBall(extra)) legal++;
     if (wicket) {
       wkts++;
       pts.push({ over: legal / 6, runs, wkt: wkts, batter: inn.fow[wkts - 1]?.batter });

@@ -77,5 +77,13 @@ export interface ScoutMatch {
 export const hasOvers = (m: Pick<ScoutMatch, 'innings'>) =>
   (m.innings ?? []).some((i) => i.perOver.length > 0);
 
+/**
+ * A delivery that counts as one of the over's six. Wides and no-balls don't; nor does a
+ * penalty entry, which Medicoach scorecard v2 puts between deliveries as
+ * `[over, ball, '', '', 0, 'pen', runs, 0, -1]` (no batter, no bowler) — its runs still count
+ * to the innings and the over, but it is never a ball faced, bowled or a dot.
+ */
+export const isLegalBall = (extra: string) => extra !== 'wd' && extra !== 'nb' && extra !== 'pen';
+
 /** Why an over-based chart isn't drawn. */
 export const SCORECARD_ONLY = 'n/a — scorecard only';

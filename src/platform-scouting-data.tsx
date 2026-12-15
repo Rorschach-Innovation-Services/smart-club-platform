@@ -7,17 +7,29 @@
  * scorecards and ball-by-ball, what it adds to the files already uploaded — first. Upload is
  * presign → PUT → commit with the parsed summary; the server recomputes the checksum and
  * refuses a file it already holds (409). Lazy-loaded: the parsers stay out of the main bundle.
+ *
+ * The settings come first (Professional team needs the franchise before the uploads mean
+ * anything), and offer the names found in the client's data: the page sits inside the scouting
+ * provider, which reads the same queries (same keys, so the same cache) the dashboards do.
  */
-import { useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { queryClient, qk } from './query';
 import * as api from './api';
 import { ApiError } from './api';
 import { Btn, Card, Icon, Pill } from './atoms';
 import { formatDayYear, formatStamp } from './dates';
-import { ScoutingOff, isScoutingDisabled, useClientName } from './platform-scouting';
+import {
+  SETTINGS_ANCHOR,
+  ScoutingOff,
+  isScoutingDisabled,
+  scoutingLoaders,
+  useClientName,
+} from './platform-scouting';
+import { ScoutingDataProvider, useScoutingData } from './scouting/data';
 import { fetchFileTextFresh } from './scouting/file-text';
+import { shortTeam } from './scouting/pro-scorecards';
 import { planImport, type PlanItem } from './scouting/match-import';
 import type {
   ScoutFileKind,
@@ -46,6 +58,19 @@ const KIND_LABEL: Record<ScoutFileKind, string> = {
   websports: 'WebSports',
 };
 
+/**
+ * "Professional · Scorecard", "Professional · Ball by ball", "Results", "WebSports". A stored
+ * pro file says which it is by its summary (a ball-by-ball file has every match with ball by
+ * ball, a scorecard none); the file name decides only for a file with no matches.
+ */
+export function kindLabel(f: Pick<ScoutFileWithUrl, 'kind' | 'name' | 'summary'>): string {
+  if (f.kind !== 'pro') return KIND_LABEL[f.kind];
+  const balls =
+    (f.summary.withBalls ?? 0) > 0 ||
+    (!(f.summary.matches ?? 0) && /ball[\s_-]*by[\s_-]*ball|\bbbb\b/i.test(f.name));
+  return `${KIND_LABEL.pro} · ${balls ? 'Ball by ball' : 'Scorecard'}`;
+}
+
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 const dateRange = (s: ScoutFileSummary) =>
@@ -55,7 +80,8 @@ const dateRange = (s: ScoutFileSummary) =>
       : `${formatDayYear(s.from)} – ${formatDayYear(s.to)}`
     : null;
 
-/** "3 matches · 12 Oct 2025 – 1 Nov 2025 · 1 with ball by ball" for one file or a total. */
+/** "3 matches · 12 Oct 2025 – 1 Nov 2025 · 1 with ball by ball" for one file or a total (the
+ * ball-by-ball count only when there is some). */
 function summaryLine(kind: ScoutFileKind, s: ScoutFileSummary): string {
   const bits: string[] = [];
   if (kind === 'results') bits.push(plural(s.rows ?? 0, 'match', 'matches'));
@@ -69,7 +95,8 @@ function summaryLine(kind: ScoutFileKind, s: ScoutFileSummary): string {
     );
   const r = dateRange(s);
   if (r) bits.push(r);
-  if (kind !== 'results') bits.push(`${s.withBalls ?? 0} with ball by ball`);
+  // Only when there is some: "0 with ball by ball" on every scorecard was noise.
+  if (kind !== 'results' && (s.withBalls ?? 0) > 0) bits.push(`${s.withBalls} with ball by ball`);
   return bits.join(' · ');
 }
 
@@ -113,18 +140,18 @@ function UploadCard({
   slug,
   settings,
   stored,
-  toast,
 }: {
   slug: string;
   settings: ScoutSettings;
   /** The client's stored pro files with their text, for the import plan. */
   stored: { name: string; text: string }[];
-  toast: Toast;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [cands, setCands] = useState<Candidate[]>([]);
   const [busy, setBusy] = useState(false);
   const [over, setOver] = useState(false);
+  // Said here, beside the list, rather than in a toast over the page.
+  const [done, setDone] = useState<string | null>(null);
 
   const patch = (id: string, p: Partial<Candidate>) =>
     setCands((cs) => cs.map((c) => (c.id === id ? { ...c, ...p } : c)));
@@ -132,6 +159,7 @@ function UploadCard({
   function add(list: FileList | File[] | null | undefined) {
     const files = Array.from(list ?? []);
     if (!files.length) return;
+    setDone(null);
     const added: Candidate[] = files.map((file) => {
       const reason = precheck(file.name, file.size);
       return {
@@ -206,7 +234,8 @@ function UploadCard({
 
   async function uploadAll() {
     setBusy(true);
-    let done = 0;
+    setDone(null);
+    let uploaded = 0;
     for (const c of ready) {
       const cls = c.cls!;
       try {
@@ -226,7 +255,7 @@ function UploadCard({
           summary: cls.summary,
         });
         patch(c.id, { state: 'uploaded', step: undefined });
-        done++;
+        uploaded++;
       } catch (e) {
         const existing = e instanceof ApiError ? e.details?.existing : undefined;
         const reason =
@@ -241,9 +270,9 @@ function UploadCard({
       }
     }
     setBusy(false);
-    if (done) {
+    if (uploaded) {
       await refreshScouting(slug);
-      toast(`Uploaded ${plural(done, 'file')}`);
+      setDone(`Uploaded ${plural(uploaded, 'file')} — the dashboards now include them.`);
     }
   }
 
@@ -353,9 +382,20 @@ function UploadCard({
                 return (
                   <tr key={c.id}>
                     <td className="ml-file">{c.file.name}</td>
-                    <td>{c.cls ? `${KIND_LABEL[c.cls.kind]} · ${c.cls.label}` : '—'}</td>
+                    <td>
+                      {c.cls
+                        ? c.cls.kind === 'pro'
+                          ? `${KIND_LABEL.pro} · ${c.cls.label}`
+                          : c.cls.label
+                        : '—'}
+                    </td>
                     <td>
                       {c.cls && <div>{summaryLine(c.cls.kind, c.cls.summary)}</div>}
+                      {c.cls?.warnings?.map((w) => (
+                        <div key={w} className="ml-warn">
+                          {w}
+                        </div>
+                      ))}
                       {c.cls?.kind === 'results' && (c.cls.unreadable ?? 0) > 0 && (
                         <div className="ml-warn">
                           {plural(c.cls.unreadable ?? 0, 'row')} not read (no teams or date, or a
@@ -416,9 +456,22 @@ function UploadCard({
                   ? `Upload ${plural(ready.length, 'file')}`
                   : 'Upload'}
             </Btn>
-            <Btn tone="outline" size="sm" disabled={busy} onClick={() => setCands([])}>
+            <Btn
+              tone="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setCands([]);
+                setDone(null);
+              }}
+            >
               Clear list
             </Btn>
+            {done && (
+              <span className="ml-done" role="status">
+                {done}
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -489,7 +542,7 @@ function FilesCard({
             {files.map((f) => (
               <tr key={f.fileId}>
                 <td className="ml-file">{f.name}</td>
-                <td>{KIND_LABEL[f.kind]}</td>
+                <td>{kindLabel(f)}</td>
                 <td>{summaryLine(f.kind, f.summary)}</td>
                 <td>
                   <div>{formatStamp(f.uploadedAt)}</div>
@@ -548,7 +601,7 @@ function FilesCard({
 
 /* ─── Settings ─── */
 
-/** The API's rule (scouting-source.ts): one lowercase word, 2–31 characters. */
+/** The API's rule (scouting-source.ts): a phrase of 2–60 letters, digits, spaces, ' - . */
 const FRANCHISE_RE = /^[\p{L}\p{N}][\p{L}\p{N} '\-.]{1,59}$/u;
 
 const listOf = (s: string) =>
@@ -557,17 +610,75 @@ const listOf = (s: string) =>
     .map((x) => x.trim())
     .filter(Boolean);
 
+const SUGGESTIONS_SHOWN = 8;
+
+/**
+ * "Found in your data: + Hawks + Kestrels …" — names from the client's own data that the field
+ * doesn't hold yet; a click adds one (or, for a single-value field, uses it).
+ */
+function Suggestions({
+  field,
+  names,
+  current,
+  single,
+  onPick,
+}: {
+  field: string;
+  names: string[];
+  current: string[];
+  single?: boolean;
+  onPick: (name: string) => void;
+}) {
+  const { loading } = useScoutingData();
+  const [all, setAll] = useState(false);
+  const have = new Set(current.map((c) => c.toLocaleLowerCase()));
+  const left = names.filter((n) => !have.has(n.toLocaleLowerCase()));
+  if (loading) return <p className="sc-suggest-wait">Looking for names in {field}…</p>;
+  if (!left.length) return null;
+  const shown = all ? left : left.slice(0, SUGGESTIONS_SHOWN);
+  return (
+    <div className="sc-suggest" role="group" aria-label={`Found in your data: ${field}`}>
+      <span className="sc-suggest-label">Found in your data:</span>
+      {shown.map((n) => (
+        <button
+          key={n}
+          type="button"
+          className="sc-suggest-chip"
+          aria-label={`${single ? 'Use' : 'Add'} ${n}`}
+          onClick={() => onPick(n)}
+        >
+          {single ? n : `+ ${n}`}
+        </button>
+      ))}
+      {left.length > SUGGESTIONS_SHOWN && (
+        <button type="button" className="sc-suggest-more" onClick={() => setAll((v) => !v)}>
+          {all ? 'Show fewer' : `Show all ${left.length}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A list field's text with `name` added on its own line (unless it is already there). */
+const withLine = (text: string, name: string) => {
+  const cur = listOf(text);
+  if (cur.some((c) => c.toLocaleLowerCase() === name.toLocaleLowerCase())) return text;
+  return [...cur, name].join('\n');
+};
+
 function SettingsField({
   id,
   label,
   help,
   error,
+  suggest,
   children,
 }: {
   id: string;
   label: string;
   help: string;
   error?: string;
+  suggest?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -576,6 +687,7 @@ function SettingsField({
         {label}
       </label>
       {children}
+      {suggest}
       <p style={HINT}>{help}</p>
       {error && (
         <div style={ERR} role="alert">
@@ -590,12 +702,16 @@ function SettingsCard({
   slug,
   name,
   settings,
-  toast,
+  justSaved,
+  onSaved,
 }: {
   slug: string;
   name: string;
   settings: ScoutSettings;
-  toast: Toast;
+  /** Set by the page when the last save succeeded: a successful save refetches the
+   *  settings, which remounts this card (its key), so the status can't live here alone. */
+  justSaved: boolean;
+  onSaved: (saved: boolean) => void;
 }) {
   const [franchise, setFranchise] = useState(settings.franchise ?? '');
   const [unions, setUnions] = useState(settings.unions.join('\n'));
@@ -606,6 +722,18 @@ function SettingsCard({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Names in the client's data: franchises as their scorecards name them ("Hawks" for
+  // Highveld Hawks), and competition / division names for the keyword fields.
+  const { detected } = useScoutingData();
+  const franchises = useMemo(() => {
+    const by = new Map<string, string>();
+    for (const t of detected.proTeams) {
+      const f = shortTeam(t);
+      if (f && !by.has(f.toLocaleLowerCase())) by.set(f.toLocaleLowerCase(), f);
+    }
+    return [...by.values()].sort((a, b) => a.localeCompare(b));
+  }, [detected.proTeams]);
+  const competitions = detected.competitions;
 
   async function save() {
     const f = franchise.trim();
@@ -617,6 +745,7 @@ function SettingsCard({
     if (!Number.isInteger(n) || n < 1 || n > 100) next.minGames = 'A whole number from 1 to 100.';
     setErrors(next);
     setSaveErr(null);
+    onSaved(false);
     if (Object.keys(next).length) return;
     const body: ScoutSettings = {
       ...(f ? { franchise: f } : {}),
@@ -630,7 +759,7 @@ function SettingsCard({
       const saved = await api.platformSaveScoutingSettings(slug, body);
       queryClient.setQueryData(qk.platformScoutingSettings(slug), saved);
       await refreshScouting(slug);
-      toast('Scouting settings saved');
+      onSaved(true);
     } catch (e) {
       setSaveErr(e instanceof ApiError ? e.message : 'Could not save — try again.');
     } finally {
@@ -645,22 +774,38 @@ function SettingsCard({
     >
       <SettingsField
         id="sc-franchise"
-        label="Franchise word"
+        label="Franchise"
         help="The franchise's name as it appears in pro scorecard team names, matched as whole words in any case (“Lions” matches DP World Lions; “Western Province” matches Western Province Pro). Empty: no pro squad is treated as the client's."
         error={errors.franchise}
+        suggest={
+          <Suggestions
+            field="the professional scorecards"
+            names={franchises}
+            current={franchise.trim() ? [franchise.trim()] : []}
+            single
+            onPick={setFranchise}
+          />
+        }
       >
         <input
           id="sc-franchise"
           className="field-input"
           value={franchise}
           onChange={(e) => setFranchise(e.target.value)}
-          placeholder="e.g. lions"
+          placeholder="e.g. Lions or Western Province"
+          list="sc-franchise-found"
+          autoComplete="off"
         />
+        <datalist id="sc-franchise-found">
+          {franchises.map((f) => (
+            <option key={f} value={f} />
+          ))}
+        </datalist>
       </SettingsField>
       <SettingsField
         id="sc-unions"
         label="Union names"
-        help="The client's union as it is written in results and WebSports exports."
+        help="The client's union as it is written in results and WebSports exports. No export has a union column, so there is nothing to suggest here — type it as the files write it."
       >
         <textarea
           id="sc-unions"
@@ -674,6 +819,14 @@ function SettingsCard({
         id="sc-highschool"
         label="High-school competition words"
         help="Words in a competition or division name that mark top high-school cricket (e.g. a schools' cup name)."
+        suggest={
+          <Suggestions
+            field="the competition and division names"
+            names={competitions}
+            current={listOf(highSchool)}
+            onPick={(n) => setHighSchool((t) => withLine(t, n))}
+          />
+        }
       >
         <textarea
           id="sc-highschool"
@@ -687,6 +840,14 @@ function SettingsCard({
         id="sc-premier"
         label="Premier league words"
         help="Words in a competition or division name that mark the top club league."
+        suggest={
+          <Suggestions
+            field="the competition and division names"
+            names={competitions}
+            current={listOf(premier)}
+            onPick={(n) => setPremier((t) => withLine(t, n))}
+          />
+        }
       >
         <textarea
           id="sc-premier"
@@ -700,6 +861,14 @@ function SettingsCard({
         id="sc-schools"
         label="School competition words"
         help="Words that mark one of the client's own leagues as school cricket rather than club cricket."
+        suggest={
+          <Suggestions
+            field="the competition and division names"
+            names={competitions}
+            current={listOf(schools)}
+            onPick={(n) => setSchools((t) => withLine(t, n))}
+          />
+        }
       >
         <textarea
           id="sc-schools"
@@ -735,6 +904,12 @@ function SettingsCard({
         <Btn tone="teal" size="sm" disabled={busy} onClick={() => void save()}>
           {busy ? 'Saving…' : 'Save settings'}
         </Btn>
+        {/* Said beside the button, not in a toast over the dashboards (as uploads). */}
+        {justSaved && (
+          <span className="ml-done" role="status">
+            Scouting settings saved — the dashboards now use them.
+          </span>
+        )}
       </div>
     </Card>
   );
@@ -745,7 +920,10 @@ function SettingsCard({
 export default function ScoutingDataPage({ toast }: { toast: Toast }) {
   const { slug = '' } = useParams();
   const navigate = useNavigate();
+  const { hash } = useLocation();
   const name = useClientName(slug);
+  const loaders = useMemo(() => scoutingLoaders(slug), [slug]);
+  const [settingsSaved, setSettingsSaved] = useState(false);
 
   const settingsQ = useQuery({
     queryKey: qk.platformScoutingSettings(slug),
@@ -790,6 +968,16 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
   );
   const textErrors = proFiles.filter((_, i) => texts[i]?.isError).map((f) => f.name);
 
+  // Opened at the settings (Professional team's "Set the franchise"): there, and the franchise
+  // field focused when it is empty.
+  const settingsReady = settingsQ.isSuccess;
+  useEffect(() => {
+    if (!settingsReady || hash !== `#${SETTINGS_ANCHOR}`) return;
+    document.getElementById(SETTINGS_ANCHOR)?.scrollIntoView?.({ block: 'start' });
+    const input = document.getElementById('sc-franchise') as HTMLInputElement | null;
+    if (input && !input.value) input.focus({ preventScroll: true });
+  }, [settingsReady, hash]);
+
   const head = (
     <div className="page-head">
       <div className="ph-left">
@@ -809,10 +997,10 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
           icon={Icon.Chart}
           onClick={() => navigate(`/platform/tenants/${slug}/scouting`)}
         >
-          Open Scouting
+          Open scouting
         </Btn>
         <Btn tone="outline" size="sm" onClick={() => navigate(`/platform/tenants/${slug}`)}>
-          Back to settings
+          Client settings
         </Btn>
       </div>
     </div>
@@ -845,29 +1033,44 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
   return (
     <div>
       {head}
-      <div className="settings-layout">
-        <UploadCard slug={slug} settings={settings} stored={stored} toast={toast} />
-        {textErrors.length > 0 && (
-          <div className="insights-callout warn" role="alert">
-            Couldn&apos;t read {textErrors.join(', ')} — the preview can&apos;t check new files
-            against {textErrors.length === 1 ? 'it' : 'them'}.
+      {/* The provider reads what the dashboards read (same queries, same cache): here, for the
+          names the settings suggest. */}
+      <ScoutingDataProvider key={slug} slug={slug} loaders={loaders}>
+        <div className="settings-layout">
+          {!settings.franchise && (
+            <div className="insights-callout sc-setup-first" role="note">
+              <strong>Set up {name} first.</strong> Name {name}&apos;s franchise below (as it
+              appears in the pro scorecards&apos; team names) so Professional team knows which
+              squads are {name}&apos;s, then upload. The fields suggest names found in {name}&apos;s
+              data.
+            </div>
+          )}
+          <div id={SETTINGS_ANCHOR} className="sc-anchor">
+            <SettingsCard
+              key={`${slug}-${settingsQ.dataUpdatedAt}`}
+              slug={slug}
+              name={name}
+              settings={settings}
+              justSaved={settingsSaved}
+              onSaved={setSettingsSaved}
+            />
           </div>
-        )}
-        <FilesCard
-          slug={slug}
-          files={files}
-          loading={filesQ.isPending}
-          error={filesQ.error}
-          toast={toast}
-        />
-        <SettingsCard
-          key={`${slug}-${settingsQ.dataUpdatedAt}`}
-          slug={slug}
-          name={name}
-          settings={settings}
-          toast={toast}
-        />
-      </div>
+          <UploadCard slug={slug} settings={settings} stored={stored} />
+          {textErrors.length > 0 && (
+            <div className="insights-callout warn" role="alert">
+              Couldn&apos;t read {textErrors.join(', ')} — the preview can&apos;t check new files
+              against {textErrors.length === 1 ? 'it' : 'them'}.
+            </div>
+          )}
+          <FilesCard
+            slug={slug}
+            files={files}
+            loading={filesQ.isPending}
+            error={filesQ.error}
+            toast={toast}
+          />
+        </div>
+      </ScoutingDataProvider>
     </div>
   );
 }

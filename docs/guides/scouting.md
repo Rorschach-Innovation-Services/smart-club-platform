@@ -20,8 +20,11 @@ You look at one client at a time. Nothing you upload for one client shows up und
 2. Under **Features**, tick **Scouting & Talent ID** and save. It is off by default.
 3. A **Scouting** card appears on the client's page. Its **Open scouting** button opens the
    dashboards. The **Data & settings** button above the dashboards opens the data page
-   (uploads and settings) at `/platform/tenants/<slug>/scouting/data`. Its **Open Scouting**
-   button goes back to the dashboards.
+   (settings and uploads) at `/platform/tenants/<slug>/scouting/data`. Its **Open scouting**
+   button goes back to the dashboards. On both pages, **Client settings** goes back to the
+   client's settings page.
+4. Set the client up before uploading: see [Settings](#settings). With no franchise set, the
+   data page opens with "Set up <client> first." above the settings.
 
 With the flag off, every scouting route answers `403`. The scouting pages say
 "Scouting is off for <client>." and offer **Open <client> settings**. Turning it off again
@@ -42,17 +45,23 @@ Without any uploads, Scouting reads what the platform already holds for the clie
 Only the fields the dashboards need are sent: names, clubs, dates, scores. No ID numbers,
 contact details or dates of birth.
 
-A synced scorecard has batting, bowling and fall of wickets. It has no dot balls and no
-over-by-over record. See [n/a — scorecard only](#na-scorecard-only).
+A synced scorecard has batting, bowling and fall of wickets. Cards from Medicoach's newer
+format can also carry dot balls, runs per over and every delivery; older cards and CSA imports
+don't. See [n/a — scorecard only](#na-scorecard-only).
 
 ## Uploads
 
-On the data page, in **Upload CSVs**, drop one or more CSVs on **Drop CSV files here** (or
+On the data page, below the settings, in **Upload CSVs**, drop one or more CSVs on **Drop CSV files here** (or
 **choose files**). Each file is read in your browser first and listed under **Files to
 upload** before anything is saved:
 
-- **Kind**: what the file was read as, e.g. "Professional · Scorecard".
-- **What's in it**: its matches or games, their date range and how many have ball by ball.
+- **Kind**: what the file was read as: "Professional · Scorecard", "Professional · Ball by
+  ball", "Results" or "WebSports".
+- **What's in it**: its matches or games, their date range and, when there are any, how many
+  have ball by ball. A scorecard that looks cut short (an innings that stops before its overs
+  without being bowled out, or a chase that stops short of its target) shows "This scorecard
+  may be incomplete: …". That is a warning, not a refusal: check the export unless the game
+  was shortened.
   For a franchise file, each match also gets one of these outcomes against the files already
   uploaded: **New match**, **Adds ball by ball**, **Adds the scorecard**, **Already uploaded**
   (with the file it came from), **Conflicts**, **Not recognised** or **Unreadable**.
@@ -61,6 +70,8 @@ upload** before anything is saved:
 
 Nothing is saved until you choose **Upload N files**. Each file then shows **Preparing…**,
 **Uploading…** and **Saving…**, and ends as **Uploaded** or **Not uploaded** with the reason.
+When it's done, "Uploaded N files — the dashboards now include them." shows beside the
+buttons.
 
 | Kind                                        | What it is                                                                                                                                                                                                            |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -82,50 +93,115 @@ refused with "Not a recognised export: …".
 | Results uploads                |                 |    ✓    |                   | Pyramid & leagues                          |
 | WebSports uploads              |        ✓        |         |                   | Milestones                                 |
 
-Professional team needs the **Franchise word** setting as well as the pro uploads. A team
-counts as a squad from 3 uploaded matches. Professional team tells you which case you are in:
+Professional team needs the **Franchise** setting as well as the pro uploads. A team counts
+as a squad from 3 uploaded matches. Professional team tells you which case you are in:
 
-- no franchise word set: "No franchise is set for <client>, so none of the N squads in the
-  uploaded scorecards is shown as theirs. Set the franchise word in the Scouting settings."
-- the franchise has 1 or 2 uploaded matches: "“lions” has 2 uploaded matches; a squad shows
+- no franchise set: "Set <client>'s franchise first." with the number of squads in the
+  uploads and a **Set the franchise** button, which opens the data page at the settings with
+  the **Franchise** field ready;
+- the franchise has 1 or 2 uploaded matches: "“Lions” has 2 uploaded matches; a squad shows
   from 3."
-- no squad matches the franchise word: "None of the squads in the uploaded scorecards is
-  <client>'s franchise (“lions”)."
+- no squad matches the franchise: "None of the squads in the uploaded scorecards is
+  <client>'s franchise (“Lions”)."
 
 ## Settings
 
-In the **Scouting settings** card on the data page; **Save settings** stores them. They
-replace what used to be hard-coded for the Lions. Lists take one entry per line (or
-comma-separated).
+In the **Scouting settings** card, the first card on the data page; **Save settings** stores
+them. They replace what used to be hard-coded for the Lions. Lists take one entry per line
+(or comma-separated).
 
-| Setting                             | What it does                                                                                                                                                                                                                      |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Franchise word**                  | One lowercase word that names the client's franchise in pro scorecards, e.g. `lions` for "DP World Lions" and "DP World Lions Women". Empty: no pro squad is the client's. Other franchises' games still set the format averages. |
-| **Union names**                     | Union names as they appear in results and WebSports exports, e.g. `Gauteng`. Uploaded events from these unions count as the client's.                                                                                             |
-| **High-school competition words**   | Words in a competition or division name that mark top high-school cricket, matched as plain text (not case-sensitive). The general rules (U14–U19, 1st XI…) are built in.                                                         |
-| **Premier league words**            | Words in a competition or division name that mark the top club league, matched the same way.                                                                                                                                      |
-| **School competition words**        | Words that mark one of the client's own leagues as school cricket, so its fixtures go under Schools instead of clubs.                                                                                                             |
-| **WebSports: minimum league games** | A side counts as the client's in WebSports files once it has this many league games in the client's results (1–100, default 10). Stops a touring side that played once from counting.                                             |
+Under each field, "Found in your data:" lists names from the client's own data that the field
+doesn't hold yet: for **Franchise**, the franchises in the uploaded pro scorecards ("Hawks"
+for Highveld Hawks; click one to use it, or pick it from the field's dropdown); for the three
+word lists, the competition and division names in the results uploads and the client's own
+series (click **+ name** to add it as a line). Eight show at first; **Show all N** shows the
+rest. While the data is still loading the field says "Looking for names in …". **Union names**
+has nothing to suggest (no export has a union column), so type it as the files write it.
 
-The franchise word must be one lowercase word: letters, digits or hyphens, 2–31 characters,
-starting with a letter. Union names take up to 20 entries, each word list up to 30.
+| Setting                             | What it does                                                                                                                                                                                                                                                                                             |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Franchise**                       | The franchise as it appears in pro scorecard team names, matched as whole words in any case: `Lions` matches "DP World Lions" and "DP World Lions Women"; `Western Province` matches "Western Province Pro". Empty: no pro squad is the client's. Other franchises' games still set the format averages. |
+| **Union names**                     | Union names as they appear in results and WebSports exports, e.g. `Gauteng`. Uploaded events from these unions count as the client's.                                                                                                                                                                    |
+| **High-school competition words**   | Words in a competition or division name that mark top high-school cricket, matched as plain text (not case-sensitive). The general rules (U14–U19, 1st XI…) are built in.                                                                                                                                |
+| **Premier league words**            | Words in a competition or division name that mark the top club league, matched the same way.                                                                                                                                                                                                             |
+| **School competition words**        | Words that mark one of the client's own leagues as school cricket, so its fixtures go under Schools instead of clubs.                                                                                                                                                                                    |
+| **WebSports: minimum league games** | A side counts as the client's in WebSports files once it has this many league games in the client's results (1–100, default 10). Stops a touring side that played once from counting.                                                                                                                    |
+
+The franchise is 2–60 letters, digits, spaces, hyphens, apostrophes or full stops, starting
+with a letter or digit (e.g. “Lions” or “Western Province”). Union names take up to 20
+entries, each word list up to 30.
 
 ## What the screens tell you
 
-Every area has a bar at the top: the client's name, how many synced scorecards (and their
-date range), how many uploaded files (and how many have ball-by-ball), when it loaded, and
-the uploaded file names. Anything that failed to load is listed in red under
-"Incomplete — some data didn’t load:". Treat the page as incomplete until it's gone.
+Every area has a bar at the top: the client's name, how many synced scorecards (with their
+date range, and "scorecard detail" when none has every delivery or "N with ball-by-ball" when
+some do), how many uploaded files (and how many have ball-by-ball) and when it loaded.
+**Show files (N)** lists the uploaded file names; **Hide files** folds them away. Anything
+that failed to load is listed in red under "Incomplete — some data didn’t load:". Treat the
+page as incomplete until it's gone.
 
-With nothing at all for the client, each area says "No scorecards or uploads for <client>
-yet." with an **Add data** button that opens the data page.
+Each area's tab shows a count of the client's matches it reads: Player scouting the matches
+in its competitions, Schools the school matches, Professional team the franchise's matches,
+Pathways everything across the stages. A tab with nothing shows a grey 0; hover a count for
+what it counts. If Player scouting has no competitions but other areas have data, it says "No
+synced scorecards or WebSports uploads for <client> yet. The counts on the tabs above show
+where <client>'s data is."
+
+With nothing at all for the client, each area shows a card headed "No scorecards or uploads
+for <client> yet", one line on what feeds each area, and an **Add data** button that opens the
+data page.
+
+### Shared lists
+
+The watch list (Player scouting), the shortlist of clubs and schools (Schools, Pathways →
+Pyramid & leagues) and tracking in Professional team → Call-ups are the client's, shared by
+every operator working on it. Anyone's change shows for everyone on their next load. A change
+shows at once; if the server refuses it, it is undone and the page says, for example,
+"Couldn’t save “<name>” to the shared watch list — <reason>. The change was undone; try
+again." (**Dismiss** clears it). A list holds up to 2,000 entries.
+
+These lists used to be kept in each browser. If yours still has some for this client, the
+header shows "N saved entries from this browser" with **Move to <client>'s shared lists**
+(entries already on the shared list are left as they are) and **Discard**.
+
+### Players moving clubs
+
+In Professional team → Exits, a player whose clearance to another club is still open shows as
+"moving to <club> (clearance pending)", with a **Moving** count beside the others. They count
+as neither gone nor staying until the clearance is decided.
+
+### Export and print
+
+**Export to Excel** downloads what the view shows as a workbook named
+"<client> – <view> – YYYY-MM-DD.xlsx":
+
+- Player scouting → Shortlist: the watch list (with who added each player, and when) and the
+  selection shortlist;
+- Player scouting → Leaderboards: every leaderboard, one sheet each, for the team chosen;
+- Professional team (beside the format and season filters): the squad leaderboard, Call-ups
+  and Exits for the squad, format and season shown;
+- Schools → Shortlist and Pathways → Pyramid & leagues → Shortlist: the shortlisted clubs and
+  schools.
+
+Every workbook opens on an **About** sheet: the client, the data sources (the bar's line),
+when and by whom it was exported, and "Confidential — selection use".
+
+**Print / Save as PDF** (top right of the dashboards) prints the page alone, without the
+navigation, tabs or buttons. Every page carries the client, the data sources and the date at
+the top and "Confidential — selection use" at the foot. Choose "Save as PDF" in the print
+dialog for a file.
+
+An exported or printed file leaves the platform: keep it to the people selecting, and delete
+it when a player asks to be erased (see [POPIA](popia-compliance.md#scouting)).
 
 ### n/a — scorecard only {#na-scorecard-only}
 
-Synced scorecards don't record dot balls or what happened in each over. Where a figure needs
-them, it shows **n/a — scorecard only** instead of a number. The worm, runs per over, phases
-and wagon wheels are hidden for those matches. Upload the ball-by-ball file to fill them in.
-A zero always means zero, never "unknown".
+Older synced scorecards don't record dot balls or what happened in each over. Where a figure
+needs them, it shows **n/a — scorecard only** instead of a number. The worm, runs per over,
+phases and wagon wheels are hidden for those matches. Cards in Medicoach's newer format fill
+in whatever they carry (dot balls, runs per over, every delivery); for professional matches,
+upload the ball-by-ball file. A zero always means zero, never "unknown". A very long card is
+stored without its deliveries (over 350 KB), keeping its dot balls and runs per over.
 
 ### Needs a scouting report
 
@@ -151,8 +227,9 @@ player-journey records — not yet supported for <client>.":
 
 ## Deleting and replacing files
 
-The **Uploaded files** card on the data page lists every file: its name, kind, what it holds,
-and when and by whom it was uploaded. **Delete** asks "Delete this file?": **Yes, delete**
+The **Uploaded files** card on the data page lists every file: its name, kind
+("Professional · Scorecard", "Professional · Ball by ball", "Results" or "WebSports"), what it
+holds, and when and by whom it was uploaded. **Delete** asks "Delete this file?": **Yes, delete**
 removes the stored file and its row, **Keep** cancels. The dashboards reload without it.
 
 To fix a file, delete it and upload the corrected one. Do the same when a player asks to be
@@ -168,5 +245,4 @@ inside a CSV (see [POPIA](popia-compliance.md#scouting)).
   refused at upload: it shows **Not uploaded** and "Already uploaded as “<existing file>”."
   The same match in two different files (two scorecard exports of one game) shows as
   **Already uploaded** in the preview and is counted once.
-- Watch lists, shortlists and pro tracking are kept in your browser, per client. They don't
-  follow you to another machine and other operators don't see them.
+- Shared lists hold up to 2,000 entries each, per client.
