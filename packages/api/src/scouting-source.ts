@@ -441,16 +441,90 @@ export function parseScoutFileSummary(v: unknown): ScoutFileSummary {
 
 /* ─── Projections for the derived source ─── */
 
+/*
+ * The stored fields each projection reads. The repo's scouting reads (listScout* in repo.ts)
+ * fetch exactly these through a ProjectionExpression, so the rest of a club, series, result,
+ * player or clearance item (contacts, ID numbers, documents, medicoach ids) never leaves
+ * DynamoDB for this area. Keep each list and the function that reads it in step.
+ */
+export const SOURCE_CLUB_FIELDS = ['id', 'name'] as const;
+export type SourceClubRow = Pick<Club, (typeof SOURCE_CLUB_FIELDS)[number]>;
+
+export const SOURCE_SERIES_FIELDS = [
+  'id',
+  'name',
+  'participants',
+  'teams',
+  'seasonRunId',
+  'leagueKey',
+  'maxOvers',
+  'fixtures',
+] as const;
+/** `leagueKey` / `maxOvers` ride on Series' open index signature (`unknown`, checked on read). */
+export type SourceSeriesRow = Pick<
+  Series,
+  'id' | 'name' | 'participants' | 'teams' | 'seasonRunId' | 'fixtures'
+> & { leagueKey?: unknown; maxOvers?: unknown };
+
+export const SOURCE_RESULT_FIELDS = [
+  'seriesId',
+  'fixtureId',
+  'cleared',
+  'recordedAt',
+  'homeScore',
+  'awayScore',
+  'summary',
+  'winner',
+  'method',
+  'noResult',
+] as const;
+export type SourceResultRow = Pick<StoredFixtureResult, (typeof SOURCE_RESULT_FIELDS)[number]>;
+
+/** Player fields the register reads (`naturalKey` comes back from the sort key). */
+export const SOURCE_PLAYER_FIELDS = [
+  'firstName',
+  'lastName',
+  'status',
+  'placeholder',
+  'createdAt',
+] as const;
+export type SourcePlayerRow = Pick<
+  PlayerRegistration,
+  'naturalKey' | (typeof SOURCE_PLAYER_FIELDS)[number]
+>;
+
+/** Clearance fields the register (openOutboundClearances) and the clearances part read. */
+export const SOURCE_CLEARANCE_FIELDS = [
+  'playerName',
+  'playerNaturalKey',
+  'fromClubId',
+  'fromClubName',
+  'toClubName',
+  'requestedAt',
+  'status',
+] as const;
+export type SourceClearanceRow = Pick<PlayerClearance, (typeof SOURCE_CLEARANCE_FIELDS)[number]>;
+
+/** Scorecard fields toSourceScorecard reads (`available = true` is also filtered server-side). */
+export const SOURCE_SCORECARD_FIELDS = [
+  'seriesId',
+  'fixtureId',
+  'fetchedAt',
+  'available',
+  'innings',
+  'sourceUrl',
+] as const;
+
 export function toSourceClient(slug: string, cfg: TenantConfig): SourceClient {
   return { slug, name: cfg.branding?.name || cfg.branding?.title || slug };
 }
 
-export function toSourceClub(club: Club): SourceClub {
+export function toSourceClub(club: SourceClubRow): SourceClub {
   // Clubs carry no short code today; `short` stays absent until they do.
   return { id: club.id, name: club.name };
 }
 
-export function toSourceFixtureResult(r: StoredFixtureResult): SourceFixtureResult | null {
+export function toSourceFixtureResult(r: SourceResultRow): SourceFixtureResult | null {
   if (r.cleared || !r.recordedAt) return null;
   return {
     homeScore: typeof r.homeScore === 'string' ? r.homeScore : null,
@@ -495,9 +569,9 @@ interface StoredFixtureLike {
  * team id = club id) through the live club list; a side neither knows is skipped too.
  */
 export function toSourceFixtures(
-  series: Series[],
-  results: StoredFixtureResult[],
-  clubs: Club[],
+  series: SourceSeriesRow[],
+  results: SourceResultRow[],
+  clubs: SourceClubRow[],
   runLeagueKeys: Map<string, string>,
   cfg: TenantConfig,
 ): SourceFixture[] {
@@ -673,7 +747,7 @@ export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard
 }
 
 /** `<fromClubId>#<playerNaturalKey>` → destination club name, for every OPEN (pending) clearance. */
-export function openOutboundClearances(clearances: PlayerClearance[]): Map<string, string> {
+export function openOutboundClearances(clearances: SourceClearanceRow[]): Map<string, string> {
   const out = new Map<string, string>();
   for (const x of clearances)
     if (x.status === 'pending' && x.fromClubId && x.playerNaturalKey)
@@ -691,8 +765,8 @@ export function openOutboundClearances(clearances: PlayerClearance[]): Map<strin
  * all (player erasure deletes them).
  */
 export function toSourceRegister(
-  club: Club,
-  players: PlayerRegistration[],
+  club: SourceClubRow,
+  players: SourcePlayerRow[],
   openOutbound: Map<string, string> = new Map(),
 ): SourceRegisterEntry[] {
   const out: SourceRegisterEntry[] = [];
@@ -716,7 +790,7 @@ export function toSourceRegister(
   return out;
 }
 
-export function toSourceClearance(x: PlayerClearance): SourceClearance {
+export function toSourceClearance(x: SourceClearanceRow): SourceClearance {
   return {
     name: str(x.playerName),
     from: str(x.fromClubName),

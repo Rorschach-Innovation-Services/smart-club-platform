@@ -98,6 +98,8 @@ import {
   scoutSettingsKey,
   scoutListKey,
   scoutListsListKey,
+  scoutListCountKey,
+  scoutShaKey,
   syncCursorKey,
   syncHealthKey,
   mcAwaitKey,
@@ -244,7 +246,19 @@ import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { clearPublicAddressCache } from './public-address.js';
 import {
+  SCOUT_FILE_KINDS,
+  SOURCE_CLEARANCE_FIELDS,
+  SOURCE_CLUB_FIELDS,
+  SOURCE_PLAYER_FIELDS,
+  SOURCE_RESULT_FIELDS,
+  SOURCE_SCORECARD_FIELDS,
+  SOURCE_SERIES_FIELDS,
   toScoutSettings,
+  type SourceClearanceRow,
+  type SourceClubRow,
+  type SourcePlayerRow,
+  type SourceResultRow,
+  type SourceSeriesRow,
   type ScoutListName,
   type ScoutSettings,
   type StoredScoutFile,
@@ -1853,9 +1867,13 @@ async function listFixtureScorecardKeys(
 }
 
 /**
- * One page of a tenant's scorecards, in sk order, starting AFTER `afterSk` (exclusive). For
- * the operator Scouting source: the caller pages by a byte budget, so it reads small DynamoDB
- * pages and carries the last sk in its own cursor. `nextSk` is absent once the partition is done.
+ * One page of a tenant's AVAILABLE scorecards for the operator Scouting source, in sk order,
+ * starting AFTER `afterSk` (exclusive). The caller pages by a byte budget, so it reads small
+ * DynamoDB pages and carries the last sk in its own cursor; `nextSk` is absent once the partition
+ * is done. Projected to the fields toSourceScorecard reads (no medicoach ids), and
+ * `available = true` is filtered server-side. Both cut what crosses the wire, not the read
+ * capacity: DynamoDB bills a Query by the items it reads before filtering and projection. With
+ * the filter a page can hold fewer than `limit` items (even none) and still carry a `nextSk`.
  */
 export async function listFixtureScorecardsPage(
   tenant: string,
@@ -1863,11 +1881,15 @@ export async function listFixtureScorecardsPage(
   limit: number,
 ): Promise<{ items: StoredFixtureScorecard[]; skOf: string[]; nextSk?: string }> {
   const { pk, skPrefix } = fixtureScorecardsListKey(tenant);
+  const proj = projectionOf(['sk', ...SOURCE_SCORECARD_FIELDS]);
   const res = await ddb.send(
     new QueryCommand({
       TableName: TABLE,
       KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+      FilterExpression: '#av = :true',
+      ...proj,
+      ExpressionAttributeNames: { ...proj.ExpressionAttributeNames, '#av': 'available' },
+      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix, ':true': true },
       Limit: limit,
       // The pk is rebuilt here from the tenant, never taken from a cursor.
       ...(afterSk ? { ExclusiveStartKey: { pk, sk: afterSk } } : {}),
@@ -1882,8 +1904,135 @@ export async function listFixtureScorecardsPage(
   };
 }
 
+// ── Operator Scouting (ADR 0025): projected reads for the derived source ──
+
+/**
+ * A ProjectionExpression naming exactly `fields`, every name aliased (`name`, `status` and
+ * friends are reserved words).
+ */
+function projectionOf(fields: readonly string[]): {
+  ProjectionExpression: string;
+  ExpressionAttributeNames: Record<string, string>;
+} {
+  const names: Record<string, string> = {};
+  fields.forEach((f, i) => {
+    names[`#p${i}`] = f;
+  });
+  return { ProjectionExpression: Object.keys(names).join(', '), ExpressionAttributeNames: names };
+}
+
+/** `fn` over `items` with at most `limit` in flight; results in input order. */
+async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+/** Every club of a tenant, projected to id + name (listClubs reads whole club items). */
+export async function listScoutClubs(tenant: string): Promise<SourceClubRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': clubsListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_CLUB_FIELDS),
+  });
+  return items as SourceClubRow[];
+}
+
+/**
+ * Every series of a tenant, projected to what toSourceFixtures reads. `fixtures` and
+ * `participants` come back whole: a ProjectionExpression can name list elements only by index.
+ */
+export async function listScoutSeries(tenant: string): Promise<SourceSeriesRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': seriesListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_SERIES_FIELDS),
+  });
+  return items as SourceSeriesRow[];
+}
+
+/** Every stored result of a tenant, projected to the score fields (no medicoach ids or refs). */
+export async function listScoutFixtureResults(tenant: string): Promise<SourceResultRow[]> {
+  const { pk, skPrefix } = fixtureResultsListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+    ...projectionOf(SOURCE_RESULT_FIELDS),
+  });
+  return items as SourceResultRow[];
+}
+
+/** Season run id → its league key (the only run fields the fixtures part reads). */
+export async function listScoutSeasonRunLeagueKeys(tenant: string): Promise<Map<string, string>> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': seasonRunsListGsi1pk(tenant) },
+    ...projectionOf(['id', 'leagueKey']),
+  });
+  return new Map(items.map((r) => [String(r.id), String(r.leagueKey)]));
+}
+
+/** Every clearance of a tenant, projected to the register / clearances fields. */
+export async function listScoutClearances(tenant: string): Promise<SourceClearanceRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': clearancesListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_CLEARANCE_FIELDS),
+  });
+  return items as SourceClearanceRow[];
+}
+
+/** Concurrent per-club roster reads for the register part. */
+const SCOUT_REGISTER_CONCURRENCY = 8;
+
+/**
+ * Each club's registrations projected to the register fields (name, status, placeholder,
+ * createdAt; the natural key from the sort key) — no ID number, contact, date of birth or
+ * document metadata is read. One Query per club partition, at most
+ * SCOUT_REGISTER_CONCURRENCY at a time; rosters come back in `clubIds` order.
+ */
+export async function listScoutRegisterRows(
+  tenant: string,
+  clubIds: readonly string[],
+): Promise<SourcePlayerRow[][]> {
+  return mapBounded(clubIds, SCOUT_REGISTER_CONCURRENCY, async (clubId) => {
+    const { pk, skPrefix } = playersListKey(tenant, clubId);
+    const items = await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+      ...projectionOf(['sk', ...SOURCE_PLAYER_FIELDS]),
+    });
+    return items.map((i) => {
+      const { sk, ...rest } = i;
+      return { ...rest, naturalKey: String(sk).slice(skPrefix.length) } as SourcePlayerRow;
+    });
+  });
+}
+
 // ── Operator Scouting (ADR 0025): uploaded files manifest + settings ──
 
+/** The manifest (SCOUTFILE# rows only: the partition's SCOUTSHA# index rows are not read). */
 export async function listScoutFiles(tenant: string): Promise<StoredScoutFile[]> {
   const { pk, skPrefix } = scoutFilesListKey(tenant);
   const items = await queryAll({
@@ -1905,25 +2054,138 @@ export async function getScoutFile(
   return stripKeys<StoredScoutFile>(res.Item);
 }
 
-/** Store a manifest row; refuses to overwrite an existing one (false when it already exists). */
-export async function putScoutFile(tenant: string, file: StoredScoutFile): Promise<boolean> {
-  try {
-    await ddb.send(
-      new PutCommand({
-        TableName: TABLE,
-        Item: { ...file, ...scoutFileKey(tenant, file.kind, file.fileId) },
-        ConditionExpression: 'attribute_not_exists(pk)',
-      }),
-    );
-    return true;
-  } catch (err) {
-    if (isCcf(err)) return false;
-    throw err;
+/**
+ * The manifest row for `fileId` whatever its kind (the delete route has no kind): one BatchGet
+ * of the SCOUT_FILE_KINDS keys instead of reading the whole manifest.
+ */
+export async function findScoutFile(
+  tenant: string,
+  fileId: string,
+): Promise<StoredScoutFile | null> {
+  let keys: Array<Record<string, unknown>> = SCOUT_FILE_KINDS.map((k) =>
+    scoutFileKey(tenant, k, fileId),
+  );
+  for (let attempt = 0; attempt < 3 && keys.length; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, (50 + Math.random() * 100) * attempt));
+    const res = await ddb.send(new BatchGetCommand({ RequestItems: { [TABLE]: { Keys: keys } } }));
+    const hit = res.Responses?.[TABLE]?.[0];
+    if (hit) return stripKeys<StoredScoutFile>(hit);
+    keys = res.UnprocessedKeys?.[TABLE]?.Keys ?? [];
+  }
+  if (keys.length) throw new Error(`findScoutFile: ${keys.length} keys unprocessed after retries`);
+  return null;
+}
+
+/** The file already holding these bytes in a client's manifest (its SCOUTSHA# row), or null. */
+async function getScoutFileBySha(
+  tenant: string,
+  sha256: string,
+): Promise<{ fileId: string; name: string } | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutShaKey(tenant, sha256) }),
+  );
+  return res.Item ? { fileId: String(res.Item.fileId), name: String(res.Item.name) } : null;
+}
+
+export type ScoutFileCommit =
+  | { ok: true }
+  /** This fileId is already in the manifest (an idempotent re-commit). */
+  | { ok: false; reason: 'exists' }
+  /** The same bytes are already in the manifest as another file. */
+  | { ok: false; reason: 'duplicate'; existing: { fileId: string; name: string } };
+
+/**
+ * Store a manifest row and claim its sha256 (the SCOUTSHA# row) in one TransactWriteItems,
+ * both `attribute_not_exists(pk)`: the duplicate check is one conditional write whatever the
+ * manifest's size, and of two concurrent commits of the same bytes exactly one lands. Neither
+ * row is ever overwritten. A TransactionConflict (another commit on the same rows mid-flight)
+ * is retried; the retry then sees that commit's rows.
+ *
+ * The dynalite (offline/test) path has no TransactWriteItems: it claims the sha row first
+ * (conditional Put — the same exactly-one guarantee), then writes the manifest row. A claim
+ * already naming this fileId (an earlier commit that stopped between the two writes) is ours.
+ */
+export async function commitScoutFile(
+  tenant: string,
+  file: StoredScoutFile,
+): Promise<ScoutFileCommit> {
+  const manifestPut = {
+    TableName: TABLE,
+    Item: { ...file, ...scoutFileKey(tenant, file.kind, file.fileId) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const shaPut = {
+    TableName: TABLE,
+    Item: { fileId: file.fileId, name: file.name, ...scoutShaKey(tenant, file.sha256) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const duplicate = async (): Promise<ScoutFileCommit | null> => {
+    const existing = await getScoutFileBySha(tenant, file.sha256);
+    return existing && existing.fileId !== file.fileId
+      ? { ok: false, reason: 'duplicate', existing }
+      : null;
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new PutCommand(shaPut));
+    } catch (err) {
+      if (!isCcf(err)) throw err;
+      const dup = await duplicate();
+      if (dup) return dup;
+    }
+    try {
+      await ddb.send(new PutCommand(manifestPut));
+      return { ok: true };
+    } catch (err) {
+      if (isCcf(err)) return { ok: false, reason: 'exists' };
+      throw err;
+    }
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Put: manifestPut }, { Put: shaPut }] }),
+      );
+      return { ok: true };
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return { ok: false, reason: 'exists' };
+      if (codes[1] === 'ConditionalCheckFailed') {
+        const dup = await duplicate();
+        if (dup) return dup;
+        // The claim names this fileId but its manifest row is gone: not reachable through the
+        // API (delete removes both in one transaction); refuse rather than guess.
+        throw err;
+      }
+      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
   }
 }
 
-export async function deleteScoutFile(tenant: string, kind: string, fileId: string): Promise<void> {
-  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: scoutFileKey(tenant, kind, fileId) }));
+/**
+ * Delete a manifest row and its SCOUTSHA# claim together. The claim goes only while it still
+ * names this fileId (a row with no claim deletes cleanly).
+ */
+export async function deleteScoutFile(tenant: string, file: StoredScoutFile): Promise<void> {
+  const manifestDelete = { TableName: TABLE, Key: scoutFileKey(tenant, file.kind, file.fileId) };
+  const shaDelete = {
+    TableName: TABLE,
+    Key: scoutShaKey(tenant, file.sha256),
+    ConditionExpression: 'attribute_not_exists(pk) OR fileId = :f',
+    ExpressionAttributeValues: { ':f': file.fileId },
+  };
+  if (localEndpoint) {
+    await ddb.send(new DeleteCommand(manifestDelete));
+    await swallowCcf(() => ddb.send(new DeleteCommand(shaDelete)));
+    return;
+  }
+  await ddb.send(
+    new TransactWriteCommand({
+      TransactItems: [{ Delete: manifestDelete }, { Delete: shaDelete }],
+    }),
+  );
 }
 
 /** The client's Scouting settings, defaults filled when none are stored. */
@@ -1951,8 +2213,12 @@ export async function putScoutSettings(
 }
 
 // ── Shared Scouting lists (watchlist / shortlist / tracking), one item per entry ──
+//
+// Each list keeps a COUNT#<list> row ({ n }) next to its entries. Adding an entry and bumping
+// `n` (only while `n < max`) is one transaction, as is removing one and decrementing — so the
+// cap is exact under concurrency and no add ever counts the list.
 
-/** Every entry of every list of the tenant. */
+/** Every entry of every list of the tenant (LIST# rows only: the COUNT# rows are not read). */
 export async function listScoutListEntries(tenant: string): Promise<StoredScoutListEntry[]> {
   const { pk, skPrefix } = scoutListsListKey(tenant);
   const items = await queryAll({
@@ -1974,40 +2240,146 @@ export async function getScoutListEntry(
   return stripKeys<StoredScoutListEntry>(res.Item);
 }
 
-/** How many entries one list holds (a COUNT query; nothing is read back). */
-export async function countScoutList(tenant: string, list: ScoutListName): Promise<number> {
-  const { pk, skPrefix } = scoutListsListKey(tenant);
-  let count = 0;
-  let startKey: Record<string, unknown> | undefined;
-  do {
-    const res = await ddb.send(
-      new QueryCommand({
-        TableName: TABLE,
-        KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-        ExpressionAttributeValues: { ':p': pk, ':s': `${skPrefix}${list}#` },
-        Select: 'COUNT',
-        ExclusiveStartKey: startKey,
-      }),
-    );
-    count += res.Count ?? 0;
-    startKey = res.LastEvaluatedKey;
-  } while (startKey);
-  return count;
+/** A list's stored count (0 when it has none) — for tests and checks; adds never call it. */
+export async function getScoutListCount(tenant: string, list: ScoutListName): Promise<number> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutListCountKey(tenant, list) }),
+  );
+  return Number(res.Item?.n ?? 0);
 }
 
-/** Store (create or replace) one entry; answers the entry it replaced, if any. */
-export async function putScoutListEntry(
+/**
+ * Add a NEW entry to a list holding fewer than `max`: the entry Put (`attribute_not_exists`)
+ * and `ADD n :1` (only while `attribute_not_exists(n) OR n < :max`) in one transaction.
+ * `full` when the list is at `max`; `exists` when the key is already on the list (a concurrent
+ * add won — the caller re-reads). The dynalite path (no TransactWriteItems) reserves the slot
+ * first, then puts the entry, handing the slot back when the key turned out to exist.
+ */
+export async function addScoutListEntry(
+  tenant: string,
+  entry: StoredScoutListEntry,
+  max: number,
+): Promise<'added' | 'full' | 'exists'> {
+  const put = {
+    TableName: TABLE,
+    Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const bump = {
+    TableName: TABLE,
+    Key: scoutListCountKey(tenant, entry.list),
+    UpdateExpression: 'ADD n :one',
+    ConditionExpression: 'attribute_not_exists(n) OR n < :max',
+    ExpressionAttributeValues: { ':one': 1, ':max': max },
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new UpdateCommand(bump));
+    } catch (err) {
+      if (isCcf(err)) return 'full';
+      throw err;
+    }
+    try {
+      await ddb.send(new PutCommand(put));
+      return 'added';
+    } catch (err) {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: scoutListCountKey(tenant, entry.list),
+          UpdateExpression: 'ADD n :minus',
+          ExpressionAttributeValues: { ':minus': -1 },
+        }),
+      );
+      if (isCcf(err)) return 'exists';
+      throw err;
+    }
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(new TransactWriteCommand({ TransactItems: [{ Put: put }, { Update: bump }] }));
+      return 'added';
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return 'exists';
+      if (codes[1] === 'ConditionalCheckFailed') return 'full';
+      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
+}
+
+/**
+ * Replace an entry that is ON the list (a tracking status change): a conditional Put, no
+ * count change. Answers the entry it replaced, or null when the entry is gone (removed
+ * concurrently — the caller adds it instead).
+ */
+export async function replaceScoutListEntry(
   tenant: string,
   entry: StoredScoutListEntry,
 ): Promise<StoredScoutListEntry | null> {
-  const res = await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
-      ReturnValues: 'ALL_OLD',
-    }),
-  );
-  return stripKeys<StoredScoutListEntry>(res.Attributes);
+  try {
+    const res = await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
+        ConditionExpression: 'attribute_exists(pk)',
+        ReturnValues: 'ALL_OLD',
+      }),
+    );
+    return stripKeys<StoredScoutListEntry>(res.Attributes);
+  } catch (err) {
+    if (isCcf(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Remove a known entry and decrement its list's count together (Delete `attribute_exists` +
+ * `ADD n :-1` in one transaction). False when the entry was already gone (nothing changes).
+ * The dynalite path deletes, then decrements only when a row was actually removed.
+ */
+async function removeScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<boolean> {
+  const del = {
+    TableName: TABLE,
+    Key: scoutListKey(tenant, list, key),
+    ConditionExpression: 'attribute_exists(pk)',
+  };
+  const drop = {
+    TableName: TABLE,
+    Key: scoutListCountKey(tenant, list),
+    UpdateExpression: 'ADD n :minus',
+    ExpressionAttributeValues: { ':minus': -1 },
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new DeleteCommand(del));
+    } catch (err) {
+      if (isCcf(err)) return false;
+      throw err;
+    }
+    await ddb.send(new UpdateCommand(drop));
+    return true;
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Delete: del }, { Update: drop }] }),
+      );
+      return true;
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return false;
+      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
 }
 
 /** Delete one entry (idempotent); answers the entry removed, or null when there was none. */
@@ -2016,17 +2388,12 @@ export async function deleteScoutListEntry(
   list: ScoutListName,
   key: string,
 ): Promise<StoredScoutListEntry | null> {
-  const res = await ddb.send(
-    new DeleteCommand({
-      TableName: TABLE,
-      Key: scoutListKey(tenant, list, key),
-      ReturnValues: 'ALL_OLD',
-    }),
-  );
-  return stripKeys<StoredScoutListEntry>(res.Attributes);
+  const existing = await getScoutListEntry(tenant, list, key);
+  if (!existing) return null;
+  return (await removeScoutListEntry(tenant, list, key)) ? existing : null;
 }
 
-/** Every Scouting row of a tenant (manifest, shared lists, settings) — for erasure. */
+/** Every Scouting row of a tenant (manifest + sha index, shared lists + counts, settings) — for erasure. */
 async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
   const out: Array<{ pk: string; sk: string }> = [];
   for (const pk of [scoutFilesListKey(tenant).pk, scoutListsListKey(tenant).pk]) {
@@ -10598,7 +10965,10 @@ async function eraseScoutListsNaming(
   const hits = (await listScoutListEntries(tenant)).filter(
     (e) => SCOUT_PERSON_LISTS.has(e.list) && scoutKeyNamesPerson(e.key, nameHit),
   );
-  if (hits.length) await batchDelete(hits.map((e) => scoutListKey(tenant, e.list, e.key)));
+  // One by one, each with its list's count (a batch delete would leave the counts high and the
+  // list refusing adds below its cap). Hits are the few entries naming one person.
+  let removed = 0;
+  for (const e of hits) if (await removeScoutListEntry(tenant, e.list, e.key)) removed++;
 
   const typePrefix = `E#${auditKeyId('scouting-list')}#`;
   const pointers = await auditPointersWithPrefixes(tenant, [typePrefix], new Date());
@@ -10616,7 +10986,7 @@ async function eraseScoutListsNaming(
     else if (h >= 0) hashed.push(p);
   }
   const candidates = [...skHit, ...hashed];
-  if (!candidates.length) return { entries: hits.length, auditEntries: 0 };
+  if (!candidates.length) return { entries: removed, auditEntries: 0 };
   const matched = new Set<string>();
   const { changed } = await rewriteAuditEntries(tenant, candidates, (entry, detail) => {
     const ids = new Set<string>();
@@ -10636,7 +11006,7 @@ async function eraseScoutListsNaming(
     ...hashed.filter((p) => matchedPrefixes.some((pre) => String(p.sk).startsWith(pre))),
   ];
   if (drop.length) await batchDelete(drop.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
-  return { entries: hits.length, auditEntries: changed };
+  return { entries: removed, auditEntries: changed };
 }
 
 /**

@@ -1372,15 +1372,15 @@ describe('shared scouting lists', () => {
     const keys = Array.from({ length: 2000 }, (_, i) => `Player ${i}|Hub`);
     for (let i = 0; i < keys.length; i += 100)
       await Promise.all(
-        keys.slice(i, i + 100).map((key) =>
-          repo.putScoutListEntry(slug, {
-            list: 'tracking',
-            key,
-            status: 'tracked',
-            at,
-            by: 'seed',
-          }),
-        ),
+        keys
+          .slice(i, i + 100)
+          .map((key) =>
+            repo.addScoutListEntry(
+              slug,
+              { list: 'tracking', key, status: 'tracked', at, by: 'seed' },
+              2000,
+            ),
+          ),
       );
     const res = await change(
       'tracking',
@@ -1452,6 +1452,14 @@ describe('shared scouting lists', () => {
       assert.equal(left.includes(gone), false, gone);
     assert.ok(left.includes('watchlist:Lerato Mokoenaville|Gauteng'));
     assert.ok(left.includes('shortlist:Lerato Mokoena|club'));
+    // Each list's stored count still matches its entries (the erasure decremented them).
+    const all = await entries();
+    for (const list of ['watchlist', 'shortlist', 'tracking'] as const)
+      assert.equal(
+        await repo.getScoutListCount(SLUG, list),
+        all.filter((e) => e.list === list).length,
+        `${list} count`,
+      );
 
     // No pointer is left under the person's keys, and no audit entry names them any more
     // (the kept entries' own keys aside).

@@ -594,6 +594,18 @@ export const scoutFilesListKey = (tenant: string) => ({
   skPrefix: 'SCOUTFILE#',
 });
 
+/**
+ * The content index of a client's scouting files: one item per sha256 in the manifest partition
+ * (`{ fileId, name }`), written in the same transaction as the manifest row with
+ * `attribute_not_exists(pk)` — so a duplicate upload is one conditional write, not a manifest
+ * read, and two concurrent commits of the same bytes cannot both land. Its sk prefix is not
+ * `SCOUTFILE#`, so listing the manifest never reads it.
+ */
+export const scoutShaKey = (tenant: string, sha256: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  sk: `SCOUTSHA#${sha256}`,
+});
+
 /** The client's Scouting settings (focus, union names, tier keywords). One item. */
 export const scoutSettingsKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#SCOUTCFG`,
@@ -609,6 +621,16 @@ export const scoutSettingsKey = (tenant: string) => ({
 export const scoutListKey = (tenant: string, list: string, key: string) => ({
   pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
   sk: `LIST#${list}#${createHash('sha1').update(key).digest('hex')}`,
+});
+
+/**
+ * How many entries one shared list holds (`{ n }`), kept by the same transaction that adds or
+ * removes an entry, so the cap is one conditional update rather than a COUNT query. Its sk
+ * prefix is not `LIST#`, so listing the entries never reads it.
+ */
+export const scoutListCountKey = (tenant: string, list: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  sk: `COUNT#${list}`,
 });
 
 /** pk + sk-prefix to query every shared-list entry in a tenant (add `<list>#` for one list). */

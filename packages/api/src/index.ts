@@ -13575,14 +13575,6 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
     );
   }
   const sha256 = createHash('sha256').update(bytes).digest('hex');
-  const dup = (await repo.listScoutFiles(slug)).find((f) => f.sha256 === sha256);
-  if (dup) {
-    await deleteUploadedObject(objectKey);
-    throw new HttpError(409, `this file is already uploaded as "${dup.name}"`, {
-      code: 'duplicate',
-      existing: { fileId: dup.fileId, name: dup.name },
-    });
-  }
   const file: StoredScoutFile = {
     fileId,
     kind,
@@ -13594,7 +13586,19 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
     uploadedBy: c.get('auth')?.email ?? 'operator',
     objectKey,
   };
-  if (!(await repo.putScoutFile(slug, file))) {
+  // One transaction writes the manifest row and claims the sha256 (repo.commitScoutFile): the
+  // duplicate check costs the same at 3 files as at 3,000, and two concurrent commits of the
+  // same bytes cannot both land.
+  const committed = await repo.commitScoutFile(slug, file);
+  if (!committed.ok && committed.reason === 'duplicate') {
+    await deleteUploadedObject(objectKey);
+    const dup = committed.existing;
+    throw new HttpError(409, `this file is already uploaded as "${dup.name}"`, {
+      code: 'duplicate',
+      existing: { fileId: dup.fileId, name: dup.name },
+    });
+  }
+  if (!committed.ok) {
     const stored = await repo.getScoutFile(slug, kind, fileId);
     if (stored) return c.json(toScoutFile(stored));
   }
@@ -13624,14 +13628,14 @@ app.get('/platform/tenants/:slug/scouting/files', async (c) => {
 app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
   const { slug } = await scoutingTenant(c);
   const fileId = c.req.param('fileId');
-  const file = (await repo.listScoutFiles(slug)).find((f) => f.fileId === fileId);
+  const file = await repo.findScoutFile(slug, fileId);
   if (!file) throw new HttpError(404, 'file not found');
   // Only ever delete under this client's own prefix (the row is server-written; belt and braces).
   const ownKey = [`${slug}/`, `local/${slug}/`].some(
     (p) => file.objectKey === `${p}scouting/${file.kind}/${file.fileId}.csv`,
   );
   if (ownKey) await deleteUploadedObject(file.objectKey);
-  await repo.deleteScoutFile(slug, file.kind, file.fileId);
+  await repo.deleteScoutFile(slug, file);
   auditTarget({
     type: 'scouting-file',
     id: file.fileId,
@@ -13684,8 +13688,9 @@ app.get('/platform/tenants/:slug/scouting/lists', async (c) => {
  * POST …/scouting/lists/:list — one change to one shared list: add a key (or set a tracking
  * entry's status) or remove one. One item per entry, so two operators adding at once never
  * overwrite each other. Add answers the stored entry; remove answers `{ removed: key }` and is
- * idempotent. A list holds at most SCOUT_LIST_MAX_ENTRIES (409 `list_full`; a soft cap — two
- * adds racing at the limit can both land).
+ * idempotent. A list holds at most SCOUT_LIST_MAX_ENTRIES (409 `list_full`): each list keeps a
+ * count row updated in the same transaction as the entry, so the cap holds under concurrency
+ * and an add costs the same at any list size.
  */
 app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
   const { slug } = await scoutingTenant(c);
@@ -13713,14 +13718,6 @@ app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
       });
     return c.json({ removed: change.key });
   }
-  const existing = await repo.getScoutListEntry(slug, list, change.key);
-  // Already there with the same status: nothing changes (no new `at`/`by`, no audit target).
-  if (existing && existing.status === change.status) return c.json(toScoutListEntry(existing));
-  if (!existing && (await repo.countScoutList(slug, list)) >= SCOUT_LIST_MAX_ENTRIES)
-    throw new HttpError(409, `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`, {
-      code: 'list_full',
-      message: `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`,
-    });
   const entry: ScoutListEntry = {
     list,
     key: change.key,
@@ -13728,7 +13725,26 @@ app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
     at: now(),
     by: c.get('auth')?.email ?? 'operator',
   };
-  const replaced = await repo.putScoutListEntry(slug, entry);
+  // Two rounds at most: a concurrent add or remove of the same key can move it between the read
+  // and the write once; the second round sees where it landed.
+  let replaced: ScoutListEntry | null = null;
+  for (let round = 0; ; round++) {
+    const existing = await repo.getScoutListEntry(slug, list, change.key);
+    // Already there with the same status: nothing changes (no new `at`/`by`, no audit target).
+    if (existing && existing.status === change.status) return c.json(toScoutListEntry(existing));
+    if (existing) {
+      replaced = await repo.replaceScoutListEntry(slug, entry);
+      if (replaced || round > 0) break;
+      continue;
+    }
+    const added = await repo.addScoutListEntry(slug, entry, SCOUT_LIST_MAX_ENTRIES);
+    if (added === 'full')
+      throw new HttpError(409, `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`, {
+        code: 'list_full',
+        message: `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`,
+      });
+    if (added === 'added' || round > 0) break;
+  }
   auditTarget({
     type: 'scouting-list',
     id: auditId,
@@ -13760,36 +13776,41 @@ app.get('/platform/tenants/:slug/scouting/source', async (c) => {
   switch (part) {
     case 'client':
       return c.json(pageInMemory(part, [toSourceClient(slug, cfg)], cursor));
+    // Every read below is projected to the fields its projection uses (repo listScout*).
     case 'clubs':
-      return c.json(pageInMemory(part, (await repo.listClubs(slug)).map(toSourceClub), cursor));
+      return c.json(
+        pageInMemory(part, (await repo.listScoutClubs(slug)).map(toSourceClub), cursor),
+      );
     case 'fixtures': {
-      const [series, results, clubs, runs] = await Promise.all([
-        repo.listSeries(slug),
-        repo.listFixtureResults(slug),
-        repo.listClubs(slug),
-        repo.listSeasonRuns(slug),
+      const [series, results, clubs, runLeagueKeys] = await Promise.all([
+        repo.listScoutSeries(slug),
+        repo.listScoutFixtureResults(slug),
+        repo.listScoutClubs(slug),
+        repo.listScoutSeasonRunLeagueKeys(slug),
       ]);
-      const runLeagueKeys = new Map(runs.map((r) => [r.id, r.leagueKey]));
       return c.json(
         pageInMemory(part, toSourceFixtures(series, results, clubs, runLeagueKeys, cfg), cursor),
       );
     }
     case 'register': {
       const [clubs, clearances] = await Promise.all([
-        repo.listClubs(slug),
-        repo.listAllClearances(slug),
+        repo.listScoutClubs(slug),
+        repo.listScoutClearances(slug),
       ]);
       const openOutbound = openOutboundClearances(clearances);
-      const entries: SourceRegisterEntry[] = [];
-      for (const club of clubs)
-        entries.push(
-          ...toSourceRegister(club, await repo.listPlayers(slug, club.id), openOutbound),
-        );
+      // One projected Query per club partition, a bounded number in flight.
+      const rosters = await repo.listScoutRegisterRows(
+        slug,
+        clubs.map((club) => club.id),
+      );
+      const entries: SourceRegisterEntry[] = clubs.flatMap((club, i) =>
+        toSourceRegister(club, rosters[i], openOutbound),
+      );
       return c.json(pageInMemory(part, entries, cursor));
     }
     case 'clearances':
       return c.json(
-        pageInMemory(part, (await repo.listAllClearances(slug)).map(toSourceClearance), cursor),
+        pageInMemory(part, (await repo.listScoutClearances(slug)).map(toSourceClearance), cursor),
       );
     case 'scorecards': {
       const budget = sourcePageBytes();
