@@ -38,6 +38,8 @@ export interface Squad {
 
 /** A team is a squad when it plays in at least this share of a gender's matches. */
 export const SQUAD_SHARE = 0.4;
+/** The fewest matches a team needs to count as a squad (whatever its share). */
+export const MIN_SQUAD_MATCHES = 3;
 
 /**
  * The franchises the files are about, per gender: a team on one side of most of the matches
@@ -61,7 +63,7 @@ export function detectSquads(matches: ProMatch[]): Squad[] {
         counts.set(short, c);
       }
     const squads = [...counts]
-      .filter(([, c]) => c.n >= Math.max(3, ms.length * SQUAD_SHARE))
+      .filter(([, c]) => c.n >= Math.max(MIN_SQUAD_MATCHES, ms.length * SQUAD_SHARE))
       .sort((a, b) => b[1].n - a[1].n);
     for (const [short, c] of squads) {
       // The club's own name is the last word ("Western Province" → "province" is enough to

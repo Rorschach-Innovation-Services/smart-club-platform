@@ -55,6 +55,7 @@ import type {
   Venue,
   VeteransRequest,
 } from './types.js';
+import type { ScoutFile, ScoutFileKind, ScoutSettings } from './scouting-source.js';
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1345,4 +1346,86 @@ export function teamCaptainChange(
       ...(toRef && fromRef ? { fromRef } : {}),
     },
   ];
+}
+
+// ── Operator scouting (ADR 0025) ──
+
+/** A scouting file's recorded fields: its name, kind and the browser-parsed counts (no contents). */
+const SCOUT_FILE_FIELDS = [
+  'name',
+  'kind',
+  'summary.matches',
+  'summary.rows',
+  'summary.withBalls',
+  'summary.from',
+  'summary.to',
+] as const;
+
+/** The upload page's words for each file kind (platform-scouting-data.tsx KIND_LABEL). */
+const SCOUT_KIND_WORDS: Record<ScoutFileKind, string> = {
+  pro: 'Professional',
+  results: 'Results',
+  websports: 'WebSports',
+};
+
+function scoutFileView(f: ScoutFile | null | undefined): Record<string, unknown> {
+  if (!f) return {};
+  return {
+    name: f.name,
+    kind: SCOUT_KIND_WORDS[f.kind] ?? f.kind,
+    'summary.matches': f.summary.matches,
+    'summary.rows': f.summary.rows,
+    'summary.withBalls': f.summary.withBalls,
+    'summary.from': f.summary.from,
+    'summary.to': f.summary.to,
+  };
+}
+
+/**
+ * A scouting file added (`before` null) or deleted (`after` null): its name, kind and summary
+ * counts and date range. The file's contents, object key and hash are never recorded.
+ */
+export function scoutFileChanges(
+  before: ScoutFile | null | undefined,
+  after: ScoutFile | null | undefined,
+): AuditChange[] {
+  return diffFields(scoutFileView(before), scoutFileView(after), { fields: SCOUT_FILE_FIELDS });
+}
+
+/** Scouting settings, field by field (the tier keywords one level deep). */
+const SCOUT_SETTINGS_FIELDS = [
+  'franchise',
+  'unions',
+  'tierKeywords.highSchool',
+  'tierKeywords.premier',
+  'schoolCompetitions',
+  'websportsMinLeagueGames',
+] as const;
+
+function scoutSettingsView(s: ScoutSettings): Record<string, unknown> {
+  return {
+    franchise: s.franchise,
+    unions: s.unions,
+    'tierKeywords.highSchool': s.tierKeywords.highSchool,
+    'tierKeywords.premier': s.tierKeywords.premier,
+    schoolCompetitions: s.schoolCompetitions,
+    websportsMinLeagueGames: s.websportsMinLeagueGames,
+  };
+}
+
+/** Scouting settings old → new; word lists are kept whole (short plain lists, see summariseList). */
+export function scoutSettingsChanges(before: ScoutSettings, after: ScoutSettings): AuditChange[] {
+  const b = scoutSettingsView(before);
+  const a = scoutSettingsView(after);
+  for (const f of SCOUT_SETTINGS_FIELDS) {
+    if (!Array.isArray(b[f]) && !Array.isArray(a[f])) continue;
+    if (stable(b[f]) === stable(a[f])) continue;
+    const [from, to] = summariseList(
+      Array.isArray(b[f]) ? (b[f] as unknown[]) : [],
+      Array.isArray(a[f]) ? (a[f] as unknown[]) : [],
+    );
+    b[f] = from;
+    a[f] = to;
+  }
+  return diffFields(b, a, { fields: SCOUT_SETTINGS_FIELDS });
 }

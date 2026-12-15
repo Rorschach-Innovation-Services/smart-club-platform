@@ -234,4 +234,26 @@ describe('the client’s franchise', () => {
     expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
     expect(screen.getByText(/No franchise is set for Test Club/)).toBeTruthy();
   });
+
+  it('says how many matches the franchise has when there are too few for a squad', async () => {
+    const lions = (m: ProMatch) => /lions/i.test(m.home) || /lions/i.test(m.away);
+    const few = [...renamed.filter((m) => !lions(m)), ...renamed.filter(lions).slice(0, 2)];
+    await renderPage('', { files: [proFile(few)], settings: { franchise: 'lions', unions: [] } });
+    expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
+    expect(
+      screen.getByText('“lions” has 2 uploaded matches; a squad shows from 3.', {
+        normalizer: (t) => t.replace(/\s+/g, ' ').trim(),
+      }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/None of the squads/)).toBeNull();
+  });
+
+  it('says no squad is the franchise when no uploaded match names it', async () => {
+    await renderPage('', {
+      files: [proFile(renamed)],
+      settings: { franchise: 'cobras', unions: [] },
+    });
+    expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
+    expect(screen.getByText(/None of the squads in the uploaded scorecards/)).toBeTruthy();
+  });
 });

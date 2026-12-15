@@ -5,6 +5,8 @@
  *   - commit: server-side sha256 (a client-sent one is ignored), duplicate content 409,
  *     another client's fileId 404 on delete, > 12 MB presign 400
  *   - settings: validation + round-trip
+ *   - audit: upload / delete name the file (name, kind, summary counts; no contents) and a
+ *     settings save records each changed field old → new, all operator-only
  *   - eraseTenantData drops the manifest, the settings and the stored CSVs
  *   - source: each part's allowlist projection, no forbidden fields anywhere, multi-page cursors
  *
@@ -538,6 +540,113 @@ describe('scouting settings', () => {
   });
 });
 
+describe('scouting audit entries', () => {
+  type Change = { field: string; from?: unknown; to?: unknown; masked?: true };
+  type Head = { type: string; id: string; label?: string; op: string };
+  type Entry = {
+    id: string;
+    at: string;
+    action: string;
+    visibility: string;
+    targets: Head[];
+  };
+  type Detail = { targets: Array<{ type: string; id: string; changes: Change[] }> };
+
+  /** The newest entry with `action` in one record's operator history, with its detail. */
+  async function latestFor(type: string, id: string, action: string) {
+    const page = await req(
+      `/platform/tenants/${TENANT}/audit/entity/${type}/${encodeURIComponent(id)}?limit=50`,
+      { headers: headers() },
+    );
+    assert.equal(page.status, 200, await page.clone().text());
+    const { items } = (await page.json()) as { items: Entry[] };
+    const entry = items.find((e) => e.action === action);
+    assert.ok(entry, `${action} in ${JSON.stringify(items.map((e) => e.action))}`);
+    const one = await req(
+      `/platform/tenants/${TENANT}/audit/entry/${encodeURIComponent(entry.at)}/${entry.id}`,
+      { headers: headers() },
+    );
+    assert.equal(one.status, 200, await one.clone().text());
+    const { detail } = (await one.json()) as { detail: Detail | null };
+    const changes = detail?.targets.find((t) => t.type === type && t.id === id)?.changes ?? [];
+    return { entry, changes, detailText: JSON.stringify(detail) };
+  }
+  const byField = (cs: Change[]) => Object.fromEntries(cs.map((c) => [c.field, c]));
+
+  test('upload and delete name the file, its kind and summary counts (never its contents)', async () => {
+    const csv = 'match,team\n9,Audit\n';
+    const fileId = await upload(TENANT, csv, 'pro', 'audit-cards.csv');
+    assert.equal((await commit(TENANT, fileId, { name: 'audit-cards.csv' })).status, 201);
+
+    const up = await latestFor('scouting-file', fileId, 'scouting.file-upload');
+    assert.equal(up.entry.visibility, 'operator');
+    assert.deepEqual(up.entry.targets, [
+      { type: 'scouting-file', id: fileId, label: 'audit-cards.csv', op: 'create', changeCount: 6 },
+    ]);
+    assert.deepEqual(byField(up.changes), {
+      name: { field: 'name', to: 'audit-cards.csv' },
+      kind: { field: 'kind', to: 'Professional' },
+      'summary.matches': { field: 'summary.matches', to: 3 },
+      'summary.withBalls': { field: 'summary.withBalls', to: 2 },
+      'summary.from': { field: 'summary.from', to: '2026-09-01' },
+      'summary.to': { field: 'summary.to', to: '2026-10-01' },
+    });
+    const sha = createHash('sha256').update(csv).digest('hex');
+    assert.ok(!up.detailText.includes(sha), 'no hash in the entry');
+    assert.ok(!up.detailText.includes('Audit'), 'no file contents in the entry');
+    assert.ok(!up.detailText.includes('local/'), 'no object key in the entry');
+
+    const del = await req(`${base()}/files/${fileId}`, { method: 'DELETE', headers: headers() });
+    assert.equal(del.status, 200);
+    const gone = await latestFor('scouting-file', fileId, 'scouting.file-delete');
+    assert.equal(gone.entry.visibility, 'operator');
+    assert.equal(gone.entry.targets[0].op, 'delete');
+    assert.equal(gone.entry.targets[0].label, 'audit-cards.csv');
+    assert.deepEqual(byField(gone.changes).name, { field: 'name', from: 'audit-cards.csv' });
+    assert.deepEqual(byField(gone.changes).kind, { field: 'kind', from: 'Professional' });
+  });
+
+  test('settings: each changed field old → new; unchanged fields are not recorded', async () => {
+    const put = (body: unknown) =>
+      req(`${base()}/settings`, { method: 'PUT', headers: headers(), body: JSON.stringify(body) });
+    const baseline = {
+      franchise: 'lions',
+      unions: ['Gauteng', 'Easterns'],
+      tierKeywords: { highSchool: ['johnny waite'], premier: ['enza'] },
+      schoolCompetitions: ['schools league'],
+      websportsMinLeagueGames: 8,
+    };
+    assert.equal((await put(baseline)).status, 200);
+    const next = {
+      ...baseline,
+      franchise: 'titans',
+      unions: ['Gauteng'],
+      tierKeywords: { highSchool: ['johnny waite', 'petrian'], premier: ['enza'] },
+      websportsMinLeagueGames: 12,
+    };
+    assert.equal((await put(next)).status, 200);
+
+    const { entry, changes } = await latestFor(
+      'scouting-settings',
+      TENANT,
+      'scouting.settings-update',
+    );
+    assert.equal(entry.visibility, 'operator');
+    assert.equal(entry.targets[0].label, `${TENANT} union`);
+    assert.equal(entry.targets[0].op, 'update');
+    assert.deepEqual(byField(changes), {
+      franchise: { field: 'franchise', from: 'lions', to: 'titans' },
+      unions: { field: 'unions', from: ['Gauteng', 'Easterns'], to: ['Gauteng'] },
+      'tierKeywords.highSchool': {
+        field: 'tierKeywords.highSchool',
+        from: ['johnny waite'],
+        to: ['johnny waite', 'petrian'],
+      },
+      websportsMinLeagueGames: { field: 'websportsMinLeagueGames', from: 8, to: 12 },
+    });
+  });
+});
+
 describe('eraseTenantData', () => {
   test('removes the manifest, the settings and the stored CSVs', async () => {
     const fileId = await upload(ERASE, 'match\n5\n', 'websports', 'ws.csv');
@@ -617,7 +726,7 @@ describe('scouting source', () => {
 
   test('client', async () => {
     const { items } = await allPages('client');
-    assert.deepEqual(items, [{ slug: TENANT, name: `${TENANT} Title` }]);
+    assert.deepEqual(items, [{ slug: TENANT, name: `${TENANT} union` }]);
   });
 
   test('clubs', async () => {

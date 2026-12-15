@@ -367,7 +367,7 @@ export function parseScoutFileSummary(v: unknown): ScoutFileSummary {
 /* ─── Projections for the derived source ─── */
 
 export function toSourceClient(slug: string, cfg: TenantConfig): SourceClient {
-  return { slug, name: cfg.branding?.title || cfg.branding?.name || slug };
+  return { slug, name: cfg.branding?.name || cfg.branding?.title || slug };
 }
 
 export function toSourceClub(club: Club): SourceClub {

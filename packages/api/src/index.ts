@@ -122,6 +122,8 @@ import {
   recipientForwardChanges,
   registrationReviewChanges,
   seasonRunAuditView,
+  scoutFileChanges,
+  scoutSettingsChanges,
   seasonRunChanges,
   seriesChanges,
   seriesPatchAction,
@@ -13586,6 +13588,13 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
     const stored = await repo.getScoutFile(slug, kind, fileId);
     if (stored) return c.json(toScoutFile(stored));
   }
+  auditTarget({
+    type: 'scouting-file',
+    id: fileId,
+    label: name,
+    op: 'create',
+    changes: scoutFileChanges(null, file),
+  });
   return c.json(toScoutFile(file), 201);
 });
 
@@ -13613,6 +13622,13 @@ app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
   );
   if (ownKey) await deleteUploadedObject(file.objectKey);
   await repo.deleteScoutFile(slug, file.kind, file.fileId);
+  auditTarget({
+    type: 'scouting-file',
+    id: file.fileId,
+    label: file.name,
+    op: 'delete',
+    changes: scoutFileChanges(file, null),
+  });
   return c.json({ ok: true });
 });
 
@@ -13623,7 +13639,7 @@ app.get('/platform/tenants/:slug/scouting/settings', async (c) => {
 });
 
 app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
-  const { slug } = await scoutingTenant(c);
+  const { slug, cfg } = await scoutingTenant(c);
   const body: unknown = await c.req.json().catch(() => null);
   let settings: ScoutSettings;
   try {
@@ -13632,7 +13648,15 @@ app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
     if (err instanceof ScoutValidationError) throw new HttpError(400, err.message);
     throw err;
   }
+  const previous = await repo.getScoutSettings(slug);
   await repo.putScoutSettings(slug, settings, c.get('auth')?.email ?? 'operator');
+  auditTarget({
+    type: 'scouting-settings',
+    id: slug,
+    label: cfg.branding?.name,
+    op: 'update',
+    changes: scoutSettingsChanges(previous, settings),
+  });
   return c.json(settings);
 });
 

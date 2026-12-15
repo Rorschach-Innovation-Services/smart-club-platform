@@ -97,12 +97,12 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   request,
 }) => {
   test.setTimeout(120_000);
-  // The client's names: the crumb uses the branding name, the dashboards the display title.
+  // One name for the client everywhere: the crumb and the dashboards both use the branding name.
   const cfg = (await (
     await request.get(`${API_BASE}/platform/tenants/${TENANT}`, { headers: operator() })
   ).json()) as { branding?: { name?: string; title?: string } };
-  const crumbName = cfg.branding?.name ?? TENANT;
-  const clientName = cfg.branding?.title || cfg.branding?.name || TENANT;
+  const crumbName = cfg.branding?.name || TENANT;
+  const clientName = crumbName;
 
   // 1. Flag off: the API refuses and there is no Scouting card.
   const off = await request.get(`${scouting}/settings`, { headers: operator() });

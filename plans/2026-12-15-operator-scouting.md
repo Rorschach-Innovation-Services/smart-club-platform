@@ -1,6 +1,6 @@
 # Operator Scouting & Talent ID — per-client, real data only
 
-> **Status:** IN_PROGRESS · repo `smart-club-platform`, new branch `feat/operator-scouting` off `main`
+> **Status:** COMPLETED · repo `smart-club-platform`, new branch `feat/operator-scouting` off `main`
 > (step 0: copy this file to `smart-club-platform/plans/2026-12-15-operator-scouting.md`)
 
 ## Context

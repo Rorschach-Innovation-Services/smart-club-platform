@@ -23,6 +23,7 @@ import {
   baselines,
   detectSquads,
   filterMatches,
+  MIN_SQUAD_MATCHES,
   orderContribution,
   seasonsOf,
   squadPlayers,
@@ -342,6 +343,14 @@ function ProTeamView() {
     () => allSquads.filter((s) => isOurFranchise(focus, s.name)),
     [allSquads, focus],
   );
+  // Uploaded matches naming the franchise: a squad needs MIN_SQUAD_MATCHES (detectSquads).
+  const franchiseMatches = useMemo(
+    () =>
+      focus.franchise
+        ? all.filter((m) => isOurFranchise(focus, m.home) || isOurFranchise(focus, m.away)).length
+        : 0,
+    [all, focus],
+  );
   const pools = useMemo(() => focusPools(focus, data.pools), [focus, data.pools]);
   const events = useMemo(
     () => focusEvents(focus, data.events, data.pools),
@@ -405,6 +414,11 @@ function ProTeamView() {
             No franchise is set for {data.client.name}, so none of the {allSquads.length} squad
             {allSquads.length === 1 ? '' : 's'} in the uploaded scorecards is shown as theirs. Set
             the franchise word in the Scouting settings.
+          </p>
+        ) : franchiseMatches > 0 && franchiseMatches < MIN_SQUAD_MATCHES ? (
+          <p>
+            “{focus.franchise}” has {franchiseMatches} uploaded match
+            {franchiseMatches === 1 ? '' : 'es'}; a squad shows from {MIN_SQUAD_MATCHES}.
           </p>
         ) : (
           <p>
