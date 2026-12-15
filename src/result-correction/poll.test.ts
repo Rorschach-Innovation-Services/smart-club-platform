@@ -1,0 +1,38 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { pollUntil, sameInstant } from './poll';
+
+afterEach(() => vi.useRealTimers());
+
+describe('sameInstant', () => {
+  it('matches the same instant with or without millis', () => {
+    expect(sameInstant('2026-12-14T09:00:00Z', '2026-12-14T09:00:00.000Z')).toBe(true);
+    expect(sameInstant('2026-12-14T09:00:00Z', '2026-12-14T09:00:01.000Z')).toBe(false);
+    expect(sameInstant(undefined, '2026-12-14T09:00:00Z')).toBe(false);
+  });
+});
+
+describe('pollUntil', () => {
+  it('checks at once, then every interval, and stops when the condition holds', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const done = pollUntil(() => ++calls >= 3, { intervalMs: 3000, timeoutMs: 45000 });
+    await vi.advanceTimersByTimeAsync(6000);
+    await expect(done).resolves.toBe(true);
+    expect(calls).toBe(3);
+  });
+
+  it('gives up after the timeout; a throwing check is "not yet"', async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    const done = pollUntil(
+      () => {
+        calls++;
+        throw new Error('network');
+      },
+      { intervalMs: 3000, timeoutMs: 9000 },
+    );
+    await vi.advanceTimersByTimeAsync(20000);
+    await expect(done).resolves.toBe(false);
+    expect(calls).toBe(4);
+  });
+});

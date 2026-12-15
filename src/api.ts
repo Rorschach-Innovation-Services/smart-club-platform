@@ -85,6 +85,9 @@ import type {
   PostponementRequest,
   AuditPage,
   AuditEntryWithDetail,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
 } from './types';
 
 /**
@@ -1124,6 +1127,24 @@ export const unconfirmResult = (seriesId: string, fixtureId: string) =>
     `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/confirm`,
     { method: 'DELETE' },
   );
+
+// ── Result correction (contract §9) ── the office corrects a recent result with medicoach's
+// summary scorecard. GET: medicoach's prefill; POST: the confirmed card (medicoach's refusals
+// pass through as ApiError with their code: CRICKET_SUMMARY_UNBALANCED carries `reconcile`,
+// CRICKET_SUMMARY_INVALID `problems`, CRICKET_SUMMARY_REV_CONFLICT `rev`/`liveRev`).
+const correctionPath = (seriesId: string, fixtureId: string) =>
+  `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/correction`;
+export const getResultCorrection = (seriesId: string, fixtureId: string) =>
+  request<ResultCorrectionPrefill>(correctionPath(seriesId, fixtureId));
+export const submitResultCorrection = (
+  seriesId: string,
+  fixtureId: string,
+  body: ResultCorrectionSubmitBody,
+) =>
+  request<ResultCorrectionResponse>(correctionPath(seriesId, fixtureId), {
+    method: 'POST',
+    body,
+  });
 
 // ── Leagues & tournaments (ADR 0022) ── generated server-side; drafts via the series path.
 export type CompetitionSpecBody = Omit<CompetitionSpec, 'id'> & { id?: string };

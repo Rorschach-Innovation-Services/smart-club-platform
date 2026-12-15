@@ -1,0 +1,121 @@
+/**
+ * A refused result correction, in the office's words (the `explainWriteError` pattern of
+ * FixtureManage.tsx). Every code either route can answer is mapped — smart club's own
+ * (`medicoach_sync_off` …) and medicoach's passed through (`CRICKET_SUMMARY_UNBALANCED` …) — with
+ * the detail medicoach sends: the `problems` of an invalid card, the failing checks of an
+ * unbalanced one. A stale prefill (REV_CONFLICT) offers a reload.
+ */
+import { ApiError } from '../api';
+import type { ReconcileCheck, SummaryReconcile } from '../vendor/medicoach-cricket-summary';
+
+export interface CorrectionErrorView {
+  text: string;
+  /** Lines under the text: medicoach's problems, or the checks that don't add up. */
+  list?: string[];
+  /** The prefill is stale: offer "Reload latest". */
+  reload?: boolean;
+}
+
+const WINDOW_CLOSED =
+  'Results can be corrected from the match day until 7 days after it. This fixture is outside that window.';
+
+/** The failing checks of medicoach's `reconcile`, labelled with their innings. */
+export function reconcileFailures(reconcile: unknown): string[] {
+  const r = reconcile as Partial<SummaryReconcile> | null | undefined;
+  if (!r || typeof r !== 'object') return [];
+  const failing = (checks: unknown) =>
+    (Array.isArray(checks) ? (checks as ReconcileCheck[]) : []).filter(
+      (c) => c && c.status === 'fail',
+    );
+  const out: string[] = [];
+  (Array.isArray(r.innings) ? r.innings : []).forEach((inn, i) => {
+    for (const c of failing(inn?.checks))
+      out.push(`${i === 0 ? '1st' : '2nd'} innings: ${c.message ?? c.id}`);
+  });
+  for (const c of failing(r.match)) out.push(`Result: ${c.message ?? c.id}`);
+  return out;
+}
+
+/**
+ * `sentLiveRev`: the live-book revision the dialog sent. A REV_CONFLICT whose `liveRev` moved
+ * means balls were scored since the prefill.
+ */
+export function explainCorrectionError(
+  err: unknown,
+  sentLiveRev?: number | null,
+): CorrectionErrorView {
+  if (!(err instanceof ApiError))
+    return { text: 'Could not reach the server — check your connection and try again.' };
+  const d = err.details ?? {};
+  switch (err.code) {
+    case 'medicoach_sync_off':
+      return {
+        text: 'Results come from Medicoach, and the Medicoach sync is off for this union, so they cannot be corrected here.',
+      };
+    case 'fixture_not_synced':
+      return {
+        text: "Medicoach doesn't keep this fixture's result, so it can't be corrected here.",
+      };
+    case 'medicoach_not_configured':
+      return {
+        text: "This site isn't connected to Medicoach, so results can't be corrected here.",
+      };
+    case 'medicoach_unreachable':
+      return {
+        text: "Medicoach couldn't be reached. Nothing was changed — try again in a minute.",
+      };
+    case 'correction_window_closed':
+    case 'CORRECTION_WINDOW_CLOSED':
+      return { text: WINDOW_CLOSED };
+    case 'NO_MC_TEAM':
+      return {
+        text: "Neither side plays on Medicoach, so there's no scorecard to correct for this fixture.",
+      };
+    case 'FIXTURE_NOT_FOUND':
+      return {
+        text: "Medicoach doesn't have this fixture any more, so its result can't be corrected.",
+      };
+    case 'SCORER_DRAFT_OPEN':
+      return {
+        text: 'A scorer has an unsaved draft of this scorecard in Medicoach. Tick “overwrite it” above to replace their draft, or ask them to finish first.',
+      };
+    case 'CRICKET_SUMMARY_REV_CONFLICT': {
+      const ballsScored =
+        d.liveRev !== undefined && d.liveRev !== null && d.liveRev !== (sentLiveRev ?? null);
+      return {
+        text: ballsScored
+          ? 'Balls were scored in Medicoach since you opened this — reload to see the latest.'
+          : 'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+        reload: true,
+      };
+    }
+    case 'CRICKET_SUMMARY_DOWNSTREAM_PLAYED':
+      return {
+        text: "The next round has already been played from this result, so the winner can't change.",
+      };
+    case 'IDEMPOTENCY_KEY_REUSED':
+      return {
+        text: 'This correction was already sent with different figures. Close this window and start again.',
+      };
+    case 'CRICKET_SUMMARY_INVALID': {
+      const problems = Array.isArray(d.problems)
+        ? (d.problems as unknown[]).filter((p): p is string => typeof p === 'string')
+        : [];
+      return {
+        text: "Medicoach didn't accept the scorecard:",
+        list: problems.length ? problems : [err.message],
+      };
+    }
+    case 'CRICKET_SUMMARY_UNBALANCED': {
+      const list = reconcileFailures(d.reconcile);
+      return {
+        text: "Medicoach says the scorecard doesn't add up:",
+        list: list.length ? list : [err.message],
+      };
+    }
+    case 'BAD_REQUEST':
+      return { text: `The correction could not be read: ${err.message}` };
+  }
+  if (err.status === 403) return { text: 'Only union administrators can correct results.' };
+  return { text: err.message || 'Could not correct the result — please try again.' };
+}

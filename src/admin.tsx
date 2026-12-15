@@ -393,6 +393,9 @@ interface AdminFixturesProps {
   /** Confirm a fixture's result as checked; rejects 409 `result_changed` on a stale page. */
   onConfirmResult?: (seriesId: string, fixtureId: string, recordedAt: string) => Promise<unknown>;
   onUnconfirmResult?: (seriesId: string, fixtureId: string) => Promise<unknown>;
+  /** Result correction with medicoach's summary scorecard (contract §9); admins only. */
+  onLoadCorrection?: HubManage['onLoadCorrection'];
+  onSubmitCorrection?: HubManage['onSubmitCorrection'];
 }
 
 // Export row shape shared by the per-series and whole-season exports — the same
@@ -576,6 +579,8 @@ export function AdminFixtures({
   onCreateScorer,
   onConfirmResult,
   onUnconfirmResult,
+  onLoadCorrection,
+  onSubmitCorrection,
   loadNotifyStatus = api.getOfficialsNotifyStatus,
 }: AdminFixturesProps) {
   const vt = useVertical().terms;
@@ -652,6 +657,8 @@ export function AdminFixtures({
       onCreateScorer,
       onConfirmResult,
       onUnconfirmResult,
+      onLoadCorrection,
+      onSubmitCorrection,
       toast,
       loadNotifyStatus: onSaveOfficials || onSaveScorers ? loadNotifyStatus : undefined,
     },

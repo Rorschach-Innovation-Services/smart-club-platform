@@ -89,7 +89,7 @@ export function explainWriteError(err: unknown): {
   return { text: 'Could not save — check your connection and try again.' };
 }
 
-function ErrorBox({ err }: { err: ReturnType<typeof explainWriteError> | null }) {
+export function ErrorBox({ err }: { err: ReturnType<typeof explainWriteError> | null }) {
   if (!err) return null;
   return (
     <div className="insights-callout alert fm-error" role="alert">

@@ -1,0 +1,490 @@
+/* ─── Correct a fixture's result with Medicoach's summary scorecard (contract §9) ───
+ *
+ * The office corrects a recent result from the Results tab. Medicoach owns the result (ADR 0016):
+ * this dialog edits medicoach's summary scorecard — prefilled with everything medicoach knows
+ * (a confirmed summary, the ball-by-ball book, or the typed result) — and confirms it there.
+ * The corrected result comes back through the normal sync.
+ *
+ * Mirrors medicoach's web editor — Setup → 1st innings → 2nd innings → Result, the per-step
+ * blocker badges, "N things to fix before confirming" — and judges the card with medicoach's own
+ * validator (vendored: src/vendor/medicoach-cricket-summary). Medicoach re-checks on submit and
+ * its verdict wins: an UNBALANCED / INVALID answer is shown as sent.
+ *
+ * The draft lives here only (no autosave): Cancel leaves medicoach untouched. One idempotency
+ * key per opening, so a retried submit is never applied twice.
+ */
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Btn, Modal } from '../atoms';
+import { ErrorBox } from '../FixtureManage';
+import { Sentry } from '../sentry';
+import type {
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from '../types';
+import {
+  VALIDATOR_SHA,
+  draftForSave,
+  normalizeSummaryDraft,
+  summaryBlockerCounts,
+  summaryConfirmBlockers,
+  summaryEditorStatus,
+  type SummaryConfirmBlocker,
+  type SummaryConfirmBlockerStep,
+  type SummaryDraftCard,
+} from '../vendor/medicoach-cricket-summary';
+import { explainCorrectionError, type CorrectionErrorView } from './errors';
+import { InningsStep } from './InningsStep';
+import { ResultStep } from './ResultStep';
+import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversShortOfFormat } from './SetupStep';
+
+export interface CorrectResultDialogProps {
+  seriesId: string;
+  fixtureId: string;
+  /** "Home v Away", for the heading. */
+  matchLabel: string;
+  /** The series name, for the eyebrow. */
+  seriesName?: string;
+  load: (seriesId: string, fixtureId: string) => Promise<ResultCorrectionPrefill>;
+  submit: (
+    seriesId: string,
+    fixtureId: string,
+    body: ResultCorrectionSubmitBody,
+  ) => Promise<ResultCorrectionResponse>;
+  onClose: () => void;
+  /** Medicoach confirmed the correction (the dialog closes itself). */
+  onCorrected: (res: ResultCorrectionResponse) => void;
+}
+
+type Step = SummaryConfirmBlockerStep;
+
+/** A key per opening: 8–128 of [A-Za-z0-9_-] (the API's rule). */
+function newIdempotencyKey(): string {
+  const c = globalThis.crypto;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  return `rc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+const sastDay = (iso: string | null) =>
+  iso
+    ? new Date(iso).toLocaleDateString('en-GB', {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+        timeZone: 'Africa/Johannesburg',
+      })
+    : null;
+
+function scoreLine(draft: SummaryDraftCard, i: number): string {
+  const t = draft.innings[i]?.total;
+  if (!t || t.runs === undefined) return '—';
+  const score =
+    t.endReason === 'all-out' || t.wickets === undefined ? `${t.runs}` : `${t.runs}/${t.wickets}`;
+  const bpo = draft.format.ballsPerOver;
+  const ov =
+    t.legalBalls !== undefined ? ` (${Math.floor(t.legalBalls / bpo)}.${t.legalBalls % bpo})` : '';
+  return `${score}${ov}`;
+}
+
+export function CorrectResultDialog({
+  seriesId,
+  fixtureId,
+  matchLabel,
+  seriesName,
+  load,
+  submit,
+  onClose,
+  onCorrected,
+}: CorrectResultDialogProps) {
+  const [idempotencyKey] = useState(newIdempotencyKey);
+  const [prefill, setPrefill] = useState<ResultCorrectionPrefill | null>(null);
+  const [initial, setInitial] = useState<SummaryDraftCard | null>(null);
+  const [draft, setDraft] = useState<SummaryDraftCard | null>(null);
+  const [loadErr, setLoadErr] = useState<CorrectionErrorView | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [step, setStep] = useState<Step>('setup');
+  const [listOpen, setListOpen] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
+  const [overwrite, setOverwrite] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<CorrectionErrorView | null>(null);
+  const warnedSha = useRef(false);
+
+  async function fetchPrefill() {
+    setLoading(true);
+    setLoadErr(null);
+    try {
+      const p = await load(seriesId, fixtureId);
+      const d = normalizeSummaryDraft(p.draft as SummaryDraftCard);
+      setPrefill(p);
+      setInitial(d);
+      setDraft(d);
+      setStep(d.battedFirst ? 'innings-0' : 'setup');
+      setReviewing(false);
+      setErr(null);
+      setOverwrite(false);
+    } catch (e) {
+      setLoadErr(explainCorrectionError(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+  useEffect(() => {
+    void fetchPrefill();
+    // Load once per opening; "Reload latest" calls fetchPrefill itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The vendored validator should judge cards exactly as medicoach's does. If not, the editor
+  // still works (medicoach re-checks on submit) but someone must re-vendor: say so once.
+  useEffect(() => {
+    if (!prefill || warnedSha.current || prefill.validatorSha === VALIDATOR_SHA) return;
+    warnedSha.current = true;
+    const extra = { medicoach: prefill.validatorSha, vendored: VALIDATOR_SHA };
+    console.warn('result correction: vendored medicoach validator differs from medicoach’s', extra);
+    Sentry.captureMessage('result-correction: vendored medicoach validator SHA mismatch', {
+      level: 'warning',
+      tags: { feature: 'result-correction' },
+      extra,
+    });
+  }, [prefill]);
+
+  const sides = prefill?.sides;
+  const names = useMemo(() => sides ?? { us: 'Us', them: 'Opposition' }, [sides]);
+  const status = useMemo(() => (draft ? summaryEditorStatus(draft, names) : null), [draft, names]);
+  const oversReasonMissing =
+    !!draft &&
+    summaryOversShortOfFormat(draft, prefill?.competitionOversPerSide) &&
+    !draft.format.oversReason;
+  const blockers: SummaryConfirmBlocker[] = useMemo(
+    () =>
+      draft
+        ? [
+            ...(oversReasonMissing ? [SUMMARY_OVERS_REASON_BLOCKER] : []),
+            ...summaryConfirmBlockers(draft, names),
+          ]
+        : [],
+    [draft, names, oversReasonMissing],
+  );
+  const counts = summaryBlockerCounts(blockers);
+
+  const windowOpen = prefill?.window.open ?? false;
+  const needsOverwrite = !!prefill?.openScorerDraft && !overwrite;
+  const confirmable = !!status?.confirmable && !oversReasonMissing && blockers.length === 0;
+  const canReview = windowOpen && confirmable && !needsOverwrite;
+  const dirty = draft !== initial;
+
+  const edit = (fn: (d: SummaryDraftCard) => SummaryDraftCard) => {
+    setErr(null);
+    setDraft((d) => (d ? fn(d) : d));
+  };
+
+  async function confirm() {
+    if (!prefill || !draft || !canReview) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      const res = await submit(seriesId, fixtureId, {
+        draft: draftForSave(draft),
+        rev: prefill.rev,
+        liveRev: prefill.liveRev ?? null,
+        idempotencyKey,
+        ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
+      });
+      onCorrected(res);
+      onClose();
+    } catch (e) {
+      setErr(explainCorrectionError(e, prefill.liveRev ?? null));
+      setBusy(false);
+    }
+  }
+
+  const errorBox = (e: CorrectionErrorView | null) =>
+    e && (
+      <div data-testid="rc-error">
+        <ErrorBox err={{ text: e.text, clashes: e.list }} />
+        {e.reload && (
+          <div className="fm-actions">
+            <Btn
+              tone="ink"
+              size="sm"
+              type="button"
+              onClick={() => void fetchPrefill()}
+              disabled={loading}
+            >
+              {loading ? 'Reloading…' : 'Reload latest'}
+            </Btn>
+          </div>
+        )}
+      </div>
+    );
+
+  const title = `Correct result · ${matchLabel}`;
+  if (!prefill || !draft || !status)
+    return (
+      <Modal eyebrow={seriesName ?? 'Results'} title={title} maxWidth={560} onClose={onClose}>
+        {loading ? (
+          <p className="fm-lead" role="status">
+            Loading the scorecard from Medicoach…
+          </p>
+        ) : (
+          <>
+            {errorBox(loadErr)}
+            <div className="fm-actions">
+              <Btn tone="outline" type="button" onClick={onClose}>
+                Close
+              </Btn>
+              <Btn tone="ink" type="button" onClick={() => void fetchPrefill()}>
+                Try again
+              </Btn>
+            </div>
+          </>
+        )}
+      </Modal>
+    );
+
+  const sideName = (s: 'us' | 'them') => names[s];
+  const steps: Array<{ value: Step; label: string; detail?: string; disabled?: boolean }> = [
+    { value: 'setup', label: 'Setup' },
+    ...draft.innings.slice(0, 2).map((inn, i) => ({
+      value: `innings-${i}` as Step,
+      label: `${i === 0 ? '1st' : '2nd'} innings`,
+      detail: sideName(inn.battingSide),
+    })),
+    { value: 'result', label: 'Result', disabled: draft.innings.length === 0 },
+  ];
+  const n = blockers.length;
+  const was = prefill.currentResult?.summary || 'No result yet';
+  const now = status.resultText ?? '—';
+
+  const footer = reviewing ? (
+    <div className="rc-foot" data-testid="rc-review">
+      <div className="rc-foot-hint">
+        <span className="rc-was">
+          Was: <strong>{was}</strong>
+        </span>
+        <span aria-hidden="true"> · </span>
+        <span className="rc-now">
+          Now: <strong>{now}</strong>
+        </span>
+      </div>
+      {errorBox(err)}
+      <div className="rc-foot-actions">
+        <Btn tone="outline" type="button" onClick={() => setReviewing(false)} disabled={busy}>
+          Back to the scorecard
+        </Btn>
+        <Btn tone="ink" type="button" onClick={() => void confirm()} disabled={busy || !canReview}>
+          {busy ? 'Confirming…' : 'Confirm correction'}
+        </Btn>
+      </div>
+    </div>
+  ) : (
+    <div className="rc-foot">
+      {n > 0 && listOpen && (
+        <ul
+          className="rc-blockers"
+          aria-label="What to fix before confirming"
+          data-testid="rc-blockers"
+        >
+          {blockers.map((b) => (
+            <li key={b.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  setStep(b.step);
+                  setReviewing(false);
+                }}
+              >
+                <span className="rc-blocker-t">{b.title}</span>
+                <span className="rc-blocker-d">{b.detail}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="rc-foot-row">
+        <div className="rc-foot-hint" data-testid="rc-blocker-summary">
+          {!windowOpen ? (
+            <span>Read only — the correction window has closed.</span>
+          ) : n > 0 ? (
+            <button
+              type="button"
+              className="rc-hint-btn"
+              aria-expanded={listOpen}
+              onClick={() => setListOpen((o) => !o)}
+            >
+              {n === 1
+                ? '1 thing to fix before confirming'
+                : `${n} things to fix before confirming`}
+              <span className="rc-muted"> · {listOpen ? 'Hide' : "Show what's left"}</span>
+            </button>
+          ) : needsOverwrite ? (
+            <span className="rc-warn-text">
+              Tick “overwrite it” above to replace the scorer’s draft.
+            </span>
+          ) : (
+            <span className="rc-ok-text">Balanced — ready to review</span>
+          )}
+        </div>
+        <div className="rc-foot-actions">
+          <Btn tone="outline" type="button" onClick={onClose}>
+            Cancel
+          </Btn>
+          <Btn tone="ink" type="button" disabled={!canReview} onClick={() => setReviewing(true)}>
+            Review correction
+          </Btn>
+        </div>
+      </div>
+      {errorBox(err)}
+    </div>
+  );
+
+  const stepIdx = steps.findIndex((s) => s.value === step);
+  const next = steps[stepIdx + 1];
+  const prev = steps[stepIdx - 1];
+
+  return (
+    <Modal
+      eyebrow={seriesName ?? 'Results'}
+      title={title}
+      onClose={onClose}
+      dismissable={false}
+      confirmClose={dirty && !busy}
+      footer={footer}
+    >
+      <div className="rc-dialog">
+        <div className="rc-hero">
+          <div className="rc-hero-k">
+            Summary scorecard
+            {prefill.fixture.competitionName ? ` · ${prefill.fixture.competitionName}` : ''}
+            {draft.format.oversPerSide ? ` · ${draft.format.oversPerSide} overs a side` : ''}
+          </div>
+          <div className="rc-hero-scores">
+            {draft.innings.slice(0, 2).map((inn, i) => (
+              <div key={i}>
+                <div className="rc-hero-side">{sideName(inn.battingSide)}</div>
+                <div className="rc-hero-score">{scoreLine(draft, i)}</div>
+              </div>
+            ))}
+            <div className="rc-hero-result" data-testid="rc-hero-result">
+              {status.resultText ?? ''}
+            </div>
+          </div>
+        </div>
+
+        {!windowOpen && (
+          <div className="insights-callout alert" role="note">
+            <strong>Read only.</strong> Results can be corrected from the match day until 7 days
+            after it.
+            {prefill.window.closesAt
+              ? ` This fixture's window closed on ${sastDay(prefill.window.closesAt)}.`
+              : ' This fixture has no date, so its result can’t be corrected here.'}
+          </div>
+        )}
+        {prefill.origin === 'live' && (
+          <div className="insights-callout" role="note">
+            Scored ball by ball — confirming replaces the live book.
+          </div>
+        )}
+        {prefill.overridden && (
+          <div className="insights-callout warn" role="note">
+            This result was set by the union office.
+          </div>
+        )}
+        {prefill.openScorerDraft && (
+          <div className="insights-callout warn">
+            <label className="fm-radio">
+              <input
+                type="checkbox"
+                checked={overwrite}
+                disabled={!windowOpen}
+                onChange={(e) => setOverwrite(e.currentTarget.checked)}
+              />
+              A scorer has an unsaved draft in Medicoach — overwrite it
+            </label>
+          </div>
+        )}
+
+        <nav className="rc-steps" aria-label="Scorecard steps">
+          {steps.map((s) => {
+            const c = counts[s.value];
+            return (
+              <button
+                key={s.value}
+                type="button"
+                className={`rc-pill${step === s.value ? ' on' : ''}`}
+                aria-current={step === s.value ? 'step' : undefined}
+                disabled={s.disabled}
+                onClick={() => {
+                  setStep(s.value);
+                  setReviewing(false);
+                }}
+              >
+                {s.label}
+                {s.detail && <span className="rc-pill-d"> · {s.detail}</span>}
+                {c > 0 && (
+                  <span
+                    className="rc-badge"
+                    data-testid={`rc-badge-${s.value}`}
+                    aria-label={`, ${c} to fix`}
+                  >
+                    {c}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        <fieldset className="rc-fieldset" disabled={!windowOpen || busy}>
+          <legend className="sr-only">{steps[stepIdx]?.label ?? 'Setup'}</legend>
+          {step === 'setup' && (
+            <SetupStep
+              draft={draft}
+              edit={edit}
+              names={names}
+              roster={prefill.roster}
+              formatOvers={prefill.competitionOversPerSide}
+              onContinue={() => setStep('innings-0')}
+            />
+          )}
+          {(step === 'innings-0' || step === 'innings-1') && (
+            <InningsStep
+              draft={draft}
+              index={step === 'innings-0' ? 0 : 1}
+              status={status.innings[step === 'innings-0' ? 0 : 1]}
+              edit={edit}
+            />
+          )}
+          {step === 'result' && (
+            <ResultStep
+              draft={draft}
+              edit={edit}
+              names={names}
+              resultText={status.resultText}
+              matchChecks={status.match}
+            />
+          )}
+          {step !== 'setup' && (
+            <div className="rc-step-nav">
+              {prev ? (
+                <Btn tone="outline" type="button" onClick={() => setStep(prev.value)}>
+                  Back
+                </Btn>
+              ) : (
+                <span />
+              )}
+              {next && !next.disabled && (
+                <Btn tone="ink" type="button" onClick={() => setStep(next.value)}>
+                  {next.value === 'result'
+                    ? 'Continue to the result'
+                    : `Continue to the ${next.label}`}
+                </Btn>
+              )}
+            </div>
+          )}
+        </fieldset>
+      </div>
+    </Modal>
+  );
+}

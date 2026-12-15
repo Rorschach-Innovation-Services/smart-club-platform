@@ -1,0 +1,353 @@
+/**
+ * Correct a result (contract §9): the editor judged by medicoach's vendored validator, its
+ * banners per prefill origin and flags, the review step, and medicoach's refusals shown as sent.
+ * Only the two network calls (load / submit) are stubbed — the validator, the editor model and
+ * the components are the real ones.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, within, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { ApiError } from '../api';
+import { Sentry } from '../sentry';
+
+// Sentry is a third-party service: the one call the dialog makes is observed, nothing sent.
+vi.mock('../sentry', () => ({ Sentry: { captureMessage: vi.fn(), captureException: vi.fn() } }));
+import type { ResultCorrectionPrefill, ResultCorrectionResponse } from '../types';
+import { newSummaryDraft } from '../vendor/medicoach-cricket-summary';
+import { CorrectResultDialog } from './CorrectResultDialog';
+import { balancedTestDraft, testPrefill } from './test-prefill';
+
+const okResponse: ResultCorrectionResponse = {
+  ok: true,
+  corrected: {
+    confirmed: {},
+    rev: 4,
+    resultText: 'Alpha CC won by 11 runs',
+    previousResultText: 'Alpha CC won by 20 runs',
+    result: {
+      recordedAt: '2026-12-15T09:00:00Z',
+      homeScore: '31/1 (2)',
+      awayScore: '20/2 (2)',
+      winner: 'home',
+      method: 'normal',
+      summary: 'Alpha CC won by 11 runs',
+    },
+    replay: false,
+  },
+  syncQueued: true,
+};
+
+function open(prefills: ResultCorrectionPrefill | ResultCorrectionPrefill[], submit = vi.fn()) {
+  const list = Array.isArray(prefills) ? prefills : [prefills];
+  const load = vi.fn();
+  list.forEach((p) => load.mockResolvedValueOnce(p));
+  load.mockResolvedValue(list[list.length - 1]);
+  const onClose = vi.fn();
+  const onCorrected = vi.fn();
+  render(
+    <CorrectResultDialog
+      seriesId="s1"
+      fixtureId="f1"
+      matchLabel="Alpha CC v Beta CC"
+      seriesName="Premier T20"
+      load={load}
+      submit={submit}
+      onClose={onClose}
+      onCorrected={onCorrected}
+    />,
+  );
+  return { load, submit, onClose, onCorrected };
+}
+
+const dialog = () => screen.getByRole('dialog');
+/** A step pill ("Setup", "1st innings · Alpha CC" …), found in the step navigation. */
+const pill = (name: RegExp) =>
+  within(screen.getByRole('navigation', { name: 'Scorecard steps' })).getByRole('button', { name });
+const summary = () => screen.getByTestId('rc-blocker-summary');
+const reviewBtn = () => screen.getByRole('button', { name: 'Review correction' });
+/** Fix the 9 extra runs on the prefilled card: 1st innings total back to 31. */
+async function balance(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(pill(/^1st innings/));
+  const runs = within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs');
+  await user.clear(runs);
+  await user.type(runs, '31');
+}
+
+let warn: ReturnType<typeof vi.spyOn>;
+const capture = vi.mocked(Sentry.captureMessage);
+beforeEach(() => {
+  warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  capture.mockClear();
+});
+afterEach(() => vi.restoreAllMocks());
+
+describe('the prefill, per origin', () => {
+  it('summary: the confirmed card, with its scores in the header and no origin banner', async () => {
+    open(testPrefill({ origin: 'summary' }));
+    await screen.findByText('Summary scorecard · Premier T20 · 2 overs a side');
+    expect(screen.getByText('40/1 (2.0)')).toBeTruthy();
+    expect(screen.getByText('20/2 (2.0)')).toBeTruthy();
+    expect(screen.getByTestId('rc-hero-result').textContent).toBe('Alpha CC won by 20 runs');
+    expect(screen.queryByText(/Scored ball by ball/)).toBeNull();
+    expect(screen.queryByText('This result was set by the union office.')).toBeNull();
+  });
+
+  it('live: says confirming replaces the live book', async () => {
+    open(testPrefill({ origin: 'live' }));
+    expect(
+      await screen.findByText('Scored ball by ball — confirming replaces the live book.'),
+    ).toBeTruthy();
+  });
+
+  it('manual + overridden: the union-office banner', async () => {
+    open(testPrefill({ origin: 'manual', overridden: true }));
+    expect(await screen.findByText('This result was set by the union office.')).toBeTruthy();
+  });
+
+  it('none: an empty card opens on Setup with who batted first as the one thing to fix', async () => {
+    open(
+      testPrefill({ origin: 'none', draft: newSummaryDraft({ oversPerSide: 20, teamSheet: [] }) }),
+    );
+    await screen.findByText(/Summary scorecard/);
+    expect(pill(/^Setup/).getAttribute('aria-current')).toBe('step');
+    expect(summary().textContent).toMatch(/^1 thing to fix before confirming/);
+    // Our sheet lists the roster; the opposition's starts empty (typed names).
+    expect(within(screen.getByTestId('rc-our-sheet')).getAllByRole('checkbox')).toHaveLength(4);
+    expect(within(screen.getByTestId('rc-their-sheet')).queryAllByRole('checkbox')).toHaveLength(0);
+  });
+
+  it('a closed window: read only, explained, nothing can be reviewed', async () => {
+    open(
+      testPrefill({
+        window: {
+          opensAt: '2026-12-01T22:00:00.000Z',
+          closesAt: '2026-12-09T22:00:00.000Z',
+          open: false,
+        },
+        draft: balancedTestDraft(0),
+      }),
+    );
+    expect(
+      await screen.findByText(/Results can be corrected from the match day until 7 days/),
+    ).toBeTruthy();
+    expect(within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs')).toBeDisabled();
+    expect(reviewBtn()).toBeDisabled();
+  });
+
+  it('a validator SHA that differs from medicoach’s warns once (console + Sentry) and still edits', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ validatorSha: 'f'.repeat(64) }));
+    await screen.findByText(/Summary scorecard/);
+    await balance(user);
+    expect(reviewBtn()).toBeEnabled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(capture.mock.calls[0][0]).toMatch(/validator SHA mismatch/);
+  });
+
+  it('a matching SHA reports nothing', async () => {
+    open(testPrefill());
+    await screen.findByText(/Summary scorecard/);
+    expect(capture).not.toHaveBeenCalled();
+  });
+});
+
+describe('blockers', () => {
+  it('the count and the step badges follow the figures as they are typed', async () => {
+    const user = userEvent.setup();
+    open(testPrefill());
+    await screen.findByText(/Summary scorecard/);
+    expect(summary().textContent).toMatch(/^1 thing to fix before confirming/);
+    expect(screen.getByTestId('rc-badge-innings-0').textContent).toBe('1');
+    await user.click(within(summary()).getByRole('button'));
+    expect(
+      within(screen.getByTestId('rc-blockers')).getByText(
+        "1st innings (Alpha CC): runs don't add up",
+      ),
+    ).toBeTruthy();
+
+    // Blank the 2nd innings extras: a second thing to fix, on the 2nd innings.
+    await user.click(pill(/^2nd innings/));
+    const extras = within(screen.getByTestId('rc-block-extras-1'));
+    await user.clear(extras.getByLabelText('b'));
+    await user.clear(extras.getByLabelText('Total'));
+    expect(summary().textContent).toMatch(/^2 things to fix before confirming/);
+    expect(screen.getByTestId('rc-badge-innings-1').textContent).toBe('1');
+    await user.type(extras.getByLabelText('Total'), '0');
+    expect(summary().textContent).toMatch(/^1 thing to fix/);
+
+    await balance(user);
+    expect(summary().textContent).toBe('Balanced — ready to review');
+    expect(screen.queryByTestId('rc-badge-innings-0')).toBeNull();
+    expect(screen.getByTestId('rc-hero-result').textContent).toBe('Alpha CC won by 11 runs');
+  });
+
+  it('a card shorter than the competition asks why (medicoach’s web-only blocker)', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ competitionOversPerSide: 20, draft: balancedTestDraft(0) }));
+    await screen.findByText(/Summary scorecard/);
+    expect(summary().textContent).toMatch(/^1 thing to fix/);
+    await user.click(within(summary()).getByRole('button'));
+    expect(screen.getByText('Setup: overs below the competition format')).toBeTruthy();
+    await user.click(pill(/^Setup/));
+    await user.click(screen.getByLabelText('Captains agreed a shorter game'));
+    expect(summary().textContent).toBe('Balanced — ready to review');
+  });
+
+  it('confirm stays shut until 0 blockers, and while a scorer’s draft is not overwritten', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    const h = open(testPrefill({ openScorerDraft: true, rev: 7, liveRev: 42 }), submit);
+    await screen.findByText(/Summary scorecard/);
+    expect(reviewBtn()).toBeDisabled();
+    await balance(user);
+    // Balanced, but the scorer's open draft is not to be overwritten yet.
+    expect(reviewBtn()).toBeDisabled();
+    expect(summary().textContent).toMatch(/overwrite it/);
+    await user.click(
+      screen.getByRole('checkbox', {
+        name: 'A scorer has an unsaved draft in Medicoach — overwrite it',
+      }),
+    );
+    expect(reviewBtn()).toBeEnabled();
+    await user.click(reviewBtn());
+    const review = screen.getByTestId('rc-review');
+    expect(review.textContent).toContain('Was: Alpha CC won by 20 runs');
+    expect(review.textContent).toContain('Now: Alpha CC won by 11 runs');
+    await user.click(within(review).getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(h.onCorrected).toHaveBeenCalledWith(okResponse));
+    expect(h.onClose).toHaveBeenCalled();
+    const [sid, fid, body] = submit.mock.calls[0];
+    expect([sid, fid]).toEqual(['s1', 'f1']);
+    expect(body).toMatchObject({ rev: 7, liveRev: 42, overwriteScorerDraft: true });
+    expect(body.idempotencyKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    expect(body.draft.innings[0].total.runs).toBe(31);
+  });
+});
+
+describe("medicoach's refusals", () => {
+  async function submitAndFail(err: ApiError, prefill = testPrefill()) {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockRejectedValue(err);
+    const h = open(
+      [prefill, testPrefill({ draft: balancedTestDraft(0), rev: 8, liveRev: 43 })],
+      submit,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await balance(user);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await screen.findByTestId('rc-error');
+    return { user, h, submit };
+  }
+
+  it('422 UNBALANCED lists the checks medicoach says fail', async () => {
+    await submitAndFail(
+      new ApiError(422, "The scorecard doesn't balance yet", 'CRICKET_SUMMARY_UNBALANCED', {
+        reconcile: {
+          confirmable: false,
+          innings: [
+            {
+              checks: [
+                { id: 'runs-batting', status: 'fail', message: 'Batting 30 + extras 1 ≠ 40' },
+              ],
+            },
+            { checks: [{ id: 'balls', status: 'pass' }] },
+          ],
+          match: [{ id: 'result', status: 'fail', message: 'The result does not fit the totals' }],
+        },
+      }),
+    );
+    const box = screen.getByTestId('rc-error');
+    expect(box.textContent).toContain("Medicoach says the scorecard doesn't add up:");
+    const items = within(box)
+      .getAllByRole('listitem')
+      .map((li) => li.textContent);
+    expect(items).toEqual([
+      '1st innings: Batting 30 + extras 1 ≠ 40',
+      'Result: The result does not fit the totals',
+    ]);
+  });
+
+  it('422 INVALID lists the problems', async () => {
+    await submitAndFail(
+      new ApiError(422, 'x', 'CRICKET_SUMMARY_INVALID', {
+        problems: ['Sipho Ndlovu is not a Alpha CC player'],
+      }),
+    );
+    expect(within(screen.getByTestId('rc-error')).getByRole('listitem').textContent).toBe(
+      'Sipho Ndlovu is not a Alpha CC player',
+    );
+  });
+
+  it('REV_CONFLICT (balls scored since) offers "Reload latest", which refetches the prefill', async () => {
+    const { user, h } = await submitAndFail(
+      new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 8, liveRev: 43 }),
+      testPrefill({ liveRev: 42, origin: 'live' }),
+    );
+    expect(screen.getByTestId('rc-error').textContent).toContain(
+      'Balls were scored in Medicoach since you opened this — reload to see the latest.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    // The latest card is back in the editor, balanced, and the error is gone.
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+    expect(summary().textContent).toBe('Balanced — ready to review');
+  });
+
+  it('a plain REV_CONFLICT says the scorecard changed', async () => {
+    await submitAndFail(new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 9 }));
+    expect(screen.getByTestId('rc-error').textContent).toContain(
+      'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+    );
+  });
+
+  it('a prefill that fails to load says why and can be retried', async () => {
+    const load = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, 'x', 'NO_MC_TEAM'))
+      .mockResolvedValueOnce(testPrefill());
+    render(
+      <CorrectResultDialog
+        seriesId="s1"
+        fixtureId="f1"
+        matchLabel="Alpha CC v Beta CC"
+        load={load}
+        submit={vi.fn()}
+        onClose={vi.fn()}
+        onCorrected={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/Neither side plays on Medicoach/)).toBeTruthy();
+    await userEvent.setup().click(within(dialog()).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText(/Summary scorecard/)).toBeTruthy();
+  });
+});
+
+describe('team sheets', () => {
+  it('opposition names typed in become opponent- players; bowlers pick from the fielding sheet only', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ draft: balancedTestDraft(0) }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^Setup/));
+    await user.type(screen.getByLabelText('Add a Beta CC player'), 'Dumisani Khumalo{Enter}');
+    expect(
+      within(screen.getByTestId('rc-their-sheet')).getByRole('checkbox', {
+        name: 'Dumisani Khumalo',
+      }),
+    ).toBeChecked();
+    // A sheet player on the card can't be unticked.
+    expect(
+      within(screen.getByTestId('rc-our-sheet')).getByRole('checkbox', { name: 'Sipho Ndlovu' }),
+    ).toBeDisabled();
+
+    await user.click(pill(/^1st innings/));
+    await user.click(screen.getByRole('button', { name: '+ Add a bowler' }));
+    const picker = screen.getByRole('combobox', { name: '1st innings: bowler 2' });
+    const options = within(picker)
+      .getAllByRole('option')
+      .map((o) => o.textContent);
+    // Beta CC bowled the 1st innings: their sheet only, minus the bowler already on the card.
+    expect(options).toEqual(['Pick bowler', 'Ben Zulu', 'Chris Dlamini', 'Dumisani Khumalo']);
+  });
+});

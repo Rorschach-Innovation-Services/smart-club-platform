@@ -11,8 +11,14 @@
  * scorers, confirm the result — through the same server paths as the series editor
  * (FixtureManage.tsx). Seasons, stages, allocation and release stay in Leagues & tournaments.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type OfficialsNotifyStatusRow } from './api';
+import type {
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from './types';
+import { correctionWindowOpen } from './result-correction/window';
 import { Btn } from './atoms';
 import {
   FixtureEditDialog,
@@ -41,6 +47,13 @@ import {
   type FixtureRow,
   type IssueKey,
 } from './fixture-index';
+
+// The correction editor carries medicoach's vendored validator: loaded only when opened.
+const CorrectResultDialog = lazy(() =>
+  import('./result-correction/CorrectResultDialog').then((m) => ({
+    default: m.CorrectResultDialog,
+  })),
+);
 
 const fmtDay = (d: string, opts: Intl.DateTimeFormatOptions) =>
   new Date(`${d}T00:00:00Z`).toLocaleDateString('en-GB', { ...opts, timeZone: 'UTC' });
@@ -89,6 +102,32 @@ export interface HubManage {
   toast?: (message: string, tone?: string) => void;
   /** The series' appointment-notice ledger (badges on the officials dialog's chips). */
   loadNotifyStatus?: (seriesId: string) => Promise<{ rows: OfficialsNotifyStatusRow[] }>;
+  /**
+   * Result correction with medicoach's summary scorecard (contract §9). Union admins only:
+   * absent ⇒ no "Correct result" anywhere.
+   */
+  onLoadCorrection?: (seriesId: string, fixtureId: string) => Promise<ResultCorrectionPrefill>;
+  onSubmitCorrection?: (
+    seriesId: string,
+    fixtureId: string,
+    body: ResultCorrectionSubmitBody,
+  ) => Promise<ResultCorrectionResponse>;
+}
+
+/**
+ * "Correct result" is offered for a fixture medicoach keeps the result of, from its match day
+ * until 7 days after (SAST) — the same window the API and medicoach enforce. Decided from the
+ * row alone: nothing is fetched per card.
+ */
+export function canCorrectResult(r: FixtureRow, manage?: HubManage, now: number = Date.now()) {
+  return (
+    !!manage?.onLoadCorrection &&
+    !!manage.onSubmitCorrection &&
+    r.syncMapped &&
+    r.state !== 'postponed' &&
+    r.state !== 'cancelled' &&
+    correctionWindowOpen(r.date, now)
+  );
 }
 
 export interface HubProps {
@@ -161,7 +200,8 @@ type Dialog =
   | { kind: 'add'; seriesId?: string }
   | { kind: 'edit'; row: FixtureRow }
   | { kind: 'remove'; row: FixtureRow }
-  | { kind: 'umpires' | 'scorers'; row: FixtureRow };
+  | { kind: 'umpires' | 'scorers'; row: FixtureRow }
+  | { kind: 'correct-result'; row: FixtureRow };
 
 /** The dialogs a hub view opens, and the one that's open. */
 function useDialogs(rows: FixtureRow[], manage?: HubManage) {
@@ -184,6 +224,21 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           onSaved={saved}
         />
       );
+    else if (open.kind === 'correct-result' && manage.onLoadCorrection && manage.onSubmitCorrection)
+      node = (
+        <Suspense fallback={null}>
+          <CorrectResultDialog
+            seriesId={open.row.seriesId}
+            fixtureId={open.row.fixtureId}
+            matchLabel={`${open.row.home} v ${open.row.away}`}
+            seriesName={open.row.seriesName}
+            load={manage.onLoadCorrection}
+            submit={manage.onSubmitCorrection}
+            onClose={close}
+            onCorrected={(res) => saved(`Result corrected — ${res.corrected.resultText}`)}
+          />
+        </Suspense>
+      );
     else if (open.kind === 'remove')
       node = (
         <RemoveFixtureDialog
@@ -193,7 +248,7 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           onSaved={saved}
         />
       );
-    else {
+    else if (open.kind === 'umpires' || open.kind === 'scorers') {
       const r = open.row;
       const isUmp = open.kind === 'umpires';
       const sameDay = rows.filter((x) => x.date === r.date && x.key !== r.key);
@@ -389,11 +444,14 @@ function RowActions({
   onOpenSeries,
   manage,
   onDialog,
+  correctable = false,
 }: {
   r: FixtureRow;
   onOpenSeries: (id: string) => void;
   manage?: HubManage;
   onDialog: (d: Dialog) => void;
+  /** Offer "Correct result" in the menu (Results cards inside the correction window). */
+  correctable?: boolean;
 }) {
   const label = `${r.home} v ${r.away}`;
   if (!manage)
@@ -420,6 +478,11 @@ function RowActions({
       <MoreMenu
         label={`More for ${label}`}
         items={[
+          ...(correctable
+            ? ([['Correct result', () => onDialog({ kind: 'correct-result', row: r })]] as Array<
+                [string, () => void]
+              >)
+            : []),
           [`Open ${r.seriesName}`, () => onOpenSeries(r.seriesId)],
           [`Remove ${label}`, () => onDialog({ kind: 'remove', row: r }), 'danger'],
         ]}
@@ -522,12 +585,15 @@ function FixtureLine({
   showDate,
   manage,
   onDialog,
+  offerCorrection = false,
 }: {
   r: FixtureRow;
   onOpenSeries: (id: string) => void;
   showDate?: boolean;
   manage?: HubManage;
   onDialog: (d: Dialog) => void;
+  /** "Result missing": offer entering the result through a correction (window permitting). */
+  offerCorrection?: boolean;
 }) {
   return (
     <li className={`fh-line state-${r.state}`}>
@@ -558,6 +624,16 @@ function FixtureLine({
           )}
         />
         <ConfirmControl r={r} manage={manage} />
+        {offerCorrection && canCorrectResult(r, manage) && (
+          <Btn
+            tone="outline"
+            size="sm"
+            aria-label={`Correct the result of ${r.home} v ${r.away}`}
+            onClick={() => onDialog({ kind: 'correct-result', row: r })}
+          >
+            Correct result
+          </Btn>
+        )}
       </div>
     </li>
   );
@@ -1042,7 +1118,13 @@ function ResultCard({
             Medicoach changed this result after it was confirmed — check it again.
           </div>
         )}
-        <RowActions r={r} onOpenSeries={onOpenSeries} manage={manage} onDialog={onDialog} />
+        <RowActions
+          r={r}
+          onOpenSeries={onOpenSeries}
+          manage={manage}
+          onDialog={onDialog}
+          correctable={canCorrectResult(r, manage)}
+        />
       </div>
       <div className="fh-result-side">
         <ConfirmControl r={r} manage={manage} />
@@ -1108,6 +1190,7 @@ export function ResultsView({ rows, onOpenSeries, series, manage }: HubProps) {
                   showDate
                   manage={manage}
                   onDialog={dialogs.open}
+                  offerCorrection
                 />
               ))}
             </ul>

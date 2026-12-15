@@ -3,7 +3,8 @@ import { Sentry } from './sentry'; // first — installs global error handlers b
 import { awaitingCarryNotice } from './medicoachAwaitingCarry';
 import { useState as useStateApp, useMemo as useMemoApp, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
-import type { Scorer, Umpire } from './types';
+import type { ResultCorrectionSubmitBody, Scorer, Series, Umpire } from './types';
+import { pollUntil, sameInstant } from './result-correction/poll';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -1575,6 +1576,40 @@ function Shell({
       .confirmResult(seriesId, fixtureId, recordedAt)
       .finally(() => invalidate(qk.series()));
   }
+  // Result correction (contract §9): the dialog shows refusals itself. On success the API has
+  // queued a sync run; refetch the series every 3 s (up to 45 s) until the fixture carries the
+  // exact result medicoach stamped, so the Results tab shows the correction without a reload.
+  async function submitResultCorrection(
+    seriesId: string,
+    fixtureId: string,
+    body: ResultCorrectionSubmitBody,
+  ) {
+    const res = await api.submitResultCorrection(seriesId, fixtureId, body);
+    invalidate(qk.audit());
+    const expected = res.corrected.result?.recordedAt;
+    void (async () => {
+      await invalidate(qk.series());
+      if (!expected) return;
+      const landed = () => {
+        const all = (queryClient.getQueryData(qk.series()) ?? []) as Series[];
+        const fx = all
+          .find((s) => s.id === seriesId)
+          ?.fixtures?.find((f) => (f as { id?: string }).id === fixtureId) as
+          | { result?: { recordedAt?: string } | null }
+          | undefined;
+        return sameInstant(fx?.result?.recordedAt, expected);
+      };
+      await pollUntil(
+        async () => {
+          if (landed()) return true;
+          await invalidate(qk.series());
+          return landed();
+        },
+        { intervalMs: 3_000, timeoutMs: 45_000 },
+      );
+    })();
+    return res;
+  }
   function unconfirmResult(seriesId: string, fixtureId: string) {
     return withToast(
       () => api.unconfirmResult(seriesId, fixtureId),
@@ -3139,6 +3174,8 @@ function Shell({
             }
             onConfirmResult={confirmResult}
             onUnconfirmResult={unconfirmResult}
+            onLoadCorrection={role === 'admin' ? api.getResultCorrection : undefined}
+            onSubmitCorrection={role === 'admin' ? submitResultCorrection : undefined}
           />
         );
       if (view === 'umpires' && vertical.sport === 'cricket')
