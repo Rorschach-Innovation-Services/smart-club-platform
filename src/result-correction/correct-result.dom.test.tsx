@@ -302,6 +302,19 @@ describe("medicoach's refusals", () => {
     );
   });
 
+  it('a REV_CONFLICT whose liveRev did not move (a locked match, an override) gets the plain copy', async () => {
+    await submitAndFail(
+      new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 3, liveRev: 42 }),
+      testPrefill({ liveRev: 42, origin: 'live' }),
+    );
+    const text = screen.getByTestId('rc-error').textContent;
+    expect(text).toContain(
+      'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+    );
+    expect(text).not.toContain('Balls were scored');
+    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeTruthy();
+  });
+
   it('a prefill that fails to load says why and can be retried', async () => {
     const load = vi
       .fn()
