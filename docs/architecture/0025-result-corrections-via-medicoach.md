@@ -165,3 +165,7 @@ when an override was cleared, recording the actor.
 - A correction in the last minutes of the window can pass smart club's pre-check and still be
   refused by medicoach (fixture timezone versus SAST, clock skew). Medicoach's 409 is shown as
   the same "outside the window" message.
+- If medicoach's first answer is lost and the cron stores the corrected result before the retry
+  arrives, smart club's audit "before" values are read after the correction landed, so they can
+  equal the "after" values. `previousResultText`, which comes from medicoach, still shows the true
+  prior result.
