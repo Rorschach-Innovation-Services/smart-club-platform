@@ -14,7 +14,7 @@
  * is override → allocated → home, and every one of these bugs was a fixture displaying one
  * ground while the data said another.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AdminFixtures, AdminLeagues, FixtureTable, SCHEDULE_COLS } from './admin';
@@ -958,6 +958,16 @@ describe('the admin Leagues page', () => {
 });
 
 describe('the "Start a season" launcher — one entry point, routed by league', () => {
+  // Readiness reads today's date: a setup whose calendar has ended needs the operator, so
+  // `premier` is only "ready" while its 2026/27 block below is still running. Pin the clock
+  // inside that block (only Date, so userEvent's timers still run) — on the real clock these
+  // tests flipped to "needs operator setup" the day after the block ended.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-05T08:00:00Z'));
+  });
+  afterEach(() => vi.useRealTimers());
+
   // A minimal setup so `premier` is season-capable; `friendlies` has none, so it waits for
   // the operator. Both leagues share the same registered clubs.
   const structure = {
