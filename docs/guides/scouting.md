@@ -208,9 +208,12 @@ data page.
 The watch list (Player scouting), the shortlist of clubs and schools (Schools, Pathways →
 Pyramid & leagues) and tracking in Professional team → Call-ups are the client's, shared by
 every operator working on it. Anyone's change shows for everyone on their next load. A change
-shows at once; if the server refuses it, it is undone and the page says, for example,
-"Couldn’t save “<name>” to the shared watch list — <reason>. The change was undone; try
-again." (**Dismiss** clears it). When another operator changed the same entry at the same
+shows at once; if the server refuses it, it is undone (back to what the server last
+confirmed) and the page says, for example, "Couldn’t save “<name>” to the shared watch list —
+<reason>. The change was undone; try again." (**Dismiss** clears it). If an earlier click on
+the same entry fails while a later one is on show, nothing is undone and the page says "A
+change to “<name>” couldn’t be saved — the lists will reload."; they are read again once
+every change has settled. When another operator changed the same entry at the same
 moment, the reason is "another operator changed it at the same time", and the lists are read
 again. Several clicks on one entry (add, then remove) reach the server in the order you made
 them. A list holds up to 2,000 entries. Nothing is kept in your browser.
@@ -219,7 +222,9 @@ While the lists are loading, or if they couldn't be loaded, the **Watch**, **☆
 **+ Track** buttons are off (hover one for why), so a change can't replace a list you haven't
 seen. A failed load says "Shared lists (watch list, shortlist, tracking) couldn’t be loaded:
 <reason> Until they load, the watch list, shortlist and tracking can’t be changed." with
-**Retry**.
+**Retry**. Once the lists have loaded, a later read that fails doesn't turn them off: the lists
+you have stay on show and usable, with a note, "Couldn’t refresh the shared lists (<reason>) —
+showing what was loaded earlier.", and **Retry**.
 
 ### Players moving clubs
 

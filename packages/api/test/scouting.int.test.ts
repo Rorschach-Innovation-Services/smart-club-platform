@@ -1266,22 +1266,28 @@ describe('scorecard v2 (dots, perOver, balls)', () => {
     assert.equal('dots' in got.bowlers[0], false);
   });
 
-  test('a malformed v2 field fails the contract (nothing stored)', async () => {
+  test('a malformed balls list is dropped alone: the card is stored without it', async () => {
     const body = {
       available: true,
       matchId: 'mm-bad',
       innings: [{ ...v2Innings('Alpha CC', [[0, 0, 'A', 'B', 1, '', 0, 0, 3]]) }],
     };
-    assert.equal(await fetchCard('bad', body), 'error');
-    assert.equal(await repo.getFixtureScorecard(SLUG, 's1', 'bad'), null);
-    // Names in the batter / bowler slots (orders only) fail it too.
+    assert.equal(await fetchCard('bad', body), 'stored');
+    const bad = (await repo.getFixtureScorecard(SLUG, 's1', 'bad'))!.innings![0];
+    assert.equal('balls' in bad, false);
+    assert.deepEqual(bad.batters, body.innings[0].batters);
+    // Names in the batter / bowler slots (an older build; orders only) are dropped the same way.
     const named = {
       available: true,
       matchId: 'mm-named',
       innings: [v2Innings('Alpha CC', [[0, 1, 'Thabo Nkosi', 'Pieter Jones', 1, '', 0, 0, 3]])],
     };
-    assert.equal(await fetchCard('named', named), 'error');
-    assert.equal(await repo.getFixtureScorecard(SLUG, 's1', 'named'), null);
+    assert.equal(await fetchCard('named', named), 'stored');
+    const got = (await repo.getFixtureScorecard(SLUG, 's1', 'named'))!.innings![0];
+    assert.equal('balls' in got, false);
+    assert.deepEqual(got.batters, named.innings[0].batters);
+    assert.deepEqual(got.bowlers, named.innings[0].bowlers);
+    assert.deepEqual(got.perOver, named.innings[0].perOver);
   });
 
   test('projection drops malformed stored dots / perOver / balls (absent, never a partial list)', async () => {

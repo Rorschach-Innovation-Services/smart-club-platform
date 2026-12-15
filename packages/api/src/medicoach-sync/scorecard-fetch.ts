@@ -23,10 +23,16 @@
  * `available: false` NEVER replaces an available card already stored for the same match: the
  * card is kept and only its `lastCheckedAt` moves. Anything else (network, 5xx, 401, a body
  * that fails the schema) → logged, nothing written, and the next sweep retries. Never throws.
+ * The optional v2 detail (`perOver`, `balls`, batters' / bowlers' `dots`) degrades alone: a
+ * malformed one (e.g. an older medicoach build) is dropped with a warning naming the field, and
+ * the rest of the card is stored.
  *
  * Logs carry fixture ids and HTTP statuses only — never a scorecard (it holds player names).
  */
 import {
+  InningsScorecardWireSchema,
+  ScorecardBatterWireSchema,
+  ScorecardBowlerWireSchema,
   ScorecardResponseSchema,
   scorecardPathAndQuery,
   signRequest,
@@ -70,6 +76,44 @@ export function fitScorecardForStorage(row: StoredFixtureScorecard): {
   }
   const innings = row.innings.map(({ balls: _balls, ...inn }) => inn);
   return { row: { ...row, innings }, dropped: true, bytes };
+}
+
+/**
+ * Removes, in place, each optional scorecard-v2 detail field of a raw scorecard body that fails
+ * its own schema (`innings[i].perOver`, `innings[i].balls`, `innings[i].batters[j].dots`,
+ * `innings[i].bowlers[j].dots`), so a malformed detail never fails the whole card. Returns the
+ * paths dropped (paths only — never a value: they can hold player names).
+ */
+export function dropMalformedScorecardDetail(body: unknown): string[] {
+  const dropped: string[] = [];
+  const innings = (body as { innings?: unknown } | null)?.innings;
+  if (!Array.isArray(innings)) return dropped;
+  const shape = InningsScorecardWireSchema.shape;
+  const rowDots = {
+    batters: ScorecardBatterWireSchema.shape.dots,
+    bowlers: ScorecardBowlerWireSchema.shape.dots,
+  };
+  innings.forEach((inn: unknown, i) => {
+    if (!inn || typeof inn !== 'object') return;
+    const o = inn as Record<string, unknown>;
+    for (const field of ['perOver', 'balls'] as const)
+      if (field in o && !shape[field].safeParse(o[field]).success) {
+        delete o[field];
+        dropped.push(`innings[${i}].${field}`);
+      }
+    for (const side of ['batters', 'bowlers'] as const) {
+      const rows = o[side];
+      if (!Array.isArray(rows)) continue;
+      rows.forEach((r: unknown, j) => {
+        if (!r || typeof r !== 'object' || !('dots' in r)) return;
+        const row = r as Record<string, unknown>;
+        if (rowDots[side].safeParse(row.dots).success) return;
+        delete row.dots;
+        dropped.push(`innings[${i}].${side}[${j}].dots`);
+      });
+    }
+  });
+  return dropped;
 }
 
 export type ScorecardFetchDeps = Pick<
@@ -162,7 +206,17 @@ export async function fetchAndStoreScorecard(
       log(`[medicoach-sync] ${where}: medicoach answered HTTP ${res.status} — will retry`);
       return 'error';
     }
-    const parsed = ScorecardResponseSchema.safeParse(await res.json().catch(() => undefined));
+    const body: unknown = await res.json().catch(() => undefined);
+    const droppedDetail = dropMalformedScorecardDetail(body);
+    if (droppedDetail.length)
+      log(
+        `[medicoach-sync] ${where}: optional detail failed the contract and was dropped (${droppedDetail
+          .slice(0, 6)
+          .join(
+            ', ',
+          )}${droppedDetail.length > 6 ? `, +${droppedDetail.length - 6} more` : ''}) — the rest of the card is kept`,
+      );
+    const parsed = ScorecardResponseSchema.safeParse(body);
     if (!parsed.success || parsed.data.matchId !== medicoachMatchId) {
       // Paths only: a zod message can echo values, and the values here are player names.
       const at = parsed.success

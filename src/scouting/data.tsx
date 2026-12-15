@@ -110,11 +110,16 @@ export interface ScoutListsState {
   loading: boolean;
   /** Why the lists didn't load; null when they did (or are loading). */
   loadError: string | null;
-  /** The last change that failed (and was undone); null when none. */
+  /**
+   * A read of the lists that failed while ones loaded earlier are still on show (and usable);
+   * null when none. Not blocking.
+   */
+  refreshError: string | null;
+  /** The last change that failed; null when none. */
   error: string | null;
   /**
-   * Why the lists can't be changed right now (still loading, or the load failed); null when they
-   * can. Every list button is disabled with this as its reason.
+   * Why the lists can't be changed right now (not loaded yet: still loading, or the first load
+   * failed); null when they can. Every list button is disabled with this as its reason.
    */
   blocked: string | null;
   /**
@@ -224,6 +229,13 @@ function useSameItems<T>(items: T[]): T[] {
   return ref.current;
 }
 
+/** `value` as first seen for `signature`: a new object with the same signature keeps the old one. */
+function useStableBy<T>(value: T, signature: string): T {
+  const ref = useRef({ value, signature });
+  if (ref.current.signature !== signature) ref.current = { value, signature };
+  return ref.current.value;
+}
+
 /** "another operator changed it at the same time" for a 409 list_conflict; else the message. */
 const listFailure = (e: unknown) =>
   e && typeof e === 'object' && (e as { code?: unknown }).code === 'list_conflict'
@@ -285,6 +297,13 @@ export function ScoutingDataProvider({
     retry: false,
   });
   const manifest = useMemo(() => filesQ.data?.files ?? [], [filesQ.data]);
+  // Each listing carries fresh presigned URLs, so `manifest` is a new array every refetch. What
+  // the parse depends on is the set of files: keyed on that, a refetch of the same files parses
+  // nothing again. (Texts are still fetched by the current URLs, below.)
+  const fileList = useStableBy(
+    manifest,
+    manifest.map((f) => [f.fileId, f.sha256, f.kind, f.name].join('|')).join('\n'),
+  );
   const texts = useQueries({
     queries: manifest.map((f) => ({
       // The text of a file never changes for its checksum; the URL does (it is presigned, and
@@ -309,18 +328,31 @@ export function ScoutingDataProvider({
     retry: false,
   });
   // Shared by every operator: read fresh more often than the data, and on focus.
+  // What the server last confirmed, per entry: the lists as last read (the query's cached data
+  // also carries optimistic changes, so it isn't that), overridden by each stored change's
+  // answer. A refused change rolls back to this, never to an earlier optimistic state.
+  const serverLists = useRef<ScoutLists | null>(null);
+  const confirmed = useRef(new Map<string, ScoutListEntry | null>());
   const listsQ = useQuery({
     queryKey: scoutingKeys.lists(slug),
-    queryFn: () => loaders.getLists(),
+    queryFn: async () => {
+      const read = await loaders.getLists();
+      serverLists.current = read;
+      confirmed.current.clear();
+      return read;
+    },
     staleTime: 30_000,
     retry: false,
   });
   const [listError, setListError] = useState<string | null>(null);
-  const listsBlocked = listsQ.isPending
-    ? 'The shared lists are still loading — changes are off until they load.'
-    : listsQ.isError
-      ? 'The shared lists couldn’t be loaded, so they can’t be changed — retry loading them first.'
-      : null;
+  // Blocked only while there are no lists to change: a failed background read leaves the ones
+  // loaded earlier usable (with a note).
+  const listsBlocked =
+    listsQ.data !== undefined
+      ? null
+      : listsQ.isError
+        ? 'The shared lists couldn’t be loaded, so they can’t be changed — retry loading them first.'
+        : 'The shared lists are still loading — changes are off until they load.';
   // Per entry: the tail of its queue of changes, and the newest change's number. Changes to one
   // entry run one after another, so add-then-remove ends removed on the server too.
   const queues = useRef(new Map<string, Promise<unknown>>());
@@ -343,6 +375,11 @@ export function ScoutingDataProvider({
         queryClient
           .getQueryData<ScoutLists>(key)
           ?.entries.find((e) => e.list === list && e.key === change.key) ?? null;
+      const serverEntry = (): ScoutListEntry | null =>
+        confirmed.current.has(entryKey)
+          ? (confirmed.current.get(entryKey) ?? null)
+          : (serverLists.current?.entries.find((e) => e.list === list && e.key === change.key) ??
+            null);
       const put = (entry: ScoutListEntry | null) =>
         queryClient.setQueryData<ScoutLists>(key, (cur) => withEntry(cur, list, change.key, entry));
       put(
@@ -359,15 +396,24 @@ export function ScoutingDataProvider({
       const run = async (): Promise<boolean> => {
         try {
           const res = await loaders.changeList(list, change);
+          const stored = 'removed' in res ? null : res;
+          confirmed.current.set(entryKey, stored);
           // A later change to the same entry is already on show: leave it.
-          if (latest.current.get(entryKey) === mine) put('removed' in res ? null : res);
+          if (latest.current.get(entryKey) === mine) put(stored);
           return true;
         } catch (e) {
-          if (latest.current.get(entryKey) === mine) put(before);
           const who = change.key.split('|')[0];
-          setListError(
-            `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${listFailure(e)}. The change was undone; try again.`,
-          );
+          if (latest.current.get(entryKey) === mine) {
+            // Back to what the server last confirmed (not to an earlier optimistic state).
+            put(serverEntry());
+            setListError(
+              `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${listFailure(e)}. The change was undone; try again.`,
+            );
+          } else {
+            // A later change to this entry is on show and nothing was undone; the lists are
+            // read again once every change has settled.
+            setListError(`A change to “${who}” couldn’t be saved — the lists will reload.`);
+          }
           return false;
         }
       };
@@ -392,9 +438,14 @@ export function ScoutingDataProvider({
     () => ({
       entries: listsQ.data?.entries ?? [],
       loading: listsQ.isPending,
-      loadError: listsQ.error
-        ? `Shared lists (watch list, shortlist, tracking) couldn’t be loaded: ${message(listsQ.error)}`
-        : null,
+      loadError:
+        listsQ.error && listsQ.data === undefined
+          ? `Shared lists (watch list, shortlist, tracking) couldn’t be loaded: ${message(listsQ.error)}`
+          : null,
+      refreshError:
+        listsQ.error && listsQ.data !== undefined
+          ? `Couldn’t refresh the shared lists (${message(listsQ.error)}) — showing what was loaded earlier.`
+          : null,
       error: listError,
       blocked: listsBlocked,
       change: changeList,
@@ -458,7 +509,7 @@ export function ScoutingDataProvider({
   const files = useMemo(() => {
     const errors: string[] = [];
     const loaded: LoadedFile[] = [];
-    manifest.forEach((f, i) => {
+    fileList.forEach((f, i) => {
       const err = textErrors[i];
       const text = textData[i];
       if (err) errors.push(`${f.name} couldn’t be downloaded: ${message(err)}`);
@@ -477,7 +528,12 @@ export function ScoutingDataProvider({
         clubs: sources.clubs,
       }),
     };
-  }, [manifest, textData, textErrors, sources, settings]);
+  }, [fileList, textData, textErrors, sources, settings]);
+  // Its own memo on its inputs (not on loadedAt): consumers memoised on `events` keep theirs.
+  const events = useMemo(
+    () => [...sources.derived.events, ...files.parsed.events],
+    [sources.derived.events, files.parsed.events],
+  );
 
   const updated = [
     ...parts.map((q) => q.dataUpdatedAt),
@@ -521,7 +577,6 @@ export function ScoutingDataProvider({
         `${derived.guessedSides} scorecard${derived.guessedSides === 1 ? '' : 's'}: the batting side couldn’t be matched to the fixture by name or result, so innings order was used (first innings = home).`,
       );
 
-    const events = [...derived.events, ...parsed.events];
     const pathMatches = files.pathMatches;
     const proMatches = parsed.proMatches;
     const provenance: Provenance = {
@@ -531,9 +586,9 @@ export function ScoutingDataProvider({
       from: derived.from,
       to: derived.to,
       guessedSides: derived.guessedSides,
-      files: manifest.length,
+      files: fileList.length,
       filesWithBalls: parsed.withBalls,
-      fileNames: manifest.map((f) => f.name),
+      fileNames: fileList.map((f) => f.name),
       loadedAt,
       errors,
       notes,
@@ -554,7 +609,7 @@ export function ScoutingDataProvider({
       loading,
       errors,
       empty:
-        !loading && !events.length && !proMatches.length && !pathMatches.length && !manifest.length,
+        !loading && !events.length && !proMatches.length && !pathMatches.length && !fileList.length,
       onOpenData,
       operatorEmail,
       detected: files.detected,
@@ -570,7 +625,8 @@ export function ScoutingDataProvider({
     settingsQ.error,
     settingsQ.data,
     settings,
-    manifest,
+    fileList,
+    events,
     loadedAt,
     loading,
     onOpenData,

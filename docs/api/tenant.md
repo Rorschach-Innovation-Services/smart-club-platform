@@ -516,10 +516,14 @@ any size or hash the browser sends is ignored.
 
 Steps: HEAD the staged object (size checked before any byte is read), read it and hash it,
 copy it to `<slug>/scouting/<kind>/<fileId>.csv` (S3: `CopySourceIfMatch` on the ETag that was
-read, so the stored bytes are the hashed bytes), delete the staged object, then write the
-manifest row. If the process stops part-way, what is left is a staged object (expires within a
-day) or a committed object with no manifest row (deleted when the manifest write throws;
-tenant erasure purges the prefix either way).
+read, so the stored bytes are the hashed bytes), write the manifest row, then delete the
+staged object (best effort). If the process stops part-way, what is left is a staged object
+(expires within a day) or a committed object with no manifest row (tenant erasure purges the
+prefix). When the manifest write throws, the staged object is kept, so the same commit can be
+retried, and the manifest row for the `fileId` is read again: with no row, the committed object
+is deleted and the error is answered (500); with a row for the same bytes (the write landed
+after all), the stored file is answered (200); with a row for other bytes, the error is
+answered and the object is kept.
 
 A `409 duplicate` means the same bytes are already in this client's manifest. The check is
 exact: a `SCOUTSHA#<sha256>` row is written in the same DynamoDB transaction as the manifest

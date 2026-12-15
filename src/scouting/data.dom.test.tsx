@@ -4,13 +4,13 @@
  * never sample data.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { renderWithProviders, testQueryClient } from '../test-utils';
 import { ScoutingApp } from './index';
-import { scoutingKeys } from './data';
+import { ScoutingDataProvider, scoutingKeys, useScoutingData } from './data';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { fakeLoaders, listStore, type FakeSource } from './__fixtures__/scouting-test-kit';
 import type { ScoutFileWithUrl, SourceFixture, SourceScorecardInnings } from './source-types';
@@ -337,5 +337,43 @@ describe('uploaded files’ download URLs (presigned for 300 s)', () => {
     await within(bar).findByText(/1 uploaded file/);
     expect(loaders.calls.filter((c) => c === 'files')).toHaveLength(1);
     expect(loaders.calls).toContain('file:mem://0');
+  });
+});
+
+describe('a files refetch with fresh URLs but the same files', () => {
+  it('keeps the same events array (nothing parsed again)', async () => {
+    const pair = hawksPair();
+    const loaders = fakeLoaders({ files: [{ kind: 'pro', ...pair.scorecard }] });
+    let n = 0;
+    const listFiles = async () => {
+      const { files } = await loaders.listFiles();
+      n++;
+      return { files: files.map((f) => ({ ...f, url: `${f.url}?sig=${n}` })) };
+    };
+    const fetchFileText = (url: string) => loaders.fetchFileText(url.split('?')[0]);
+    const seen: { events: unknown; proMatches: unknown }[] = [];
+    function Events() {
+      const d = useScoutingData();
+      if (!d.loading) seen.push({ events: d.events, proMatches: d.proMatches });
+      return <p data-testid="events">{d.loading ? 'loading' : d.proMatches.length}</p>;
+    }
+    const r = renderWithProviders(
+      <MemoryRouter>
+        <ScoutingDataProvider slug="testclub" loaders={{ ...loaders, listFiles, fetchFileText }}>
+          <Events />
+        </ScoutingDataProvider>
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(screen.getByTestId('events').textContent).not.toBe('loading'));
+    expect(Number(screen.getByTestId('events').textContent)).toBeGreaterThan(0);
+    const first = seen[seen.length - 1];
+    const renders = seen.length;
+    await act(() => r.client.refetchQueries({ queryKey: scoutingKeys.files('testclub') }));
+    await waitFor(() => expect(n).toBe(2));
+    await waitFor(() => expect(seen.length).toBeGreaterThan(renders));
+    // The parse didn't run again (its matches are the same objects), and the events array
+    // consumers memoise on is the same reference.
+    expect(seen[seen.length - 1].proMatches).toBe(first.proMatches);
+    expect(seen[seen.length - 1].events).toBe(first.events);
   });
 });

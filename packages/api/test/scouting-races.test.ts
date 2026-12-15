@@ -7,6 +7,8 @@
  *     409 `list_conflict`, nothing audited (never a 201 for an entry that was not written)
  *   - file commit: `exists` (a concurrent commit of the same fileId) whose row is gone on the
  *     re-read → 409 `commit_conflict`, nothing audited, the copied object removed
+ *   - file commit: a transaction that throws keeps the pending upload (retryable) and removes
+ *     the copied object only when the re-read finds no manifest row for the fileId
  *   - the read-before-write gets are strongly consistent
  */
 import { test, before, after, describe } from 'node:test';
@@ -14,6 +16,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 
 process.env.TABLE_NAME = 'ScoutRacesTest';
@@ -230,5 +233,94 @@ describe('file commit: exists, then gone', () => {
     });
     assert.equal(res.status, 500);
     await assert.rejects(stat(final), 'no orphaned final object');
+  });
+});
+
+describe('file commit: a transaction that throws', () => {
+  const setup = async (id: string, csv: string) => {
+    const pending = path.join(uploadsDir, 'scouting-pending', T, 'pro', `${id}.csv`);
+    const final = path.join(uploadsDir, T, 'scouting', 'pro', `${id}.csv`);
+    await mkdir(path.dirname(pending), { recursive: true });
+    await writeFile(pending, csv);
+    return { pending, final, sha: createHash('sha256').update(csv).digest('hex') };
+  };
+  const commit = (id: string) =>
+    app.request(`${base}/files`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ fileId: id, kind: 'pro', name: 'race.csv', summary: {} }),
+    });
+  const throttled = () =>
+    Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' });
+  const isManifestRead = (s: Sent) =>
+    s.name === 'GetCommand' &&
+    String((s.input.Key as { sk?: string }).sk ?? '').startsWith('SCOUTFILE#');
+  const row = (id: string, sha256: string, objectKey: string) => ({
+    fileId: id,
+    kind: 'pro',
+    name: 'race.csv',
+    bytes: 1,
+    sha256,
+    summary: {},
+    uploadedAt: '2026-01-01T00:00:00.000Z',
+    uploadedBy: 'someone@platform',
+    objectKey,
+  });
+
+  test('keeps the pending upload, so a retried commit succeeds', async () => {
+    const id = 'RACE-retry-aaaaaaaaaaa';
+    const { pending, final } = await setup(id, 'match,team\n3,Retry\n');
+    sent = [];
+    script = withTenant((s) => (s.name === 'TransactWriteCommand' ? throttled() : {}));
+    const first = await commit(id);
+    assert.equal(first.status, 500);
+    await stat(pending); // still there: the client can retry the commit
+    await assert.rejects(stat(final), 'no orphaned final object');
+    sent = [];
+    script = withTenant(() => ({}));
+    const retry = await commit(id);
+    assert.equal(retry.status, 201, await retry.clone().text());
+    await stat(final);
+    await assert.rejects(stat(pending), 'the pending upload is removed after the commit');
+  });
+
+  test('the row landed anyway (same bytes): 200 with the stored file, the object kept', async () => {
+    const id = 'RACE-landed-aaaaaaaaaa';
+    const { final, sha } = await setup(id, 'match,team\n4,Landed\n');
+    sent = [];
+    let threw = false;
+    script = withTenant((s) => {
+      if (s.name === 'TransactWriteCommand') {
+        threw = true;
+        return throttled();
+      }
+      // Before the transaction: no row. After it threw: the row is there (it committed).
+      if (isManifestRead(s) && threw)
+        return { Item: row(id, sha, `local/${T}/scouting/pro/${id}.csv`) };
+      return {};
+    });
+    const res = await commit(id);
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(((await res.json()) as { fileId: string }).fileId, id);
+    await stat(final); // the manifest row names it: never removed
+  });
+
+  test('a row with other bytes landed: 500, the object kept', async () => {
+    const id = 'RACE-other-aaaaaaaaaaa';
+    const { final } = await setup(id, 'match,team\n5,Other\n');
+    sent = [];
+    let threw = false;
+    script = withTenant((s) => {
+      if (s.name === 'TransactWriteCommand') {
+        threw = true;
+        return throttled();
+      }
+      if (isManifestRead(s) && threw)
+        return { Item: row(id, 'f'.repeat(64), `local/${T}/scouting/pro/${id}.csv`) };
+      return {};
+    });
+    const res = await commit(id);
+    assert.equal(res.status, 500);
+    await stat(final); // a manifest row names this key: not removed
   });
 });

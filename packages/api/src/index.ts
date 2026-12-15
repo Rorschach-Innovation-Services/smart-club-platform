@@ -13628,10 +13628,13 @@ app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
 /**
  * POST …/scouting/files — commit an uploaded CSV to the manifest. The pending object must
  * exist; its size (HEAD, before anything is read) and sha256 come from the stored bytes
- * (anything the browser claims is ignored). Then: copy to the final key → drop the pending
- * object → one transaction writes the manifest row and claims the sha256. A crash part-way
+ * (anything the browser claims is ignored). Then: copy to the final key → one transaction
+ * writes the manifest row and claims the sha256 → drop the pending object. A crash part-way
  * leaves at most a pending object (expires within a day) or a final object whose manifest
- * write failed (removed here on a thrown error; tenant erasure purges the prefix). The same
+ * write failed (removed here on a thrown error unless a manifest row for the fileId exists;
+ * tenant erasure purges the prefix). A thrown transaction keeps the pending object, so the
+ * commit can be retried; if the row landed anyway with the same bytes, the stored file is
+ * answered. The same
  * content already in this client's manifest is a 409 `duplicate` and the new copy is removed.
  * Re-committing a stored fileId answers the stored file.
  */
@@ -13690,8 +13693,6 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
       });
     throw err;
   }
-  // The pending copy has served its purpose; left behind, it expires within a day.
-  await deleteUploadedObject(pendingKey, 'scouting');
   const file: StoredScoutFile = {
     fileId,
     kind,
@@ -13710,10 +13711,30 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
   try {
     committed = await repo.commitScoutFile(slug, file);
   } catch (err) {
-    // No manifest row names the object just copied: remove it rather than orphan it.
-    await deleteUploadedObject(objectKey, 'scouting');
-    throw err;
+    // The pending object stays, so the commit can be retried (it expires within a day). The
+    // transaction may still have landed (ours server-side, or a concurrent commit of this
+    // fileId): the final object is removed only when no manifest row names it.
+    let stored: StoredScoutFile | null;
+    try {
+      stored = await repo.getScoutFile(slug, kind, fileId);
+    } catch (readErr) {
+      // Unknown: keep the object rather than risk a manifest row without its bytes.
+      console.warn(
+        'scouting: manifest re-read after a failed commit failed',
+        (readErr as Error)?.name,
+      );
+      throw err;
+    }
+    if (!stored) {
+      await deleteUploadedObject(objectKey, 'scouting');
+      throw err;
+    }
+    if (stored.sha256 !== sha256) throw err;
+    await deleteUploadedObject(pendingKey, 'scouting');
+    return c.json(toScoutFile(stored));
   }
+  // The pending copy has served its purpose; left behind, it expires within a day.
+  await deleteUploadedObject(pendingKey, 'scouting');
   if (!committed.ok && committed.reason === 'duplicate') {
     await deleteUploadedObject(objectKey, 'scouting');
     const dup = committed.existing;

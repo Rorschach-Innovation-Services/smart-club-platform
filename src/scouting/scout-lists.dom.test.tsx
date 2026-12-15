@@ -224,6 +224,103 @@ describe('shared lists', () => {
   });
 });
 
+describe('shared lists: rollback and refresh', () => {
+  it('add then remove, both refused: ends at what the server holds, not the add’s optimistic entry', async () => {
+    const lists = listStore();
+    const loaders = fakeLoaders({ lists });
+    let release!: () => void;
+    const held = new Promise<void>((res) => (release = res));
+    const refusing: ScoutingLoaders = {
+      ...loaders,
+      async changeList(list, change) {
+        loaders.calls.push(`list:${list}:${change.op}:${change.key}`);
+        if (change.op === 'add') await held;
+        throw new Error('the server is unavailable');
+      },
+    };
+    const user = userEvent.setup();
+    const p = renderProbe({ lists }, refusing);
+    await user.click(await p.ready('Watch Ann'));
+    await user.click(p.scope.getByRole('button', { name: 'Unwatch Ann' }));
+    // The reload after both settle fails too, so what's on show is the rollback itself.
+    lists.failLoad = 'lists unavailable';
+    await act(async () => release());
+    await waitFor(() =>
+      expect(loaders.calls.filter((c) => c.startsWith('list:'))).toEqual([
+        'list:watchlist:add:Ann Owl|OWL',
+        'list:watchlist:remove:Ann Owl|OWL',
+      ]),
+    );
+    await waitFor(() => expect(loaders.calls.filter((c) => c === 'lists')).toHaveLength(2));
+    expect(p.items('Watch list')).toEqual([]);
+    expect(lists.entries).toEqual([]);
+  });
+
+  it('an earlier change that fails while a later one is on show isn’t called undone', async () => {
+    const lists = listStore();
+    const loaders = fakeLoaders({ lists });
+    let release!: () => void;
+    const held = new Promise<void>((res) => (release = res));
+    const addFails: ScoutingLoaders = {
+      ...loaders,
+      async changeList(list, change) {
+        if (change.op === 'add') {
+          await held;
+          throw new Error('the server is unavailable');
+        }
+        return loaders.changeList(list, change);
+      },
+    };
+    const user = userEvent.setup();
+    const p = renderProbe({ lists }, addFails);
+    await user.click(await p.ready('Watch Ann'));
+    await user.click(p.scope.getByRole('button', { name: 'Unwatch Ann' }));
+    await act(async () => release());
+    const alert = await p.scope.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'A change to “Ann Owl” couldn’t be saved — the lists will reload.',
+    );
+    expect(alert.textContent).not.toMatch(/undone/);
+    await waitFor(() => expect(loaders.calls.filter((c) => c === 'lists')).toHaveLength(2));
+    expect(p.items('Watch list')).toEqual([]);
+  });
+
+  it('a failed background refresh keeps the lists usable, with a note and Retry', async () => {
+    const lists = listStore([
+      { list: 'watchlist', key: 'Bo Owl|OWL', at: '2026-12-01T00:00:00Z', by: 'o@example.test' },
+    ]);
+    const loaders = fakeLoaders({ lists });
+    const user = userEvent.setup();
+    const p = renderProbe({ lists }, loaders);
+    await p.ready('Watch Ann');
+    lists.failLoad = 'lists unavailable';
+    await p.refetch();
+    const note = await p.scope.findByText(/Couldn’t refresh the shared lists/);
+    expect(note).toHaveTextContent('lists unavailable');
+    // Still loaded, still changeable.
+    expect(p.items('Watch list')).toEqual(['Bo Owl|OWL']);
+    expect(p.scope.getByRole('button', { name: 'Watch Ann' })).toBeEnabled();
+    expect(p.scope.queryByText(/can’t be changed/)).toBeNull();
+    delete lists.failLoad;
+    await user.click(within(note.closest('div')!).getByRole('button', { name: 'Retry' }));
+    await waitFor(() =>
+      expect(p.scope.queryByText(/Couldn’t refresh the shared lists/)).toBeNull(),
+    );
+    await user.click(p.scope.getByRole('button', { name: 'Watch Ann' }));
+    await waitFor(() =>
+      expect(lists.entries.map((e) => e.key)).toEqual(['Bo Owl|OWL', 'Ann Owl|OWL']),
+    );
+  });
+
+  it('a failed first load still blocks changes', async () => {
+    const lists: ListStore = { entries: [], failLoad: 'lists unavailable' };
+    const p = renderProbe({ lists });
+    await p.scope.findByRole('alert');
+    expect(p.scope.getByRole('button', { name: 'Watch Ann' })).toBeDisabled();
+    expect(p.scope.queryByText(/Couldn’t refresh the shared lists/)).toBeNull();
+  });
+});
+
 describe('names found in the client’s data', () => {
   function Names() {
     const d = useDetectedNames();
