@@ -9,7 +9,7 @@
  * setup hand-off) → a create-client wizard. All writes go through the
  * /platform/* client in api.ts.
  */
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode, CSSProperties } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom';
@@ -38,6 +38,7 @@ import { NoticesCard } from './platform-notices';
 import { PlayerSyncCard } from './platform-player-sync';
 import { MedicoachConnectionCard } from './platform-medicoach';
 import { MedicoachConsolePage } from './platform-medicoach-console';
+import { ScoutingPage } from './platform-scouting';
 import { CaptainsReportScorecardsPage } from './platform-captains-report-scorecards';
 import { TransferWindowCard } from './platform-transfer-windows';
 import { DocIntakeWizard } from './platform-intake';
@@ -72,6 +73,9 @@ import {
   defaultHeroGradient,
   fontStack,
 } from './platform-theme';
+
+/** The scouting data page (uploads, settings): lazy, so its CSV parsers stay out of the main bundle. */
+const ScoutingDataPage = lazy(() => import('./platform-scouting-data'));
 
 /* ─── Contract mirrors (keep in sync with the API) ─── */
 
@@ -179,6 +183,12 @@ const KNOWN_FLAGS = [
     key: 'selfServeBranding',
     label: 'Self-serve branding',
     hint: 'Tenant admins may edit their own branding.',
+    def: false,
+  },
+  {
+    key: 'scouting',
+    label: 'Scouting & Talent ID',
+    hint: "Operator-only scouting dashboards from this client's scorecards and uploads.",
     def: false,
   },
   // Module flags: absent ⇒ the tenant's sport default (cricket on, football off) — the
@@ -590,6 +600,17 @@ export function PlatformPortal({
               <Route
                 path="/platform/tenants/:slug/medicoach"
                 element={<MedicoachConsolePage toast={toastShow} />}
+              />
+              <Route path="/platform/tenants/:slug/scouting" element={<ScoutingPage />} />
+              <Route
+                path="/platform/tenants/:slug/scouting/data"
+                element={
+                  <Suspense
+                    fallback={<p style={{ color: 'var(--muted)', fontSize: 13 }}>Loading…</p>}
+                  >
+                    <ScoutingDataPage toast={toastShow} />
+                  </Suspense>
+                }
               />
               <Route path="/platform/tenants/:slug/overview" element={<TenantOverviewPage />} />
               <Route path="/platform/tenants/:slug/activity" element={<TenantActivityPage />} />
@@ -1023,6 +1044,22 @@ function TenantEditPage({ toast }: { toast: Toast }) {
             </Btn>
           }
         />
+        {config.features?.scouting === true && (
+          <Card
+            title="Scouting"
+            sub="Scouting & Talent ID for this client: player scouting, schools, the professional team and pathways, from its scorecards and the CSVs uploaded here. Operators only."
+            action={
+              <Btn
+                tone="outline"
+                size="sm"
+                icon={Icon.Chart}
+                onClick={() => navigate(`/platform/tenants/${slug}/scouting`)}
+              >
+                Open scouting
+              </Btn>
+            }
+          />
+        )}
         <Card
           title="Activity"
           sub="Who changed what for this client, and when: the union's own changes and those made here."

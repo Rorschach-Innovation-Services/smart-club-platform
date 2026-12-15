@@ -90,6 +90,8 @@ export interface Provenance {
   /** Uploaded files, and how many of them carry ball-by-ball. */
   files: number;
   filesWithBalls: number;
+  /** The uploaded files' names, oldest first: what the uploaded data came from. */
+  fileNames: string[];
   /** When the data was loaded (ms since epoch), once loaded. */
   loadedAt: number | null;
   /** Things that didn't load or couldn't be read: the data is incomplete. */
@@ -304,6 +306,7 @@ export function ScoutingDataProvider({
       guessedSides: derived.guessedSides,
       files: manifest.length,
       filesWithBalls: parsed.withBalls,
+      fileNames: manifest.map((f) => f.name),
       loadedAt: loading || !updated.length ? null : Math.max(...updated),
       errors,
       notes,

@@ -35,6 +35,9 @@ export function provenanceLine(p: Provenance): string {
   return bits.join(' · ');
 }
 
+/** Uploaded file names listed on the bar before "and N more". */
+const FILES_SHOWN = 6;
+
 /** On every area's header: the client, the sources and any load errors. */
 export function ProvenanceBar() {
   const { provenance: p, loading } = useScoutingData();
@@ -44,6 +47,12 @@ export function ProvenanceBar() {
         <strong>{p.clientName}</strong>
         {loading ? ' · loading…' : ` · ${provenanceLine(p).slice(p.clientName.length + 3)}`}
       </div>
+      {!loading && p.fileNames.length > 0 && (
+        <div className="sc-provenance-files">
+          Uploaded: {p.fileNames.slice(0, FILES_SHOWN).join(', ')}
+          {p.fileNames.length > FILES_SHOWN && ` and ${p.fileNames.length - FILES_SHOWN} more`}
+        </div>
+      )}
       {p.errors.length > 0 && (
         <div className="sc-provenance-errors" role="alert">
           <strong>Incomplete — some data didn’t load:</strong>

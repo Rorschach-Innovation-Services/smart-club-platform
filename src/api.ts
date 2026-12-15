@@ -14,6 +14,16 @@ import { Sentry } from './sentry';
 import { devAuthHeader } from './devAuth';
 import type { CompetitionSpec } from '../packages/engine/src/competition';
 import type {
+  ScoutCommitRequest,
+  ScoutFile,
+  ScoutFileWithUrl,
+  ScoutPresignRequest,
+  ScoutPresignResponse,
+  ScoutSettings,
+  SourcePage,
+  SourcePart,
+} from './scouting/source-types';
+import type {
   TenantConfig,
   TenantBranding,
   TenantSummary,
@@ -2014,6 +2024,48 @@ export const platformMedicoachReconcile = (slug: string) =>
     `/platform/tenants/${encodeURIComponent(slug)}/medicoach/reconcile`,
     { method: 'POST' },
   );
+// Scouting & Talent ID (ADR 0025), operator-only and per client. Every route 404s an unknown
+// client and 403s (code `scouting_disabled`) while the client's `scouting` flag is off.
+// Uploads: presign → PUT the CSV via uploadToPresigned (text/csv) → commit with the summary the
+// browser parsed; the server recomputes the checksum and answers 409 (code `duplicate`) for a
+// file it already holds.
+const scoutingPath = (slug: string) => `/platform/tenants/${encodeURIComponent(slug)}/scouting`;
+export const platformScoutingSource = <T = unknown>(
+  slug: string,
+  part: SourcePart,
+  cursor?: string,
+) => request<SourcePage<T>>(`${scoutingPath(slug)}/source`, { query: { part, cursor } });
+export const platformScoutingFiles = (slug: string) =>
+  request<{ files: ScoutFileWithUrl[] }>(`${scoutingPath(slug)}/files`);
+export const platformScoutingPresign = (slug: string, body: ScoutPresignRequest) =>
+  request<ScoutPresignResponse>(`${scoutingPath(slug)}/files/presign`, {
+    method: 'POST',
+    body,
+  });
+export const platformScoutingCommit = (slug: string, body: ScoutCommitRequest) =>
+  request<ScoutFile>(`${scoutingPath(slug)}/files`, { method: 'POST', body });
+export const platformScoutingDeleteFile = (slug: string, fileId: string) =>
+  request<{ ok: true }>(`${scoutingPath(slug)}/files/${encodeURIComponent(fileId)}`, {
+    method: 'DELETE',
+  });
+export const platformScoutingSettings = (slug: string) =>
+  request<ScoutSettings>(`${scoutingPath(slug)}/settings`);
+export const platformSaveScoutingSettings = (slug: string, body: ScoutSettings) =>
+  request<ScoutSettings>(`${scoutingPath(slug)}/settings`, { method: 'PUT', body });
+/**
+ * The text of a stored scouting CSV from its download URL (GET …/files). A presigned S3 URL is
+ * absolute; the dev:local sink's URL is absolute too (the API's own origin), but a relative one
+ * is resolved against the API base like every other request. No credentials: the URL is the
+ * grant.
+ */
+export async function fetchScoutingFileText(url: string): Promise<string> {
+  const abs = /^https?:\/\//i.test(url)
+    ? url
+    : new URL(BASE + url, BASE || window.location.origin).toString();
+  const res = await fetch(abs);
+  if (!res.ok) throw new ApiError(res.status, `download failed (${res.statusText || res.status})`);
+  return res.text();
+}
 // Bulk document-intake (operator uploads compliance docs for many clubs at once).
 // Mint presigned PUTs for a batch (max 100 rows); `items` is POSITIONAL — index i
 // of the response corresponds to index i of the request, and a bad row fails only

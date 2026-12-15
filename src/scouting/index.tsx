@@ -5,6 +5,7 @@
  */
 import { ScoutingDataProvider, type ScoutingLoaders } from './data';
 import { OperatorScoutingPage } from './scouting-page';
+import './scouting.css';
 
 export type { ScoutingLoaders } from './data';
 export { scoutingKeys } from './data';

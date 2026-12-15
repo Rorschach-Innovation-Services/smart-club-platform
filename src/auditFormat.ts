@@ -192,6 +192,10 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'medicoach.players.retry': 'Retried Match Centre players',
   'medicoach.player-review.resolve': 'Resolved a Match Centre player',
   'medicoach.reconcile': 'Reconciled with Match Centre',
+  // Scouting (operator portal)
+  'scouting.file-upload': 'Uploaded a scouting file',
+  'scouting.file-delete': 'Deleted a scouting file',
+  'scouting.settings-update': 'Edited scouting settings',
   // Officials
   'umpire.create': 'Added umpire',
   'umpire.update': 'Edited umpire',
