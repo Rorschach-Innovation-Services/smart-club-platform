@@ -1488,6 +1488,30 @@ export interface ResultConfirmation {
 }
 
 /**
+ * A result correction smart club sent to medicoach (contract §9), waiting to confirm the
+ * corrected result for the admin once the sync brings it in (RESULTCORR#). One per fixture;
+ * the newest correction replaces it. See `medicoach-sync/correction-confirm.ts`.
+ */
+export interface PendingCorrectionConfirmation {
+  seriesId: string;
+  fixtureId: string;
+  /** The correction's idempotency key: a retry of the same correction is recognised by it. */
+  idempotencyKey: string;
+  /** When medicoach accepted the correction (smart club's clock). */
+  correctedAt: string;
+  /** The admin who corrected it (their email), the confirmation's `confirmedBy`. */
+  correctedBy: string;
+  /** `recordedAt` of the result smart club held BEFORE the correction; null when none. */
+  baseRecordedAt: string | null;
+  /** Medicoach's result text for the corrected card. */
+  resultText: string;
+  /** Set once the corrected result landed and was confirmed (the item is kept as the marker). */
+  appliedAt?: string;
+  /** `recordedAt` of the result it confirmed. */
+  appliedRecordedAt?: string;
+}
+
+/**
  * A medicoach scorecard for one fixture (FIXSCORECARD#), fetched by the sync after a result
  * is stored and re-fetched by the sweep while it may still change. Written by the sync
  * (medicoach-sync/scorecard-fetch.ts) and, to scrub names, by player erasure. Holds player

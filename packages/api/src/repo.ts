@@ -88,6 +88,7 @@ import {
   fixtureResultsListKey,
   resultConfirmationKey,
   resultConfirmationsListKey,
+  pendingCorrectionKey,
   scorerKey,
   scorerGsi1,
   scorersListGsi1pk,
@@ -219,6 +220,7 @@ import type {
   FixtureOfficialsRecord,
   Scorer,
   ResultConfirmation,
+  PendingCorrectionConfirmation,
   CaptainsReport,
   CaptainsReportDelivery,
   SquadRequest,
@@ -1701,6 +1703,66 @@ export async function deleteResultConfirmation(
       Key: resultConfirmationKey(tenant, seriesId, fixtureId),
     }),
   );
+}
+
+// ── Result corrections (contract §9): the pending "confirm for the admin" ──
+
+export async function getPendingCorrection(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+): Promise<PendingCorrectionConfirmation | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: pendingCorrectionKey(tenant, seriesId, fixtureId) }),
+  );
+  return stripKeys<PendingCorrectionConfirmation>(res.Item);
+}
+
+/** Replace the fixture's pending correction (the newest correction wins). */
+export async function putPendingCorrection(
+  tenant: string,
+  pending: PendingCorrectionConfirmation,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...pendingCorrectionKey(tenant, pending.seriesId, pending.fixtureId), ...pending },
+    }),
+  );
+}
+
+/**
+ * Mark a pending correction applied, only while it is still the same correction and not yet
+ * applied (a newer correction, or a concurrent sync run that got there first, wins). Returns
+ * whether this call applied it.
+ */
+export async function markPendingCorrectionApplied(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+  appliedAt: string,
+  appliedRecordedAt: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
+        UpdateExpression: 'SET appliedAt = :a, appliedRecordedAt = :r',
+        ConditionExpression: 'idempotencyKey = :k AND attribute_not_exists(appliedAt)',
+        ExpressionAttributeValues: {
+          ':a': appliedAt,
+          ':r': appliedRecordedAt,
+          ':k': idempotencyKey,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
 }
 
 // ── Medicoach sync: fixture scorecards (FIXSCORECARD#) ──
@@ -4614,9 +4676,16 @@ export async function deleteSeriesSyncState(
       ProjectionExpression: 'pk, sk',
     })
   ).map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
-  // The office's confirmations of those results go with them.
+  // The office's confirmations of those results go with them, and any pending correction.
   for (const c of await listResultConfirmations(tenant))
     if (c.seriesId === seriesId) keys.push(resultConfirmationKey(tenant, c.seriesId, c.fixtureId));
+  for (const i of await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': results.pk, ':s': `RESULTCORR#${seriesId}#` },
+    ProjectionExpression: 'pk, sk',
+  }))
+    keys.push({ pk: i.pk as string, sk: i.sk as string });
   const scorecards = fixtureScorecardsListKey(tenant);
   for (const i of await queryAll({
     TableName: TABLE,

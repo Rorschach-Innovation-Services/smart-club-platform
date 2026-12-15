@@ -557,6 +557,15 @@ export const resultConfirmationKey = (tenant: string, seriesId: string, fixtureI
   sk: `RESULTCONF#${seriesId}#${fixtureId}`,
 });
 
+/**
+ * A pending "confirm for the admin" of a result correction (contract §9): kept beside the
+ * result and its confirmation, in the same partition, so tenant erasure takes it with them.
+ */
+export const pendingCorrectionKey = (tenant: string, seriesId: string, fixtureId: string) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORR#${seriesId}#${fixtureId}`,
+});
+
 export const resultConfirmationsListKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#FIXRESULT`,
   skPrefix: 'RESULTCONF#',

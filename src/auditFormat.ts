@@ -162,6 +162,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'fixture-officials.set': 'Set fixture officials',
   'fixture-result.confirm': 'Confirmed a result',
   'fixture-result.unconfirm': 'Reopened a result',
+  'fixture-result.correct': 'Corrected a result',
   'competition.create': 'Added competition',
   'competition.update': 'Edited competition',
   'competition.regenerate': 'Regenerated competition fixtures',
@@ -602,6 +603,8 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   homeScore: 'Home score',
   awayScore: 'Away score',
   winner: 'Winner',
+  method: 'How it was decided',
+  summary: 'Result',
   confirmed: 'Confirmed',
   recordedAt: 'Result recorded',
   // Competitions

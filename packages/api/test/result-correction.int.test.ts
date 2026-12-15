@@ -1,0 +1,741 @@
+/**
+ * Result corrections (contract §9) end to end: the REAL Hono app and the REAL sync puller on
+ * in-process dynalite, a stub medicoach over HTTP (it checks the HMAC signature on every
+ * request) and a mocked Lambda client for the queued sync run.
+ *
+ *  Guards     — admin only; sync off, an unmapped fixture and an unconfigured connection are
+ *               409s with their own codes; the window (fixture day → day + 8, SAST) is checked
+ *               before medicoach is called; an undated fixture is closed; a bad body is a 400.
+ *  Prefill    — passed through as medicoach sent it, signed, for this tenant and fixture ref.
+ *  Submit     — forwards the draft, rev, idempotency key and the admin as the actor; returns
+ *               `{ ok, corrected, syncQueued }`; queues ONE async invoke of the sync Lambda.
+ *  Errors     — medicoach's 422/409 pass through with status, code and extras; 5xx and
+ *               unreachable are 502 `medicoach_unreachable`.
+ *  Audit      — `fixture-result.correct` with the result text before → after and the figures
+ *               held before; a retried correction is not recorded twice.
+ *  Confirm    — the corrected result is confirmed for the admin when the sync lands it (no
+ *               "changed since confirmed"), once; a later result is flagged again; a result
+ *               the cron stored while medicoach answered is confirmed at once; an expired
+ *               pending correction confirms nothing.
+ *  Retry      — the same idempotency key answered `replay: true` is a 200 and arms nothing new.
+ */
+import { test, before, after, beforeEach, describe } from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
+import { mockClient } from 'aws-sdk-client-mock';
+import type {
+  AuditChange,
+  AuditDetail,
+  AuditEntry,
+  Series,
+  StoredFixtureResult,
+  TenantConfig,
+} from '../src/types.js';
+import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+
+const DDB_PORT = 4911; // unique
+const TABLE = 'SmartClubResultCorrectionTest';
+dynaliteEnv(DDB_PORT, TABLE);
+process.env.NOTIFY_DRY_RUN = '1';
+const SECRET = 'stub-correction-secret';
+
+const T = 'dolphins';
+const devAuth = (sub: string, email: string, memberships: unknown) =>
+  Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
+const ADMIN = devAuth('sub-admin', 'office@union.test', [
+  { tenantId: T, role: 'admin', clubIds: [] },
+]);
+const REP = devAuth('sub-rep', 'rep@club.test', [{ tenantId: T, role: 'rep', clubIds: ['a'] }]);
+
+let ddb: Server;
+let app: (typeof import('../src/index.js'))['app'];
+let repo: typeof import('../src/repo.js');
+let puller: typeof import('../src/medicoach-sync/puller.js');
+let contract: typeof import('../src/medicoach-sync-contract.js');
+let correction: typeof import('../src/medicoach-sync/summary-correction.js');
+let confirmMod: typeof import('../src/medicoach-sync/correction-confirm.js');
+let cron: typeof import('../src/medicoach-sync/cron.js');
+
+/* ── stub medicoach ── */
+interface Seen {
+  method: string;
+  url: string;
+  body: string;
+  signed: boolean;
+}
+let stub: Server;
+let stubUrl = '';
+let seen: Seen[] = [];
+type Reply = { status: number; body: unknown };
+let reply: (req: Seen) => Reply | Promise<Reply> = () => ({ status: 500, body: {} });
+
+const lambdaMock = mockClient(LambdaClient);
+
+const call = (method: string, path: string, body?: unknown, auth = ADMIN) =>
+  app.request(path, {
+    method,
+    headers: { 'x-tenant': T, 'x-dev-auth': auth, 'content-type': 'application/json' },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+async function json<R = Record<string, unknown>>(res: Response | Promise<Response>, status = 200) {
+  const r = await res;
+  const text = await r.text();
+  assert.equal(r.status, status, text);
+  return JSON.parse(text) as R;
+}
+
+/** YYYY-MM-DD in SAST, `days` from today. */
+const sastDate = (days = 0) =>
+  new Date(Date.now() + 2 * 3_600_000 + days * 86_400_000).toISOString().slice(0, 10);
+
+const series = (id: string, over: Partial<Series> = {}) =>
+  ({
+    id,
+    name: `Series ${id}`,
+    leagueKey: 'premier',
+    startDate: sastDate(-20),
+    teams: ['a', 'b'],
+    participants: [
+      { teamId: 'a', clubId: 'a', name: 'Alpha CC' },
+      { teamId: 'b', clubId: 'b', name: 'Beta CC' },
+    ],
+    fixtures: [
+      { id: 'f1', round: 1, date: sastDate(-1), time: '10:00', home: 'a', away: 'b' },
+      { id: 'f-old', round: 1, date: sastDate(-8), time: '10:00', home: 'b', away: 'a' },
+      { id: 'f-undated', round: 2, time: '10:00', home: 'a', away: 'b' },
+    ],
+    kind: 'series',
+    approved: true,
+    released: true,
+    releasedAt: '2026-09-01T00:00:00.000Z',
+    version: 1,
+    ...over,
+  }) as unknown as Series;
+
+const R0 = '2026-12-01T10:00:00.000Z';
+const stored = (seriesId: string, fixtureId: string, recordedAt: string): StoredFixtureResult => ({
+  seriesId,
+  fixtureId,
+  ref: `smartclub:${T}:fixture:${seriesId}:${fixtureId}`,
+  orderAt: recordedAt,
+  homeScore: '150/4 (20)',
+  awayScore: '149/9 (20)',
+  summary: 'Alpha CC won by 6 wickets',
+  winner: 'home',
+  method: 'normal',
+  noResult: false,
+  resultSource: 'live',
+  recordedAt,
+  storedAt: recordedAt,
+});
+
+const prefill = (ref: string) => ({
+  externalRef: ref,
+  fixture: { date: sastDate(-1), homeName: 'Alpha CC', awayName: 'Beta CC', competitionName: null },
+  window: { opensAt: '2026-12-14T22:00:00.000Z', closesAt: '2026-12-22T22:00:00.000Z', open: true },
+  scoringSide: 'home',
+  sides: { us: 'Alpha CC', them: 'Beta CC' },
+  competitionOversPerSide: 20,
+  roster: [{ id: 'p1', name: 'Sipho Ndlovu' }],
+  draft: { innings: [] },
+  rev: 3,
+  origin: 'live',
+  openScorerDraft: false,
+  overridden: false,
+  currentResult: { summary: 'Alpha CC won by 6 wickets', winner: 'home', method: 'normal' },
+  validatorSha: 'abc123',
+});
+const outcome = (over: Record<string, unknown> = {}) => ({
+  data: {
+    confirmed: { result: { winner: 'away' } },
+    rev: 4,
+    resultText: 'Beta CC won by 2 runs',
+    previousResultText: 'Alpha CC won by 6 wickets',
+    replay: false,
+    ...over,
+  },
+});
+
+const draftBody = (key: string, over: Record<string, unknown> = {}) => ({
+  draft: { innings: [{ total: 150 }] },
+  rev: 3,
+  idempotencyKey: key,
+  ...over,
+});
+
+const setFeatures = async (features: Record<string, boolean>) => {
+  const cfg = await repo.getTenantConfig(T);
+  await repo.putTenantConfig({ ...cfg!, features } as TenantConfig);
+};
+
+/** One signed-contract page served to the REAL puller via an injected fetch. */
+async function pull(fixtureId: string, recordedAt: string, summary: string) {
+  const page = {
+    version: 1,
+    tenant: T,
+    nextCursor: new Date().toISOString(),
+    hasMore: false,
+    fixtures: [
+      {
+        ref: `smartclub:${T}:fixture:s-cor:${fixtureId}`,
+        syncStamp: new Date().toISOString(),
+        schedule: {
+          scheduledTime: `${sastDate(-1)}T10:00:00+02:00`,
+          timeTbc: false,
+          dateTbc: false,
+          venue: null,
+          postponed: false,
+          cancelled: false,
+          changedAt: '1970-01-01T00:00:00.000Z',
+        },
+        teams: { homeRef: null, awayRef: null },
+        result: {
+          homeScore: '148/8 (20)',
+          awayScore: '150/7 (20)',
+          summary,
+          winner: 'away',
+          method: 'normal',
+          noResult: false,
+          source: 'manual',
+          recordedAt,
+          scoringSide: 'home',
+          captainRef: null,
+          medicoachMatchUrl: null,
+        },
+        resultClearedAt: null,
+      },
+    ],
+  };
+  return puller.runMedicoachSync(T, 'manual', {
+    repo,
+    url: 'http://stub',
+    secret: 'stub',
+    fetch: (async () =>
+      new Response(JSON.stringify(page), {
+        headers: { 'content-type': 'application/json' },
+      })) as typeof fetch,
+    onResultStored: async () => {},
+    onResultCleared: async () => {},
+    log: () => {},
+  });
+}
+
+const resultOf = async (fixtureId: string) => {
+  const all = await json<
+    Array<Omit<Series, 'fixtures'> & { fixtures: Array<Record<string, unknown>> }>
+  >(call('GET', '/series'));
+  return all.find((s) => s.id === 's-cor')!.fixtures.find((f) => f.id === fixtureId)!.result as
+    | {
+        summary: string;
+        confirmation: { confirmedBy: string; note?: string } | null;
+        changedSinceConfirmed: boolean;
+      }
+    | undefined;
+};
+
+const correctionPath = (fixtureId: string, seriesId = 's-cor') =>
+  `/series/${seriesId}/fixtures/${fixtureId}/result/correction`;
+
+before(async () => {
+  stub = createServer((req, res) => {
+    let raw = '';
+    req.on('data', (chunk) => (raw += chunk));
+    req.on('end', async () => {
+      const url = req.url ?? '';
+      const signed = contract.verifySignature({
+        secret: SECRET,
+        method: req.method ?? 'GET',
+        pathAndQuery: url,
+        body: raw,
+        timestampHeader: req.headers['x-sync-timestamp'] as string,
+        signatureHeader: req.headers['x-sync-signature'] as string,
+      }).ok;
+      const s: Seen = { method: req.method ?? '', url, body: raw, signed };
+      seen.push(s);
+      const r = signed ? await reply(s) : { status: 401, body: { error: 'unsigned' } };
+      res.writeHead(r.status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(r.body));
+    });
+  });
+  await new Promise<void>((r) => stub.listen(0, '127.0.0.1', () => r()));
+  stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+  process.env.MEDICOACH_SYNC_URL = stubUrl;
+  process.env.MEDICOACH_SYNC_SECRET = SECRET;
+  process.env.MEDICOACH_SYNC_FUNCTION_NAME = 'smart-club-sync-fn';
+
+  ddb = await startDynalite(DDB_PORT, TABLE);
+  ({ app } = await import('../src/index.js'));
+  repo = await import('../src/repo.js');
+  puller = await import('../src/medicoach-sync/puller.js');
+  contract = await import('../src/medicoach-sync-contract.js');
+  correction = await import('../src/medicoach-sync/summary-correction.js');
+  confirmMod = await import('../src/medicoach-sync/correction-confirm.js');
+  cron = await import('../src/medicoach-sync/cron.js');
+  await repo.putTenantConfig({
+    tenant: T,
+    branding: { name: 'Dolphins', title: 'Dolphins', logoUrl: '', colors: {}, copy: {} },
+    submissionDeadline: '2026-12-01',
+    knownClubs: [],
+    features: { medicoachSync: true },
+  } as unknown as TenantConfig);
+  await repo.putSeries(T, series('s-cor'));
+  // No leagueKey: medicoach does not keep this series' results.
+  await repo.putSeries(T, series('s-local', { leagueKey: undefined }));
+});
+
+after(async () => {
+  lambdaMock.restore();
+  await new Promise<void>((r) => stub.close(() => r()));
+  await stopDynalite(ddb);
+});
+
+beforeEach(() => {
+  seen = [];
+  lambdaMock.reset();
+  lambdaMock.on(InvokeCommand).resolves({ StatusCode: 202 });
+});
+
+/* ───────────────────────────── Window ───────────────────────────── */
+
+describe('the correction window (SAST, fixture day → day + 8)', () => {
+  test('opens at 00:00 SAST on the match day and closes at 00:00 SAST eight days later', () => {
+    const w = (iso: string) => correction.correctionWindow('2026-12-05', new Date(iso));
+    assert.equal(w('2026-12-04T21:59:59.999Z').open, false); // 23:59:59 SAST the day before
+    assert.equal(w('2026-12-04T22:00:00.000Z').open, true); // 00:00 SAST match day
+    assert.equal(w('2026-12-12T21:59:59.999Z').open, true); // day 7, 23:59:59 SAST
+    assert.equal(w('2026-12-12T22:00:00.000Z').open, false); // day 8, 00:00 SAST
+    assert.deepEqual(w('2026-12-06T10:00:00.000Z'), {
+      opensAt: '2026-12-04T22:00:00.000Z',
+      closesAt: '2026-12-12T22:00:00.000Z',
+      open: true,
+    });
+  });
+
+  test('an undated fixture is closed, with no instants', () => {
+    assert.deepEqual(correction.correctionWindow(undefined), {
+      opensAt: null,
+      closesAt: null,
+      open: false,
+    });
+    assert.equal(correction.correctionWindow('not-a-date').open, false);
+  });
+});
+
+/* ───────────────────────────── Guards ───────────────────────────── */
+
+describe('guards', () => {
+  test('admin only: a club rep is refused both routes (403), medicoach is never called', async () => {
+    assert.equal((await call('GET', correctionPath('f1'), undefined, REP)).status, 403);
+    assert.equal(
+      (await call('POST', correctionPath('f1'), draftBody('key-rep-0001'), REP)).status,
+      403,
+    );
+    assert.equal(seen.length, 0);
+  });
+
+  test('the sync off is 409 medicoach_sync_off', async () => {
+    await setFeatures({});
+    try {
+      for (const [m, b] of [
+        ['GET', undefined],
+        ['POST', draftBody('key-off-0001')],
+      ] as const) {
+        const body = await json<{ code: string }>(call(m, correctionPath('f1'), b), 409);
+        assert.equal(body.code, 'medicoach_sync_off');
+      }
+    } finally {
+      await setFeatures({ medicoachSync: true });
+    }
+    assert.equal(seen.length, 0);
+  });
+
+  test('a fixture medicoach does not keep is 409 fixture_not_synced; unknown ids are 404', async () => {
+    for (const [m, b] of [
+      ['GET', undefined],
+      ['POST', draftBody('key-map-0001')],
+    ] as const) {
+      const body = await json<{ code: string }>(call(m, correctionPath('f1', 's-local'), b), 409);
+      assert.equal(body.code, 'fixture_not_synced');
+    }
+    assert.equal((await call('GET', correctionPath('f-nope'))).status, 404);
+    assert.equal((await call('GET', correctionPath('f1', 's-nope'))).status, 404);
+    assert.equal(seen.length, 0);
+  });
+
+  test('no medicoach connection on this stage is 409 medicoach_not_configured', async () => {
+    process.env.MEDICOACH_SYNC_SECRET = '';
+    try {
+      const body = await json<{ code: string }>(call('GET', correctionPath('f1')), 409);
+      assert.equal(body.code, 'medicoach_not_configured');
+    } finally {
+      process.env.MEDICOACH_SYNC_SECRET = SECRET;
+    }
+  });
+
+  test('outside the window (8 days ago, or undated) is 409 correction_window_closed before medicoach is asked', async () => {
+    const old = await json<{ code: string; window: { open: boolean; closesAt: string } }>(
+      call('POST', correctionPath('f-old'), draftBody('key-old-0001')),
+      409,
+    );
+    assert.equal(old.code, 'correction_window_closed');
+    assert.equal(old.window.open, false);
+    const undated = await json<{ code: string }>(
+      call('POST', correctionPath('f-undated'), draftBody('key-und-0001')),
+      409,
+    );
+    assert.equal(undated.code, 'correction_window_closed');
+    assert.equal(seen.length, 0);
+    assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+  });
+
+  test('a malformed body is a 400 (draft, rev, idempotency key, overwrite flag)', async () => {
+    for (const bad of [
+      { rev: 3, idempotencyKey: 'key-bad-0001' },
+      { draft: { a: 1 }, rev: -1, idempotencyKey: 'key-bad-0001' },
+      { draft: { a: 1 }, rev: 3, idempotencyKey: 'short' },
+      { draft: { a: 1 }, rev: 3, idempotencyKey: 'key-bad-0001', overwriteScorerDraft: 'yes' },
+    ])
+      assert.equal(
+        (await call('POST', correctionPath('f1'), bad)).status,
+        400,
+        JSON.stringify(bad),
+      );
+    assert.equal(seen.length, 0);
+  });
+});
+
+/* ───────────────────────────── Prefill ───────────────────────────── */
+
+describe('the prefill', () => {
+  test("is medicoach's answer, asked for with a signed GET naming the tenant and the fixture ref", async () => {
+    const ref = `smartclub:${T}:fixture:s-cor:f1`;
+    reply = () => ({ status: 200, body: { data: prefill(ref) } });
+    const body = await json(call('GET', correctionPath('f1')));
+    assert.deepEqual(body, prefill(ref));
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].method, 'GET');
+    assert.equal(seen[0].signed, true);
+    assert.equal(
+      seen[0].url,
+      `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction?tenant=${T}`,
+    );
+  });
+
+  test("medicoach's 409 passes through with its code; an off-contract answer is 502", async () => {
+    reply = () => ({ status: 409, body: { error: 'no medicoach team', code: 'NO_MC_TEAM' } });
+    const refused = await json<{ code: string; error: string }>(
+      call('GET', correctionPath('f1')),
+      409,
+    );
+    assert.deepEqual(refused, { error: 'no medicoach team', code: 'NO_MC_TEAM' });
+    reply = () => ({ status: 200, body: { data: { externalRef: 'x' } } });
+    const broken = await json<{ code: string }>(call('GET', correctionPath('f1')), 502);
+    assert.equal(broken.code, 'medicoach_unreachable');
+  });
+});
+
+/* ───────────────────────────── Submit ───────────────────────────── */
+
+describe('submitting a correction', () => {
+  const R1 = '2026-12-14T09:00:00.000Z';
+  before(async () => {
+    await repo.putFixtureResultIfNewer(T, stored('s-cor', 'f1', R0));
+  });
+
+  test('forwards the draft with the admin as the actor, answers { ok, corrected, syncQueued } and queues ONE async sync run', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    const body = await json<{
+      ok: boolean;
+      corrected: { resultText: string; rev: number };
+      syncQueued: boolean;
+    }>(
+      call(
+        'POST',
+        correctionPath('f1'),
+        draftBody('key-main-0001', { overwriteScorerDraft: true }),
+      ),
+    );
+    assert.equal(body.ok, true);
+    assert.equal(body.syncQueued, true);
+    assert.equal(body.corrected.resultText, 'Beta CC won by 2 runs');
+    assert.equal(body.corrected.rev, 4);
+
+    assert.equal(seen.length, 1);
+    const ref = `smartclub:${T}:fixture:s-cor:f1`;
+    assert.equal(seen[0].method, 'POST');
+    assert.equal(seen[0].signed, true);
+    assert.equal(
+      seen[0].url,
+      `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction`,
+    );
+    assert.deepEqual(JSON.parse(seen[0].body), {
+      tenant: T,
+      rev: 3,
+      idempotencyKey: 'key-main-0001',
+      overwriteScorerDraft: true,
+      draft: { innings: [{ total: 150 }] },
+      actor: { name: 'office@union.test', email: 'office@union.test' },
+    });
+
+    const invokes = lambdaMock.commandCalls(InvokeCommand);
+    assert.equal(invokes.length, 1);
+    const input = invokes[0].args[0].input;
+    assert.equal(input.FunctionName, 'smart-club-sync-fn');
+    assert.equal(input.InvocationType, 'Event');
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(input.Payload as Uint8Array)), {
+      tenant: T,
+      reason: 'result-correction',
+    });
+    // Nothing was pulled inside the request: the result is still the old one.
+    assert.equal((await resultOf('f1'))!.summary, 'Alpha CC won by 6 wickets');
+  });
+
+  test('is audited as fixture-result.correct: result text before → after, the figures held before', async () => {
+    const page = await json<{ items: AuditEntry[] }>(
+      call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent('s-cor#f1')}?limit=50`),
+    );
+    const entry = page.items.find((e) => e.action === 'fixture-result.correct');
+    assert.ok(entry, JSON.stringify(page.items.map((e) => e.action)));
+    const { detail } = await json<{ detail: AuditDetail | null }>(
+      call('GET', `/admin/audit/entry/${encodeURIComponent(entry.at)}/${entry.id}`),
+    );
+    const head = entry.targets.find((t) => t.type === 'fixture-result' && t.id === 's-cor#f1')!;
+    assert.equal(head.op, 'correct');
+    assert.equal(head.label, 'Alpha CC v Beta CC');
+    const target = detail!.targets.find((t) => t.type === 'fixture-result' && t.id === 's-cor#f1')!;
+    const byField = new Map(target.changes.map((c: AuditChange) => [c.field, c]));
+    assert.deepEqual(byField.get('summary'), {
+      field: 'summary',
+      from: 'Alpha CC won by 6 wickets',
+      to: 'Beta CC won by 2 runs',
+    });
+    assert.deepEqual(byField.get('homeScore'), { field: 'homeScore', from: '150/4 (20)' });
+    assert.deepEqual(byField.get('winner'), { field: 'winner', from: 'home' });
+  });
+
+  test('the corrected result is confirmed for the admin when the sync lands it, and only that one', async () => {
+    await pull('f1', R1, 'Beta CC won by 2 runs');
+    let r = (await resultOf('f1'))!;
+    assert.equal(r.summary, 'Beta CC won by 2 runs');
+    assert.equal(r.confirmation?.confirmedBy, 'office@union.test');
+    assert.equal(r.confirmation?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
+    assert.equal(r.changedSinceConfirmed, false);
+    // A later result from medicoach (somebody else's change) reads as changed again.
+    await pull('f1', '2026-12-14T11:00:00.000Z', 'Beta CC won by 3 runs');
+    r = (await resultOf('f1'))!;
+    assert.equal(r.confirmation, null);
+    assert.equal(r.changedSinceConfirmed, true);
+  });
+
+  test('a retry with the same key (medicoach: replay) is a 200, arms nothing new and records no second diff', async () => {
+    const pendingBefore = await repo.getPendingCorrection(T, 's-cor', 'f1');
+    reply = () => ({ status: 200, body: outcome({ replay: true }) });
+    const body = await json<{ ok: boolean; corrected: { replay: boolean } }>(
+      call('POST', correctionPath('f1'), draftBody('key-main-0001')),
+    );
+    assert.equal(body.ok, true);
+    assert.equal(body.corrected.replay, true);
+    assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
+    // Still flagged: the retry did not confirm the later, unrelated result.
+    assert.equal((await resultOf('f1'))!.changedSinceConfirmed, true);
+    const page = await json<{ items: AuditEntry[] }>(
+      call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent('s-cor#f1')}?limit=50`),
+    );
+    const corrects = page.items.filter((e) => e.action === 'fixture-result.correct');
+    assert.equal(corrects.length, 2);
+    const { detail } = await json<{ detail: AuditDetail | null }>(
+      call('GET', `/admin/audit/entry/${encodeURIComponent(corrects[0].at)}/${corrects[0].id}`),
+    );
+    assert.equal(corrects[0].targets.find((t) => t.id === 's-cor#f1')?.op, 'correct');
+    assert.deepEqual(detail?.targets.find((t) => t.id === 's-cor#f1')?.changes ?? [], []);
+  });
+
+  test('a corrected result the cron stored while medicoach answered is confirmed at once', async () => {
+    const R2 = '2026-12-14T12:00:00.000Z';
+    reply = async () => {
+      await repo.putFixtureResultIfNewer(T, {
+        ...stored('s-cor', 'f1', R2),
+        summary: 'Alpha CC won by 1 wicket',
+      });
+      return { status: 200, body: outcome({ resultText: 'Alpha CC won by 1 wicket' }) };
+    };
+    await json(call('POST', correctionPath('f1'), draftBody('key-race-0001')));
+    const r = (await resultOf('f1'))!;
+    assert.equal(r.summary, 'Alpha CC won by 1 wicket');
+    assert.equal(r.confirmation?.confirmedBy, 'office@union.test');
+    assert.equal(r.changedSinceConfirmed, false);
+  });
+
+  test('without a sync function (local dev) nothing is queued: syncQueued false', async () => {
+    process.env.MEDICOACH_SYNC_FUNCTION_NAME = '';
+    try {
+      reply = () => ({ status: 200, body: outcome() });
+      const body = await json<{ syncQueued: boolean }>(
+        call('POST', correctionPath('f1'), draftBody('key-nofn-0001')),
+      );
+      assert.equal(body.syncQueued, false);
+      assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+    } finally {
+      process.env.MEDICOACH_SYNC_FUNCTION_NAME = 'smart-club-sync-fn';
+    }
+  });
+
+  test('a failed invoke still answers 200 (the cron brings the result): syncQueued false', async () => {
+    lambdaMock.on(InvokeCommand).rejects(new Error('throttled'));
+    reply = () => ({ status: 200, body: outcome() });
+    const body = await json<{ ok: boolean; syncQueued: boolean }>(
+      call('POST', correctionPath('f1'), draftBody('key-thr-0001')),
+    );
+    assert.equal(body.ok, true);
+    assert.equal(body.syncQueued, false);
+  });
+});
+
+describe('medicoach refusals pass through', () => {
+  const cases: Array<[string, number, Record<string, unknown>]> = [
+    ['CRICKET_SUMMARY_UNBALANCED', 422, { reconcile: { innings: [{ diff: 4 }] } }],
+    ['CRICKET_SUMMARY_INVALID', 422, { problems: ['Innings 1: total missing'] }],
+    ['SCORER_DRAFT_OPEN', 409, {}],
+    ['CRICKET_SUMMARY_REV_CONFLICT', 409, { rev: 5 }],
+    ['CORRECTION_WINDOW_CLOSED', 409, { window: { opensAt: null, closesAt: null, open: false } }],
+    ['IDEMPOTENCY_KEY_REUSED', 409, {}],
+    ['FIXTURE_NOT_FOUND', 404, {}],
+    ['BAD_REQUEST', 400, { issues: [{ path: ['draft'] }] }],
+  ];
+  for (const [code, status, extra] of cases)
+    test(`${status} ${code}: same status, code and extras; nothing armed, no sync queued`, async () => {
+      const pendingBefore = await repo.getPendingCorrection(T, 's-cor', 'f1');
+      reply = () => ({ status, body: { error: `medicoach says ${code}`, code, ...extra } });
+      const body = await json<Record<string, unknown>>(
+        call('POST', correctionPath('f1'), draftBody(`key-${code.toLowerCase().slice(0, 20)}`)),
+        status,
+      );
+      assert.deepEqual(body, { error: `medicoach says ${code}`, code, ...extra });
+      assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+      assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
+    });
+
+  test('a medicoach 5xx or an unreachable medicoach is 502 medicoach_unreachable', async () => {
+    reply = () => ({ status: 503, body: { error: 'down' } });
+    const down = await json<{ code: string }>(
+      call('POST', correctionPath('f1'), draftBody('key-5xx-0001')),
+      502,
+    );
+    assert.equal(down.code, 'medicoach_unreachable');
+    process.env.MEDICOACH_SYNC_URL = 'http://127.0.0.1:1';
+    try {
+      const gone = await json<{ code: string }>(
+        call('POST', correctionPath('f1'), draftBody('key-net-0001')),
+        502,
+      );
+      assert.equal(gone.code, 'medicoach_unreachable');
+    } finally {
+      process.env.MEDICOACH_SYNC_URL = stubUrl;
+    }
+    assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+  });
+});
+
+/* ───────────────────────────── Pending confirmation rules ───────────────────────────── */
+
+describe('the pending "confirm for the admin"', () => {
+  const base = (over = {}) => ({
+    seriesId: 's-cor',
+    fixtureId: 'f-unit',
+    idempotencyKey: 'key-unit-0001',
+    correctedAt: '2026-12-14T10:00:00.000Z',
+    correctedBy: 'office@union.test',
+    baseRecordedAt: R0,
+    resultText: 'Beta CC won by 2 runs',
+    ...over,
+  });
+  const result = (recordedAt: string) => ({
+    seriesId: 's-cor',
+    fixtureId: 'f-unit',
+    recordedAt,
+  });
+
+  test('the result held before the correction is not the corrected one', async () => {
+    await repo.putPendingCorrection(T, base());
+    const out = await confirmMod.applyPendingCorrectionConfirmation(
+      repo,
+      T,
+      result(R0),
+      new Date('2026-12-14T10:01:00.000Z'),
+    );
+    assert.equal(out, 'not-yet');
+    assert.equal(await repo.getResultConfirmation(T, 's-cor', 'f-unit'), null);
+  });
+
+  test('a result arriving after the pending correction expired confirms nothing', async () => {
+    await repo.putPendingCorrection(T, base());
+    const late = new Date(
+      Date.parse('2026-12-14T10:00:00.000Z') + confirmMod.PENDING_CORRECTION_TTL_MS + 1,
+    );
+    const out = await confirmMod.applyPendingCorrectionConfirmation(
+      repo,
+      T,
+      result('2026-12-14T12:30:00.000Z'),
+      late,
+    );
+    assert.equal(out, 'expired');
+    assert.equal(await repo.getResultConfirmation(T, 's-cor', 'f-unit'), null);
+  });
+
+  test('applies once: a second sync run storing another result does not re-confirm', async () => {
+    await repo.putPendingCorrection(T, base());
+    const at = new Date('2026-12-14T10:02:00.000Z');
+    assert.equal(
+      await confirmMod.applyPendingCorrectionConfirmation(
+        repo,
+        T,
+        result('2026-12-14T10:00:30.000Z'),
+        at,
+      ),
+      'applied',
+    );
+    assert.equal(
+      await confirmMod.applyPendingCorrectionConfirmation(
+        repo,
+        T,
+        result('2026-12-14T10:01:30.000Z'),
+        at,
+      ),
+      'already',
+    );
+    assert.equal(
+      (await repo.getResultConfirmation(T, 's-cor', 'f-unit'))!.recordedAt,
+      '2026-12-14T10:00:30.000Z',
+    );
+  });
+
+  test('deleting the series takes the pending correction with it', async () => {
+    await repo.putSeries(T, series('s-gone'));
+    await repo.putPendingCorrection(T, { ...base(), seriesId: 's-gone', fixtureId: 'f1' });
+    assert.equal((await call('DELETE', '/series/s-gone')).status, 200);
+    assert.equal(await repo.getPendingCorrection(T, 's-gone', 'f1'), null);
+  });
+});
+
+describe('the sync Lambda runs one tenant when the API queues it', () => {
+  test("recognises the queued event, not the schedule's own EventBridge event", () => {
+    assert.equal(cron.isTenantSyncEvent({ tenant: T, reason: 'result-correction' }), true);
+    assert.equal(
+      cron.isTenantSyncEvent({ source: 'aws.events', 'detail-type': 'Scheduled Event' }),
+      false,
+    );
+    assert.equal(cron.isTenantSyncEvent({ tenant: '', reason: 'result-correction' }), false);
+    assert.equal(cron.isTenantSyncEvent(null), false);
+  });
+
+  test('a tenant with the sync off is skipped', async () => {
+    await setFeatures({});
+    try {
+      assert.equal(await cron.runOneTenant({ tenant: T, reason: 'result-correction' }), null);
+    } finally {
+      await setFeatures({ medicoachSync: true });
+    }
+  });
+});

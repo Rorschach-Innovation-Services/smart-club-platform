@@ -113,6 +113,21 @@ import {
   toResultView,
 } from './medicoach-sync/series-results.js';
 import { MedicoachSyncError } from './medicoach-sync/puller.js';
+import {
+  correctionWindow,
+  getCorrectionPrefill,
+  MedicoachCorrectionError,
+  MedicoachCorrectionUnavailableError,
+  submitCorrection,
+} from './medicoach-sync/summary-correction.js';
+import { applyPendingCorrectionConfirmation } from './medicoach-sync/correction-confirm.js';
+import { queueTenantSync } from './medicoach-sync/sync-trigger.js';
+import type {
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from './result-correction-types.js';
 import { runTenantSync } from './medicoach-sync/run.js';
 import {
   buildMatchMonitor,
@@ -129,7 +144,7 @@ import {
 import { enrichPlayerReview, rowLoader } from './medicoach-sync/player-review-detail.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { explainSyncError } from './medicoach-sync/explain.js';
-import { carrySyncOwnedFields, fixtureSyncRef } from './fixture-identity.js';
+import { carrySyncOwnedFields, fixtureSyncRef, type IdentityFixture } from './fixture-identity.js';
 import {
   buildInboundFixture,
   deleteSeriesWithSync as deleteSeriesWithSyncFor,
@@ -8860,6 +8875,209 @@ app.delete('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async
   );
   return c.json({ ok: true });
 });
+
+/**
+ * Result corrections (contract §9, plan "correct a fixture result"). A union admin corrects a
+ * recent fixture's result with medicoach's summary scorecard; medicoach stays the owner of the
+ * result (ADR 0016) and the corrected result comes back through the normal pull.
+ *
+ * Both routes need: an admin, the union's medicoach sync on (409 `medicoach_sync_off`), a
+ * fixture whose result medicoach owns (409 `fixture_not_synced`) and a configured medicoach
+ * connection (409 `medicoach_not_configured`). Medicoach's own refusals pass through with
+ * their HTTP status and `code` (plus `problems` / `reconcile` / `rev` / `window`); medicoach
+ * unreachable or off-contract is 502 `medicoach_unreachable`.
+ */
+async function correctionTarget(tenant: string, seriesId: string, fixtureId: string) {
+  const config = await repo.getTenantConfig(tenant);
+  if (!hasFeature(config, 'medicoachSync'))
+    throw new HttpError(409, 'results come from the medicoach sync, which is off for this union', {
+      code: 'medicoach_sync_off',
+    });
+  const series = await repo.getSeries(tenant, seriesId);
+  if (!series) throw new HttpError(404, 'series not found');
+  const fixture = ((series.fixtures ?? []) as Array<IdentityFixture & { id?: unknown }>).find(
+    (f) => f?.id === fixtureId,
+  );
+  if (!fixture) throw new HttpError(404, 'fixture not found');
+  if (!seriesIsSyncMapped(tenant, series, config))
+    throw new HttpError(409, "medicoach doesn't keep this fixture's result", {
+      code: 'fixture_not_synced',
+    });
+  const deps = { url: medicoachSyncUrl(), secret: medicoachSyncSecret() };
+  if (!deps.url || !deps.secret)
+    throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+      code: 'medicoach_not_configured',
+    });
+  return { series, fixture, ref: fixtureSyncRef(tenant, seriesId, fixture), deps };
+}
+
+/** Medicoach's refusal → the same status and code; anything else → 502. */
+function correctionHttpError(err: unknown): never {
+  if (err instanceof MedicoachCorrectionError)
+    throw new HttpError(err.status, err.message, { ...err.extra, code: err.code });
+  if (err instanceof MedicoachCorrectionUnavailableError)
+    throw new HttpError(502, "medicoach couldn't be reached — try again in a minute", {
+      code: 'medicoach_unreachable',
+      technical: err.message,
+    });
+  throw err;
+}
+
+/** The prefill: what medicoach knows about the fixture's result, for the editor. */
+app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const { ref, deps } = await correctionTarget(
+    ra.tenant,
+    c.req.param('id'),
+    c.req.param('fixtureId'),
+  );
+  try {
+    const res = await getCorrectionPrefill(ra.tenant, ref, deps);
+    if (res.status === 'dry-run')
+      throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+        code: 'medicoach_not_configured',
+      });
+    return c.json(res.data satisfies ResultCorrectionPrefill);
+  } catch (err) {
+    return correctionHttpError(err);
+  }
+});
+
+/**
+ * Submit a correction. Smart club pre-checks the window (fixture day → day + 8, SAST; 409
+ * `correction_window_closed`), then forwards the draft with the client's idempotency key and
+ * the admin as the actor. On success it audits the change (from medicoach's answer), arms the
+ * "confirmed for the admin" of the corrected result (`correction-confirm.ts`) and queues a
+ * sync run for the union in the sync Lambda — never a pull inside this request.
+ */
+app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const seriesId = c.req.param('id');
+  const fixtureId = c.req.param('fixtureId');
+  const body = (await c.req.json().catch(() => null)) as Partial<
+    Record<keyof ResultCorrectionSubmitBody, unknown>
+  > | null;
+  if (!body || typeof body.draft !== 'object' || body.draft === null || Array.isArray(body.draft))
+    throw new HttpError(400, 'draft (the summary scorecard) is required');
+  if (typeof body.rev !== 'number' || !Number.isInteger(body.rev) || body.rev < 0)
+    throw new HttpError(400, "rev must be the prefill's rev");
+  if (
+    typeof body.idempotencyKey !== 'string' ||
+    !/^[A-Za-z0-9_-]{8,128}$/.test(body.idempotencyKey)
+  )
+    throw new HttpError(400, 'idempotencyKey must be 8–128 letters, digits, - or _');
+  if (body.overwriteScorerDraft !== undefined && typeof body.overwriteScorerDraft !== 'boolean')
+    throw new HttpError(400, 'overwriteScorerDraft must be true or false');
+  const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
+  const window = correctionWindow(fixture.date);
+  if (!window.open)
+    throw new HttpError(
+      409,
+      fixture.date
+        ? 'results can be corrected from the match day until 7 days after it'
+        : 'this fixture has no date, so its result cannot be corrected here',
+      { code: 'correction_window_closed', window },
+    );
+  // The result smart club holds now: the audit's "before", and the pending confirmation's
+  // baseline (read BEFORE medicoach writes, so the corrected result can't be mistaken for it).
+  const before = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
+  const beforeView = before ? toResultView(before) : null;
+  const email = ra.email || 'unknown';
+  let outcome: ResultCorrectionOutcome;
+  try {
+    const res = await submitCorrection(
+      ref,
+      {
+        tenant: ra.tenant,
+        rev: body.rev,
+        idempotencyKey: body.idempotencyKey,
+        ...(body.overwriteScorerDraft !== undefined
+          ? { overwriteScorerDraft: body.overwriteScorerDraft }
+          : {}),
+        draft: body.draft,
+        // Smart club keeps no display names for console users: the email names them.
+        actor: { name: email, email },
+      },
+      deps,
+    );
+    if (res.status === 'dry-run')
+      throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+        code: 'medicoach_not_configured',
+      });
+    outcome = res.data;
+  } catch (err) {
+    return correctionHttpError(err);
+  }
+  // A retry of a correction smart club already recorded (same key): nothing to arm or audit
+  // again. A replay smart club never recorded (its first answer was lost) is recorded now.
+  const pendingNow = await repo.getPendingCorrection(ra.tenant, seriesId, fixtureId);
+  const alreadyRecorded = pendingNow?.idempotencyKey === body.idempotencyKey;
+  if (!alreadyRecorded) {
+    await repo.putPendingCorrection(ra.tenant, {
+      seriesId,
+      fixtureId,
+      idempotencyKey: body.idempotencyKey,
+      correctedAt: now(),
+      correctedBy: email,
+      baseRecordedAt: beforeView?.recordedAt ?? null,
+      resultText: outcome.resultText,
+    });
+    // The cron may already have stored the corrected result while medicoach answered.
+    const current = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
+    if (current) await applyPendingCorrectionConfirmation(repo, ra.tenant, current);
+  }
+  auditResultCorrection(series, fixtureId, beforeView, outcome, !alreadyRecorded);
+  const syncQueued = await queueTenantSync(ra.tenant, 'result-correction');
+  return c.json({ ok: true, corrected: outcome, syncQueued } satisfies ResultCorrectionResponse);
+});
+
+/**
+ * Audit a result correction (target `fixture-result`, op `correct`): the result text before →
+ * after from medicoach's answer, and the figures smart club held before (scores, winner,
+ * method). The corrected figures arrive with the sync; the sync itself is not audited.
+ * `withDiff` false (a retry smart club already recorded): the target only, with no diff.
+ */
+function auditResultCorrection(
+  series: Series,
+  fixtureId: string,
+  before: FixtureResultView | null,
+  outcome: ResultCorrectionOutcome,
+  withDiff: boolean,
+): void {
+  safeAudit(() => {
+    const fixture = ((series.fixtures ?? []) as Array<Record<string, unknown>>).find(
+      (f) => f?.id === fixtureId,
+    );
+    const team = seriesTeamName(series);
+    const club = seriesTeamClub(series);
+    const match = fixture
+      ? matchLabel([
+          [team(fixture.home), club(fixture.home)],
+          [team(fixture.away), club(fixture.away)],
+        ])
+      : { label: '' };
+    auditTarget({
+      type: 'fixture-result',
+      id: `${series.id}#${fixtureId}`,
+      ...(match.label ? match : {}),
+      op: 'correct',
+      changes: withDiff
+        ? diffFields(
+            {
+              summary: outcome.previousResultText ?? before?.summary ?? null,
+              homeScore: before?.homeScore ?? null,
+              awayScore: before?.awayScore ?? null,
+              winner: before?.winner ?? null,
+              method: before?.method ?? null,
+            },
+            { summary: outcome.resultText },
+            { fields: ['summary', 'homeScore', 'awayScore', 'winner', 'method'] },
+          )
+        : [],
+      mentions: [{ type: 'series', id: String(series.id), label: series.name }],
+    });
+  });
+}
 
 /**
  * Audit a result confirmation (target `fixture-result`, id `<seriesId>#<fixtureId>`, labelled

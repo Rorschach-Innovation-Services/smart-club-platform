@@ -191,6 +191,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'fixture-result.unconfirm',
     entity: { type: 'fixture-result', param: ['id', 'fixtureId'] },
   },
+  'POST /series/:id/fixtures/:fixtureId/result/correction': {
+    action: 'fixture-result.correct',
+    entity: { type: 'fixture-result', param: ['id', 'fixtureId'] },
+  },
   'POST /clubs/:id/clash-hints': { skip: HINTS },
   'POST /competitions/preview': { skip: PARSE },
   'POST /competitions': { action: 'competition.create' },
