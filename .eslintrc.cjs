@@ -26,6 +26,8 @@ module.exports = {
     '*.config.js',
     '.eslintrc.cjs',
     'sst.config.ts',
+    // Generated (npm run vendor:mc-summary): medicoach's summary validator, never hand-edited.
+    'src/vendor',
   ],
   rules: {
     'react/prop-types': 'off',
