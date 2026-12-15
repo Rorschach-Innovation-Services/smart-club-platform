@@ -83,7 +83,8 @@ const ScoutingDataPage = lazy(() => import('./platform-scouting-data'));
 // rejects a bad label before the round-trip; the server remains authoritative (409/400
 // handled inline). Same rule for a new slug and a public address label (ADR 0024).
 const TENANT_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
-const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', '*'];
+// Mirrors the API's reserved slugs; 'scouting-pending' is the scouting uploads' staging prefix.
+const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', 'scouting-pending', '*'];
 function labelProblem(label: string, noun: 'slug' | 'address'): string | null {
   if (!TENANT_SLUG_RE.test(label))
     return `${noun} must be 2–32 chars: a lowercase letter, then lowercase letters, digits or hyphens, ending in a letter or digit`;

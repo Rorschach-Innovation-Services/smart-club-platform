@@ -46,16 +46,21 @@ export function provenanceLine(p: Provenance): string {
   return bits.join(' · ');
 }
 
-/** On every area's header: the client, the sources and any load errors. */
+/**
+ * On every area's header: the client, the sources and any load errors. A plain region, not a
+ * live one: only "loading…" is announced (its own status), so a background refetch doesn't read
+ * the whole bar out again; errors are their own alert beside it, not inside a status.
+ */
 export function ProvenanceBar() {
   const { provenance: p, loading } = useScoutingData();
   const [showFiles, setShowFiles] = useState(false);
   const n = p.fileNames.length;
   return (
-    <div className="sc-provenance" role="status" aria-label="Data sources">
+    <div className="sc-provenance" role="region" aria-label="Data sources">
       <div>
         <strong>{p.clientName}</strong>
-        {loading ? ' · loading…' : ` · ${provenanceLine(p).slice(p.clientName.length + 3)}`}
+        <span role="status">{loading ? ' · loading…' : ''}</span>
+        {!loading && ` · ${provenanceLine(p).slice(p.clientName.length + 3)}`}
         {!loading && n > 0 && (
           <button
             type="button"

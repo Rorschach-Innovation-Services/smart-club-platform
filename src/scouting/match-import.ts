@@ -44,6 +44,8 @@ export type FileKind = SourceKind | 'standard' | 'unknown';
 
 export interface ReadFile {
   name: string;
+  /** The caller's id for the file (a stored fileId, an upload row's id); carried onto its plan items. */
+  ref?: string;
   kind: FileKind;
   matches: ProMatch[];
   meta?: { competition?: string; externalId?: string };
@@ -640,6 +642,8 @@ export type Outcome =
 
 export interface PlanItem {
   name: string;
+  /** The file's `ref` (ReadFile), when the caller gave one: two files can share a name. */
+  ref?: string;
   kind: FileKind;
   outcome: Outcome;
   key?: string;
@@ -716,6 +720,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
     if (f.kind === 'unknown' || f.error) {
       items.push({
         name: f.name,
+        ...(f.ref ? { ref: f.ref } : {}),
         kind: f.kind,
         outcome: f.kind === 'unknown' ? 'unrecognised' : 'error',
         summary: f.error ?? '',
@@ -749,6 +754,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
       if (!existing && kind === 'ball-by-ball' && sameDayGame) {
         items.push({
           name: f.name,
+          ...(f.ref ? { ref: f.ref } : {}),
           kind: f.kind,
           outcome: 'conflict',
           key: sameDayGame.key,
@@ -776,6 +782,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
         changed.add(key);
         items.push({
           name: f.name,
+          ...(f.ref ? { ref: f.ref } : {}),
           kind: f.kind,
           outcome: 'new',
           key,
@@ -801,6 +808,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
         changed.add(existing.key);
         items.push({
           name: f.name,
+          ...(f.ref ? { ref: f.ref } : {}),
           kind: f.kind,
           outcome: 'adds-balls',
           key: existing.key,
@@ -821,6 +829,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
         changed.add(existing.key);
         items.push({
           name: f.name,
+          ...(f.ref ? { ref: f.ref } : {}),
           kind: f.kind,
           outcome: 'adds-scorecard',
           key: existing.key,
@@ -833,6 +842,7 @@ export function planImport(library: LibraryMatch[], files: ReadFile[]) {
       const same = kind === 'scorecard' ? identical(existing, m) : true;
       items.push({
         name: f.name,
+        ...(f.ref ? { ref: f.ref } : {}),
         kind: f.kind,
         outcome: same ? 'duplicate' : 'conflict',
         key: existing.key,

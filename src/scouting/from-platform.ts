@@ -281,6 +281,14 @@ export function formatLabel(f: SourceFixture): string {
   return '';
 }
 
+/**
+ * A derived match's id: `fx-<seriesId>-<fixtureId>`. Fixture ids repeat across series (importers
+ * number each series' fixtures f1…fn; the API keys results `<seriesId>#<fixtureId>`), so the
+ * series is part of it.
+ */
+export const fixtureMatchId = (f: Pick<SourceFixture, 'seriesId' | 'fixtureId'>) =>
+  `fx-${f.seriesId}-${f.fixtureId}`;
+
 export function scoutMatchFrom(
   f: SourceFixture,
   sc: SourceScorecard,
@@ -293,11 +301,12 @@ export function scoutMatchFrom(
   return {
     guessed,
     match: {
-      id: `fx-${f.fixtureId}`,
+      id: fixtureMatchId(f),
       date: f.date,
       event: formatLabel(f),
       stage: f.division || f.seriesName,
-      overs: f.maxOvers ?? 0,
+      // The allotment when the fixture records it; unknown (null), never guessed from a format.
+      overs: f.maxOvers || null,
       venue: f.venue ?? '',
       home: f.homeName,
       away: f.awayName,
@@ -327,7 +336,9 @@ export interface DerivedEvents {
   guessedSides: number;
   /** Scorecards with no fixture to place them. */
   orphans: number;
-  /** Date range of the scorecards. */
+  /** Scorecards whose fixture is known but that have no innings recorded. */
+  noInnings: number;
+  /** Date range of the scorecards turned into matches. */
   from: string | null;
   to: string | null;
 }
@@ -348,19 +359,28 @@ export function eventsFromPlatform(input: {
   const bySeries = new Map<string, { f: SourceFixture; m: ScoutMatch }[]>();
   let guessedSides = 0;
   let orphans = 0;
+  let noInnings = 0;
   let used = 0;
+  const dates: string[] = [];
   let withBalls = 0;
   for (const sc of input.scorecards) {
     const f = fixtures.get(`${sc.seriesId}|${sc.fixtureId}`);
-    if (!f || !sc.innings?.length) {
+    if (!f) {
       orphans++;
+      continue;
+    }
+    if (!sc.innings?.length) {
+      noInnings++;
       continue;
     }
     const { match, guessed } = scoutMatchFrom(f, sc, clubs);
     if (guessed) guessedSides++;
     if (match.detail === 'balls') withBalls++;
     used++;
-    bySeries.set(f.seriesId, [...(bySeries.get(f.seriesId) ?? []), { f, m: match }]);
+    dates.push(f.date);
+    const list = bySeries.get(f.seriesId);
+    if (list) list.push({ f, m: match });
+    else bySeries.set(f.seriesId, [{ f, m: match }]);
   }
   const events: ScoutingEvent[] = [];
   for (const [seriesId, list] of bySeries) {
@@ -388,16 +408,14 @@ export function eventsFromPlatform(input: {
     events.push({ ...ev, kind: 'league', profiles: [] });
   }
   events.sort((a, b) => b.dates.to.localeCompare(a.dates.to) || a.name.localeCompare(b.name));
-  const dates = input.scorecards
-    .map((sc) => fixtures.get(`${sc.seriesId}|${sc.fixtureId}`)?.date)
-    .filter((d): d is string => !!d)
-    .sort();
+  dates.sort();
   return {
     events,
     scorecards: used,
     withBalls,
     guessedSides,
     orphans,
+    noInnings,
     from: dates[0] ?? null,
     to: dates[dates.length - 1] ?? null,
   };
@@ -462,7 +480,7 @@ export function pathMatchesFromFixtures(
     const innings = Math.max(pair[0].innings.length, pair[1].innings.length);
     const faced = Math.max(0, ...pair.map((x) => x.balls ?? 0)) || null;
     out.push({
-      id: `fx-${f.fixtureId}`,
+      id: fixtureMatchId(f),
       site,
       competition,
       division,
@@ -491,17 +509,29 @@ export const pathKey = (m: PathMatch) =>
 
 /**
  * Uploaded results first (their exports carry overs and allotments), then the client's own
- * fixtures not already there.
+ * fixtures that aren't already there. `pathKey` (date and sides) only pairs a derived match with
+ * an uploaded one — each uploaded match stands in for one derived match at most — so a same-day
+ * double-header in one source keeps both games. Within a source, rows are trusted by id: the
+ * same id in two uploaded exports is one match.
  */
 export function mergePathMatches(uploaded: PathMatch[], derived: PathMatch[]): PathMatch[] {
-  const seen = new Set<string>();
   const ids = new Set<string>();
+  const uploadedByKey = new Map<string, number>();
   const out: PathMatch[] = [];
-  for (const m of [...uploaded, ...derived]) {
-    const k = pathKey(m);
-    if (seen.has(k) || ids.has(m.id)) continue;
-    seen.add(k);
+  for (const m of uploaded) {
+    if (ids.has(m.id)) continue;
     ids.add(m.id);
+    const k = pathKey(m);
+    uploadedByKey.set(k, (uploadedByKey.get(k) ?? 0) + 1);
+    out.push(m);
+  }
+  for (const m of derived) {
+    const k = pathKey(m);
+    const left = uploadedByKey.get(k) ?? 0;
+    if (left > 0) {
+      uploadedByKey.set(k, left - 1);
+      continue;
+    }
     out.push(m);
   }
   return out.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
@@ -598,7 +628,7 @@ export function parseFiles(
   // Pro: scorecards and ball-by-ball paired exactly as an upload is.
   const reads: ReadFile[] = files
     .filter((f) => f.kind === 'pro')
-    .map((f) => readFile(f.name, f.text));
+    .map((f) => ({ ...readFile(f.name, f.text), ref: f.fileId }));
   const plan = planImport([], reads);
   for (const it of plan.items) {
     if (it.outcome === 'error' || it.outcome === 'unrecognised')
@@ -606,13 +636,14 @@ export function parseFiles(
     else if (it.outcome === 'conflict') notes.push(`${it.name}: ${it.warnings.join(' ')}`);
   }
   // A ball-by-ball file counts only when the plan attached it (a new match, or the deliveries
-  // of a stored scorecard) — not when it conflicts with its scorecard and is left out.
+  // of a stored scorecard) — not when it conflicts with its scorecard and is left out. Counted
+  // by file id: two uploads can share a name.
   withBalls += new Set(
     plan.items
       .filter(
         (it) => it.kind === 'ball-by-ball' && (it.outcome === 'new' || it.outcome === 'adds-balls'),
       )
-      .map((it) => it.name),
+      .map((it) => it.ref ?? it.name),
   ).size;
   const proMatches = plan.save.sort(
     (a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id),
@@ -642,50 +673,6 @@ export function parseFiles(
   return { proMatches, results, events, withBalls, errors, notes };
 }
 
-/* ─── Names found in the client's data (settings suggestions) ─── */
+/* ─── Names found in the client's data (settings suggestions): detected-names.ts ─── */
 
-/**
- * Distinct names the client's own data uses, for the settings to suggest from. Sorted, deduped
- * (case-insensitively; the first spelling seen is kept).
- *
- * `unions` is always empty: neither upload format carries a union or association column (the
- * results export has Site, Competition, Division, Match Type, Date, Team 1/2 …; WebSports has
- * Competition, League, GameID, teams and deliveries), and no derived part names one.
- */
-export interface DetectedNames {
-  /** Team names in the uploaded pro scorecards and ball-by-ball (both sides, every match). */
-  proTeams: string[];
-  unions: string[];
-  /** Competition and division names from uploaded results and the client's own series. */
-  competitions: string[];
-  /** The client's own clubs. */
-  clubs: string[];
-}
-
-const distinctSorted = (names: Iterable<string | undefined | null>): string[] => {
-  const by = new Map<string, string>();
-  for (const n of names) {
-    const t = n?.trim().replace(/\s+/g, ' ');
-    if (!t) continue;
-    const k = t.toLocaleLowerCase();
-    if (!by.has(k)) by.set(k, t);
-  }
-  return [...by.values()].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
-};
-
-export function detectedNames(input: {
-  proMatches: Pick<ProMatch, 'home' | 'away'>[];
-  results: Pick<PathMatch, 'competition' | 'division'>[];
-  fixtures: Pick<SourceFixture, 'seriesName' | 'leagueName' | 'division'>[];
-  clubs: Pick<SourceClub, 'name'>[];
-}): DetectedNames {
-  return {
-    proTeams: distinctSorted(input.proMatches.flatMap((m) => [m.home, m.away])),
-    unions: [],
-    competitions: distinctSorted([
-      ...input.results.flatMap((m) => [m.competition, m.division]),
-      ...input.fixtures.flatMap((f) => [f.seriesName, f.leagueName, f.division]),
-    ]),
-    clubs: distinctSorted(input.clubs.map((c) => c.name)),
-  };
-}
+export { detectedNames, type DetectedNames } from './detected-names';

@@ -79,12 +79,15 @@ export interface Tracked {
   keys: string[];
   has: (clubKey: string) => boolean;
   toggle: (clubKey: string) => void;
+  /** Why the list can't be changed now (loading, or failed to load); null when it can. */
+  blocked: string | null;
 }
 export function useTracked(): Tracked {
-  const { change } = useScoutingData().lists;
+  const { change, blocked } = useScoutingData().lists;
   const keys = useListKeys('shortlist');
   return {
     keys,
+    blocked,
     has: (k) => keys.includes(k),
     toggle: (k) => {
       // Shown at once; undone with an error on show if the server refuses (ScoutListsNotice).
@@ -100,6 +103,8 @@ function TrackButton({ clubKey, tracked }: { clubKey: string; tracked: Tracked }
       type="button"
       className={`pw-track${on ? ' on' : ''}`}
       aria-pressed={on}
+      disabled={!!tracked.blocked}
+      title={tracked.blocked ?? undefined}
       onClick={(e) => {
         e.stopPropagation();
         tracked.toggle(clubKey);
@@ -1044,8 +1049,9 @@ function LeaderboardsView({
           </div>
         ) : (
           <RankBars
+            // Sides of one club share its clubKey: the side's label keeps each bar's id unique.
             rows={ranked.map(({ r, v }) => ({
-              id: r.clubKey,
+              id: `${r.clubKey}\u0000${r.label}`,
               label: r.label,
               value: metric === 'nrr' ? v - minNrr : v,
               text: fmt(v),
@@ -1055,7 +1061,7 @@ function LeaderboardsView({
               sub: `${r.played} played · ${pct(r.winPct)} won${scope === 'side' ? ` · ${r.club}` : ''}`,
             }))}
             max={metric === 'winPct' || metric === 'closeWins' ? 100 : undefined}
-            onPick={(id) => openClub(id)}
+            onPick={(id) => openClub(id.split('\u0000')[0])}
           />
         )}
         <div className="pv-bar-sub">
@@ -1094,8 +1100,9 @@ function PerformanceMapView({
   const rated = rows.filter((r) => r.played >= 3 && r.rrFor !== null && r.rrAgainst !== null);
   const avgFor = rated.length ? rated.reduce((n, r) => n + (r.rrFor ?? 0), 0) / rated.length : 0;
   const avgAg = rated.length ? rated.reduce((n, r) => n + (r.rrAgainst ?? 0), 0) / rated.length : 0;
+  // Sides of one club share its clubKey: the side's label keeps each point's id unique.
   const sides: MapPt[] = rated.map((r) => ({
-    id: r.clubKey,
+    id: `${r.clubKey}\u0000${r.label}`,
     label: r.label,
     sub: `${r.played} played · ${pct(r.winPct)} won`,
     x: avgFor ? Math.round(((r.rrFor ?? 0) / avgFor) * 100) : 100,
@@ -1162,7 +1169,7 @@ function PerformanceMapView({
             height={400}
             toneLabels={{ squad: 'Schools', third: 'Clubs', pool: 'Shortlisted' }}
             shortLabels={false}
-            onPick={(id) => openClub(id)}
+            onPick={(id) => openClub(id.split('\u0000')[0])}
           />
         )}
       </Figure>

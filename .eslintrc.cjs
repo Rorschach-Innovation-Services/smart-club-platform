@@ -3,10 +3,19 @@ const FIXTURES = {
   group: ['**/__fixtures__/**', '**/__fixtures__'],
   message: 'Test fixtures (invented data) are for tests only.',
 };
-const NO_API = ['../api', './api', '../../api'].map((name) => ({
-  name,
-  message: 'Scouting reads its data from its provider (src/scouting/data.tsx), not the api.',
-}));
+// Patterns, not exact paths, so `../api.ts` / `../api.js` are caught too. The app's global
+// queryClient (src/query.ts) is out as well: scouting reaches the cache through
+// useQueryClient(), which tests can give their own client.
+const NO_API = [
+  {
+    group: ['./api', './api.*', '../api', '../api.*', '../../api', '../../api.*'],
+    message: 'Scouting reads its data from its provider (src/scouting/data.tsx), not the api.',
+  },
+  {
+    group: ['./query', './query.*', '../query', '../query.*', '../../query', '../../query.*'],
+    message: 'Scouting reaches the query cache with useQueryClient(), not the global queryClient.',
+  },
+];
 
 module.exports = {
   root: true,
@@ -93,13 +102,13 @@ module.exports = {
       files: ['src/scouting/**/*.{ts,tsx}'],
       excludedFiles: TEST_FILES,
       rules: {
-        'no-restricted-imports': ['error', { paths: NO_API, patterns: [FIXTURES] }],
+        'no-restricted-imports': ['error', { patterns: [...NO_API, FIXTURES] }],
       },
     },
     {
       files: TEST_FILES.map((f) => `src/scouting/${f.replace(/^\*\*\//, '**/')}`),
       rules: {
-        'no-restricted-imports': ['error', { paths: NO_API }],
+        'no-restricted-imports': ['error', { patterns: NO_API }],
       },
     },
   ],

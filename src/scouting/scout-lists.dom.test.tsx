@@ -1,17 +1,17 @@
 /**
  * The client's shared lists (watch list, shortlist, pro tracking): what one operator changes,
- * another sees once their lists are read again; a change the server refuses is undone and says
- * so; and what an older build kept in this browser is moved (or discarded) only when the
- * operator asks. Invented names throughout.
+ * another sees once their lists are read again; a change the server refuses (or loses to another
+ * operator's) is undone and says so; nothing changes while the lists haven't loaded; and changes
+ * to one entry reach the server in order. Invented names throughout.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { renderWithProviders } from '../test-utils';
 import { ScoutingDataProvider, scoutingKeys, useDetectedNames } from './data';
 import { useTracked } from './results-scouting';
-import { ScoutListsNotice, legacyKey } from './scout-lists';
+import { ScoutListsNotice } from './scout-lists';
 import { useWatchlist } from './scouting-player';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import {
@@ -42,7 +42,12 @@ function Probe() {
           <li key={k}>{k}</li>
         ))}
       </ul>
-      <button type="button" onClick={() => watch.toggle(ANN)}>
+      <button
+        type="button"
+        disabled={!!watch.blocked}
+        title={watch.blocked ?? undefined}
+        onClick={() => watch.toggle(ANN)}
+      >
         {watch.has(ANN) ? 'Unwatch Ann' : 'Watch Ann'}
       </button>
     </div>
@@ -66,10 +71,14 @@ function renderProbe(source: FakeSource, loaders: ScoutingLoaders = fakeLoaders(
         );
   const refetch = () =>
     act(() => r.client.refetchQueries({ queryKey: scoutingKeys.lists(TEST_CLIENT.slug) }));
-  return { ...r, scope, items, refetch };
+  /** The button, once the lists have loaded and it can be used. */
+  const ready = async (name: string) => {
+    const b = await scope.findByRole('button', { name });
+    await waitFor(() => expect(b).toBeEnabled());
+    return b;
+  };
+  return { ...r, scope, items, refetch, ready };
 }
-
-beforeEach(() => localStorage.clear());
 
 describe('shared lists', () => {
   it('two operators: a change by one shows for the other once the lists are read again', async () => {
@@ -77,7 +86,8 @@ describe('shared lists', () => {
     const user = userEvent.setup();
     const a = renderProbe({ lists });
     const b = renderProbe({ lists });
-    await user.click(await a.scope.findByRole('button', { name: 'Watch Ann' }));
+    await b.ready('Watch Ann');
+    await user.click(await a.ready('Watch Ann'));
     // Shown at once for the operator who changed it, and stored for everyone.
     expect(a.items('Watch list')).toEqual(['Ann Owl|OWL']);
     await waitFor(() => expect(lists.entries.map((e) => e.key)).toEqual(['Ann Owl|OWL']));
@@ -106,7 +116,7 @@ describe('shared lists', () => {
     };
     const user = userEvent.setup();
     const p = renderProbe({ lists }, slow);
-    await user.click(await p.scope.findByRole('button', { name: 'Watch Ann' }));
+    await user.click(await p.ready('Watch Ann'));
     // Optimistic: on the list while the server answers.
     expect(p.items('Watch list')).toEqual(['Ann Owl|OWL']);
     await act(async () => refuse());
@@ -120,106 +130,97 @@ describe('shared lists', () => {
     expect(p.scope.queryByRole('alert')).toBeNull();
   });
 
-  it('says when the shared lists can’t be loaded', async () => {
+  it('says when the shared lists can’t be loaded, and allows no change until they are', async () => {
     const lists: ListStore = { entries: [], failLoad: 'lists unavailable' };
-    const p = renderProbe({ lists });
-    expect(await p.scope.findByRole('alert')).toHaveTextContent(
+    const loaders = fakeLoaders({ lists });
+    const user = userEvent.setup();
+    const p = renderProbe({ lists }, loaders);
+    const alert = await p.scope.findByRole('alert');
+    expect(alert).toHaveTextContent(
       'Shared lists (watch list, shortlist, tracking) couldn’t be loaded: lists unavailable',
     );
-  });
-});
-
-describe('moving this browser’s old lists', () => {
-  const slug = TEST_CLIENT.slug;
-  const seed = () => {
-    localStorage.setItem(
-      legacyKey(slug, 'watchlist'),
-      JSON.stringify(['Ann Owl|OWL', 'Bo Owl|OWL']),
-    );
-    localStorage.setItem(legacyKey(slug, 'shortlist'), JSON.stringify(['school:hilltop']));
-    localStorage.setItem(
-      legacyKey(slug, 'tracking'),
-      JSON.stringify({ 'Cal Kestrel|POOL': { status: 'called-up', at: '2026-11-01T00:00:00Z' } }),
-    );
-  };
-
-  it('offers, and moves only when asked; entries already shared are left alone', async () => {
-    seed();
-    // Another operator already watches Ann.
-    const lists = listStore([
-      {
-        list: 'watchlist',
-        key: 'Ann Owl|OWL',
-        at: '2026-12-01T00:00:00Z',
-        by: 'other@example.test',
-      },
-    ]);
-    const loaders = fakeLoaders({ lists });
-    const user = userEvent.setup();
-    const p = renderProbe({ lists }, loaders);
-    const offer = await p.scope.findByRole('region', { name: 'Saved entries from this browser' });
-    expect(offer).toHaveTextContent('4 saved entries from this browser');
-    // Nothing is uploaded until the operator asks.
+    // A change now would replace the whole list with one entry: the button is off, and says why.
+    const watch = p.scope.getByRole('button', { name: 'Watch Ann' });
+    expect(watch).toBeDisabled();
+    expect(watch).toHaveAttribute('title', expect.stringMatching(/couldn’t be loaded/));
     expect(loaders.calls.filter((c) => c.startsWith('list:'))).toEqual([]);
-    await user.click(
-      within(offer).getByRole('button', { name: 'Move to Test Club’s shared lists' }),
-    );
+    // Retry, once the server answers again: the lists load and can be changed.
+    delete lists.failLoad;
+    lists.entries.push({
+      list: 'watchlist',
+      key: 'Bo Owl|OWL',
+      at: '2026-12-01T00:00:00Z',
+      by: 'other@example.test',
+    });
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    await user.click(await p.ready('Watch Ann'));
     await waitFor(() =>
-      expect(p.scope.queryByRole('region', { name: 'Saved entries from this browser' })).toBeNull(),
+      expect(lists.entries.map((e) => e.key)).toEqual(['Bo Owl|OWL', 'Ann Owl|OWL']),
     );
-    expect(loaders.calls.filter((c) => c.startsWith('list:'))).toEqual([
-      'list:watchlist:add:Bo Owl|OWL',
-      'list:shortlist:add:school:hilltop',
-      'list:tracking:add:Cal Kestrel|POOL',
-    ]);
-    expect(lists.entries.map((e) => [e.list, e.key, e.status, e.by])).toEqual([
-      ['watchlist', 'Ann Owl|OWL', undefined, 'other@example.test'],
-      ['watchlist', 'Bo Owl|OWL', undefined, 'operator@example.test'],
-      ['shortlist', 'school:hilltop', undefined, 'operator@example.test'],
-      ['tracking', 'Cal Kestrel|POOL', 'called-up', 'operator@example.test'],
-    ]);
-    expect(p.items('Watch list')).toEqual(['Ann Owl|OWL', 'Bo Owl|OWL']);
-    expect(p.items('Shortlist')).toEqual(['school:hilltop']);
-    expect(localStorage.length).toBe(0);
+    expect(p.items('Watch list')).toEqual(['Bo Owl|OWL', 'Ann Owl|OWL']);
   });
 
-  it('keeps what didn’t move, and says why', async () => {
-    seed();
-    const lists: ListStore = { entries: [], failChanges: 'the server is unavailable' };
-    const user = userEvent.setup();
-    const p = renderProbe({ lists });
-    const offer = await p.scope.findByRole('region', { name: 'Saved entries from this browser' });
-    await user.click(within(offer).getByRole('button', { name: /^Move to/ }));
-    expect(await p.scope.findByRole('alert')).toHaveTextContent('the server is unavailable');
-    expect(
-      p.scope.getByRole('region', { name: 'Saved entries from this browser' }),
-    ).toHaveTextContent('4 saved entries');
-    expect(JSON.parse(localStorage.getItem(legacyKey(slug, 'watchlist'))!)).toEqual([
-      'Ann Owl|OWL',
-      'Bo Owl|OWL',
-    ]);
-  });
-
-  it('discards them without uploading anything', async () => {
-    seed();
+  it('sends changes to one entry in order: add then remove ends removed', async () => {
     const lists = listStore();
     const loaders = fakeLoaders({ lists });
+    const order: string[] = [];
+    let releaseAdd!: () => void;
+    const addHeld = new Promise<void>((res) => (releaseAdd = res));
+    const slow: ScoutingLoaders = {
+      ...loaders,
+      async changeList(list, change) {
+        order.push(`start:${change.op}`);
+        if (change.op === 'add') await addHeld;
+        const r = await loaders.changeList(list, change);
+        order.push(`end:${change.op}`);
+        return r;
+      },
+    };
     const user = userEvent.setup();
-    const p = renderProbe({ lists }, loaders);
-    const offer = await p.scope.findByRole('region', { name: 'Saved entries from this browser' });
-    await user.click(within(offer).getByRole('button', { name: 'Discard' }));
-    expect(p.scope.queryByRole('region', { name: 'Saved entries from this browser' })).toBeNull();
-    expect(localStorage.length).toBe(0);
+    const p = renderProbe({ lists }, slow);
+    await user.click(await p.ready('Watch Ann'));
+    await user.click(p.scope.getByRole('button', { name: 'Unwatch Ann' }));
+    expect(p.items('Watch list')).toEqual([]);
+    // The remove waits for the add to be answered.
+    expect(order).toEqual(['start:add']);
+    await act(async () => releaseAdd());
+    await waitFor(() =>
+      expect(order).toEqual(['start:add', 'end:add', 'start:remove', 'end:remove']),
+    );
     expect(lists.entries).toEqual([]);
-    expect(loaders.calls.filter((c) => c.startsWith('list:'))).toEqual([]);
+    // The add's answer never puts Ann back on show while her removal is pending, and the lists
+    // are read again once both have settled.
+    await waitFor(() => expect(loaders.calls.filter((c) => c === 'lists').length).toBe(2));
+    expect(p.items('Watch list')).toEqual([]);
   });
 
-  it('offers nothing when this browser kept nothing for the client', async () => {
-    localStorage.setItem(legacyKey('another', 'watchlist'), JSON.stringify(['Ann Owl|OWL']));
-    const p = renderProbe({ lists: listStore() });
-    await p.scope.findByRole('button', { name: 'Watch Ann' });
-    await waitFor(() => expect(p.client.getQueryData(scoutingKeys.lists(slug))).toBeTruthy());
-    expect(screen.queryByRole('region', { name: 'Saved entries from this browser' })).toBeNull();
+  it('undoes a change that lost to another operator’s, and reads the lists again', async () => {
+    const lists = listStore();
+    const loaders = fakeLoaders({ lists });
+    const racing: ScoutingLoaders = {
+      ...loaders,
+      async changeList(list, change) {
+        // Another operator's change landed first.
+        lists.entries.push({
+          list: 'watchlist',
+          key: 'Cy Owl|OWL',
+          at: '2026-12-15T09:00:00Z',
+          by: 'other@example.test',
+        });
+        loaders.calls.push(`list:${list}:${change.op}:${change.key}`);
+        throw Object.assign(new Error('The list changed while saving'), {
+          status: 409,
+          code: 'list_conflict',
+        });
+      },
+    };
+    const user = userEvent.setup();
+    const p = renderProbe({ lists }, racing);
+    await user.click(await p.ready('Watch Ann'));
+    expect(await p.scope.findByRole('alert')).toHaveTextContent(
+      'Couldn’t save “Ann Owl” to the shared watch list — another operator changed it at the same time. The change was undone; try again.',
+    );
+    await waitFor(() => expect(p.items('Watch list')).toEqual(['Cy Owl|OWL']));
   });
 });
 

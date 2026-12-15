@@ -69,6 +69,24 @@ Upload is three steps: `POST …/files/presign` (300 s presigned PUT), the brows
 file, then `POST …/files` commits it. Reading is `GET …/files`: the manifest plus a 300 s
 presigned GET per file.
 
+The PUT goes to a staging prefix, `scouting-pending/<slug>/<kind>/<fileId>.csv` (in
+`dev:local`, `local/scouting-pending/…`), that the commit copies from. Uncommitted uploads
+there expire within a day. `scouting-pending` is a reserved client slug (the new-client form
+refuses it too). The PUT is bound to the byte count given at presign (Content-Length is
+signed), so the browser presigns and PUTs the same `Blob`.
+
+How the data page words each failure:
+
+| Failure                                     | Says                                                                                | Retried by the next **Upload** |
+| ------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------ |
+| PUT `403` (link expired, or size differs)   | "The upload link expired or the file changed — try again."                          | yes                            |
+| Request never reached the server            | "The upload didn’t reach the server. Check your connection and try again."          | yes                            |
+| Commit `409 upload_changed`                 | "The file changed while it was being saved — upload it again."                      | yes                            |
+| Commit `409 commit_conflict` (or other 409) | "Another upload was saving at the same moment — try again." (the file list reloads) | yes                            |
+| Commit `409 duplicate`                      | "Already uploaded as “<name>”."                                                     | no                             |
+| Anything unexpected                         | "Something went wrong uploading this file — try again." (reported to Sentry)        | yes                            |
+| Delete `503 storage_unavailable` (or 5xx)   | "Couldn’t delete <name> — try again." (the row stays)                               | —                              |
+
 ### Settings per client
 
 One item, `TENANT#<slug>#SCOUTCFG` / `SCOUTCFG`, edited on the data page, where the settings
@@ -91,6 +109,20 @@ These replace what the standalone app hard-coded for the Lions: `FOCUS_BY_TENANT
 `scouting-focus.ts` and the Gauteng competition names in `pathways.ts` (Johnny Waite, Gauteng
 Cup High, Petrian, Enza). The generic tier rules stay built in.
 
+The settings carry a `version`. The form saves with `ifVersion` (the version it was filled
+from); a save another operator's has overtaken is a `409 settings_conflict`, and the card says
+"Someone else saved these settings while you were editing. Reload to see theirs, then make
+your change again." with **Reload**, keeping what was typed until then. The card is keyed on
+the client only, so a refetch (after an upload, on window focus) never clears unsaved edits:
+newer settings are taken up only while nothing is being edited. Uploads and deletes refresh
+the files and the derived parts, not the settings or the lists.
+
+The data page reads its suggestions without the dashboards' provider: the stored pro and
+results files' text, and the `fixtures` and `clubs` parts, under the dashboards' own cache
+keys (`src/scouting/keys.ts`), through `detectedNamesFromSources()`
+(`src/scouting/detected-names.ts`). It never loads the register, clearances or scorecards,
+and its chunk doesn't carry the dashboards' builders.
+
 ### The browser computes everything
 
 The API stores and serves. The browser parses the CSVs, maps the derived parts and runs the
@@ -98,7 +130,16 @@ analytics (ADR 0004). `ScoutingDataProvider` (`src/scouting/data.tsx`) loads eve
 manifest, each file's text and the settings, keyed by slug, and hands the views
 `ScoutingEvent[]`, `ProMatch[]` and `PathMatch[]`. The views read only from the provider,
 never from the platform API module and never from bundled samples. ESLint enforces both: no
-`../api` imports in `src/scouting/**`, and no `__fixtures__` imports outside tests.
+`api` (or `api.ts`) and no global `query` imports in `src/scouting/**` (the cache is reached
+with `useQueryClient()`), and no `__fixtures__` imports outside tests.
+
+The parse runs again only when some data really changed: each stage is memoised on the
+queries' data references, which TanStack Query keeps while a refetch returns equal data. The
+parts and the file list are not refetched on window focus; uploads and deletes invalidate them.
+A read that fails after data loaded earlier is a provenance note ("couldn’t be refreshed …
+showing what was loaded earlier"), not an "Incomplete" error, and the page's flag check only
+takes the page down on a `403`/`404` or when nothing has loaded ("Couldn’t refresh
+<client>’s scouting settings — showing the ones loaded earlier." otherwise).
 
 Raw files rather than parsed JSON means a parser fix applies to every file already uploaded,
 and the stored file is the original export.
@@ -109,7 +150,10 @@ A v1 synced scorecard has batting, bowling and fall of wickets. It has no dot ba
 over-by-over record, no deliveries and no fielding team name. So derived matches carry
 `detail: 'scorecard'`, bowlers' `dots: null` and an empty `perOver`. Dot-ball figures render
 as "n/a — scorecard only". The worm, runs per over, phases and wagon wheels are hidden for
-those matches, with the reason shown. Nothing is zero-filled.
+those matches, with the reason shown. The overs allotted come from the fixture's `maxOvers`;
+without it a derived match's `overs` is `null` ("n/a" in the Ovs column, "<faced> overs
+(allotment n/a)" on the match) and its phases are not shown, since they are cut from the
+allotment and a format's overs are never guessed. Nothing is zero-filled.
 
 Medicoach scorecard v2 adds three optional fields per innings, additively: `dots` on batters
 and bowlers, `perOver` (`[over, runs, wickets]`) and `balls` (every delivery, the tuple in
@@ -119,12 +163,15 @@ are heavy: a card whose serialized size passes 350 KB is stored without `balls` 
 per-over stay; `SCORECARD_ITEM_MAX_BYTES` in `medicoach-sync/scorecard-fetch.ts`). The
 captain's report form never receives the v2 fields (`formInnings`, `captains-reports.ts`).
 
-Two things in `balls` are not ordinary deliveries. A batting-side penalty arrives between
-deliveries as `[over, ball, '', '', 0, 'pen', runs, 0, -1]`: its runs count to the over and the
-innings, but it is not a ball faced or bowled, not a dot and never a player
-(`isLegalBall` in `scouting-matches.ts`; players come from the card's batting and bowling
-tables only). Zone `-1` means no zone (no scoring shot, or a shot Medicoach holds only as a
-legacy section); wagon wheels skip it.
+Some entries in `balls` are not deliveries: any entry with an empty bowler (`isDelivery` in
+`scouting-matches.ts`). A batting-side penalty arrives between deliveries as
+`[over, ball, '', '', 0, 'pen', runs, 0, -1]`: its runs count to the over and the innings. An
+off-ball wicket (retired out, run out backing up before the ball) arrives as
+`[over, ball, dismissedBatter, '', 0, '', 0, 1, -1]`: its wicket counts to the over and the
+innings (the worm's and Manhattan's fall-of-wicket markers, the phase wickets). Neither is a
+ball faced or bowled, a dot, a bowler's wicket or a player (`isLegalBall`; players come from the
+card's batting and bowling tables only). Zone `-1` means no zone (no scoring shot, or a shot
+Medicoach holds only as a legacy section); wagon wheels skip it.
 
 Uploaded scorecards get the same caution: a Scorecard CSV whose innings stops short of the
 match's overs without being bowled out (and short of its target, for a chase) may be
@@ -134,7 +181,16 @@ rain-shortened game looks the same.
 Which side batted is matched to the fixture, not taken from the scorecard's batting team name
 (the scorer's label can differ from the club's). The rule is in the top comment of
 `src/scouting/from-platform.ts`. Matches where the side had to be guessed from innings order
-are counted on the provenance bar.
+are counted on the provenance bar, as are cards with no fixture ("had no fixture to place
+them") and cards with no innings ("had no innings recorded"); neither counts in the date
+range.
+
+A derived match's id is `fx-<seriesId>-<fixtureId>`: importers number every series' fixtures
+f1…fn (the API keys results `<seriesId>#<fixtureId>`), so the fixture id alone repeats. Results
+from uploads and from the client's fixtures merge by pairing (`mergePathMatches`): the same
+date and sides pair a derived match with an uploaded one (the uploaded one is kept, each
+uploaded match standing in for one derived match at most); within one source, rows are told
+apart by id, so a same-day double-header keeps both games.
 
 ### Every screen says whose data it is
 
@@ -155,12 +211,11 @@ other. `GET …/scouting/lists` reads all three; `POST …/scouting/lists/:list`
 (add, a tracking status, or remove). A list holds at most 2,000 entries; a `COUNT#<list>` row
 updated in the same transaction as the entry makes the cap exact. Changes are audited as
 `scouting.list-change`. The page shows a change at once and undoes it, with the reason, if the
-server refuses it.
-
-These lists used to live in each operator's browser (`localStorage`, `smartclub.<slug>.*`).
-When a browser still holds entries under the old keys, a banner offers to move them to the
-client's shared lists or discard them; nothing is sent without the operator asking, and
-nothing new is written to the browser.
+server refuses it (a `409 list_conflict`, a change that lost a race with another operator's,
+reads "another operator changed it at the same time"). Changes to one entry are queued and
+sent in order, and the lists are read again once every change has settled. While the lists
+are loading or failed to load, every list button is disabled with the reason, so a change
+can't write over a list the page hasn't read. Nothing is stored in the browser.
 
 ### Pending clearances
 
@@ -175,9 +230,12 @@ selection shortlist) and Leaderboards, Professional team (squad leaderboard, Cal
 Exits for the squad and filters shown), and the Schools or Pyramid shortlist. Each workbook is
 named `<client> – <view> – YYYY-MM-DD.xlsx` and opens on an About sheet: the client, the data
 sources (the provenance line), when and by whom it was exported, and "Confidential — selection
-use". exceljs is loaded on first export only (`src/scouting/export.ts`). "Print / Save as PDF"
-prints the page alone (no navigation or buttons) with the client, the sources and the date at
-the top of every page and the confidentiality line at the foot.
+use". exceljs is loaded on first export only (`src/scouting/export.ts`). The file name drops path,
+reserved and control characters. "Print / Save as PDF" prints the page alone (no navigation or
+buttons) with the client, the sources and the date at the top of every page and the
+confidentiality line at the foot. The print rules are scoped to a page holding the scouting
+root (`.sc-page`, `body:has(.sc-page)`), so the stylesheet, once loaded, never hides buttons or
+navigation when another page is printed.
 
 ## Consequences
 
@@ -199,8 +257,7 @@ the top of every page and the confidentiality line at the foot.
   deletes or replaces the file. See [POPIA](../guides/popia-compliance.md#scouting).
 - **Shared lists hold names on the server.** The watch list, shortlist and tracking entries
   are player or club names. They are erased with the tenant and when a named player is erased
-  (the entries and their audit records). The old per-browser copies are gone once an operator
-  moves or discards them; until then they stay in that browser.
+  (the entries and their audit records).
 - **Exports are files the operator holds.** An exported workbook or PDF leaves the platform:
   no erasure reaches it. The About sheet and the printed footer say it is confidential.
 - **Tenant erasure** removes the manifest, the settings and every object under
@@ -216,6 +273,13 @@ the top of every page and the confidentiality line at the foot.
   scorecards and about 4.9 s for 6,000 and 9,000 on a developer laptop, after pairing uploads
   by day rather than across the whole library. Beyond that, caching or server-side summaries
   would be needed.
+
+## Follow-ups
+
+- **Pools and journeys are not loaded yet.** `ScoutingData.pools` and `.journeys` are always
+  empty: no loader reads scouting reports or player-journey records for a client. The views
+  that need them keep their code and say what they need (see Consequences). Loading them is a
+  follow-up; no issue is filed for it yet.
 
 ## Alternatives considered
 

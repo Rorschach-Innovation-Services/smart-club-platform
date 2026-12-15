@@ -35,7 +35,8 @@ export interface ScoutTeamResult {
   event: string;
   stage: string;
   opp: HubCode;
-  overs: number;
+  /** Overs allotted; null when the source doesn't record it. */
+  overs: number | null;
   batted: string;
   scored: string;
   conceded: string;
@@ -72,7 +73,8 @@ export interface ScoutFixture {
   date: string;
   event: string;
   stage: string;
-  overs: number;
+  /** Overs allotted; null when the source doesn't record it. */
+  overs: number | null;
   venue: string;
   battingFirst: string;
   chasing: string;

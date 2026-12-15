@@ -106,9 +106,14 @@ export interface SourceScorecardInnings {
    */
   perOver?: [number, number, number][];
   /**
-   * Optional (Medicoach scorecard v2, additive): every delivery, in order —
-   * [over (0-based), ball in over (1-based, legal and illegal), batter, bowler, runs off the bat,
+   * Optional (Medicoach scorecard v2, additive): every entry of the innings, in order —
+   * [over (0-based), slot in over (1-based, counts every entry), batter, bowler, runs off the bat,
    *  extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs, wicket 0|1, zone].
+   * Names are resolved server-side from Medicoach's batter/bowler orders; '' = none.
+   * An entry with bowler '' is NOT a delivery: a batting-side penalty ([o,s,'','',0,'pen',runs,0,-1])
+   * or a wicket off the ball, e.g. retired out or Mankad ([o,s,batter,'',0,'',0,1,-1]). The slot
+   * is therefore not a legal-ball count. On a delivery, `wicket: 1` is not always the striker —
+   * fallOfWickets names the batter, in the same order.
    * Zone is 0–7 in Medicoach's order (third man … fine leg), -1 when no scoring shot.
    * The same tuple as ScoutInnings.balls (scouting-matches.ts). Absent = unknown.
    */
@@ -221,6 +226,16 @@ export interface ScoutSettings {
   websportsMinLeagueGames: number;
 }
 
+/**
+ * GET / PUT …/settings response: the settings plus their `version` (0 until first saved; absent
+ * on rows stored before versions existed). A PUT may carry `ifVersion` (the version it read):
+ * when the stored settings have moved on it is a 409 `settings_conflict` and nothing is written.
+ * Without `ifVersion` the last writer wins.
+ */
+export type ScoutSettingsResponse = ScoutSettings & { version?: number };
+/** PUT …/settings body. */
+export type ScoutSettingsUpdate = ScoutSettings & { ifVersion?: number };
+
 /* ─── Shared lists: /platform/tenants/:slug/scouting/lists ─── */
 
 /**
@@ -251,7 +266,8 @@ export interface ScoutLists {
 /**
  * POST …/lists/:list — one change, so two operators never overwrite each other:
  * add (or update a tracking status) or remove one key. Answers the stored entry, or
- * { removed: key }. At most 2,000 entries per list.
+ * { removed: key }. At most 2,000 entries per list. A change that loses a race with another
+ * operator's change to the same entry is a 409 `list_conflict` (nothing written).
  */
 export interface ScoutListChange {
   op: 'add' | 'remove';

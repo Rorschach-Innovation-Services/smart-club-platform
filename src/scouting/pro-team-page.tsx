@@ -146,7 +146,7 @@ const overs = (balls: number) => `${Math.floor(balls / 6)}${balls % 6 ? `.${ball
 
 type TrackStatus = ScoutTrackStatus;
 function useTracking() {
-  const { entries, change } = useScoutingData().lists;
+  const { entries, change, blocked } = useScoutingData().lists;
   const map = useMemo(() => {
     const m: Record<string, { status: TrackStatus; at: string }> = {};
     for (const e of entries)
@@ -155,6 +155,8 @@ function useTracking() {
   }, [entries]);
   return {
     map,
+    /** Why tracking can't be changed now (the lists are loading or failed); null when it can. */
+    blocked,
     status: (key: string) => map[key]?.status ?? null,
     set: (key: string, status: TrackStatus | null) => {
       // Shown at once; undone with an error on show if the server refuses (ScoutListsNotice).
@@ -3047,6 +3049,8 @@ function TrackButtons({
       <button
         type="button"
         className={`pro-tbtn${status ? ' on' : ''}`}
+        disabled={!!tracking.blocked}
+        title={tracking.blocked ?? undefined}
         onClick={() => tracking.set(cKey, status ? null : 'tracked')}
         aria-pressed={!!status}
       >
@@ -3056,6 +3060,8 @@ function TrackButtons({
         <button
           type="button"
           className={`pro-tbtn call${status === 'called-up' ? ' on' : ''}`}
+          disabled={!!tracking.blocked}
+          title={tracking.blocked ?? undefined}
           onClick={() => tracking.set(cKey, status === 'called-up' ? 'tracked' : 'called-up')}
           aria-pressed={status === 'called-up'}
         >

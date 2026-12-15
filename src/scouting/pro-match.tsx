@@ -44,11 +44,12 @@ function wormFromBalls(inn: ScoutInnings): WormPt[] {
   let legal = 0;
   let wkts = 0;
   let over = 0;
-  for (const [o, , , , bat, extra, extraRuns, wicket] of inn.balls ?? []) {
+  for (const [o, , , bowler, bat, extra, extraRuns, wicket] of inn.balls ?? []) {
     if (o !== over && legal) pts.push({ over: legal / 6, runs, wkt: null });
     over = o;
     runs += bat + extraRuns;
-    if (isLegalBall(extra)) legal++;
+    // An off-ball wicket or a penalty: no ball, but its wicket or runs still count.
+    if (isLegalBall(extra, bowler)) legal++;
     if (wicket) {
       wkts++;
       pts.push({ over: legal / 6, runs, wkt: wkts, batter: inn.fow[wkts - 1]?.batter });

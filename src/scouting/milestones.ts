@@ -64,7 +64,7 @@ export interface Line {
 
 /* ─── Reading the sources ─── */
 
-export const formatOfEvent = (event: string, overs?: number): Format => {
+export const formatOfEvent = (event: string, overs?: number | null): Format => {
   const e = event.toLowerCase();
   if (/day|time|first class/.test(e)) return 'Multi-day';
   if (/t20|\b20\b|twenty/.test(e) || overs === 20) return 'T20';

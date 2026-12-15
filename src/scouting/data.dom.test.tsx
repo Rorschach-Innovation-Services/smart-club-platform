@@ -132,7 +132,7 @@ describe('a client with no data yet', () => {
       await user.click(screen.getByRole('tab', { name: area }));
       expect(screen.getByText(/No scorecards or uploads for Test Club yet/)).toBeTruthy();
       expect(
-        within(screen.getByRole('status', { name: 'Data sources' })).getByText('Test Club'),
+        within(screen.getByRole('region', { name: 'Data sources' })).getByText('Test Club'),
       ).toBeTruthy();
     }
   });
@@ -141,7 +141,7 @@ describe('a client with no data yet', () => {
 describe('a client’s synced scorecards', () => {
   it('says whose data it is and where it came from, on every area', async () => {
     renderApp(DERIVED);
-    const bar = await screen.findByRole('status', { name: 'Data sources' });
+    const bar = await screen.findByRole('region', { name: 'Data sources' });
     await within(bar).findByText(/2 synced scorecards \(Oct 2026–Nov 2026, scorecard detail\)/);
     expect(bar.textContent).toMatch(/Owls Union/);
     expect(bar.textContent).toMatch(/0 uploaded files/);
@@ -149,7 +149,7 @@ describe('a client’s synced scorecards', () => {
     const user = userEvent.setup();
     for (const area of ['Schools', 'Professional team', 'Pathways']) {
       await user.click(screen.getByRole('tab', { name: area }));
-      expect(screen.getByRole('status', { name: 'Data sources' }).textContent).toMatch(
+      expect(screen.getByRole('region', { name: 'Data sources' }).textContent).toMatch(
         /^Owls Union/,
       );
     }
@@ -168,11 +168,72 @@ describe('a client’s synced scorecards', () => {
   });
 
   it('opens a scorecard-only match without inventing its overs', async () => {
-    renderApp(DERIVED, '?event=platform-s1&match=fx-f1');
+    renderApp(DERIVED, '?event=platform-s1&match=fx-s1-f1');
     expect(
       await screen.findByText(/Run progression, runs per over and phases: n\/a — scorecard only/),
     ).toBeTruthy();
     expect(screen.queryByRole('img', { name: 'Runs per over' })).toBeNull();
+  });
+
+  it('shows the overs allotted as n/a, and no phases, when the fixture doesn’t record them', async () => {
+    const perOver: [number, number, number][] = Array.from({ length: 20 }, (_, k) => [k + 1, 7, 0]);
+    const withOvers = (i: SourceScorecardInnings) => ({ ...i, perOver });
+    const source: FakeSource = {
+      ...DERIVED,
+      fixtures: [{ ...fixture('f1', '2026-10-04'), maxOvers: null }],
+      scorecards: [
+        {
+          ...DERIVED.scorecards![0],
+          innings: DERIVED.scorecards![0].innings.map(withOvers),
+        },
+      ],
+    };
+    renderApp(source, '?event=platform-s1&match=fx-s1-f1');
+    expect(await screen.findAllByText('20.0 overs (allotment n/a)')).toHaveLength(2);
+    // The over-by-over record is there, but phases are cut from the allotment: not guessed.
+    expect(
+      screen.getByText('n/a — the overs allotted aren’t recorded for this match'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Phase' })).toBeNull();
+    expect(screen.queryByText(/Powerplay first 30%/)).toBeNull();
+  });
+
+  it('lists a match with no recorded allotment as n/a overs', async () => {
+    renderApp(
+      { ...DERIVED, fixtures: [{ ...fixture('f1', '2026-10-04'), maxOvers: null }] },
+      '?event=platform-s1',
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('tab', { name: 'Matches' }));
+    const row = screen.getAllByRole('row')[1];
+    expect(within(row).getByText('n/a')).toBeTruthy();
+  });
+
+  it('opens the first competition, with a note, when the link names one the data hasn’t', async () => {
+    renderApp(DERIVED, '?event=platform-gone');
+    expect(
+      await screen.findByText(
+        'The competition in this link isn’t in Owls Union’s data — showing Sunday League 2026 instead.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No synced scorecards or WebSports uploads/)).toBeNull();
+    expect((screen.getByLabelText('Competition') as HTMLSelectElement).value).toBe('platform-s1');
+  });
+
+  it('says a synced card with no innings has none — not that it had no fixture', async () => {
+    renderApp({
+      ...DERIVED,
+      scorecards: [
+        ...DERIVED.scorecards!,
+        { seriesId: 's1', fixtureId: 'f3', fetchedAt: '2026-12-01T00:00:00Z', innings: [] },
+      ],
+      fixtures: [...DERIVED.fixtures!, fixture('f3', '2026-12-20')],
+    });
+    const bar = await screen.findByRole('region', { name: 'Data sources' });
+    await within(bar).findByText('1 synced scorecard had no innings recorded and is left out.');
+    // Its date isn't in the range.
+    expect(bar.textContent).toMatch(/2 synced scorecards \(Oct 2026–Nov 2026/);
+    expect(bar.textContent).not.toMatch(/no fixture to place/);
   });
 
   it('lists what didn’t load, so partial data never reads as complete', async () => {
@@ -209,6 +270,8 @@ describe('a client’s synced scorecards', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('tab', { name: 'Player register' }));
     const watch = screen.getAllByRole('button', { name: /watch/i })[0];
+    // Usable once the shared lists have loaded.
+    await waitFor(() => expect(watch).toBeEnabled());
     await user.click(watch);
     await waitFor(() => expect(lists.entries).toHaveLength(1));
     expect(lists.entries[0]).toMatchObject({ list: 'watchlist', key: expect.stringMatching(/\|/) });
@@ -255,7 +318,7 @@ describe('uploaded files’ download URLs (presigned for 300 s)', () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    const bar = await screen.findByRole('status', { name: 'Data sources' });
+    const bar = await screen.findByRole('region', { name: 'Data sources' });
     await within(bar).findByText(/1 uploaded file/);
     expect(bar.textContent).not.toMatch(/couldn’t be downloaded/);
     expect(fetchFileText.mock.calls.map(([u]) => u)).toEqual(['https://uploads.test/f1?sig=fresh']);
@@ -270,7 +333,7 @@ describe('uploaded files’ download URLs (presigned for 300 s)', () => {
         <ScoutingApp slug="testclub" loaders={loaders} />
       </MemoryRouter>,
     );
-    const bar = await screen.findByRole('status', { name: 'Data sources' });
+    const bar = await screen.findByRole('region', { name: 'Data sources' });
     await within(bar).findByText(/1 uploaded file/);
     expect(loaders.calls.filter((c) => c === 'files')).toHaveLength(1);
     expect(loaders.calls).toContain('file:mem://0');

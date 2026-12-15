@@ -785,7 +785,9 @@ export function MatchDashboard({
               </div>
               <div className="mx-meta">
                 {'overs' in s && s.overs
-                  ? `${s.overs} of ${match.overs} overs`
+                  ? match.overs != null
+                    ? `${s.overs} of ${match.overs} overs`
+                    : `${s.overs} overs (allotment n/a)`
                   : 'No score recorded'}
               </div>
             </div>
@@ -864,43 +866,47 @@ export function MatchDashboard({
                         <div>
                           <div className="card-title">By phase</div>
                           <div className="card-sub">
-                            Powerplay first 30% of {match.overs} overs · death last 20%
+                            {match.overs != null
+                              ? `Powerplay first 30% of ${match.overs} overs · death last 20%`
+                              : 'n/a — the overs allotted aren’t recorded for this match'}
                           </div>
                         </div>
                       </div>
-                      <div className="sc-scroll">
-                        <table className="sc-tbl">
-                          <thead>
-                            <tr>
-                              <th>Team</th>
-                              <th>Phase</th>
-                              <th className="num">Overs</th>
-                              <th className="num">Runs</th>
-                              <th className="num">RR</th>
-                              <th className="num">Wkts</th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {match.innings.flatMap((inn) =>
-                              phaseSplit(inn, match.overs).map((p, k) => (
-                                <tr key={`${inn.bat}${p.key}`}>
-                                  <td>{k === 0 ? <strong>{inn.bat}</strong> : ''}</td>
-                                  <td>
-                                    {p.key}{' '}
-                                    <span className="sc-how">
-                                      ({p.from}–{p.to})
-                                    </span>
-                                  </td>
-                                  <td className="num">{p.overs || '–'}</td>
-                                  <td className="num">{p.overs ? p.runs : '–'}</td>
-                                  <td className="num">{p.rr != null ? p.rr.toFixed(2) : '–'}</td>
-                                  <td className="num">{p.overs ? p.wkts : '–'}</td>
-                                </tr>
-                              )),
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
+                      {match.overs != null && (
+                        <div className="sc-scroll">
+                          <table className="sc-tbl">
+                            <thead>
+                              <tr>
+                                <th>Team</th>
+                                <th>Phase</th>
+                                <th className="num">Overs</th>
+                                <th className="num">Runs</th>
+                                <th className="num">RR</th>
+                                <th className="num">Wkts</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {match.innings.flatMap((inn) =>
+                                phaseSplit(inn, match.overs!).map((p, k) => (
+                                  <tr key={`${inn.bat}${p.key}`}>
+                                    <td>{k === 0 ? <strong>{inn.bat}</strong> : ''}</td>
+                                    <td>
+                                      {p.key}{' '}
+                                      <span className="sc-how">
+                                        ({p.from}–{p.to})
+                                      </span>
+                                    </td>
+                                    <td className="num">{p.overs || '–'}</td>
+                                    <td className="num">{p.overs ? p.runs : '–'}</td>
+                                    <td className="num">{p.rr != null ? p.rr.toFixed(2) : '–'}</td>
+                                    <td className="num">{p.overs ? p.wkts : '–'}</td>
+                                  </tr>
+                                )),
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </>

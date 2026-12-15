@@ -427,7 +427,7 @@ export interface Shot {
 /**
  * Scoring shots with a recorded zone (needs ball-by-ball data). Zone -1 is a delivery with no
  * zone — no scoring shot, or a shot Medicoach holds only as a legacy section — and is skipped;
- * so is a penalty entry (extra 'pen', no batter or bowler).
+ * so is any entry with no bowler (a penalty or an off-ball wicket: not a delivery, isDelivery).
  */
 export function shotsOf(inns: ScoutInnings[], filter: { batter?: string; bowler?: string } = {}) {
   const out: Shot[] = [];

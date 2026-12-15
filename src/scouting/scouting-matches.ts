@@ -52,7 +52,8 @@ export interface ScoutMatch {
   /** Format, e.g. 'T20', '50-Over', 'T50'. */
   event: string;
   stage: string;
-  overs: number;
+  /** Overs allotted a side; null when the source doesn't record it (never guessed). */
+  overs: number | null;
   venue: string;
   home: string;
   away: string;
@@ -78,12 +79,23 @@ export const hasOvers = (m: Pick<ScoutMatch, 'innings'>) =>
   (m.innings ?? []).some((i) => i.perOver.length > 0);
 
 /**
- * A delivery that counts as one of the over's six. Wides and no-balls don't; nor does a
- * penalty entry, which Medicoach scorecard v2 puts between deliveries as
- * `[over, ball, '', '', 0, 'pen', runs, 0, -1]` (no batter, no bowler) — its runs still count
- * to the innings and the over, but it is never a ball faced, bowled or a dot.
+ * Whether a `balls` entry is a delivery at all: it has a bowler. Medicoach scorecard v2 puts two
+ * kinds of entry between deliveries, both with bowler '':
+ * - a penalty, `[over, ball, '', '', 0, 'pen', runs, 0, -1]` — its runs count to the innings
+ *   and the over;
+ * - an off-ball wicket (retired out, run out backing up before the ball),
+ *   `[over, ball, dismissedBatter, '', 0, '', 0, 1, -1]` — its wicket counts to the over and the
+ *   innings (the worm's and Manhattan's fall-of-wicket markers).
+ * Neither is a ball faced or bowled, a dot, or a bowler's wicket.
  */
-export const isLegalBall = (extra: string) => extra !== 'wd' && extra !== 'nb' && extra !== 'pen';
+export const isDelivery = (bowler: string) => bowler !== '';
+
+/**
+ * A delivery that counts as one of the over's six: one with a bowler (isDelivery) that isn't a
+ * wide, a no-ball or a penalty.
+ */
+export const isLegalBall = (extra: string, bowler: string) =>
+  isDelivery(bowler) && extra !== 'wd' && extra !== 'nb' && extra !== 'pen';
 
 /** Why an over-based chart isn't drawn. */
 export const SCORECARD_ONLY = 'n/a — scorecard only';

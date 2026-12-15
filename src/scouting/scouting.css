@@ -2250,10 +2250,21 @@ text.sc-tick {
   line-height: 16px;
 }
 .ml-drop {
+  position: relative;
   border: 1.5px dashed var(--line2);
   border-radius: 10px;
   padding: 22px 16px;
   text-align: center;
+}
+/* The file input is visually hidden: show its keyboard focus on the drop zone. */
+.ml-drop:focus-within {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.ml-drop-note {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
 }
 .ml-drop > svg {
   width: 28px;
@@ -3971,27 +3982,11 @@ text.sc-tick {
   padding: 1px 0;
 }
 
-/* ── Shared lists: moving this browser's old entries, and list errors ── */
+/* ── Shared lists: errors (a load that failed, a change undone) ── */
 .sc-lists-notice {
   display: grid;
   gap: 8px;
   margin-top: 10px;
-}
-.sc-lists-move {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--viz-squad);
-  border-radius: 8px;
-  background: var(--white);
-  font-size: 12.5px;
-  color: var(--ink);
-}
-.sc-lists-move span {
-  margin-right: auto;
 }
 .sc-lists-error {
   display: flex;
@@ -4155,29 +4150,31 @@ text.sc-tick {
   display: none;
 }
 @media print {
-  .app-header,
-  .nav,
-  .btn,
-  .toast,
-  .sc-tabs,
-  .pro-switch,
-  .pro-seg,
-  .sc-lists-notice,
-  .sc-provenance-toggle,
-  .sc-export,
-  .sc-export-row,
-  .sc-head-actions select,
-  .sc-head-actions label {
+  /* Scoped to a printed scouting page: this sheet stays loaded once the chunk has been, and
+     must not hide buttons or navigation when any other page is printed. */
+  body:has(.sc-page) .app-header,
+  body:has(.sc-page) .nav,
+  body:has(.sc-page) .btn,
+  body:has(.sc-page) .toast,
+  .sc-page .sc-tabs,
+  .sc-page .pro-switch,
+  .sc-page .pro-seg,
+  .sc-page .sc-lists-notice,
+  .sc-page .sc-provenance-toggle,
+  .sc-page .sc-export,
+  .sc-page .sc-export-row,
+  .sc-page .sc-head-actions select,
+  .sc-page .sc-head-actions label {
     display: none !important;
   }
-  .shell {
+  body:has(.sc-page) .shell {
     display: block !important;
   }
-  .main {
+  body:has(.sc-page) .main {
     padding: 0 !important;
     overflow: visible !important;
   }
-  .sc-print-head {
+  .sc-page .sc-print-head {
     display: block;
     margin: 0 0 10px;
     padding: 0 0 6px;
@@ -4185,7 +4182,7 @@ text.sc-tick {
     font-size: 10px;
     color: var(--ink);
   }
-  .sc-print-foot {
+  .sc-page .sc-print-foot {
     display: block;
     margin-top: 16px;
     padding-top: 6px;

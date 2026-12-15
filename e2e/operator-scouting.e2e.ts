@@ -129,7 +129,7 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   await expect(
     page.getByRole('heading', { name: `No scorecards or uploads for ${clientName} yet` }),
   ).toBeVisible({ timeout: 30_000 });
-  await expect(page.getByRole('status', { name: 'Data sources' })).toContainText(clientName);
+  await expect(page.getByRole('region', { name: 'Data sources' })).toContainText(clientName);
   await expect(page.locator('body')).not.toContainText(/Hawks|Kestrels/);
 
   // 3. The data page: the franchise first (settings come first), then the files.
@@ -178,7 +178,7 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
   // 4. Professional team: the franchise squad, its matches, and the files named.
   await page.getByRole('button', { name: 'Open scouting' }).click();
   await page.getByRole('tab', { name: 'Professional team' }).click();
-  const bar = page.getByRole('status', { name: 'Data sources' });
+  const bar = page.getByRole('region', { name: 'Data sources' });
   await expect(bar).toContainText('4 uploaded files (1 with ball-by-ball)', { timeout: 30_000 });
   await bar.getByRole('button', { name: `Show files (${ALL_FILES.length})` }).click();
   for (const f of ALL_FILES) await expect(bar).toContainText(f.name);

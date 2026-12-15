@@ -15,6 +15,7 @@ import { qk } from './query';
 import * as api from './api';
 import { ApiError } from './api';
 import { Btn, Icon } from './atoms';
+import { possessive } from './scouting/possessive';
 import type { ScoutingLoaders } from './scouting';
 
 const ScoutingApp = lazy(() => import('./scouting').then((m) => ({ default: m.ScoutingApp })));
@@ -36,6 +37,25 @@ export function scoutingLoaders(slug: string): ScoutingLoaders {
 /** The API's answer while the client's `scouting` flag is off. */
 export const isScoutingDisabled = (e: unknown) =>
   e instanceof ApiError && e.status === 403 && e.code === 'scouting_disabled';
+
+/**
+ * Whether a failed settings read (the flag check) takes the page down: a 403 or 404 always
+ * (the flag is off, the client is gone, or no access); anything else only when nothing has ever
+ * loaded. A failed background refetch with settings in hand leaves the page up, with a note.
+ */
+export const gateBlocks = (q: { isError: boolean; error: unknown; data: unknown }) =>
+  q.isError &&
+  (q.data === undefined ||
+    (q.error instanceof ApiError && (q.error.status === 403 || q.error.status === 404)));
+
+/** "Couldn't refresh …" — the page stays on what was loaded. */
+export function RefreshFailed({ name }: { name: string }) {
+  return (
+    <p style={{ ...MUTED, marginTop: 0 }} role="status">
+      Couldn’t refresh {possessive(name)} scouting settings — showing the ones loaded earlier.
+    </p>
+  );
+}
 
 /** The client's display name, as the rest of the operator console shows it. */
 export function useClientName(slug: string): string {
@@ -128,7 +148,7 @@ export function ScoutingPage({ userEmail }: { userEmail?: string } = {}) {
         <p style={MUTED}>Loading {name} scouting…</p>
       </div>
     );
-  if (gateQ.isError) {
+  if (gateBlocks(gateQ)) {
     const e = gateQ.error;
     return (
       <div>
@@ -148,6 +168,7 @@ export function ScoutingPage({ userEmail }: { userEmail?: string } = {}) {
   return (
     <div>
       <ScoutingCrumb slug={slug} name={name} data />
+      {gateQ.isError && <RefreshFailed name={name} />}
       <Suspense fallback={<p style={MUTED}>Loading the scouting dashboards…</p>}>
         <ScoutingApp
           slug={slug}

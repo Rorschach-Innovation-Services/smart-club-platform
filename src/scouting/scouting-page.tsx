@@ -104,7 +104,7 @@ function MatchesTable({
               </td>
               <td>{m.event}</td>
               <td>{m.stage}</td>
-              <td className="num">{m.overs}</td>
+              <td className="num">{m.overs ?? 'n/a'}</td>
               <td className="nowrap">{score(m, 0)}</td>
               <td className="nowrap">{score(m, 1)}</td>
               <td className="nowrap">
@@ -973,8 +973,12 @@ export function OperatorScoutingPage() {
     () => focusEvents(focus, data.events, data.pools),
     [focus, data.events, data.pools],
   );
-  const eventId = params.get('event') ?? events[0]?.id ?? '';
-  const event = events.find((e) => e.id === eventId);
+  // A link to a competition this client's data no longer has (an old link, a renamed series)
+  // opens the first one, with a note — not "no data" while there is some.
+  const requestedEvent = params.get('event');
+  const event = events.find((e) => e.id === requestedEvent) ?? events[0];
+  const eventId = event?.id ?? '';
+  const eventNotFound = !!requestedEvent && !!event && event.id !== requestedEvent;
   const shortlisted = useMemo(() => new Set((event?.profiles ?? []).map((p) => p.name)), [event]);
   const teamCode = params.get('team');
   const matchId = params.get('match');
@@ -1130,6 +1134,12 @@ export function OperatorScoutingPage() {
         </div>
       ) : (
         <>
+          {eventNotFound && (
+            <p className="ml-note" role="note">
+              The competition in this link isn’t in {possessive(orgName)} data — showing{' '}
+              {event.name} instead.
+            </p>
+          )}
           <div className="sc-eventbar">
             <span>
               <Icon.Field /> {event.venue} · {fmtRange(event)}

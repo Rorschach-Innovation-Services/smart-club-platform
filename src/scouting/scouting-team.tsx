@@ -41,17 +41,20 @@ function phaseRates(event: ScoutingEvent, code: string) {
     bat: new Map<string, [number, number]>(),
     bowl: new Map<string, [number, number]>(),
   };
-  // Only matches with an over-by-over record: a scorecard alone has no phases.
-  event.matches.filter(hasOvers).forEach((m) =>
-    m.innings?.forEach((inn) => {
-      const side = inn.bat === code ? 'bat' : inn.fld === code ? 'bowl' : null;
-      if (!side) return;
-      phaseSplit(inn, m.overs).forEach((p) => {
-        const [r, o] = acc[side].get(p.key) ?? [0, 0];
-        acc[side].set(p.key, [r + p.runs, o + p.overs]);
-      });
-    }),
-  );
+  // Only matches with an over-by-over record and a known allotment: a scorecard alone has no
+  // phases, and phases are cut from the overs allotted (never guessed from the format).
+  event.matches
+    .filter((m) => hasOvers(m) && m.overs != null)
+    .forEach((m) =>
+      m.innings?.forEach((inn) => {
+        const side = inn.bat === code ? 'bat' : inn.fld === code ? 'bowl' : null;
+        if (!side) return;
+        phaseSplit(inn, m.overs!).forEach((p) => {
+          const [r, o] = acc[side].get(p.key) ?? [0, 0];
+          acc[side].set(p.key, [r + p.runs, o + p.overs]);
+        });
+      }),
+    );
   return ['Powerplay', 'Middle', 'Death'].map((k) => {
     const [br, bo] = acc.bat.get(k) ?? [0, 0];
     const [wr, wo] = acc.bowl.get(k) ?? [0, 0];

@@ -23,7 +23,8 @@ import type {
   ScoutLists,
   ScoutPresignRequest,
   ScoutPresignResponse,
-  ScoutSettings,
+  ScoutSettingsResponse,
+  ScoutSettingsUpdate,
   SourcePage,
   SourcePart,
 } from './scouting/source-types';
@@ -2032,7 +2033,9 @@ export const platformMedicoachReconcile = (slug: string) =>
 // client and 403s (code `scouting_disabled`) while the client's `scouting` flag is off.
 // Uploads: presign → PUT the CSV via uploadToPresigned (text/csv) → commit with the summary the
 // browser parsed; the server recomputes the checksum and answers 409 (code `duplicate`) for a
-// file it already holds.
+// file it already holds (any other 409 is a concurrent conflict: retry). The presigned PUT is
+// bound to the `bytes` given at presign — send exactly that many. A delete whose stored object
+// couldn't be removed is a 5xx and keeps the manifest row.
 const scoutingPath = (slug: string) => `/platform/tenants/${encodeURIComponent(slug)}/scouting`;
 export const platformScoutingSource = <T = unknown>(
   slug: string,
@@ -2052,13 +2055,16 @@ export const platformScoutingDeleteFile = (slug: string, fileId: string) =>
   request<{ ok: true }>(`${scoutingPath(slug)}/files/${encodeURIComponent(fileId)}`, {
     method: 'DELETE',
   });
+// Settings carry a `version`; a save with `ifVersion` that another operator's save has overtaken
+// is a 409 `settings_conflict`.
 export const platformScoutingSettings = (slug: string) =>
-  request<ScoutSettings>(`${scoutingPath(slug)}/settings`);
-export const platformSaveScoutingSettings = (slug: string, body: ScoutSettings) =>
-  request<ScoutSettings>(`${scoutingPath(slug)}/settings`, { method: 'PUT', body });
+  request<ScoutSettingsResponse>(`${scoutingPath(slug)}/settings`);
+export const platformSaveScoutingSettings = (slug: string, body: ScoutSettingsUpdate) =>
+  request<ScoutSettingsResponse>(`${scoutingPath(slug)}/settings`, { method: 'PUT', body });
 // Shared lists (watch list, shortlist, pro tracking), every operator's for the client. One
 // change per POST (add / update a tracking status, or remove one key) so two operators never
-// overwrite each other; answers the stored entry or { removed: key }.
+// overwrite each other; answers the stored entry or { removed: key }. A change that lost a race
+// with another operator's is a 409 `list_conflict`.
 export const platformScoutingLists = (slug: string) =>
   request<ScoutLists>(`${scoutingPath(slug)}/lists`);
 export const platformScoutingChangeList = (

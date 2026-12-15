@@ -8,8 +8,10 @@
  * When the listing is older than FILE_URL_FRESH_MS, the files are listed again (one request,
  * shared by every file that needs it) and the fresh URL is used.
  *
- * Shared by the dashboards' provider (data.tsx) and the data page; kept apart from data.tsx so
- * the data page's chunk doesn't pull in the dashboards' builders.
+ * Shared by the dashboards' provider (data.tsx) and the data page, which reads the stored files
+ * itself (for the import plan and the settings' suggestions) without the provider. Kept apart
+ * from data.tsx, like keys.ts and detected-names.ts, so the data page's chunk doesn't pull in
+ * the dashboards' builders.
  */
 import type { QueryClient } from '@tanstack/react-query';
 import type { ScoutFileWithUrl } from './source-types';

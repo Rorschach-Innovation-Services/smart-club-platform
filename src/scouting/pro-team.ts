@@ -811,11 +811,12 @@ export function scoringByPhase(squad: Squad, ms: ProMatch[], format: ProFormat) 
       if (!inn.balls?.length) continue;
       const side = isUs(squad, inn.bat) ? 'ours' : 'theirs';
       innings[side]++;
-      for (const [over, , , , bat, extra, extraRuns, wicket] of inn.balls) {
+      for (const [over, , , bowler, bat, extra, extraRuns, wicket] of inn.balls) {
         const i = phases.findIndex((p) => over >= p.from && over <= p.to);
         if (i < 0) continue;
         const a = acc[side][i];
-        const legal = isLegalBall(extra);
+        // An off-ball wicket still counts to the phase's wickets; it is no ball (isDelivery).
+        const legal = isLegalBall(extra, bowler);
         a.runs += bat + extraRuns;
         a.wkts += wicket;
         if (!legal) continue;

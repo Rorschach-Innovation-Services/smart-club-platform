@@ -33,13 +33,16 @@ export interface Watchlist {
   keys: string[];
   has: (p: Pick<ScoutPlayer, 'name' | 'hub'>) => boolean;
   toggle: (p: Pick<ScoutPlayer, 'name' | 'hub'>) => void;
+  /** Why the list can't be changed now (loading, or failed to load); null when it can. */
+  blocked: string | null;
 }
 
 export function useWatchlist(): Watchlist {
-  const { change } = useScoutingData().lists;
+  const { change, blocked } = useScoutingData().lists;
   const keys = useListKeys('watchlist');
   return {
     keys,
+    blocked,
     has: (p) => keys.includes(watchKey(p)),
     toggle: (p) => {
       const k = watchKey(p);
@@ -64,7 +67,8 @@ export function WatchButton({
       type="button"
       className={`sc-watch ${on ? 'on' : ''} ${compact ? 'compact' : ''}`}
       aria-pressed={on}
-      title={on ? 'Remove from watch list' : 'Add to watch list'}
+      disabled={!!watch.blocked}
+      title={watch.blocked ?? (on ? 'Remove from watch list' : 'Add to watch list')}
       onClick={(e) => {
         e.stopPropagation();
         watch.toggle(player);

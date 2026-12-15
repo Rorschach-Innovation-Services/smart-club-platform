@@ -68,6 +68,12 @@ describe('a scouting workbook', () => {
     );
   });
 
+  it('drops control characters from the file name', () => {
+    expect(exportFileName('Acme\nUnion\u0000', 'Short\tlist\u001f\u007f', CTX.at)).toBe(
+      'Acme Union – Short list – 2026-12-15.xlsx',
+    );
+  });
+
   it('keeps the header row of an empty sheet, so it says what it would hold', async () => {
     const wb = await roundTrip('Shortlist', [
       { name: 'Watch list', columns: ['Player', 'Team'], rows: [] },

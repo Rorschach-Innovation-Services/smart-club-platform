@@ -11,6 +11,7 @@ import {
   ownClubs,
   parseFiles,
   pathMatchesFromFixtures,
+  scoutMatchFrom,
   withDefaults,
 } from './from-platform';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
@@ -230,6 +231,41 @@ describe('synced scorecards as events', () => {
     expect(d.orphans).toBe(1);
     expect(d.events[0].matches).toHaveLength(1);
   });
+
+  it('counts a card with no innings as such — not as an orphan — and keeps it out of the dates', () => {
+    const d = eventsFromPlatform({
+      client: CLIENT,
+      clubs: CLUBS,
+      fixtures: [fixture(), fixture({ fixtureId: 'f2', date: '2026-12-20' })],
+      scorecards: [MEDI_FIRST, scorecard([], { fixtureId: 'f2' })],
+    });
+    expect(d).toMatchObject({ orphans: 0, noInnings: 1, scorecards: 1 });
+    expect([d.from, d.to]).toEqual(['2026-10-04', '2026-10-04']);
+  });
+
+  it('gives each series’ fixtures their own ids: importers number every series f1…fn', () => {
+    const d = eventsFromPlatform({
+      client: CLIENT,
+      clubs: CLUBS,
+      fixtures: [fixture(), fixture({ seriesId: 's2', seriesName: 'Cup 2026' })],
+      scorecards: [MEDI_FIRST, scorecard(MEDI_FIRST.innings, { seriesId: 's2' })],
+    });
+    expect(d.events.flatMap((e) => e.matches.map((m) => m.id)).sort()).toEqual([
+      'fx-s1-f1',
+      'fx-s2-f1',
+    ]);
+  });
+
+  it('leaves the overs allotted unknown when the fixture doesn’t record them', () => {
+    const { match } = scoutMatchFrom(
+      fixture({ maxOvers: null }),
+      MEDI_FIRST,
+      new Map(CLUBS.map((c) => [c.id, c])),
+    );
+    expect(match.overs).toBeNull();
+    const { match: known } = scoutMatchFrom(fixture(), MEDI_FIRST, new Map());
+    expect(known.overs).toBe(50);
+  });
 });
 
 describe('Medicoach scorecard v2: dots, overs and deliveries when the card has them', () => {
@@ -321,6 +357,27 @@ describe('Medicoach scorecard v2: dots, overs and deliveries when the card has t
     expect(m.innings![1].balls).toBeUndefined();
   });
 
+  it('an off-ball wicket (retired out): an over and innings wicket, never a ball or a shot', () => {
+    // Medicoach v2: [over, slot, dismissed batter, '', 0, '', 0, 1, -1] — no bowler.
+    const offBall: Ball = [0, 1, 'Ann Medi', '', 0, '', 0, 1, -1];
+    const withOff = [balls1[0], offBall, ...balls1.slice(1)];
+    const inn = matchOf([v2(i1, { balls: withOff }), v2(i2, { balls: balls2 })]).matches[0]
+      .innings![0];
+    expect(inn.balls).toEqual(withOff);
+    // The over's wickets include it.
+    const wkts = (bs: Ball[]) => bs.reduce((n, b) => n + b[7], 0);
+    expect(inn.perOver.reduce((n, [, , w]) => n + w, 0)).toBe(wkts(withOff));
+    expect(wkts(withOff)).toBe(wkts(balls1) + 1);
+    // Not a delivery: not one of the over's legal balls, and no shot.
+    const legal = (bs: Ball[]) =>
+      bs.filter(([, , , bowler, , extra]) => isLegalBall(extra, bowler)).length;
+    expect(legal(withOff)).toBe(legal(balls1));
+    expect(isLegalBall('', '')).toBe(false);
+    expect(shotsOf([inn])).toEqual(
+      shotsOf([matchOf([v2(i1, { balls: balls1 }), v2(i2, {})]).matches[0].innings![0]]),
+    );
+  });
+
   it('a penalty entry between deliveries: runs counted, never a player, a ball or a shot', () => {
     // Medicoach v2 puts batting-side penalties among the deliveries: no batter, no bowler,
     // zone -1. A legacy-section shot also comes with zone -1.
@@ -338,7 +395,7 @@ describe('Medicoach scorecard v2: dots, overs and deliveries when the card has t
     expect(inn.bowling.map((b) => b.n)).not.toContain('');
     expect(ev.players.map((p) => p.name)).not.toContain('');
     // Not a ball in the over (so never a dot); and no wagon-wheel shot from it or zone -1.
-    expect(withPen.filter(([, , , , , extra]) => isLegalBall(extra)).length).toBe(3);
+    expect(withPen.filter(([, , , bowler, , extra]) => isLegalBall(extra, bowler)).length).toBe(3);
     expect(shotsOf([inn])).toEqual([{ runs: 4, zone: 2, batter: 'Ann Medi', bowler: 'Cal River' }]);
     expect(shotsOf([inn], { batter: '' })).toEqual(shotsOf([inn]));
   });
@@ -415,6 +472,49 @@ describe('results on the pathway', () => {
     );
     const all = mergePathMatches(uploaded, derived);
     expect(all.map((m) => m.id)).toEqual(['u1', 'u2']);
+  });
+
+  it('keeps every series’ results though fixture ids repeat across series', () => {
+    const fixtures = ['s1', 's2', 's3'].flatMap((seriesId, k) =>
+      ['f1', 'f2'].map((fixtureId, j) =>
+        fixture({ seriesId, fixtureId, date: `2026-10-${String(k * 2 + j + 1).padStart(2, '0')}` }),
+      ),
+    );
+    const derived = pathMatchesFromFixtures(fixtures, [], settings, CLUBS);
+    const all = mergePathMatches([], derived);
+    expect(all).toHaveLength(6);
+    expect(new Set(all.map((m) => m.id)).size).toBe(6);
+    expect(all[0].id).toBe('fx-s1-f1');
+  });
+
+  it('keeps both games of a same-day double-header from one source', () => {
+    const twice = [fixture(), fixture({ fixtureId: 'f2' })];
+    expect(mergePathMatches([], pathMatchesFromFixtures(twice, [], settings, CLUBS))).toHaveLength(
+      2,
+    );
+    const header =
+      'Site,Competition,Division,Match Type,Date,Team 1,Team 1 Score,Team 1 Overs,Team 2,Team 2 Score,Team 2 Overs,Result,Venue,Status,Match ID';
+    const row = (id: string) =>
+      `Club,Invented Premier League,Division A,League,2026-10-04,Medicoach CC 1st XI,201/7,50/50,Rivers CC 1st XI,180/10,48.2/50,Medicoach CC 1st XI won by 21 runs,Oval,Completed,${id}`;
+    const uploaded = parseResults([header, row('u1'), row('u2')].join('\n'));
+    expect(mergePathMatches(uploaded, []).map((m) => m.id)).toEqual(['u1', 'u2']);
+  });
+
+  it('pairs each uploaded game with one derived game at most', () => {
+    // The client's own fixtures hold a double-header; the uploaded export only the first game.
+    const derived = pathMatchesFromFixtures(
+      [fixture(), fixture({ fixtureId: 'f2' })],
+      [],
+      settings,
+      CLUBS,
+    );
+    const uploaded = parseResults(
+      [
+        'Site,Competition,Division,Match Type,Date,Team 1,Team 1 Score,Team 1 Overs,Team 2,Team 2 Score,Team 2 Overs,Result,Venue,Status,Match ID',
+        'Club,Invented Premier League,Division A,League,2026-10-04,Medicoach CC 1st XI,201/7,50/50,Rivers CC 1st XI,180/10,48.2/50,Medicoach CC 1st XI won by 21 runs,Oval,Completed,u1',
+      ].join('\n'),
+    );
+    expect(mergePathMatches(uploaded, derived).map((m) => m.id)).toEqual(['fx-s1-f2', 'u1']);
   });
 });
 

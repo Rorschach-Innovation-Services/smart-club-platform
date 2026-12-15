@@ -40,9 +40,18 @@
  * settings, keyed by the client's slug. Anything that fails is listed in `errors` (and on the
  * provenance bar): the views never present partial data as complete.
  */
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchFileTextFresh } from './file-text';
+import { loadPart, scoutingKeys } from './keys';
 import {
   detectedNames,
   eventsFromPlatform,
@@ -66,6 +75,7 @@ import type {
   ScoutListName,
   ScoutLists,
   ScoutSettings,
+  ScoutSettingsResponse,
   SourceClearance,
   SourceClient,
   SourceClub,
@@ -83,7 +93,7 @@ export interface ScoutingLoaders {
   getSourcePage(part: SourcePart, cursor?: string): Promise<SourcePage<any>>;
   listFiles(): Promise<{ files: ScoutFileWithUrl[] }>;
   fetchFileText(url: string): Promise<string>;
-  getSettings(): Promise<ScoutSettings>;
+  getSettings(): Promise<ScoutSettingsResponse>;
   /** The client's shared lists (watch list, shortlist, pro tracking), every operator's. */
   getLists(): Promise<ScoutLists>;
   /** One change to one list: answers the stored entry, or `{ removed: key }`. */
@@ -103,11 +113,19 @@ export interface ScoutListsState {
   /** The last change that failed (and was undone); null when none. */
   error: string | null;
   /**
+   * Why the lists can't be changed right now (still loading, or the load failed); null when they
+   * can. Every list button is disabled with this as its reason.
+   */
+  blocked: string | null;
+  /**
    * One change, shown at once and undone if the server refuses it (the error says so).
-   * Resolves true once stored.
+   * Changes to one entry go to the server one at a time, in order. Resolves true once stored;
+   * false at once while `blocked`.
    */
   change(list: ScoutListName, change: ScoutListChange): Promise<boolean>;
   clearError(): void;
+  /** Loads the lists again (after a failed load). */
+  retry(): void;
 }
 
 export interface Provenance {
@@ -174,20 +192,11 @@ export function useScoutingData(): ScoutingData {
   return d;
 }
 
-/** The client's slug, for per-client browser storage keys. */
-export const useScoutSlug = () => useScoutingData().slug;
-
 /**
  * Distinct pro team, competition/division and club names in the client's data (unions: always
  * empty — no format carries one). For settings suggestions.
  */
 export const useDetectedNames = (): DetectedNames => useScoutingData().detected;
-
-/**
- * A per-client localStorage key: `smartclub.<slug>.<name>`. Only for moving the lists this
- * browser kept before they were shared (scout-lists.tsx); nothing new is stored in the browser.
- */
-export const scopedKey = (slug: string, name: string) => `smartclub.${slug}.${name}`;
 
 const PARTS: SourcePart[] = ['client', 'clubs', 'fixtures', 'scorecards', 'register', 'clearances'];
 const PART_LABEL: Record<SourcePart, string> = {
@@ -201,32 +210,25 @@ const PART_LABEL: Record<SourcePart, string> = {
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** Every page of a part, in order. A cursor that repeats is an error, not a loop. */
-async function loadPart(loaders: ScoutingLoaders, part: SourcePart): Promise<unknown[]> {
-  const items: unknown[] = [];
-  const seen = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    const page = await loaders.getSourcePage(part, cursor);
-    items.push(...(page.items ?? []));
-    cursor = page.next || undefined;
-    if (cursor) {
-      if (seen.has(cursor)) throw new Error(`the ${part} cursor repeated`);
-      seen.add(cursor);
-    }
-  } while (cursor);
-  return items;
+export { scoutingKeys };
+
+/**
+ * The same array as last render when every element is the same (===). TanStack Query keeps a
+ * query's `data` reference while a refetch brings back equal data (structural sharing), so the
+ * parse below runs again only when some data really changed — not on every focus refetch.
+ */
+function useSameItems<T>(items: T[]): T[] {
+  const ref = useRef(items);
+  const prev = ref.current;
+  if (prev.length !== items.length || items.some((x, i) => x !== prev[i])) ref.current = items;
+  return ref.current;
 }
 
-export const scoutingKeys = {
-  all: (slug: string) => ['platform-scouting', slug] as const,
-  part: (slug: string, part: SourcePart) => ['platform-scouting', slug, 'source', part] as const,
-  files: (slug: string) => ['platform-scouting', slug, 'files'] as const,
-  file: (slug: string, fileId: string, sha256: string) =>
-    ['platform-scouting', slug, 'file', fileId, sha256] as const,
-  settings: (slug: string) => ['platform-scouting', slug, 'settings'] as const,
-  lists: (slug: string) => ['platform-scouting', slug, 'lists'] as const,
-};
+/** "another operator changed it at the same time" for a 409 list_conflict; else the message. */
+const listFailure = (e: unknown) =>
+  e && typeof e === 'object' && (e as { code?: unknown }).code === 'list_conflict'
+    ? 'another operator changed it at the same time'
+    : message(e);
 
 const LIST_LABEL: Record<ScoutListName, string> = {
   watchlist: 'watch list',
@@ -264,11 +266,14 @@ export function ScoutingDataProvider({
   children: ReactNode;
 }) {
   const queryClient = useQueryClient();
+  // The data and the files change only when someone uploads or syncs: no refetch on window
+  // focus (a big client's parse takes seconds). The data page's changes invalidate them.
   const parts = useQueries({
     queries: PARTS.map((part) => ({
       queryKey: scoutingKeys.part(slug, part),
-      queryFn: () => loadPart(loaders, part),
+      queryFn: () => loadPart(loaders.getSourcePage, part),
       staleTime: 5 * 60_000,
+      refetchOnWindowFocus: false,
       retry: false,
     })),
   });
@@ -276,6 +281,7 @@ export function ScoutingDataProvider({
     queryKey: scoutingKeys.files(slug),
     queryFn: () => loaders.listFiles(),
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const manifest = useMemo(() => filesQ.data?.files ?? [], [filesQ.data]);
@@ -310,11 +316,29 @@ export function ScoutingDataProvider({
     retry: false,
   });
   const [listError, setListError] = useState<string | null>(null);
+  const listsBlocked = listsQ.isPending
+    ? 'The shared lists are still loading — changes are off until they load.'
+    : listsQ.isError
+      ? 'The shared lists couldn’t be loaded, so they can’t be changed — retry loading them first.'
+      : null;
+  // Per entry: the tail of its queue of changes, and the newest change's number. Changes to one
+  // entry run one after another, so add-then-remove ends removed on the server too.
+  const queues = useRef(new Map<string, Promise<unknown>>());
+  const latest = useRef(new Map<string, number>());
+  const inFlight = useRef(0);
+  const seq = useRef(0);
+  const blockedRef = useRef(listsBlocked);
+  blockedRef.current = listsBlocked;
   const changeList = useCallback(
     async (list: ScoutListName, change: ScoutListChange): Promise<boolean> => {
+      if (blockedRef.current) return false;
       const key = scoutingKeys.lists(slug);
-      // A refetch in flight would overwrite the optimistic entry; the first load is left alone.
-      if (queryClient.getQueryData(key)) await queryClient.cancelQueries({ queryKey: key });
+      const entryKey = `${list}\u0000${change.key}`;
+      const mine = ++seq.current;
+      latest.current.set(entryKey, mine);
+      inFlight.current++;
+      // A refetch in flight would overwrite the optimistic entry.
+      await queryClient.cancelQueries({ queryKey: key });
       const before =
         queryClient
           .getQueryData<ScoutLists>(key)
@@ -332,21 +356,38 @@ export function ScoutingDataProvider({
             }
           : null,
       );
+      const run = async (): Promise<boolean> => {
+        try {
+          const res = await loaders.changeList(list, change);
+          // A later change to the same entry is already on show: leave it.
+          if (latest.current.get(entryKey) === mine) put('removed' in res ? null : res);
+          return true;
+        } catch (e) {
+          if (latest.current.get(entryKey) === mine) put(before);
+          const who = change.key.split('|')[0];
+          setListError(
+            `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${listFailure(e)}. The change was undone; try again.`,
+          );
+          return false;
+        }
+      };
+      const prev = queues.current.get(entryKey) ?? Promise.resolve();
+      const done = prev.then(run, run);
+      queues.current.set(entryKey, done);
       try {
-        const res = await loaders.changeList(list, change);
-        put('removed' in res ? null : res);
-        return true;
-      } catch (e) {
-        put(before);
-        const who = change.key.split('|')[0];
-        setListError(
-          `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${message(e)}. The change was undone; try again.`,
-        );
-        return false;
+        return await done;
+      } finally {
+        if (queues.current.get(entryKey) === done) queues.current.delete(entryKey);
+        // Every change settled: read the lists again, so what's on show is what's stored
+        // (another operator's changes included).
+        if (--inFlight.current === 0) void queryClient.invalidateQueries({ queryKey: key });
       }
     },
     [queryClient, slug, loaders],
   );
+  // `refetch` is stable; the query result object is not (it would rebuild `lists` every render).
+  const refetchLists = listsQ.refetch;
+  const retryLists = useCallback(() => void refetchLists(), [refetchLists]);
   const lists = useMemo<ScoutListsState>(
     () => ({
       entries: listsQ.data?.entries ?? [],
@@ -355,10 +396,12 @@ export function ScoutingDataProvider({
         ? `Shared lists (watch list, shortlist, tracking) couldn’t be loaded: ${message(listsQ.error)}`
         : null,
       error: listError,
+      blocked: listsBlocked,
       change: changeList,
       clearError: () => setListError(null),
+      retry: retryLists,
     }),
-    [listsQ.data, listsQ.isPending, listsQ.error, listError, changeList],
+    [listsQ.data, listsQ.isPending, listsQ.error, listError, listsBlocked, changeList, retryLists],
   );
 
   const loading =
@@ -366,64 +409,25 @@ export function ScoutingDataProvider({
     filesQ.isPending ||
     texts.some((q) => q.isPending) ||
     settingsQ.isPending;
-  const stamp = [
-    ...parts.map((q) => q.dataUpdatedAt),
-    filesQ.dataUpdatedAt,
-    settingsQ.dataUpdatedAt,
-    ...texts.map((q) => q.dataUpdatedAt),
-  ].join();
-  const errStamp = [
-    ...parts.map((q) => (q.error ? message(q.error) : '')),
-    filesQ.error ? message(filesQ.error) : '',
-    settingsQ.error ? message(settingsQ.error) : '',
-    ...texts.map((q) => (q.error ? message(q.error) : '')),
-  ].join('|');
+  // Each query's data and error by reference: a refetch that brings back the same data keeps
+  // them, so the parse below doesn't run again.
+  const partData = useSameItems(parts.map((q) => q.data));
+  const partErrors = useSameItems(parts.map((q) => q.error));
+  const textData = useSameItems(texts.map((q) => q.data));
+  const textErrors = useSameItems(texts.map((q) => q.error));
+  const settings = useMemo(() => withDefaults(settingsQ.data), [settingsQ.data]);
 
-  const base = useMemo<Omit<ScoutingData, 'lists'>>(() => {
-    const byPart = Object.fromEntries(PARTS.map((p, i) => [p, parts[i]])) as Record<
+  // The derived data: the client's own fixtures and scorecards.
+  const sources = useMemo(() => {
+    const byPart = Object.fromEntries(PARTS.map((p, i) => [p, partData[i]])) as Record<
       SourcePart,
-      (typeof parts)[number]
+      unknown
     >;
-    const data = <T,>(p: SourcePart) => (byPart[p].data ?? []) as T[];
-    const errors: string[] = [];
-    for (const p of PARTS)
-      if (byPart[p].error)
-        errors.push(`${PART_LABEL[p]} couldn’t be loaded: ${message(byPart[p].error)}`);
-    if (filesQ.error) errors.push(`Uploaded files couldn’t be listed: ${message(filesQ.error)}`);
-    if (settingsQ.error)
-      errors.push(`Scouting settings couldn’t be loaded: ${message(settingsQ.error)}`);
-
+    const data = <T,>(p: SourcePart) => (byPart[p] ?? []) as T[];
     const client: SourceClient = data<SourceClient>('client')[0] ?? { slug, name: slug };
-    const settings = withDefaults(settingsQ.data);
     const clubs = data<SourceClub>('clubs');
     const fixtures = data<SourceFixture>('fixtures');
     const scorecards = data<SourceScorecard>('scorecards');
-
-    const loaded: LoadedFile[] = [];
-    manifest.forEach((f, i) => {
-      const q = texts[i];
-      if (q?.error) errors.push(`${f.name} couldn’t be downloaded: ${message(q.error)}`);
-      else if (typeof q?.data === 'string')
-        loaded.push({ fileId: f.fileId, kind: f.kind, name: f.name, text: q.data });
-    });
-
-    const derived = eventsFromPlatform({ client, clubs, fixtures, scorecards });
-    const derivedResults = pathMatchesFromFixtures(fixtures, scorecards, settings, clubs);
-    const parsed = parseFiles(loaded, derivedResults, settings, client);
-    errors.push(...parsed.errors);
-    const notes = [...parsed.notes];
-    if (derived.orphans)
-      notes.push(
-        `${derived.orphans} synced scorecard${derived.orphans === 1 ? '' : 's'} had no fixture to place ${derived.orphans === 1 ? 'it' : 'them'} and ${derived.orphans === 1 ? 'is' : 'are'} left out.`,
-      );
-    if (derived.guessedSides)
-      notes.push(
-        `${derived.guessedSides} scorecard${derived.guessedSides === 1 ? '' : 's'}: the batting side couldn’t be matched to the fixture by name or result, so innings order was used (first innings = home).`,
-      );
-
-    const events = [...derived.events, ...parsed.events];
-    const pathMatches = mergePathMatches(parsed.results, derivedResults);
-    const proMatches = parsed.proMatches;
     const register: RegisterEntry[] = data<SourceRegisterEntry>('register').map((r) => ({
       name: r.name,
       club: r.club,
@@ -439,11 +443,87 @@ export function ScoutingDataProvider({
       date: c.date,
       status: c.status,
     }));
-    const updated = [
-      ...parts.map((q) => q.dataUpdatedAt),
-      filesQ.dataUpdatedAt,
-      settingsQ.dataUpdatedAt,
-    ].filter(Boolean);
+    return {
+      client,
+      clubs,
+      fixtures,
+      register,
+      clearances,
+      derived: eventsFromPlatform({ client, clubs, fixtures, scorecards }),
+      derivedResults: pathMatchesFromFixtures(fixtures, scorecards, settings, clubs),
+    };
+  }, [slug, partData, settings]);
+
+  // The uploaded files.
+  const files = useMemo(() => {
+    const errors: string[] = [];
+    const loaded: LoadedFile[] = [];
+    manifest.forEach((f, i) => {
+      const err = textErrors[i];
+      const text = textData[i];
+      if (err) errors.push(`${f.name} couldn’t be downloaded: ${message(err)}`);
+      else if (typeof text === 'string')
+        loaded.push({ fileId: f.fileId, kind: f.kind, name: f.name, text });
+    });
+    const parsed = parseFiles(loaded, sources.derivedResults, settings, sources.client);
+    return {
+      errors,
+      parsed,
+      pathMatches: mergePathMatches(parsed.results, sources.derivedResults),
+      detected: detectedNames({
+        proMatches: parsed.proMatches,
+        results: parsed.results,
+        fixtures: sources.fixtures,
+        clubs: sources.clubs,
+      }),
+    };
+  }, [manifest, textData, textErrors, sources, settings]);
+
+  const updated = [
+    ...parts.map((q) => q.dataUpdatedAt),
+    filesQ.dataUpdatedAt,
+    settingsQ.dataUpdatedAt,
+  ].filter(Boolean);
+  const loadedAt = loading || !updated.length ? null : Math.max(...updated);
+
+  const base = useMemo<Omit<ScoutingData, 'lists'>>(() => {
+    const { client, derived } = sources;
+    const { parsed } = files;
+    const errors: string[] = [];
+    const notes: string[] = [];
+    // A failed read with nothing loaded is missing data; one that only failed to refresh what
+    // was loaded earlier is a note (the data shown is whole, just not re-read).
+    const failed = (what: string, err: unknown, had: boolean) => {
+      if (!err) return;
+      if (had)
+        notes.push(
+          `${what} couldn’t be refreshed (${message(err)}) — showing what was loaded earlier.`,
+        );
+      else errors.push(`${what} couldn’t be loaded: ${message(err)}`);
+    };
+    PARTS.forEach((p, i) => failed(PART_LABEL[p], partErrors[i], partData[i] !== undefined));
+    if (filesQ.error && !filesQ.data)
+      errors.push(`Uploaded files couldn’t be listed: ${message(filesQ.error)}`);
+    else failed('The list of uploaded files', filesQ.error, true);
+    failed('Scouting settings', settingsQ.error, settingsQ.data !== undefined);
+    errors.push(...files.errors, ...parsed.errors);
+    notes.push(...parsed.notes);
+    if (derived.orphans)
+      notes.push(
+        `${derived.orphans} synced scorecard${derived.orphans === 1 ? '' : 's'} had no fixture to place ${derived.orphans === 1 ? 'it' : 'them'} and ${derived.orphans === 1 ? 'is' : 'are'} left out.`,
+      );
+    if (derived.noInnings)
+      notes.push(
+        `${derived.noInnings} synced scorecard${derived.noInnings === 1 ? '' : 's'} had no innings recorded and ${derived.noInnings === 1 ? 'is' : 'are'} left out.`,
+      );
+    if (derived.guessedSides)
+      notes.push(
+        `${derived.guessedSides} scorecard${derived.guessedSides === 1 ? '' : 's'}: the batting side couldn’t be matched to the fixture by name or result, so innings order was used (first innings = home).`,
+      );
+
+    const events = [...derived.events, ...parsed.events];
+    const pathMatches = files.pathMatches;
+    const proMatches = parsed.proMatches;
     const provenance: Provenance = {
       clientName: client.name,
       scorecards: derived.scorecards,
@@ -454,7 +534,7 @@ export function ScoutingDataProvider({
       files: manifest.length,
       filesWithBalls: parsed.withBalls,
       fileNames: manifest.map((f) => f.name),
-      loadedAt: loading || !updated.length ? null : Math.max(...updated),
+      loadedAt,
       errors,
       notes,
     };
@@ -464,8 +544,8 @@ export function ScoutingDataProvider({
       events,
       proMatches,
       pathMatches,
-      register,
-      clearances,
+      register: sources.register,
+      clearances: sources.clearances,
       pools: [],
       journeys: [],
       focus: focusOf(slug, client.name, settings),
@@ -477,11 +557,25 @@ export function ScoutingDataProvider({
         !loading && !events.length && !proMatches.length && !pathMatches.length && !manifest.length,
       onOpenData,
       operatorEmail,
-      detected: detectedNames({ proMatches, results: parsed.results, fixtures, clubs }),
+      detected: files.detected,
     };
-    // The queries' results are captured by their update stamps and errors.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug, stamp, errStamp, loading, manifest, onOpenData, operatorEmail]);
+  }, [
+    slug,
+    sources,
+    files,
+    partErrors,
+    partData,
+    filesQ.error,
+    filesQ.data,
+    settingsQ.error,
+    settingsQ.data,
+    settings,
+    manifest,
+    loadedAt,
+    loading,
+    onOpenData,
+    operatorEmail,
+  ]);
   // The lists change often and cheaply: kept out of the parse above.
   const value = useMemo<ScoutingData>(() => ({ ...base, lists }), [base, lists]);
 

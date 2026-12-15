@@ -9,10 +9,20 @@
  * refuses a file it already holds (409). Lazy-loaded: the parsers stay out of the main bundle.
  *
  * The settings come first (Professional team needs the franchise before the uploads mean
- * anything), and offer the names found in the client's data: the page sits inside the scouting
- * provider, which reads the same queries (same keys, so the same cache) the dashboards do.
+ * anything), and offer the names found in the client's data. Those come from a light read —
+ * the stored pro and results files, the client's fixtures and clubs, under the same keys the
+ * dashboards cache them with — not the dashboards' provider: the page never loads the register,
+ * clearances or scorecards (personal data it doesn't show), nor the dashboards' builders.
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import { queryClient, qk } from './query';
@@ -21,14 +31,18 @@ import { ApiError } from './api';
 import { Btn, Card, Icon, Pill } from './atoms';
 import { formatDayYear, formatStamp } from './dates';
 import {
+  RefreshFailed,
   SETTINGS_ANCHOR,
   ScoutingOff,
+  gateBlocks,
   isScoutingDisabled,
   scoutingLoaders,
   useClientName,
 } from './platform-scouting';
-import { ScoutingDataProvider, useScoutingData } from './scouting/data';
+import { Sentry } from './sentry';
+import { detectedNamesFromSources, type DetectedNames } from './scouting/detected-names';
 import { fetchFileTextFresh } from './scouting/file-text';
+import { loadPart, scoutingKeys } from './scouting/keys';
 import { possessive } from './scouting/possessive';
 import { shortTeam } from './scouting/pro-scorecards';
 import { planImport, type PlanItem } from './scouting/match-import';
@@ -37,6 +51,9 @@ import type {
   ScoutFileSummary,
   ScoutFileWithUrl,
   ScoutSettings,
+  ScoutSettingsResponse,
+  SourceClub,
+  SourceFixture,
 } from './scouting/source-types';
 import {
   OUTCOME_LABEL,
@@ -101,12 +118,16 @@ function summaryLine(kind: ScoutFileKind, s: ScoutFileSummary): string {
   return bits.join(' · ');
 }
 
-/** Everything that keeps the dashboards' data for this client, except stored file texts (a
- * file's text never changes for its checksum, and its old download URL may have expired). */
+/**
+ * What an upload or a delete changes for the dashboards: the file list and the derived parts.
+ * Not stored file texts (a file's text never changes for its checksum, and its old download URL
+ * may have expired), the settings (an upload doesn't touch them, and a refetch mid-edit would
+ * only race the form) or the shared lists.
+ */
 export function refreshScouting(slug: string) {
   return queryClient.invalidateQueries({
     queryKey: qk.platformScouting(slug),
-    predicate: (q) => q.queryKey[2] !== 'file',
+    predicate: (q) => !['file', 'settings', 'lists'].includes(String(q.queryKey[2])),
   });
 }
 
@@ -131,11 +152,63 @@ interface Candidate {
   cls?: Extract<Classified, { ok: true }>;
   /** Why it can't be uploaded (rejected) or why the upload failed. */
   reason?: string;
+  /** A failed upload that's worth another go (not a file already uploaded). */
+  retryable?: boolean;
   /** Upload step while uploading. */
   step?: string;
 }
 
 let candSeq = 0;
+
+type UploadStep = 'presign' | 'put' | 'commit';
+
+/** Why one upload failed, in words the operator can act on, and whether trying again can help. */
+export function uploadFailure(
+  e: unknown,
+  step: UploadStep,
+): { reason: string; retryable: boolean } {
+  if (e instanceof ApiError) {
+    if (e.status === 409 && e.code === 'duplicate') {
+      const existing = e.details?.existing as { name?: string } | undefined;
+      return {
+        reason: `Already uploaded as “${existing?.name ?? 'another file'}”.`,
+        retryable: false,
+      };
+    }
+    // The stored copy was replaced between the server reading it and keeping it: send it again.
+    if (e.status === 409 && e.code === 'upload_changed')
+      return {
+        reason: 'The file changed while it was being saved — upload it again.',
+        retryable: true,
+      };
+    // Any other 409 (`commit_conflict`): another save landed at the same moment. The caller
+    // reloads the file list.
+    if (e.status === 409)
+      return {
+        reason: 'Another upload was saving at the same moment — try again.',
+        retryable: true,
+      };
+    if (step === 'put')
+      return {
+        reason:
+          e.status === 403
+            ? 'The upload link expired or the file changed — try again.'
+            : `The file store refused the upload (HTTP ${e.status}) — try again.`,
+        retryable: true,
+      };
+    return { reason: e.message, retryable: e.status >= 500 || e.status === 429 };
+  }
+  // fetch() rejects with a TypeError when the request never reached the server.
+  if (e instanceof TypeError)
+    return {
+      reason: 'The upload didn’t reach the server. Check your connection and try again.',
+      retryable: true,
+    };
+  // Anything else is a bug here, not the network: report it rather than blame the connection.
+  Sentry.captureException(e, { tags: { area: 'scouting-upload', step } });
+  console.error('Scouting upload failed', step, e);
+  return { reason: 'Something went wrong uploading this file — try again.', retryable: true };
+}
 
 function UploadCard({
   slug,
@@ -153,6 +226,7 @@ function UploadCard({
   const [over, setOver] = useState(false);
   // Said here, beside the list, rather than in a toast over the page.
   const [done, setDone] = useState<string | null>(null);
+  const [dropNote, setDropNote] = useState<string | null>(null);
 
   const patch = (id: string, p: Partial<Candidate>) =>
     setCands((cs) => cs.map((c) => (c.id === id ? { ...c, ...p } : c)));
@@ -161,6 +235,7 @@ function UploadCard({
     const files = Array.from(list ?? []);
     if (!files.length) return;
     setDone(null);
+    setDropNote(null);
     const added: Candidate[] = files.map((file) => {
       const reason = precheck(file.name, file.size);
       return {
@@ -189,14 +264,20 @@ function UploadCard({
     if (inputRef.current) inputRef.current.value = '';
   }
 
-  // What the pro files would add to the library already uploaded (pairs, duplicates, conflicts).
+  // Waiting to go: ready, or a failed upload worth another go (Upload retries it).
+  const pending = (c: Candidate) => c.state === 'ready' || (c.state === 'failed' && !!c.retryable);
+
+  // What the pro files would add to the library already uploaded (pairs, duplicates, conflicts),
+  // per upload row (two rows can carry the same file name).
   const library = useMemo(() => libraryOf(stored), [stored]);
-  const planByName = useMemo(() => {
-    const reads = cands.filter((c) => c.state === 'ready' && c.cls?.read).map((c) => c.cls!.read!);
+  const planById = useMemo(() => {
+    const reads = cands
+      .filter((c) => pending(c) && c.cls?.read)
+      .map((c) => ({ ...c.cls!.read!, ref: c.id }));
     const by = new Map<string, PlanItem[]>();
     if (!reads.length) return by;
     for (const it of planImport(library, reads).items)
-      by.set(it.name, [...(by.get(it.name) ?? []), it]);
+      if (it.ref) by.set(it.ref, [...(by.get(it.ref) ?? []), it]);
     return by;
   }, [cands, library]);
   const sourcesOf = (key?: string) =>
@@ -209,15 +290,16 @@ function UploadCard({
   // stored and never used — the dashboards keep the first copy — so it is held back, with the
   // plan's reason on show.
   const conflicted = (c: Candidate) =>
-    (planByName.get(c.file.name) ?? []).some((it) => it.outcome === 'conflict');
-  const ready = cands.filter((c) => c.state === 'ready' && !conflicted(c));
+    (planById.get(c.id) ?? []).some((it) => it.outcome === 'conflict');
+  const ready = cands.filter((c) => pending(c) && !conflicted(c));
+  const retrying = ready.filter((c) => c.state === 'failed').length;
   const reading = cands.some((c) => c.state === 'reading');
 
   // Totals per kind across the files that can be uploaded.
   const totals = useMemo(() => {
     const t = new Map<ScoutFileKind, { files: number; s: ScoutFileSummary }>();
     for (const c of cands) {
-      if (!c.cls || (c.state !== 'ready' && c.state !== 'uploading') || conflicted(c)) continue;
+      if (!c.cls || !(pending(c) || c.state === 'uploading') || conflicted(c)) continue;
       const cur = t.get(c.cls.kind) ?? { files: 0, s: { matches: 0, rows: 0, withBalls: 0 } };
       const s = c.cls.summary;
       cur.files++;
@@ -229,25 +311,33 @@ function UploadCard({
       t.set(c.cls.kind, cur);
     }
     return [...t.entries()];
-    // `conflicted` reads planByName.
+    // `conflicted` reads planById.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cands, planByName]);
+  }, [cands, planById]);
 
   async function uploadAll() {
     setBusy(true);
     setDone(null);
+    setDropNote(null);
     let uploaded = 0;
+    let conflicted409 = false;
     for (const c of ready) {
       const cls = c.cls!;
+      // The presigned PUT is bound to the size given here: the same Blob is sent, so the bytes
+      // match exactly.
+      const body: Blob = c.file;
+      let step: UploadStep = 'presign';
       try {
         patch(c.id, { state: 'uploading', step: 'Preparing…', reason: undefined });
         const grant = await api.platformScoutingPresign(slug, {
           kind: cls.kind,
           name: c.file.name,
-          bytes: c.file.size,
+          bytes: body.size,
         });
+        step = 'put';
         patch(c.id, { step: 'Uploading…' });
-        await api.uploadToPresigned(grant.uploadUrl, c.file, 'text/csv');
+        await api.uploadToPresigned(grant.uploadUrl, body, 'text/csv');
+        step = 'commit';
         patch(c.id, { step: 'Saving…' });
         await api.platformScoutingCommit(slug, {
           fileId: grant.fileId,
@@ -255,24 +345,21 @@ function UploadCard({
           name: c.file.name,
           summary: cls.summary,
         });
-        patch(c.id, { state: 'uploaded', step: undefined });
+        patch(c.id, { state: 'uploaded', step: undefined, retryable: undefined });
         uploaded++;
       } catch (e) {
-        const existing = e instanceof ApiError ? e.details?.existing : undefined;
-        const reason =
-          e instanceof ApiError && e.status === 409 && e.code === 'duplicate'
-            ? `Already uploaded as “${
-                (existing as { name?: string } | undefined)?.name ?? 'another file'
-              }”.`
-            : e instanceof ApiError
-              ? e.message
-              : 'The upload failed. Check your connection and try again.';
-        patch(c.id, { state: 'failed', step: undefined, reason });
+        const { reason, retryable } = uploadFailure(e, step);
+        patch(c.id, { state: 'failed', step: undefined, reason, retryable });
+        if (e instanceof ApiError && e.status === 409 && e.code === 'commit_conflict')
+          conflicted409 = true;
       }
     }
     setBusy(false);
-    if (uploaded) {
+    if (uploaded || conflicted409) {
+      // A commit conflict means the stored files moved under us: read the list again.
       await refreshScouting(slug);
+    }
+    if (uploaded) {
       setDone(`Uploaded ${plural(uploaded, 'file')} — the dashboards now include them.`);
     }
   }
@@ -294,7 +381,7 @@ function UploadCard({
       case 'rejected':
         return <Pill tone="coral">Can’t upload</Pill>;
       case 'failed':
-        return <Pill tone="coral">Not uploaded</Pill>;
+        return <Pill tone="coral">{c.retryable ? 'Failed — will retry' : 'Not uploaded'}</Pill>;
     }
   };
 
@@ -305,15 +392,20 @@ function UploadCard({
     >
       <div
         className="ml-drop"
-        style={over ? { borderColor: 'var(--ink)' } : undefined}
+        style={over && !busy ? { borderColor: 'var(--ink)' } : undefined}
         onDragOver={(e) => {
           e.preventDefault();
-          setOver(true);
+          if (!busy) setOver(true);
         }}
         onDragLeave={() => setOver(false)}
         onDrop={(e) => {
           e.preventDefault();
           setOver(false);
+          // The list is being uploaded: a file added now would miss this upload.
+          if (busy) {
+            setDropNote('Uploading — drop more files once this upload finishes.');
+            return;
+          }
           add(e.dataTransfer.files);
         }}
       >
@@ -337,6 +429,11 @@ function UploadCard({
           style={{ position: 'absolute', width: 1, height: 1, opacity: 0 }}
           onChange={(e) => add(e.target.files)}
         />
+        {dropNote && (
+          <div className="ml-drop-note" role="status">
+            {dropNote}
+          </div>
+        )}
       </div>
       <details className="ml-formats">
         <summary>What each kind feeds</summary>
@@ -379,7 +476,7 @@ function UploadCard({
             </thead>
             <tbody>
               {cands.map((c) => {
-                const plan = planByName.get(c.file.name) ?? [];
+                const plan = planById.get(c.id) ?? [];
                 return (
                   <tr key={c.id}>
                     <td className="ml-file">{c.file.name}</td>
@@ -454,7 +551,7 @@ function UploadCard({
               {busy
                 ? 'Uploading…'
                 : ready.length
-                  ? `Upload ${plural(ready.length, 'file')}`
+                  ? `Upload ${plural(ready.length, 'file')}${retrying ? ` (${retrying} to retry)` : ''}`
                   : 'Upload'}
             </Btn>
             <Btn
@@ -498,6 +595,28 @@ function FilesCard({
   const [confirmId, setConfirmId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  // Keyboard focus follows the Delete ↔ confirm swap: to "Keep" when the confirm opens, back to
+  // the row's Delete when it closes (the button that had focus is gone from the page).
+  const focusNext = useRef<{ fileId: string; to: 'keep' | 'delete' } | null>(null);
+  const focusRef = useCallback(
+    (fileId: string, to: 'keep' | 'delete') => (el: HTMLButtonElement | null) => {
+      const want = focusNext.current;
+      if (el && want && want.fileId === fileId && want.to === to) {
+        focusNext.current = null;
+        el.focus();
+      }
+    },
+    [],
+  );
+  const openConfirm = (fileId: string) => {
+    setErr(null);
+    focusNext.current = { fileId, to: 'keep' };
+    setConfirmId(fileId);
+  };
+  const closeConfirm = (fileId: string) => {
+    focusNext.current = { fileId, to: 'delete' };
+    setConfirmId(null);
+  };
 
   async function remove(fileId: string, name: string) {
     setDeleting(fileId);
@@ -508,7 +627,15 @@ function FilesCard({
       await refreshScouting(slug);
       toast(`Deleted ${name}`);
     } catch (e) {
-      setErr(e instanceof ApiError ? e.message : 'Could not delete the file — try again.');
+      // The file is still stored (a failed delete keeps its row): say so, and keep it listed.
+      setErr(
+        e instanceof ApiError && e.status < 500
+          ? `Couldn’t delete ${name} — ${e.message}.`
+          : `Couldn’t delete ${name} — try again.`,
+      );
+      if (!(e instanceof ApiError))
+        Sentry.captureException(e, { tags: { area: 'scouting-delete' } });
+      closeConfirm(fileId);
     } finally {
       setDeleting(null);
     }
@@ -563,27 +690,27 @@ function FilesCard({
                       >
                         {deleting === f.fileId ? 'Deleting…' : 'Yes, delete'}
                       </Btn>
-                      <Btn
-                        tone="ghost"
-                        size="sm"
+                      {/* Plain buttons (Btn passes no ref) so focus can be moved to them. */}
+                      <button
+                        ref={focusRef(f.fileId, 'keep')}
+                        type="button"
+                        className="btn btn-ghost btn-sm"
                         disabled={deleting === f.fileId}
-                        onClick={() => setConfirmId(null)}
+                        onClick={() => closeConfirm(f.fileId)}
                       >
                         Keep
-                      </Btn>
+                      </button>
                     </div>
                   ) : (
-                    <Btn
-                      tone="ghost"
-                      size="sm"
+                    <button
+                      ref={focusRef(f.fileId, 'delete')}
+                      type="button"
+                      className="btn btn-ghost btn-sm"
                       aria-label={`Delete ${f.name}`}
-                      onClick={() => {
-                        setErr(null);
-                        setConfirmId(f.fileId);
-                      }}
+                      onClick={() => openConfirm(f.fileId)}
                     >
                       Delete
-                    </Btn>
+                    </button>
                   )}
                 </td>
               </tr>
@@ -622,15 +749,17 @@ function Suggestions({
   names,
   current,
   single,
+  loading,
   onPick,
 }: {
   field: string;
   names: string[];
   current: string[];
   single?: boolean;
+  /** The names are still being read from the client's data. */
+  loading: boolean;
   onPick: (name: string) => void;
 }) {
-  const { loading } = useScoutingData();
   const [all, setAll] = useState(false);
   const have = new Set(current.map((c) => c.toLocaleLowerCase()));
   const left = names.filter((n) => !have.has(n.toLocaleLowerCase()));
@@ -699,33 +828,64 @@ function SettingsField({
   );
 }
 
+/** The form's text for some settings. */
+const formOf = (s: ScoutSettings) => ({
+  franchise: s.franchise ?? '',
+  unions: s.unions.join('\n'),
+  highSchool: s.tierKeywords.highSchool.join('\n'),
+  premier: s.tierKeywords.premier.join('\n'),
+  schools: s.schoolCompetitions.join('\n'),
+  minGames: String(s.websportsMinLeagueGames),
+});
+type SettingsForm = ReturnType<typeof formOf>;
+const sameForm = (a: SettingsForm, b: SettingsForm) =>
+  (Object.keys(a) as (keyof SettingsForm)[]).every((k) => a[k] === b[k]);
+
+export const SETTINGS_CONFLICT =
+  'Someone else saved these settings while you were editing. Reload to see theirs, then make your change again.';
+
 function SettingsCard({
   slug,
   name,
   settings,
-  justSaved,
-  onSaved,
+  detected,
+  detecting,
 }: {
   slug: string;
   name: string;
-  settings: ScoutSettings;
-  /** Set by the page when the last save succeeded: a successful save refetches the
-   *  settings, which remounts this card (its key), so the status can't live here alone. */
-  justSaved: boolean;
-  onSaved: (saved: boolean) => void;
+  /** The stored settings (with their version) — refetched now and then; the form keeps edits. */
+  settings: ScoutSettingsResponse;
+  /** Names in the client's data, for the suggestions. */
+  detected: DetectedNames;
+  detecting: boolean;
 }) {
-  const [franchise, setFranchise] = useState(settings.franchise ?? '');
-  const [unions, setUnions] = useState(settings.unions.join('\n'));
-  const [highSchool, setHighSchool] = useState(settings.tierKeywords.highSchool.join('\n'));
-  const [premier, setPremier] = useState(settings.tierKeywords.premier.join('\n'));
-  const [schools, setSchools] = useState(settings.schoolCompetitions.join('\n'));
-  const [minGames, setMinGames] = useState(String(settings.websportsMinLeagueGames));
+  // The settings the form was filled from: its version is what a save checks against.
+  const [base, setBase] = useState<ScoutSettingsResponse>(settings);
+  const [form, setForm] = useState<SettingsForm>(() => formOf(settings));
+  const [justSaved, setJustSaved] = useState(false);
+  const set = (k: keyof SettingsForm) => (v: string | ((cur: string) => string)) => {
+    setJustSaved(false);
+    setForm((f) => ({ ...f, [k]: typeof v === 'function' ? v(f[k]) : v }));
+  };
+  const { franchise, unions, highSchool, premier, schools, minGames } = form;
+  const dirty = !sameForm(form, formOf(base));
+  // Newer settings arrived (a refetch): taken up when nothing is being edited; kept aside when
+  // something is (a save then meets the conflict, and says so).
+  useEffect(() => {
+    if (settings === base) return;
+    if (!dirty) {
+      setBase(settings);
+      setForm(formOf(settings));
+    }
+    // Only when the stored settings change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
   const [busy, setBusy] = useState(false);
   // Names in the client's data: franchises as their scorecards name them ("Hawks" for
   // Highveld Hawks), and competition / division names for the keyword fields.
-  const { detected } = useScoutingData();
   const franchises = useMemo(() => {
     const by = new Map<string, string>();
     for (const t of detected.proTeams) {
@@ -746,7 +906,8 @@ function SettingsCard({
     if (!Number.isInteger(n) || n < 1 || n > 100) next.minGames = 'A whole number from 1 to 100.';
     setErrors(next);
     setSaveErr(null);
-    onSaved(false);
+    setConflict(false);
+    setJustSaved(false);
     if (Object.keys(next).length) return;
     const body: ScoutSettings = {
       ...(f ? { franchise: f } : {}),
@@ -757,12 +918,41 @@ function SettingsCard({
     };
     setBusy(true);
     try {
-      const saved = await api.platformSaveScoutingSettings(slug, body);
+      const saved = await api.platformSaveScoutingSettings(slug, {
+        ...body,
+        ...(typeof base.version === 'number' ? { ifVersion: base.version } : {}),
+      });
+      // The form now shows what was stored (trimmed, deduped by the server).
       queryClient.setQueryData(qk.platformScoutingSettings(slug), saved);
-      await refreshScouting(slug);
-      onSaved(true);
+      setBase(saved);
+      setForm(formOf(saved));
+      setJustSaved(true);
     } catch (e) {
-      setSaveErr(e instanceof ApiError ? e.message : 'Could not save — try again.');
+      if (e instanceof ApiError && e.status === 409 && e.code === 'settings_conflict') {
+        setConflict(true);
+      } else setSaveErr(e instanceof ApiError ? e.message : 'Could not save — try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Replaces the form with the stored settings — only when asked (the conflict's Reload).
+  async function reload() {
+    setBusy(true);
+    try {
+      const fresh = await queryClient.fetchQuery({
+        queryKey: qk.platformScoutingSettings(slug),
+        queryFn: () => api.platformScoutingSettings(slug),
+        staleTime: 0,
+      });
+      setBase(fresh);
+      setForm(formOf(fresh));
+      setConflict(false);
+      setErrors({});
+    } catch (e) {
+      setSaveErr(
+        `Couldn’t reload the settings — ${e instanceof ApiError ? e.message : 'check your connection'}. Try again.`,
+      );
     } finally {
       setBusy(false);
     }
@@ -782,9 +972,10 @@ function SettingsCard({
           <Suggestions
             field="the professional scorecards"
             names={franchises}
+            loading={detecting}
             current={franchise.trim() ? [franchise.trim()] : []}
             single
-            onPick={setFranchise}
+            onPick={set('franchise')}
           />
         }
       >
@@ -792,7 +983,7 @@ function SettingsCard({
           id="sc-franchise"
           className="field-input"
           value={franchise}
-          onChange={(e) => setFranchise(e.target.value)}
+          onChange={(e) => set('franchise')(e.target.value)}
           placeholder="e.g. Lions or Western Province"
           list="sc-franchise-found"
           autoComplete="off"
@@ -813,7 +1004,7 @@ function SettingsCard({
           className="field-input"
           rows={2}
           value={unions}
-          onChange={(e) => setUnions(e.target.value)}
+          onChange={(e) => set('unions')(e.target.value)}
         />
       </SettingsField>
       <SettingsField
@@ -824,8 +1015,9 @@ function SettingsCard({
           <Suggestions
             field="the competition and division names"
             names={competitions}
+            loading={detecting}
             current={listOf(highSchool)}
-            onPick={(n) => setHighSchool((t) => withLine(t, n))}
+            onPick={(n) => set('highSchool')((t) => withLine(t, n))}
           />
         }
       >
@@ -834,7 +1026,7 @@ function SettingsCard({
           className="field-input"
           rows={2}
           value={highSchool}
-          onChange={(e) => setHighSchool(e.target.value)}
+          onChange={(e) => set('highSchool')(e.target.value)}
         />
       </SettingsField>
       <SettingsField
@@ -845,8 +1037,9 @@ function SettingsCard({
           <Suggestions
             field="the competition and division names"
             names={competitions}
+            loading={detecting}
             current={listOf(premier)}
-            onPick={(n) => setPremier((t) => withLine(t, n))}
+            onPick={(n) => set('premier')((t) => withLine(t, n))}
           />
         }
       >
@@ -855,7 +1048,7 @@ function SettingsCard({
           className="field-input"
           rows={2}
           value={premier}
-          onChange={(e) => setPremier(e.target.value)}
+          onChange={(e) => set('premier')(e.target.value)}
         />
       </SettingsField>
       <SettingsField
@@ -866,8 +1059,9 @@ function SettingsCard({
           <Suggestions
             field="the competition and division names"
             names={competitions}
+            loading={detecting}
             current={listOf(schools)}
-            onPick={(n) => setSchools((t) => withLine(t, n))}
+            onPick={(n) => set('schools')((t) => withLine(t, n))}
           />
         }
       >
@@ -876,7 +1070,7 @@ function SettingsCard({
           className="field-input"
           rows={2}
           value={schools}
-          onChange={(e) => setSchools(e.target.value)}
+          onChange={(e) => set('schools')(e.target.value)}
         />
       </SettingsField>
       <SettingsField
@@ -893,12 +1087,20 @@ function SettingsCard({
           max={100}
           style={{ maxWidth: 120 }}
           value={minGames}
-          onChange={(e) => setMinGames(e.target.value)}
+          onChange={(e) => set('minGames')(e.target.value)}
         />
       </SettingsField>
       {saveErr && (
         <div style={ERR} role="alert">
           {saveErr}
+        </div>
+      )}
+      {conflict && (
+        <div className="insights-callout warn" role="alert">
+          {SETTINGS_CONFLICT}{' '}
+          <Btn tone="outline" size="sm" disabled={busy} onClick={() => void reload()}>
+            Reload
+          </Btn>
         </div>
       )}
       <div className="ml-actions">
@@ -924,7 +1126,6 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
   const { hash } = useLocation();
   const name = useClientName(slug);
   const loaders = useMemo(() => scoutingLoaders(slug), [slug]);
-  const [settingsSaved, setSettingsSaved] = useState(false);
 
   const settingsQ = useQuery({
     queryKey: qk.platformScoutingSettings(slug),
@@ -932,18 +1133,36 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
     staleTime: 5 * 60_000,
     retry: false,
   });
+  const blocked = gateBlocks(settingsQ);
   const filesQ = useQuery({
     queryKey: qk.platformScoutingFiles(slug),
     queryFn: () => api.platformScoutingFiles(slug),
     staleTime: 5 * 60_000,
+    refetchOnWindowFocus: false,
     retry: false,
-    enabled: !settingsQ.isError,
+    enabled: !blocked,
+  });
+  // For the suggestions: the client's fixtures (series, league, division names) and clubs,
+  // under the keys the dashboards cache them with.
+  const [fixturesQ, clubsQ] = useQueries({
+    queries: (['fixtures', 'clubs'] as const).map((part) => ({
+      queryKey: scoutingKeys.part(slug, part),
+      queryFn: () => loadPart(loaders.getSourcePage, part),
+      staleTime: 5 * 60_000,
+      refetchOnWindowFocus: false,
+      retry: false,
+      enabled: !blocked,
+    })),
   });
   const files = useMemo(() => filesQ.data?.files ?? [], [filesQ.data]);
-  const proFiles = useMemo(() => files.filter((f) => f.kind === 'pro'), [files]);
-  // The stored pro files' text, under the same keys the dashboards cache them with.
+  // The stored pro files (the import plan, franchise names) and results files (competition
+  // names): their text, under the same keys the dashboards cache them with.
+  const readFiles = useMemo(
+    () => files.filter((f) => f.kind === 'pro' || f.kind === 'results'),
+    [files],
+  );
   const texts = useQueries({
-    queries: proFiles.map((f) => ({
+    queries: readFiles.map((f) => ({
       queryKey: qk.platformScoutingFile(slug, f.fileId, f.sha256),
       queryFn: () =>
         fetchFileTextFresh(
@@ -958,16 +1177,35 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
     })),
   });
   const textStamp = texts.map((q) => q.dataUpdatedAt).join();
-  const stored = useMemo(
+  const loadedTexts = useMemo(
     () =>
-      proFiles.flatMap((f, i) =>
-        typeof texts[i]?.data === 'string' ? [{ name: f.name, text: texts[i].data as string }] : [],
+      readFiles.flatMap((f, i) =>
+        typeof texts[i]?.data === 'string'
+          ? [{ kind: f.kind, name: f.name, text: texts[i].data as string }]
+          : [],
       ),
     // The texts are captured by their update stamps.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [proFiles, textStamp],
+    [readFiles, textStamp],
   );
-  const textErrors = proFiles.filter((_, i) => texts[i]?.isError).map((f) => f.name);
+  const stored = useMemo(() => loadedTexts.filter((f) => f.kind === 'pro'), [loadedTexts]);
+  const textErrors = readFiles
+    .filter((f, i) => f.kind === 'pro' && texts[i]?.isError)
+    .map((f) => f.name);
+
+  const tierKeywords = settingsQ.data?.tierKeywords;
+  const detected = useMemo(
+    () =>
+      detectedNamesFromSources({
+        files: loadedTexts,
+        fixtures: (fixturesQ.data ?? []) as SourceFixture[],
+        clubs: (clubsQ.data ?? []) as SourceClub[],
+        tierKeywords: tierKeywords ?? { highSchool: [], premier: [] },
+      }),
+    [loadedTexts, fixturesQ.data, clubsQ.data, tierKeywords],
+  );
+  const detecting =
+    filesQ.isPending || fixturesQ.isPending || clubsQ.isPending || texts.some((q) => q.isPending);
 
   // Opened at the settings (Professional team's "Set the franchise"): there, and the franchise
   // field focused when it is empty.
@@ -1014,7 +1252,7 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
         <p style={MUTED}>Loading {name} scouting data…</p>
       </div>
     );
-  if (settingsQ.isError)
+  if (blocked)
     return (
       <div>
         {head}
@@ -1029,49 +1267,47 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
         )}
       </div>
     );
-  const settings = settingsQ.data;
+  const settings = settingsQ.data!;
 
   return (
     <div>
       {head}
-      {/* The provider reads what the dashboards read (same queries, same cache): here, for the
-          names the settings suggest. */}
-      <ScoutingDataProvider key={slug} slug={slug} loaders={loaders}>
-        <div className="settings-layout">
-          {!settings.franchise && (
-            <div className="insights-callout sc-setup-first" role="note">
-              <strong>Set up {name} first.</strong> Name {possessive(name)} franchise below (as it
-              appears in the pro scorecards’ team names) so Professional team knows which squads are{' '}
-              {possessive(name)}, then upload. The fields suggest names found in {possessive(name)}
-              data.
-            </div>
-          )}
-          <div id={SETTINGS_ANCHOR} className="sc-anchor">
-            <SettingsCard
-              key={`${slug}-${settingsQ.dataUpdatedAt}`}
-              slug={slug}
-              name={name}
-              settings={settings}
-              justSaved={settingsSaved}
-              onSaved={setSettingsSaved}
-            />
+      {settingsQ.isError && <RefreshFailed name={name} />}
+      <div className="settings-layout">
+        {!settings.franchise && (
+          <div className="insights-callout sc-setup-first" role="note">
+            <strong>Set up {name} first.</strong> Name {possessive(name)} franchise below (as it
+            appears in the pro scorecards’ team names) so Professional team knows which squads are{' '}
+            {possessive(name)}, then upload. The fields suggest names found in {possessive(name)}{' '}
+            data.
           </div>
-          <UploadCard slug={slug} settings={settings} stored={stored} />
-          {textErrors.length > 0 && (
-            <div className="insights-callout warn" role="alert">
-              Couldn&apos;t read {textErrors.join(', ')} — the preview can&apos;t check new files
-              against {textErrors.length === 1 ? 'it' : 'them'}.
-            </div>
-          )}
-          <FilesCard
+        )}
+        <div id={SETTINGS_ANCHOR} className="sc-anchor">
+          {/* Keyed on the client only: a refetch (an upload, window focus) never clears edits. */}
+          <SettingsCard
+            key={slug}
             slug={slug}
-            files={files}
-            loading={filesQ.isPending}
-            error={filesQ.error}
-            toast={toast}
+            name={name}
+            settings={settings}
+            detected={detected}
+            detecting={detecting}
           />
         </div>
-      </ScoutingDataProvider>
+        <UploadCard slug={slug} settings={settings} stored={stored} />
+        {textErrors.length > 0 && (
+          <div className="insights-callout warn" role="alert">
+            Couldn&apos;t read {textErrors.join(', ')} — the preview can&apos;t check new files
+            against {textErrors.length === 1 ? 'it' : 'them'}.
+          </div>
+        )}
+        <FilesCard
+          slug={slug}
+          files={files}
+          loading={filesQ.isPending}
+          error={filesQ.data ? null : filesQ.error}
+          toast={toast}
+        />
+      </div>
     </div>
   );
 }

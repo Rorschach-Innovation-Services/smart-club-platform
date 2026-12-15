@@ -163,7 +163,7 @@ async function spaNavigate(page: Page, path: string) {
   }, path);
 }
 
-const provenance = (page: Page) => page.getByRole('status', { name: 'Data sources' });
+const provenance = (page: Page) => page.getByRole('region', { name: 'Data sources' });
 
 /** Every presign request the page makes, with the file name it asked for. */
 function watchPresigns(page: Page): string[] {
@@ -593,7 +593,7 @@ test('synced scorecards become one event per series with real names and honest g
 
   // A match: no over-by-over record on a scorecard — the charts are hidden, with the reason.
   await page.goto(
-    `/platform/tenants/${LIONS}/scouting?tenant=${LIONS}&event=platform-${SERIES[0].id}&match=fx-f1`,
+    `/platform/tenants/${LIONS}/scouting?tenant=${LIONS}&event=platform-${SERIES[0].id}&match=fx-${SERIES[0].id}-f1`,
   );
   await expect(
     page.getByText(/Run progression, runs per over and phases: n\/a — scorecard only/),

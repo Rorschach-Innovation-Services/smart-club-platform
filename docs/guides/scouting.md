@@ -30,6 +30,11 @@ With the flag off, every scouting route answers `403`. The scouting pages say
 "Scouting is off for <client>." and offer **Open <client> settings**. Turning it off again
 hides the dashboards but keeps the client's files and settings.
 
+If a later check of the settings fails for another reason (a network blip, a server error)
+after the page has loaded, the page stays up and says "Couldn’t refresh <client>’s scouting
+settings — showing the ones loaded earlier." Only a `403`, a `404` (no such client) or a
+failure before anything has loaded replaces the page with the message.
+
 ## What the client's own data gives you
 
 Without any uploads, Scouting reads what the platform already holds for the client:
@@ -69,9 +74,31 @@ upload** before anything is saved:
   **Remove**, or empty it with **Clear list**.
 
 Nothing is saved until you choose **Upload N files**. Each file then shows **Preparing…**,
-**Uploading…** and **Saving…**, and ends as **Uploaded** or **Not uploaded** with the reason.
-When it's done, "Uploaded N files — the dashboards now include them." shows beside the
-buttons.
+**Uploading…** and **Saving…**, and ends as **Uploaded** or with the reason it failed. When
+it's done, "Uploaded N files — the dashboards now include them." shows beside the buttons.
+
+A failed file shows **Failed — will retry** when trying again can help, and the button then
+counts it: **Upload N files (M to retry)** sends it again with any new files. The reasons:
+
+- "The upload link expired or the file changed — try again." (the file store refused the
+  upload, usually because the link was older than five minutes);
+- "The upload didn’t reach the server. Check your connection and try again.";
+- "The file changed while it was being saved — upload it again." (the copy the server read
+  was replaced before it was kept);
+- "Another upload was saving at the same moment — try again." (the **Uploaded files** list is
+  read again);
+- "Something went wrong uploading this file — try again." (an unexpected error; it is
+  reported to the platform team).
+
+A file already uploaded under another name shows **Not uploaded** and "Already uploaded as
+“<existing file>”." It is not retried.
+
+A file is first sent to a holding area and only becomes the client's when it is saved. One
+that is sent but never saved (the browser closed mid-upload) is removed within a day; it never
+shows on the dashboards.
+
+Files dropped while an upload is running are ignored, with "Uploading — drop more files once
+this upload finishes." under the drop zone.
 
 | Kind                                        | What it is                                                                                                                                                                                                            |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -118,7 +145,19 @@ for Highveld Hawks; click one to use it, or pick it from the field's dropdown); 
 word lists, the competition and division names in the results uploads and the client's own
 series (click **+ name** to add it as a line). Eight show at first; **Show all N** shows the
 rest. While the data is still loading the field says "Looking for names in …". **Union names**
-has nothing to suggest (no export has a union column), so type it as the files write it.
+has nothing to suggest (no export has a union column), so type it as the files write it. The
+data page reads only what the suggestions need (the uploaded pro and results files, the
+client's fixtures and clubs), never the register, clearances or scorecards.
+
+What you type stays while you work on the page: uploading or deleting a file, or coming back
+to the browser tab, doesn't reset the form. "Scouting settings saved — the dashboards now use
+them." shows beside **Save settings** once they are stored, and the form then shows what was
+stored.
+
+If another operator saved the client's settings after you opened the page, your save is
+refused (nothing is written) and the card says "Someone else saved these settings while you
+were editing. Reload to see theirs, then make your change again." What you typed stays on the
+page until you choose **Reload**, which fills the form with their settings.
 
 | Setting                             | What it does                                                                                                                                                                                                                                                                                             |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -140,7 +179,18 @@ date range, and "scorecard detail" when none has every delivery or "N with ball-
 some do), how many uploaded files (and how many have ball-by-ball) and when it loaded.
 **Show files (N)** lists the uploaded file names; **Hide files** folds them away. Anything
 that failed to load is listed in red under "Incomplete — some data didn’t load:". Treat the
-page as incomplete until it's gone.
+page as incomplete until it's gone. Something that loaded earlier and only failed to refresh
+is a note instead ("… couldn’t be refreshed (<reason>) — showing what was loaded earlier."):
+the data shown is whole, just not re-read. Notes also say when synced scorecards were left
+out: "N synced scorecards had no fixture to place them and are left out." or "N synced
+scorecards had no innings recorded and are left out." (neither counts towards the date range).
+
+The client's data is read when the page opens and after an upload or delete, not every time
+you come back to the browser tab; the shared lists and settings are re-read then.
+
+A link to a Player scouting competition the client's data doesn't have (an old link) opens
+the first competition with "The competition in this link isn’t in <client>’s data — showing
+<competition> instead."
 
 Each area's tab shows a count of the client's matches it reads: Player scouting the matches
 in its competitions, Schools the school matches, Professional team the franchise's matches,
@@ -160,11 +210,16 @@ Pyramid & leagues) and tracking in Professional team → Call-ups are the client
 every operator working on it. Anyone's change shows for everyone on their next load. A change
 shows at once; if the server refuses it, it is undone and the page says, for example,
 "Couldn’t save “<name>” to the shared watch list — <reason>. The change was undone; try
-again." (**Dismiss** clears it). A list holds up to 2,000 entries.
+again." (**Dismiss** clears it). When another operator changed the same entry at the same
+moment, the reason is "another operator changed it at the same time", and the lists are read
+again. Several clicks on one entry (add, then remove) reach the server in the order you made
+them. A list holds up to 2,000 entries. Nothing is kept in your browser.
 
-These lists used to be kept in each browser. If yours still has some for this client, the
-header shows "N saved entries from this browser" with **Move to <client>’s shared lists**
-(entries already on the shared list are left as they are) and **Discard**.
+While the lists are loading, or if they couldn't be loaded, the **Watch**, **☆ Shortlist** and
+**+ Track** buttons are off (hover one for why), so a change can't replace a list you haven't
+seen. A failed load says "Shared lists (watch list, shortlist, tracking) couldn’t be loaded:
+<reason> Until they load, the watch list, shortlist and tracking can’t be changed." with
+**Retry**.
 
 ### Players moving clubs
 
@@ -205,6 +260,12 @@ in whatever they carry (dot balls, runs per over, every delivery); for professio
 upload the ball-by-ball file. A zero always means zero, never "unknown". A very long card is
 stored without its deliveries (over 350 KB), keeping its dot balls and runs per over.
 
+The overs allotted come from the fixture. When it doesn't record them, the match shows
+"n/a" in the **Ovs** column and "<faced> overs (allotment n/a)" under each side's score, and
+the phases (powerplay, middle, death) are not shown, with "n/a — the overs allotted aren’t
+recorded for this match": they are cut from the allotment, which is never guessed from the
+format.
+
 ### Needs a scouting report
 
 Some views are built on a hand-written scouting report (a list of scouted players with their
@@ -232,7 +293,9 @@ player-journey records — not yet supported for <client>.":
 The **Uploaded files** card on the data page lists every file: its name, kind
 ("Professional · Scorecard", "Professional · Ball by ball", "Results" or "WebSports"), what it
 holds, and when and by whom it was uploaded. **Delete** asks "Delete this file?": **Yes, delete**
-removes the stored file and its row, **Keep** cancels. The dashboards reload without it.
+removes the stored file and its row, **Keep** cancels. The dashboards reload without it. If
+the stored file couldn't be removed, the row stays and the card says "Couldn’t delete <name>
+— try again."
 
 To fix a file, delete it and upload the corrected one. Do the same when a player asks to be
 erased and their name is in an uploaded file: erasing the player on the platform cannot reach

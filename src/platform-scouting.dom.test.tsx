@@ -6,7 +6,7 @@
  * provider and the views run for real.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, within, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -169,7 +169,7 @@ describe('client settings: turning the flag off', () => {
     );
     const user = userEvent.setup();
     // The dashboards are a lazy chunk: the same allowance as the page tests below.
-    const bar = await screen.findByRole('status', { name: 'Data sources' }, { timeout: 10_000 });
+    const bar = await screen.findByRole('region', { name: 'Data sources' }, { timeout: 10_000 });
     await user.click(
       await within(bar).findByRole('button', { name: 'Show files (1)' }, { timeout: 10_000 }),
     );
@@ -195,9 +195,10 @@ describe('client settings: turning the flag off', () => {
     expect(
       await screen.findByText('Scouting is off for Acme Union.', undefined, { timeout: 10_000 }),
     ).toBeInTheDocument();
-    expect(screen.queryByRole('status', { name: 'Data sources' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Data sources' })).not.toBeInTheDocument();
     expect(screen.queryByText(/Earlier scorecard/)).not.toBeInTheDocument();
-  });
+    // Its own waits allow the lazy chunks 10 s each: the test as a whole needs more than 5 s.
+  }, 30_000);
 });
 
 describe('the scouting page', () => {
@@ -234,7 +235,7 @@ describe('the scouting page', () => {
       async (url) => cards[files.findIndex((f) => f.url === url)].text,
     );
     renderAt('/platform/tenants/acme/scouting?view=pro');
-    const bar = await screen.findByRole('status', { name: 'Data sources' }, { timeout: 10_000 });
+    const bar = await screen.findByRole('region', { name: 'Data sources' }, { timeout: 10_000 });
     // The file list is folded to a count; the client and the counts always show.
     const toggle = await within(bar).findByRole(
       'button',
@@ -253,6 +254,20 @@ describe('the scouting page', () => {
     expect(await screen.findByRole('tab', { name: /Hawks/ })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /Kestrels/ })).not.toBeInTheDocument();
     expect(document.body).toHaveTextContent('Uploaded scorecards · 3 matches');
+  });
+
+  it('stays up when a background read of the settings fails, and says it couldn’t refresh', async () => {
+    renderAt('/platform/tenants/acme/scouting');
+    await screen.findByRole('region', { name: 'Data sources' }, { timeout: 10_000 });
+    vi.mocked(api.platformScoutingSettings).mockRejectedValue(new ApiError(500, 'unavailable'));
+    await act(() => queryClient.refetchQueries({ queryKey: qk.platformScoutingSettings('acme') }));
+    expect(
+      await screen.findByText(
+        'Couldn’t refresh Acme Union’s scouting settings — showing the ones loaded earlier.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Data sources' })).toBeInTheDocument();
+    expect(screen.queryByText(/Could not load Acme Union scouting/)).not.toBeInTheDocument();
   });
 
   it('says scouting is off when the API answers scouting_disabled', async () => {
@@ -591,12 +606,228 @@ describe('the data page', () => {
     const unions = screen.getByLabelText('Union names').closest('.field') as HTMLElement;
     expect(within(unions).queryByRole('group')).not.toBeInTheDocument();
     expect(unions).toHaveTextContent('nothing to suggest');
+    // Names only: the page never reads the register, clearances or scorecards.
+    const parts = vi.mocked(api.platformScoutingSource).mock.calls.map(([, part]) => part);
+    expect([...new Set(parts)].sort()).toEqual(['clubs', 'fixtures']);
+  });
+
+  it('keeps the data page up when a background read of the settings fails', async () => {
+    renderAt('/platform/tenants/acme/scouting/data');
+    await screen.findByLabelText('Franchise');
+    vi.mocked(api.platformScoutingSettings).mockRejectedValue(new ApiError(500, 'unavailable'));
+    await act(() => queryClient.refetchQueries({ queryKey: qk.platformScoutingSettings('acme') }));
+    expect(
+      await screen.findByText(
+        'Couldn’t refresh Acme Union’s scouting settings — showing the ones loaded earlier.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Choose CSV files')).toBeInTheDocument();
   });
 
   it('opens at the settings, the franchise field focused, from Professional team', async () => {
     renderAt('/platform/tenants/acme/scouting/data#scouting-settings');
     const franchise = await screen.findByLabelText('Franchise');
     await waitFor(() => expect(franchise).toHaveFocus());
+  });
+
+  it('keeps unsaved settings when an upload refreshes the data', async () => {
+    vi.mocked(api.platformScoutingPresign).mockResolvedValue({
+      fileId: 'new-file-000000000003',
+      uploadUrl: 'https://uploads.test/put',
+    });
+    vi.mocked(api.uploadToPresigned).mockResolvedValue(undefined);
+    vi.mocked(api.platformScoutingCommit).mockResolvedValue(storedFile());
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    const franchise = await screen.findByLabelText('Franchise');
+    await user.type(franchise, 'Hawks');
+    await user.upload(
+      screen.getByLabelText('Choose CSV files'),
+      csv(PAIR.scorecard.name, PAIR.scorecard.text),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    await screen.findByText(/^Uploaded 1 file — /);
+    // The upload reloads the files, not the settings — and even a settings refetch (window
+    // focus) leaves what is being typed alone.
+    await waitFor(() => expect(api.platformScoutingFiles).toHaveBeenCalledTimes(2));
+    expect(api.platformScoutingSettings).toHaveBeenCalledTimes(1);
+    await act(() => queryClient.refetchQueries({ queryKey: qk.platformScoutingSettings('acme') }));
+    expect(api.platformScoutingSettings).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText('Franchise')).toHaveValue('Hawks');
+  });
+
+  it('retries a failed upload: an expired link, then the same file again', async () => {
+    vi.mocked(api.platformScoutingPresign).mockResolvedValue({
+      fileId: 'new-file-000000000004',
+      uploadUrl: 'https://uploads.test/put',
+    });
+    vi.mocked(api.uploadToPresigned)
+      .mockRejectedValueOnce(new ApiError(403, 'upload failed'))
+      .mockResolvedValue(undefined);
+    vi.mocked(api.platformScoutingCommit).mockResolvedValue(storedFile());
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    const file = csv(PAIR.scorecard.name, PAIR.scorecard.text);
+    await user.upload(await screen.findByLabelText('Choose CSV files'), file);
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The upload link expired or the file changed — try again.',
+    );
+    expect(screen.getByText('Failed — will retry')).toBeInTheDocument();
+    // The bytes asked for are the bytes sent (the presigned PUT is bound to them).
+    expect(vi.mocked(api.platformScoutingPresign).mock.calls[0][1].bytes).toBe(file.size);
+    expect(vi.mocked(api.uploadToPresigned).mock.calls[0][1]).toBe(file);
+    await user.click(screen.getByRole('button', { name: 'Upload 1 file (1 to retry)' }));
+    const table = screen.getByRole('table', { name: 'Files to upload' });
+    await waitFor(() => expect(within(table).getByText('Uploaded')).toBeInTheDocument());
+    expect(api.platformScoutingPresign).toHaveBeenCalledTimes(2);
+    expect(api.platformScoutingCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats a commit that lost a race (a 409 that isn’t a duplicate) as worth retrying', async () => {
+    vi.mocked(api.platformScoutingPresign).mockResolvedValue({
+      fileId: 'new-file-000000000005',
+      uploadUrl: 'https://uploads.test/put',
+    });
+    vi.mocked(api.uploadToPresigned).mockResolvedValue(undefined);
+    vi.mocked(api.platformScoutingCommit).mockRejectedValueOnce(
+      new ApiError(409, 'another save landed first', 'commit_conflict'),
+    );
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await user.upload(
+      await screen.findByLabelText('Choose CSV files'),
+      csv(PAIR.scorecard.name, PAIR.scorecard.text),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Another upload was saving at the same moment — try again.',
+    );
+    expect(screen.getByRole('button', { name: 'Upload 1 file (1 to retry)' })).toBeEnabled();
+    // The stored files moved under it: the list is read again.
+    await waitFor(() => expect(api.platformScoutingFiles).toHaveBeenCalledTimes(2));
+  });
+
+  it('offers a file the server saw change mid-save (upload_changed) for another go', async () => {
+    vi.mocked(api.platformScoutingPresign).mockResolvedValue({
+      fileId: 'new-file-000000000007',
+      uploadUrl: 'https://uploads.test/put',
+    });
+    vi.mocked(api.uploadToPresigned).mockResolvedValue(undefined);
+    vi.mocked(api.platformScoutingCommit)
+      .mockRejectedValueOnce(new ApiError(409, 'the upload changed', 'upload_changed'))
+      .mockResolvedValue(storedFile());
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await user.upload(
+      await screen.findByLabelText('Choose CSV files'),
+      csv(PAIR.scorecard.name, PAIR.scorecard.text),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The file changed while it was being saved — upload it again.',
+    );
+    await user.click(screen.getByRole('button', { name: 'Upload 1 file (1 to retry)' }));
+    await screen.findByText(/^Uploaded 1 file — /);
+  });
+
+  it('blames the connection only when the upload never reached the server', async () => {
+    vi.mocked(api.platformScoutingPresign).mockRejectedValue(new TypeError('Failed to fetch'));
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await user.upload(
+      await screen.findByLabelText('Choose CSV files'),
+      csv(PAIR.scorecard.name, PAIR.scorecard.text),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The upload didn’t reach the server. Check your connection and try again.',
+    );
+  });
+
+  it('keeps a file whose delete failed on the server, says so, and puts focus back', async () => {
+    vi.mocked(api.platformScoutingFiles).mockResolvedValue({ files: [storedFile()] });
+    vi.mocked(api.fetchScoutingFileText).mockResolvedValue(PAIR.scorecard.text);
+    vi.mocked(api.platformScoutingDeleteFile).mockRejectedValue(
+      new ApiError(503, 'storage unavailable', 'storage_unavailable'),
+    );
+    const { user, toast } = renderAt('/platform/tenants/acme/scouting/data');
+    const list = await screen.findByRole('table', { name: 'Uploaded files' });
+    await user.click(within(list).getByRole('button', { name: 'Delete Earlier scorecard.csv' }));
+    // Focus moves into the confirm (on Keep, the safe choice).
+    expect(screen.getByRole('button', { name: 'Keep' })).toHaveFocus();
+    await user.click(screen.getByRole('button', { name: 'Yes, delete' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Couldn’t delete Earlier scorecard.csv — try again.',
+    );
+    expect(within(list).getByText('Earlier scorecard.csv')).toBeInTheDocument();
+    expect(
+      within(list).getByRole('button', { name: 'Delete Earlier scorecard.csv' }),
+    ).toHaveFocus();
+    expect(toast).not.toHaveBeenCalled();
+  });
+
+  it('says when someone else saved the settings first, and reloads theirs only when asked', async () => {
+    vi.mocked(api.platformScoutingSettings).mockResolvedValue({ ...SETTINGS, version: 3 });
+    vi.mocked(api.platformSaveScoutingSettings).mockRejectedValue(
+      new ApiError(409, 'settings changed', 'settings_conflict'),
+    );
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    const franchise = await screen.findByLabelText('Franchise');
+    await user.type(franchise, 'Hawks');
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Someone else saved these settings while you were editing. Reload to see theirs, then make your change again.',
+    );
+    expect(api.platformSaveScoutingSettings).toHaveBeenCalledWith(
+      'acme',
+      expect.objectContaining({ franchise: 'Hawks', ifVersion: 3 }),
+    );
+    // What was typed stays until the operator chooses to reload.
+    expect(franchise).toHaveValue('Hawks');
+    vi.mocked(api.platformScoutingSettings).mockResolvedValue({
+      ...SETTINGS,
+      franchise: 'Lions',
+      version: 4,
+    });
+    await user.click(within(alert).getByRole('button', { name: 'Reload' }));
+    await waitFor(() => expect(screen.getByLabelText('Franchise')).toHaveValue('Lions'));
+    expect(screen.queryByText(/Someone else saved/)).not.toBeInTheDocument();
+    vi.mocked(api.platformSaveScoutingSettings).mockImplementation(async (_s, body) => ({
+      ...body,
+      version: 5,
+    }));
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() =>
+      expect(api.platformSaveScoutingSettings).toHaveBeenLastCalledWith(
+        'acme',
+        expect.objectContaining({ franchise: 'Lions', ifVersion: 4 }),
+      ),
+    );
+    expect(await screen.findByText(/Scouting settings saved/)).toBeInTheDocument();
+  });
+
+  it('ignores files dropped while an upload is running, and says so', async () => {
+    let finish!: () => void;
+    vi.mocked(api.platformScoutingPresign).mockReturnValue(
+      new Promise((res) => {
+        finish = () =>
+          res({ fileId: 'new-file-000000000006', uploadUrl: 'https://uploads.test/put' });
+      }),
+    );
+    vi.mocked(api.uploadToPresigned).mockResolvedValue(undefined);
+    vi.mocked(api.platformScoutingCommit).mockResolvedValue(storedFile());
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await user.upload(
+      await screen.findByLabelText('Choose CSV files'),
+      csv(PAIR.scorecard.name, PAIR.scorecard.text),
+    );
+    await user.click(await screen.findByRole('button', { name: 'Upload 1 file' }));
+    const zone = document.querySelector('.ml-drop') as HTMLElement;
+    const dropped = csv('Late.csv', PAIR.scorecard.text);
+    fireEvent.drop(zone, { dataTransfer: { files: [dropped] } });
+    expect(
+      await screen.findByText('Uploading — drop more files once this upload finishes.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('Late.csv')).not.toBeInTheDocument();
+    await act(async () => finish());
+    await screen.findByText(/^Uploaded 1 file — /);
   });
 
   it('says scouting is off for the client when the flag is off', async () => {

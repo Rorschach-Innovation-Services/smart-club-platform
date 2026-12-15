@@ -31,11 +31,15 @@ export const CONFIDENTIAL = 'Confidential — selection use';
 const pad = (n: number) => String(n).padStart(2, '0');
 const isoDay = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-/** "<client> – <view> – YYYY-MM-DD.xlsx", without characters a file name can't hold. */
+/**
+ * "<client> – <view> – YYYY-MM-DD.xlsx", without characters a file name can't hold (path and
+ * reserved characters, and control characters such as a newline or NUL).
+ */
 export function exportFileName(clientName: string, view: string, at = new Date()): string {
   const safe = (s: string) =>
     s
-      .replace(/[\\/:*?"<>|]+/g, ' ')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
   return `${safe(clientName)} – ${safe(view)} – ${isoDay(at)}.xlsx`;

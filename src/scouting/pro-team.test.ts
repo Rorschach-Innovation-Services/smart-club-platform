@@ -236,4 +236,26 @@ describe('scoring by phase, with a penalty entry among the deliveries', () => {
     expect(pp.rate).toBeCloseTo((9 / 2) * 6);
     expect(pp.dot).toBeCloseTo(50);
   });
+
+  it('counts an off-ball wicket (retired out) as a wicket, but not a ball or a dot', async () => {
+    const { scoringByPhase, detectSquads } = await import('./pro-team');
+    const squad = detectSquads(ms).find((x) => x.gender === 'men')!;
+    const m = squad.matches.find((x) => x.format === 'T20')!;
+    type Ball = NonNullable<NonNullable<ProMatch['innings']>[number]['balls']>[number];
+    const deliveries: Ball[] = [
+      [1, 1, 'A', 'B', 4, '', 0, 0, 3],
+      // Retired out between deliveries: the dismissed batter, no bowler, a wicket.
+      [1, 1, 'A', '', 0, '', 0, 1, -1],
+      [1, 2, 'C', 'B', 0, '', 0, 0, -1],
+    ];
+    const one: ProMatch = {
+      ...m,
+      innings: [{ ...m.innings![0], bat: squad.name, balls: deliveries }],
+    };
+    const pp = scoringByPhase(squad, [one], 'T20').rows[0].ours;
+    expect(pp.balls).toBe(2);
+    expect(pp.rate).toBeCloseTo((4 / 2) * 6);
+    expect(pp.dot).toBeCloseTo(50);
+    expect(pp.wkts).toBe(1);
+  });
 });
