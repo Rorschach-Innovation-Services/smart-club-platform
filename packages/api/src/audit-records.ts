@@ -55,7 +55,13 @@ import type {
   Venue,
   VeteransRequest,
 } from './types.js';
-import type { ScoutFile, ScoutFileKind, ScoutSettings } from './scouting-source.js';
+import type {
+  ScoutFile,
+  ScoutFileKind,
+  ScoutListEntry,
+  ScoutSettings,
+  ScoutTrackStatus,
+} from './scouting-source.js';
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === 'object' && !Array.isArray(v);
@@ -1428,4 +1434,24 @@ export function scoutSettingsChanges(before: ScoutSettings, after: ScoutSettings
     a[f] = to;
   }
   return diffFields(b, a, { fields: SCOUT_SETTINGS_FIELDS });
+}
+
+/** The pro page's words for a tracking status (pro-team-page.tsx TrackButtons). */
+const SCOUT_TRACK_WORDS: Record<ScoutTrackStatus, string> = {
+  tracked: 'Tracking',
+  'called-up': 'Called up',
+};
+
+/**
+ * A shared-list entry added (`before` null), changed or removed (`after` null). Only a tracking
+ * entry has a recorded field — its status old → new; a watchlist / shortlist entry is its key
+ * alone (the target's id and label), so its changes are empty.
+ */
+export function scoutListChanges(
+  before: ScoutListEntry | null | undefined,
+  after: ScoutListEntry | null | undefined,
+): AuditChange[] {
+  const view = (e: ScoutListEntry | null | undefined): Record<string, unknown> =>
+    e?.list === 'tracking' && e.status ? { status: SCOUT_TRACK_WORDS[e.status] ?? e.status } : {};
+  return diffFields(view(before), view(after), { fields: ['status'] });
 }

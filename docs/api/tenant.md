@@ -461,7 +461,7 @@ the manual invite form for an unparseable file.
 
 ## Operator scouting (operator only)
 
-Seven routes under `/platform/tenants/:slug/scouting/`, behind the platform gate, backing the
+Nine routes under `/platform/tenants/:slug/scouting/`, behind the platform gate, backing the
 operator's Scouting area. Design: [ADR 0025](../architecture/0025-operator-scouting.md).
 Wire types: `packages/api/src/scouting-source.ts`, mirrored in `src/scouting/source-types.ts`
 (keep the two in step).
@@ -474,8 +474,9 @@ Every route checks, in order:
 | `404`  | `{ "error": "tenant not found" }`: unknown slug                                                                       |
 | `403`  | `{ "error": "scouting not enabled for this client", "code": "scouting_disabled" }`: flag `scouting` off (the default) |
 
-Commit, delete and settings writes are audited (`scouting.file-upload`,
-`scouting.file-delete`, `scouting.settings-update`, operator visibility). Presign is not.
+Commit, delete, settings and shared-list writes are audited (`scouting.file-upload`,
+`scouting.file-delete`, `scouting.settings-update`, `scouting.list-change`, operator
+visibility). Presign is not.
 
 ### `POST /platform/tenants/:slug/scouting/files/presign`
 
@@ -523,7 +524,7 @@ not in this client's manifest (another client's `fileId` included).
 
 ```
 ScoutSettings {
-  franchise?: string,                 # one lowercase word, /^[a-z][a-z0-9-]{1,30}$/
+  franchise?: string,                 # a phrase, 2–60 characters (see below)
   unions: string[],                   # ≤ 20
   tierKeywords: { highSchool: string[], premier: string[] },   # ≤ 30 each
   schoolCompetitions: string[],       # ≤ 30
@@ -534,6 +535,58 @@ ScoutSettings {
 `GET` returns the stored settings with defaults filled (an unset client gets empty lists and
 `10`). `PUT` takes the same shape, drops unknown fields, trims entries (≤ 80 characters each)
 and returns what it stored. `400` with a plain message on any invalid field.
+
+`franchise` names the client's franchise as it appears in pro scorecard team names ("Lions",
+"Western Province", "DP World Lions"). It is trimmed and its inner whitespace collapsed, then
+must match `/^[\p{L}\p{N}][\p{L}\p{N} '\-.]{1,59}$/u`: 2–60 characters, letters, digits,
+spaces, apostrophes, hyphens and full stops, starting with a letter or digit. Empty or blank
+clears it. Values stored under the old one-word rule (`lions`) stay valid.
+
+### `GET /platform/tenants/:slug/scouting/lists`
+
+The client's shared lists, which every operator sees (they used to live in one browser's
+`localStorage`): `watchlist` (Player scouting player keys), `shortlist` (Schools / Pyramid club
+keys) and `tracking` (pro player keys with a status).
+
+```
+200 → ScoutLists { entries: [ ScoutListEntry { list, key, status?, at, by } ] }
+        # status is tracking only: tracked | called-up; at = ISO instant added or last changed;
+        # by = the operator's email
+```
+
+### `POST /platform/tenants/:slug/scouting/lists/:list`
+
+One change to one list. `:list` is `watchlist` | `shortlist` | `tracking`. Each entry is its
+own item, so two operators changing the same list at once never overwrite each other.
+
+```
+Body ScoutListChange { op: 'add' | 'remove', key, status? }
+  key: non-empty, ≤ 200 characters, stored exactly as sent
+  status: required for tracking (tracked | called-up); refused on watchlist / shortlist
+
+201 → ScoutListEntry            # added
+200 → ScoutListEntry            # tracking status changed, or already there unchanged
+200 → { removed: key }          # remove; idempotent (also when the key was not there)
+400 → unknown list, bad op / key / status
+409 → { "error": "this list is full (2000 entries)", "code": "list_full" }
+```
+
+A list holds at most 2,000 entries. The cap applies to new keys only: a status change or a
+remove on a full list still works. It is a soft cap: two adds racing at the limit can both
+land.
+
+Audit: `scouting.list-change`, one target `{ type: 'scouting-list', id: '<list>:<key>',
+label: key, op: create | update | delete }`. A tracking entry records `status` old → new in the
+pro page's words (`Tracking`, `Called up`); watchlist and shortlist entries record no fields.
+An add that changes nothing and a remove of a missing key name no target.
+
+Erasure: tenant erasure deletes every list. Player erasure (`DELETE /admin/players/:nk`)
+deletes the watchlist and tracking entries whose key has a `|`-separated segment equal to one
+of the person's names (trimmed, case- and space-insensitive; the same names the scorecard scrub
+uses), and scrubs the `scouting-list` audit entries for such keys, including keys removed
+earlier. The count is `scoutListEntries` on the erasure result. Shortlist keys name clubs and
+are left alone. A key that spells the person differently from every row the platform holds
+(a nickname, initials) is not matched.
 
 ### `GET /platform/tenants/:slug/scouting/source?part=<part>&cursor=<c>`
 
@@ -550,12 +603,33 @@ contact details, dates of birth or Medicoach ids).
 | `client`     | `{ slug, name }`                                                                                                                                                                                                                               |
 | `clubs`      | `{ id, name, short? }`                                                                                                                                                                                                                         |
 | `fixtures`   | `{ seriesId, seriesName, leagueName?, division?, fixtureId, date, venue?, homeClubId?, awayClubId?, homeName, awayName, maxOvers?, result: { homeScore, awayScore, summary, winner, method, noResult } \| null }`; cancelled fixtures left out |
-| `scorecards` | `{ seriesId, fixtureId, fetchedAt, sourceUrl?, innings: [{ battingTeamName, totalRuns, wickets, overs, extras, batters[], bowlers[], fallOfWickets[] }] }`; available cards only                                                               |
-| `register`   | `{ name, club, since? }`; active registrations only                                                                                                                                                                                            |
+| `scorecards` | `{ seriesId, fixtureId, fetchedAt, sourceUrl?, innings: [{ battingTeamName, totalRuns, wickets, overs, extras, batters[], bowlers[], fallOfWickets[], perOver?, balls? }] }`; available cards only. Batters and bowlers may carry `dots?`      |
+| `register`   | `{ name, club, since?, status?, pendingTo? }`; active registrations, plus players moving under an open clearance (see below)                                                                                                                   |
 | `clearances` | `{ name, from, to, date, status }`                                                                                                                                                                                                             |
 
 Pages are cut by serialized size (3.5 MB by default, under the Lambda response cap). The
 cursor is opaque; scorecards page through DynamoDB, the other parts by offset.
+
+**Scorecard v2 fields.** Medicoach scorecard v2 adds optional detail; absent means unknown,
+never zero:
+
+- `batters[].dots`, `bowlers[].dots`: dot balls faced / bowled.
+- `perOver`: `[over (1-based), runs, wickets]` for every over bowled.
+- `balls`: every delivery, in order: `[over (0-based), ball in over (1-based), batter, bowler,
+runs off the bat, extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs,
+wicket 0 | 1, zone (0–7, -1 for no scoring shot)]`.
+
+The projection checks each value. A bad `dots` is left out. A `perOver` or `balls` list with any
+malformed element is left out whole, so a list with gaps never passes as complete. A card that
+would weigh more than 350 KB with its deliveries is stored without `balls` (DynamoDB's item
+limit is 400 KB); `dots` and `perOver` are kept.
+
+**Register: moving players.** A player whose registration is `clearance-pending` because an
+open (pending) clearance leaves this club is still registered here. The item carries
+`status: 'clearance-pending'` and `pendingTo` (the destination club's name). The pending
+arrival row at the destination is not listed, and neither is a `clearance-pending` row with
+no open clearance from its club. Inactive, rejected and placeholder rows are never listed.
+Absent `status` means active.
 
 ## `GET /me` — current user (authenticated)
 

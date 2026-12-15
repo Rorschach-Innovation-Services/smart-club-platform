@@ -96,6 +96,8 @@ import {
   scoutFileKey,
   scoutFilesListKey,
   scoutSettingsKey,
+  scoutListKey,
+  scoutListsListKey,
   syncCursorKey,
   syncHealthKey,
   mcAwaitKey,
@@ -154,6 +156,7 @@ import {
   auditHeadlineKey,
   auditDetailKey,
   auditEntityPointerPrefix,
+  auditKeyId,
   auditClubPointerPrefix,
   auditActorPointerPrefix,
 } from './keys.js';
@@ -240,7 +243,13 @@ import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { clearPublicAddressCache } from './public-address.js';
-import { toScoutSettings, type ScoutSettings, type StoredScoutFile } from './scouting-source.js';
+import {
+  toScoutSettings,
+  type ScoutListName,
+  type ScoutSettings,
+  type StoredScoutFile,
+  type StoredScoutListEntry,
+} from './scouting-source.js';
 
 const TABLE = tableName();
 // DYNAMO_ENDPOINT points at a local DynamoDB (dynalite) for offline dev; any
@@ -1941,19 +1950,96 @@ export async function putScoutSettings(
   );
 }
 
-/** Every Scouting row of a tenant (manifest + settings) — for erasure. */
-async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
-  const files = scoutFilesListKey(tenant);
+// ── Shared Scouting lists (watchlist / shortlist / tracking), one item per entry ──
+
+/** Every entry of every list of the tenant. */
+export async function listScoutListEntries(tenant: string): Promise<StoredScoutListEntry[]> {
+  const { pk, skPrefix } = scoutListsListKey(tenant);
   const items = await queryAll({
     TableName: TABLE,
-    KeyConditionExpression: 'pk = :p',
-    ExpressionAttributeValues: { ':p': files.pk },
-    ProjectionExpression: 'pk, sk',
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
   });
-  return [
-    ...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })),
-    scoutSettingsKey(tenant),
-  ];
+  return items.map((i) => stripKeys<StoredScoutListEntry>(i)!);
+}
+
+export async function getScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<StoredScoutListEntry | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutListKey(tenant, list, key) }),
+  );
+  return stripKeys<StoredScoutListEntry>(res.Item);
+}
+
+/** How many entries one list holds (a COUNT query; nothing is read back). */
+export async function countScoutList(tenant: string, list: ScoutListName): Promise<number> {
+  const { pk, skPrefix } = scoutListsListKey(tenant);
+  let count = 0;
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const res = await ddb.send(
+      new QueryCommand({
+        TableName: TABLE,
+        KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+        ExpressionAttributeValues: { ':p': pk, ':s': `${skPrefix}${list}#` },
+        Select: 'COUNT',
+        ExclusiveStartKey: startKey,
+      }),
+    );
+    count += res.Count ?? 0;
+    startKey = res.LastEvaluatedKey;
+  } while (startKey);
+  return count;
+}
+
+/** Store (create or replace) one entry; answers the entry it replaced, if any. */
+export async function putScoutListEntry(
+  tenant: string,
+  entry: StoredScoutListEntry,
+): Promise<StoredScoutListEntry | null> {
+  const res = await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
+      ReturnValues: 'ALL_OLD',
+    }),
+  );
+  return stripKeys<StoredScoutListEntry>(res.Attributes);
+}
+
+/** Delete one entry (idempotent); answers the entry removed, or null when there was none. */
+export async function deleteScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<StoredScoutListEntry | null> {
+  const res = await ddb.send(
+    new DeleteCommand({
+      TableName: TABLE,
+      Key: scoutListKey(tenant, list, key),
+      ReturnValues: 'ALL_OLD',
+    }),
+  );
+  return stripKeys<StoredScoutListEntry>(res.Attributes);
+}
+
+/** Every Scouting row of a tenant (manifest, shared lists, settings) — for erasure. */
+async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const out: Array<{ pk: string; sk: string }> = [];
+  for (const pk of [scoutFilesListKey(tenant).pk, scoutListsListKey(tenant).pk]) {
+    const items = await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p',
+      ExpressionAttributeValues: { ':p': pk },
+      ProjectionExpression: 'pk, sk',
+    });
+    out.push(...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })));
+  }
+  out.push(scoutSettingsKey(tenant));
+  return out;
 }
 
 /** The Uploads prefix every scouting CSV of a tenant lives under (the local sink maps it too). */
@@ -10448,7 +10534,8 @@ const normCell = (s: string | undefined | null) => {
 
 /**
  * A copy of `card` with every batter / bowler / fall-of-wicket name matching `hit` replaced by
- * {@link ERASED_NAME}, or null when no name matched (nothing to write).
+ * {@link ERASED_NAME} — including the batter and bowler of every delivery (scorecard v2
+ * `balls`) — or null when no name matched (nothing to write).
  */
 function scrubScorecardNames(
   card: StoredFixtureScorecard,
@@ -10466,8 +10553,90 @@ function scrubScorecardNames(
     batters: inn.batters.map((b) => ({ ...b, name: swap(b.name) })),
     bowlers: inn.bowlers.map((b) => ({ ...b, name: swap(b.name) })),
     fallOfWickets: inn.fallOfWickets.map((f) => ({ ...f, batterName: swap(f.batterName) })),
+    ...(inn.balls
+      ? {
+          balls: inn.balls.map(
+            (b) => [b[0], b[1], swap(b[2]), swap(b[3]), ...b.slice(4)] as typeof b,
+          ),
+        }
+      : {}),
   }));
   return changed ? { ...card, innings } : null;
+}
+
+/** Shared Scouting lists whose keys lead with a player's name (shortlist keys name clubs). */
+const SCOUT_PERSON_LISTS: ReadonlySet<string> = new Set<ScoutListName>(['watchlist', 'tracking']);
+
+/**
+ * Whether a watchlist / tracking key names the person. Keys are `<name>|<qualifier>` (Player
+ * scouting's watchKey `<name>|<hub>`, the pro page's `<name>|<club>`); every `|` segment is
+ * compared whole (trimmed, case- and space-insensitive), so either segment order matches and a
+ * name never matches inside a longer one.
+ */
+const scoutKeyNamesPerson = (key: string, nameHit: (s: string) => boolean) =>
+  key.split('|').some((seg) => nameHit(seg));
+
+/** A `scouting-list` audit id (`<list>:<key>`) whose key names the person. */
+function scoutListAuditIdNamesPerson(id: string, nameHit: (s: string) => boolean): boolean {
+  const i = id.indexOf(':');
+  if (i < 0 || !SCOUT_PERSON_LISTS.has(id.slice(0, i))) return false;
+  return scoutKeyNamesPerson(id.slice(i + 1), nameHit);
+}
+
+/**
+ * Player erasure, Scouting lists: delete every watchlist / tracking entry whose key names the
+ * person, then scrub the `scouting-list` audit entries whose target id (`<list>:<key>`) does —
+ * including entries for keys already removed from the list. Their pointers are found by type
+ * (`E#scouting-list#…`); an id kept verbatim in the sort key is decoded and matched there, a
+ * hashed (long) one by reading the entry. Matched targets lose label and id; matched pointers
+ * are dropped (their sort key carries the name). Idempotent: a re-run finds nothing left.
+ */
+async function eraseScoutListsNaming(
+  tenant: string,
+  nameHit: (s: string) => boolean,
+): Promise<{ entries: number; auditEntries: number }> {
+  const hits = (await listScoutListEntries(tenant)).filter(
+    (e) => SCOUT_PERSON_LISTS.has(e.list) && scoutKeyNamesPerson(e.key, nameHit),
+  );
+  if (hits.length) await batchDelete(hits.map((e) => scoutListKey(tenant, e.list, e.key)));
+
+  const typePrefix = `E#${auditKeyId('scouting-list')}#`;
+  const pointers = await auditPointersWithPrefixes(tenant, [typePrefix], new Date());
+  // The sort key's id: verbatim, or (over 200 bytes) its first 150 bytes + `%h<hash>` — the
+  // name leads the key, so a head still names the person; the rest needs the entry itself.
+  const skHit: Record<string, unknown>[] = [];
+  const hashed: Record<string, unknown>[] = [];
+  for (const p of pointers) {
+    const enc = String(p.sk).slice(typePrefix.length).split('#')[0];
+    const h = enc.indexOf('%h');
+    const id = (h < 0 ? enc : enc.slice(0, h)).replace(/%(23|25)/g, (m) =>
+      m === '%23' ? '#' : '%',
+    );
+    if (scoutListAuditIdNamesPerson(id, nameHit)) skHit.push(p);
+    else if (h >= 0) hashed.push(p);
+  }
+  const candidates = [...skHit, ...hashed];
+  if (!candidates.length) return { entries: hits.length, auditEntries: 0 };
+  const matched = new Set<string>();
+  const { changed } = await rewriteAuditEntries(tenant, candidates, (entry, detail) => {
+    const ids = new Set<string>();
+    for (const t of [...entry.targets, ...(detail?.targets ?? [])])
+      if (t.type === 'scouting-list' && t.id && scoutListAuditIdNamesPerson(t.id, nameHit))
+        ids.add(t.id);
+    if (!ids.size) return { entry, detail, changed: false };
+    for (const id of ids) matched.add(id);
+    return scrubAuditEntity(entry, detail, 'scouting-list', ids, {
+      placeholder: ERASED_NAME,
+      blankIds: true,
+    });
+  });
+  const matchedPrefixes = [...matched].map((id) => auditEntityPointerPrefix('scouting-list', id));
+  const drop = [
+    ...skHit,
+    ...hashed.filter((p) => matchedPrefixes.some((pre) => String(p.sk).startsWith(pre))),
+  ];
+  if (drop.length) await batchDelete(drop.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
+  return { entries: hits.length, auditEntries: changed };
 }
 
 /**
@@ -10821,6 +10990,10 @@ export async function erasePlayerData(
     at,
   );
 
+  // ── Shared Scouting lists: watchlist / tracking entries keyed by the person's name, and the
+  // audit entries that recorded them (ids carry the key). Before the PLAYER# rows (re-run anchor).
+  const scoutLists = await eraseScoutListsNaming(tenant, nameHit);
+
   // ── Audit trail: names, values and the natural key itself (derived from the ID number) out
   // of every entry naming the person; their pointers go too. Before the PLAYER# rows, so a
   // re-run still finds the person.
@@ -10828,6 +11001,7 @@ export async function erasePlayerData(
     placeholder: ERASED_NAME,
     dropPointers: true,
   });
+  const auditEntries = audit.entries + scoutLists.auditEntries;
 
   // ── PLAYER# rows last (the re-run anchor) ──
   for (const p of rows) await deletePlayer(tenant, p);
@@ -10854,7 +11028,8 @@ export async function erasePlayerData(
       : {}),
     ...(squads.squadsRepushed ? { squadsRepushed: squads.squadsRepushed } : {}),
     ...(docRequests.length ? { docRequests: docRequests.length } : {}),
-    ...(audit.entries ? { auditEntries: audit.entries } : {}),
+    ...(scoutLists.entries ? { scoutListEntries: scoutLists.entries } : {}),
+    ...(auditEntries ? { auditEntries } : {}),
   };
   await putPlayerEraseLog(tenant, {
     id: randomUUID(),

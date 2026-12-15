@@ -42,6 +42,7 @@ export const AUDIT_ENTITY_TYPES = [
   'tenant',
   'scouting-file',
   'scouting-settings',
+  'scouting-list',
 ] as const;
 export type AuditEntityType = (typeof AUDIT_ENTITY_TYPES)[number];
 
@@ -407,6 +408,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'PUT /platform/tenants/:slug/scouting/settings': {
     action: 'scouting.settings-update',
     entity: { type: 'scouting-settings', param: 'slug' },
+    ...platform,
+  },
+  // The handler names the entry (`scouting-list`, id `<list>:<key>`, op create/update/delete).
+  'POST /platform/tenants/:slug/scouting/lists/:list': {
+    action: 'scouting.list-change',
     ...platform,
   },
   'POST /platform/tenants/:slug/doc-intake/presign': { skip: PRESIGN },

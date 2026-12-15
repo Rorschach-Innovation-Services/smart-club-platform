@@ -104,6 +104,8 @@ export interface SourceScorecardInnings {
     strikeRate: number;
     howOut: string;
     dismissal?: string;
+    /** Dot balls faced. Optional (Medicoach scorecard v2, additive): absent = unknown, never 0. */
+    dots?: number;
   }[];
   bowlers: {
     order: number;
@@ -115,8 +117,23 @@ export interface SourceScorecardInnings {
     economy: number;
     wides: number;
     noBalls: number;
+    /** Dot balls bowled. Optional (Medicoach scorecard v2, additive): absent = unknown, never 0. */
+    dots?: number;
   }[];
   fallOfWickets: { wicket: number; runs: number; overs: string; batterName: string }[];
+  /**
+   * Optional (Medicoach scorecard v2, additive): [over number (1-based), runs in the over,
+   * wickets in the over] for every over bowled. Absent = unknown.
+   */
+  perOver?: [number, number, number][];
+  /**
+   * Optional (Medicoach scorecard v2, additive): every delivery, in order —
+   * [over (0-based), ball in over (1-based, legal and illegal), batter, bowler, runs off the bat,
+   *  extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs, wicket 0|1, zone].
+   * Zone is 0–7 in Medicoach's order (third man … fine leg), -1 when no scoring shot.
+   * The same tuple as ScoutInnings.balls (scouting-matches.ts). Absent = unknown.
+   */
+  balls?: [number, number, string, string, number, string, number, number, number][];
 }
 
 /** Available scorecards only. */
@@ -135,6 +152,12 @@ export interface SourceRegisterEntry {
   club: string;
   /** YYYY-MM-DD the registration was created. */
   since?: string;
+  /**
+   * 'active' (absent = active) or 'clearance-pending': registered at `club` while a clearance
+   * to `pendingTo` is open — Pro → Exits shows "moving to <pendingTo> (clearance pending)".
+   */
+  status?: 'active' | 'clearance-pending';
+  pendingTo?: string;
 }
 
 export interface SourceClearance {
@@ -199,7 +222,12 @@ export interface ScoutCommitRequest {
 /* ─── Settings: GET|PUT /platform/tenants/:slug/scouting/settings ─── */
 
 export interface ScoutSettings {
-  /** One lowercase word that names the client's franchise in pro scorecards, e.g. "lions". */
+  /**
+   * The client's franchise as it appears in pro scorecard team names, e.g. "Lions",
+   * "Western Province", "Titans". 2–60 characters: letters, digits, spaces, hyphens, apostrophes,
+   * full stops. A team is the franchise when its name contains this phrase as whole words
+   * (case-insensitive), e.g. "DP World Lions" for "Lions".
+   */
   franchise?: string;
   /** Union names as they appear in results / WebSports exports, e.g. "Gauteng". */
   unions: string[];
@@ -214,6 +242,47 @@ export interface ScoutSettings {
   schoolCompetitions: string[];
   /** WebSports: a player counts for the union from this many league games (default 10). */
   websportsMinLeagueGames: number;
+}
+
+/* ─── Shared lists: /platform/tenants/:slug/scouting/lists ─── */
+
+/**
+ * Per-client lists every operator shares (they used to live in one browser's localStorage).
+ * watchlist: player keys from Player scouting (`<hub>|<name>`, scouting-player.tsx watchKey);
+ * shortlist: club keys from Schools / Pyramid (results-scouting.tsx);
+ * tracking: pro player keys → status (pro-team-page.tsx).
+ */
+export type ScoutListName = 'watchlist' | 'shortlist' | 'tracking';
+export type ScoutTrackStatus = 'tracked' | 'called-up';
+
+export const SCOUT_LIST_NAMES: readonly ScoutListName[] = ['watchlist', 'shortlist', 'tracking'];
+export const SCOUT_TRACK_STATUSES: readonly ScoutTrackStatus[] = ['tracked', 'called-up'];
+
+export interface ScoutListEntry {
+  list: ScoutListName;
+  /** ≤ 200 chars. */
+  key: string;
+  /** tracking only. */
+  status?: ScoutTrackStatus;
+  /** ISO instant added or last changed. */
+  at: string;
+  by: string;
+}
+
+/** GET …/lists → every entry of the three lists. */
+export interface ScoutLists {
+  entries: ScoutListEntry[];
+}
+
+/**
+ * POST …/lists/:list — one change, so two operators never overwrite each other:
+ * add (or update a tracking status) or remove one key. Answers the stored entry, or
+ * { removed: key }. At most 2,000 entries per list.
+ */
+export interface ScoutListChange {
+  op: 'add' | 'remove';
+  key: string;
+  status?: ScoutTrackStatus;
 }
 
 /* ─────────────────────────── Server-side only (not wire) ─────────────────────────── */
@@ -277,7 +346,8 @@ export function toScoutSettings(stored: Partial<ScoutSettings> | null | undefine
 
 /* ─── Validation (400 messages are returned as-is) ─── */
 
-const FRANCHISE_RE = /^[a-z][a-z0-9-]{1,30}$/;
+/** 2–60 chars: a letter or digit, then letters, digits, spaces, apostrophes, hyphens, full stops. */
+const FRANCHISE_RE = /^[\p{L}\p{N}][\p{L}\p{N} '\-.]{1,59}$/u;
 const SUMMARY_DATE_RE = /^\d{4}-\d{2}-\d{2}(?:[T ][0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)?$/;
 const SUMMARY_MAX_COUNT = 10_000_000;
 
@@ -313,11 +383,16 @@ export function parseScoutSettings(body: unknown): ScoutSettings {
     websportsMinLeagueGames: DEFAULT_SCOUT_SETTINGS.websportsMinLeagueGames,
   };
   if (b.franchise !== undefined && b.franchise !== null && b.franchise !== '') {
-    if (typeof b.franchise !== 'string' || !FRANCHISE_RE.test(b.franchise))
-      throw new ScoutValidationError(
-        'franchise must be one lowercase word (letters, digits or hyphens, 2–31 characters, starting with a letter)',
-      );
-    out.franchise = b.franchise;
+    const franchise =
+      typeof b.franchise === 'string' ? b.franchise.trim().replace(/\s+/g, ' ') : null;
+    // Whitespace only reads as "no franchise", like an empty string.
+    if (franchise !== '') {
+      if (franchise === null || !FRANCHISE_RE.test(franchise))
+        throw new ScoutValidationError(
+          'franchise must be 2–60 characters: letters, digits, spaces, hyphens, apostrophes or full stops, starting with a letter or digit',
+        );
+      out.franchise = franchise;
+    }
   }
   if (b.tierKeywords !== undefined) {
     const tk = b.tierKeywords;
@@ -486,6 +561,46 @@ export function toSourceFixtures(
 
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const isInt = (v: unknown, min: number, max = Number.MAX_SAFE_INTEGER): v is number =>
+  typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+
+const BALL_EXTRA_TYPES: ReadonlySet<string> = new Set(['', 'wd', 'nb', 'b', 'lb', 'pen']);
+type PerOverTuple = NonNullable<SourceScorecardInnings['perOver']>[number];
+type BallTuple = NonNullable<SourceScorecardInnings['balls']>[number];
+
+/** [over ≥ 1, runs ≥ 0, wickets ≥ 0] rebuilt element by element, or null when malformed. */
+function toPerOverTuple(v: unknown): PerOverTuple | null {
+  if (!Array.isArray(v) || v.length !== 3) return null;
+  const [over, runs, wickets] = v as unknown[];
+  if (!isInt(over, 1) || !isInt(runs, 0) || !isInt(wickets, 0)) return null;
+  return [over, runs, wickets];
+}
+
+/** One delivery tuple rebuilt element by element (see SourceScorecardInnings.balls), or null. */
+function toBallTuple(v: unknown): BallTuple | null {
+  if (!Array.isArray(v) || v.length !== 9) return null;
+  const [over, ball, batter, bowler, runs, extra, extraRuns, wicket, zone] = v as unknown[];
+  if (!isInt(over, 0) || !isInt(ball, 1)) return null;
+  if (typeof batter !== 'string' || typeof bowler !== 'string') return null;
+  if (!isInt(runs, 0) || typeof extra !== 'string' || !BALL_EXTRA_TYPES.has(extra)) return null;
+  if (!isInt(extraRuns, 0) || !isInt(wicket, 0, 1) || !isInt(zone, -1, 7)) return null;
+  return [over, ball, batter, bowler, runs, extra, extraRuns, wicket, zone];
+}
+
+/**
+ * A whole optional per-over / per-ball list, or undefined when absent or ANY element is
+ * malformed: a list with a hole would read as a complete record (absent = unknown, never wrong).
+ */
+function tupleList<T>(v: unknown, one: (x: unknown) => T | null): T[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: T[] = [];
+  for (const x of v) {
+    const t = one(x);
+    if (!t) return undefined;
+    out.push(t);
+  }
+  return out;
+}
 
 /** An available scorecard → its wire shape, or null (not available / no innings). */
 export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard | null {
@@ -515,19 +630,24 @@ export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard
         howOut: str(b.howOut),
       };
       if (typeof b.dismissal === 'string') out.dismissal = b.dismissal;
+      if (isInt(b.dots, 0)) out.dots = b.dots;
       return out;
     }),
-    bowlers: (inn.bowlers ?? []).map((b) => ({
-      order: num(b.order),
-      name: str(b.name),
-      overs: str(b.overs),
-      maidens: num(b.maidens),
-      runsConceded: num(b.runsConceded),
-      wickets: num(b.wickets),
-      economy: num(b.economy),
-      wides: num(b.wides),
-      noBalls: num(b.noBalls),
-    })),
+    bowlers: (inn.bowlers ?? []).map((b) => {
+      const out: SourceScorecardInnings['bowlers'][number] = {
+        order: num(b.order),
+        name: str(b.name),
+        overs: str(b.overs),
+        maidens: num(b.maidens),
+        runsConceded: num(b.runsConceded),
+        wickets: num(b.wickets),
+        economy: num(b.economy),
+        wides: num(b.wides),
+        noBalls: num(b.noBalls),
+      };
+      if (isInt(b.dots, 0)) out.dots = b.dots;
+      return out;
+    }),
     fallOfWickets: (inn.fallOfWickets ?? []).map((w) => ({
       wicket: num(w.wicket),
       runs: num(w.runs),
@@ -535,6 +655,12 @@ export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard
       batterName: str(w.batterName),
     })),
   }));
+  card.innings.forEach((inn, i) => {
+    const perOver = tupleList(inn.perOver, toPerOverTuple);
+    if (perOver) innings[i].perOver = perOver;
+    const balls = tupleList(inn.balls, toBallTuple);
+    if (balls) innings[i].balls = balls;
+  });
   const out: SourceScorecard = {
     seriesId: card.seriesId,
     fixtureId: card.fixtureId,
@@ -546,18 +672,43 @@ export function toSourceScorecard(card: StoredFixtureScorecard): SourceScorecard
   return out;
 }
 
+/** `<fromClubId>#<playerNaturalKey>` → destination club name, for every OPEN (pending) clearance. */
+export function openOutboundClearances(clearances: PlayerClearance[]): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const x of clearances)
+    if (x.status === 'pending' && x.fromClubId && x.playerNaturalKey)
+      out.set(`${x.fromClubId}#${x.playerNaturalKey}`, str(x.toClubName));
+  return out;
+}
+
 /**
- * A club's CURRENT registrations: active rows only (absent status ⇒ active). Pending
- * clearance arrivals, left (inactive) and rejected rows and backfill placeholders are not
- * "registered here now". Erased players have no row at all (player erasure deletes them).
+ * A club's CURRENT registrations (absent status ⇒ active). A `clearance-pending` row is listed
+ * only at the ORIGIN of an open clearance (`openOutbound`, see openOutboundClearances): the
+ * player is still registered there, moving to `pendingTo`. The same status at the destination
+ * is the pending arrival — not registered there yet — and is left out, as is a
+ * `clearance-pending` row with no open clearance from this club. Left (inactive) and rejected
+ * rows and backfill placeholders are never "registered here now". Erased players have no row at
+ * all (player erasure deletes them).
  */
-export function toSourceRegister(club: Club, players: PlayerRegistration[]): SourceRegisterEntry[] {
+export function toSourceRegister(
+  club: Club,
+  players: PlayerRegistration[],
+  openOutbound: Map<string, string> = new Map(),
+): SourceRegisterEntry[] {
   const out: SourceRegisterEntry[] = [];
   for (const p of players) {
-    if ((p.status ?? 'active') !== 'active' || p.placeholder === true) continue;
+    if (p.placeholder === true) continue;
+    const status = p.status ?? 'active';
+    const pendingTo =
+      status === 'clearance-pending' ? openOutbound.get(`${club.id}#${p.naturalKey}`) : undefined;
+    if (status !== 'active' && pendingTo === undefined) continue;
     const name = `${str(p.firstName).trim()} ${str(p.lastName).trim()}`.trim();
     if (!name) continue;
     const entry: SourceRegisterEntry = { name, club: club.name };
+    if (pendingTo !== undefined) {
+      entry.status = 'clearance-pending';
+      if (pendingTo) entry.pendingTo = pendingTo;
+    }
     if (typeof p.createdAt === 'string' && /^\d{4}-\d{2}-\d{2}/.test(p.createdAt))
       entry.since = p.createdAt.slice(0, 10);
     out.push(entry);
@@ -573,6 +724,52 @@ export function toSourceClearance(x: PlayerClearance): SourceClearance {
     date: str(x.requestedAt).slice(0, 10),
     status: str(x.status),
   };
+}
+
+/* ─── Shared lists ─── */
+
+/** Longest list key (characters). */
+export const SCOUT_LIST_KEY_MAX = 200;
+/** Most entries one list holds; an add past it is a 409 `list_full`. */
+export const SCOUT_LIST_MAX_ENTRIES = 2_000;
+
+/** The stored row: the wire entry (the item also carries pk/sk, stripped by the repo). */
+export type StoredScoutListEntry = ScoutListEntry;
+
+export const isScoutListName = (v: unknown): v is ScoutListName =>
+  typeof v === 'string' && (SCOUT_LIST_NAMES as readonly string[]).includes(v);
+
+/** Wire projection of a stored list row (field by field; tracking alone carries a status). */
+export function toScoutListEntry(e: StoredScoutListEntry): ScoutListEntry {
+  const out: ScoutListEntry = { list: e.list, key: e.key, at: e.at, by: e.by };
+  if (e.list === 'tracking' && (SCOUT_TRACK_STATUSES as readonly string[]).includes(e.status ?? ''))
+    out.status = e.status;
+  return out;
+}
+
+/** Validate a POST …/lists/:list body for `list` (unknown fields dropped). */
+export function parseScoutListChange(list: ScoutListName, body: unknown): ScoutListChange {
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new ScoutValidationError('the change must be an object');
+  const b = body as Record<string, unknown>;
+  if (b.op !== 'add' && b.op !== 'remove')
+    throw new ScoutValidationError('op must be "add" or "remove"');
+  if (typeof b.key !== 'string' || !b.key.trim())
+    throw new ScoutValidationError('key must be non-empty text');
+  if (b.key.length > SCOUT_LIST_KEY_MAX)
+    throw new ScoutValidationError(`key must be ${SCOUT_LIST_KEY_MAX} characters or fewer`);
+  const out: ScoutListChange = { op: b.op, key: b.key };
+  if (b.op === 'remove') return out;
+  if (list === 'tracking') {
+    if (!(SCOUT_TRACK_STATUSES as readonly unknown[]).includes(b.status))
+      throw new ScoutValidationError(
+        `tracking needs a status: ${SCOUT_TRACK_STATUSES.join(' or ')}`,
+      );
+    out.status = b.status as ScoutTrackStatus;
+  } else if (b.status !== undefined) {
+    throw new ScoutValidationError(`${list} entries have no status`);
+  }
+  return out;
 }
 
 /* ─── Paging ─── */

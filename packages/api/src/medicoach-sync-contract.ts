@@ -218,6 +218,8 @@ export const ScorecardBatterWireSchema = z.object({
   strikeRate: z.number(),
   howOut: z.string(),
   dismissal: z.string().optional(),
+  /** Dot balls faced (scorecard v2, additive). Absent = unknown, never 0. */
+  dots: z.number().int().nonnegative().optional(),
 });
 
 export const ScorecardBowlerWireSchema = z.object({
@@ -230,6 +232,8 @@ export const ScorecardBowlerWireSchema = z.object({
   economy: z.number(),
   wides: z.number(),
   noBalls: z.number(),
+  /** Dot balls bowled (scorecard v2, additive). Absent = unknown, never 0. */
+  dots: z.number().int().nonnegative().optional(),
 });
 
 export const ScorecardFallOfWicketWireSchema = z.object({
@@ -239,7 +243,35 @@ export const ScorecardFallOfWicketWireSchema = z.object({
   batterName: z.string(),
 });
 
-/** One innings of a medicoach scorecard, as sent on the wire. */
+/** [over number (1-based), runs in the over, wickets in the over] (scorecard v2, additive). */
+export const ScorecardPerOverWireSchema = z.tuple([
+  z.number().int().min(1),
+  z.number().int().nonnegative(),
+  z.number().int().nonnegative(),
+]);
+
+/**
+ * One delivery (scorecard v2, additive): [over (0-based), ball in over (1-based, legal and
+ * illegal), batter, bowler, runs off the bat, extra type, extra runs, wicket 0|1, zone]. Zone is
+ * 0–7 in medicoach's order (third man … fine leg), -1 when no scoring shot.
+ */
+export const ScorecardBallWireSchema = z.tuple([
+  z.number().int().nonnegative(),
+  z.number().int().min(1),
+  z.string(),
+  z.string(),
+  z.number().int().nonnegative(),
+  z.enum(['', 'wd', 'nb', 'b', 'lb', 'pen']),
+  z.number().int().nonnegative(),
+  z.union([z.literal(0), z.literal(1)]),
+  z.number().int().min(-1).max(7),
+]);
+
+/**
+ * One innings of a medicoach scorecard, as sent on the wire. `perOver` and `balls` (and the
+ * batters' / bowlers' `dots`) are scorecard v2 — additive and optional: a v1 card without them
+ * parses unchanged, and absent means unknown, never zero.
+ */
 export const InningsScorecardWireSchema = z.object({
   battingTeamName: z.string(),
   totalRuns: z.number(),
@@ -249,6 +281,8 @@ export const InningsScorecardWireSchema = z.object({
   batters: z.array(ScorecardBatterWireSchema),
   bowlers: z.array(ScorecardBowlerWireSchema),
   fallOfWickets: z.array(ScorecardFallOfWicketWireSchema),
+  perOver: z.array(ScorecardPerOverWireSchema).optional(),
+  balls: z.array(ScorecardBallWireSchema).optional(),
 });
 
 /**

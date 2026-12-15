@@ -48,6 +48,29 @@ export const SCORECARD_UNAVAILABLE_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 /** How often (at most) the sweep re-checks a non-terminal `available: false` stub. */
 export const SCORECARD_UNAVAILABLE_RECHECK_MS = 60 * 60 * 1000;
 const HTTP_TIMEOUT_MS = 10_000;
+/**
+ * The most a stored card may weigh (serialized bytes), well under DynamoDB's 400 KB item limit
+ * (attribute names and the key also count). A scorecard v2 card whose deliveries (`balls`) push
+ * it past this is stored without them; `dots` and `perOver` are small and stay.
+ */
+export const SCORECARD_ITEM_MAX_BYTES = 350_000;
+
+/**
+ * `row` as it can be stored: unchanged when it fits {@link SCORECARD_ITEM_MAX_BYTES}, else a
+ * copy with every innings' `balls` removed (`dropped` true). Pure.
+ */
+export function fitScorecardForStorage(row: StoredFixtureScorecard): {
+  row: StoredFixtureScorecard;
+  dropped: boolean;
+  bytes: number;
+} {
+  const bytes = Buffer.byteLength(JSON.stringify(row));
+  if (bytes <= SCORECARD_ITEM_MAX_BYTES || !row.innings?.some((inn) => inn.balls)) {
+    return { row, dropped: false, bytes };
+  }
+  const innings = row.innings.map(({ balls: _balls, ...inn }) => inn);
+  return { row: { ...row, innings }, dropped: true, bytes };
+}
 
 export type ScorecardFetchDeps = Pick<
   PullerDeps,
@@ -152,12 +175,17 @@ export async function fetchAndStoreScorecard(
       return 'error';
     }
     const card = parsed.data;
-    const row: StoredFixtureScorecard = {
+    const fitted = fitScorecardForStorage({
       ...base,
       available: card.available,
       ...(card.matchState !== undefined ? { matchState: card.matchState } : {}),
       ...(card.available && card.innings ? { innings: card.innings } : {}),
-    };
+    });
+    const row = fitted.row;
+    if (fitted.dropped)
+      log(
+        `[medicoach-sync] ${where}: card is ${Math.round(fitted.bytes / 1024)} KB with ball-by-ball — stored without balls (dots and per-over kept)`,
+      );
     if (card.available) await deps.repo.putFixtureScorecard(tenant, row);
     else await storeNoCard(row);
     if (card.available) {

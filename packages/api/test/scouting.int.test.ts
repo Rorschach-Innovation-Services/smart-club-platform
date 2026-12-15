@@ -7,8 +7,13 @@
  *   - settings: validation + round-trip
  *   - audit: upload / delete name the file (name, kind, summary counts; no contents) and a
  *     settings save records each changed field old → new, all operator-only
- *   - eraseTenantData drops the manifest, the settings and the stored CSVs
- *   - source: each part's allowlist projection, no forbidden fields anywhere, multi-page cursors
+ *   - eraseTenantData drops the manifest, the shared lists, the settings and the stored CSVs
+ *   - source: each part's allowlist projection, no forbidden fields anywhere, multi-page cursors;
+ *     register lists a player moving under an open clearance at the origin club
+ *   - scorecard v2 (dots / perOver / balls): stored by the fetch and projected; malformed lists
+ *     dropped; an oversized card is stored without balls; a v1 card is unchanged
+ *   - shared lists: round trip, concurrent adds, idempotent remove, tracking status audited
+ *     old → new, validation, list_full, gates, player erasure of entries naming the person
  *
  * Same harness as local-uploads.int.test.ts: in-process dynalite + the real Hono app via
  * app.request(), auth via the LOCAL_AUTH x-dev-auth bypass, LOCAL_UPLOADS_DIR set so uploads
@@ -455,6 +460,8 @@ describe('scouting gates', () => {
     ['GET', '/settings'],
     ['PUT', '/settings', { unions: [] }],
     ['GET', '/source?part=clubs'],
+    ['GET', '/lists'],
+    ['POST', '/lists/watchlist', { op: 'add', key: 'Gate Test|Hub' }],
   ];
   const call = (slug: string, auth: string, [method, p, body]: [string, string, unknown?]) =>
     req(`${base(slug)}${p}`, {
@@ -503,9 +510,11 @@ describe('scouting settings', () => {
     const put = (body: unknown) =>
       req(`${base()}/settings`, { method: 'PUT', headers: headers(), body: JSON.stringify(body) });
     for (const body of [
-      { franchise: 'Lions' },
-      { franchise: 'two words' },
+      { franchise: '<script>' },
+      { franchise: 'x'.repeat(61) },
+      { franchise: '-Lions' },
       { franchise: 'l' },
+      { franchise: 42 },
       { unions: Array.from({ length: 21 }, (_, i) => `U${i}`) },
       { unions: ['x'.repeat(81)] },
       { tierKeywords: { highSchool: Array.from({ length: 31 }, () => 'a'), premier: [] } },
@@ -648,7 +657,7 @@ describe('scouting audit entries', () => {
 });
 
 describe('eraseTenantData', () => {
-  test('removes the manifest, the settings and the stored CSVs', async () => {
+  test('removes the manifest, the shared lists, the settings and the stored CSVs', async () => {
     const fileId = await upload(ERASE, 'match\n5\n', 'websports', 'ws.csv');
     assert.equal((await commit(ERASE, fileId, { kind: 'websports', name: 'ws.csv' })).status, 201);
     const put = await req(`${base(ERASE)}/settings`, {
@@ -657,12 +666,25 @@ describe('eraseTenantData', () => {
       body: JSON.stringify({ franchise: 'erasers', unions: ['Erase Union'] }),
     });
     assert.equal(put.status, 200);
+    for (const [list, body] of [
+      ['watchlist', { op: 'add', key: 'Erase Watch|Hub' }],
+      ['tracking', { op: 'add', key: 'Erase Track|Club', status: 'tracked' }],
+    ] as const) {
+      const res = await req(`${base(ERASE)}/lists/${list}`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 201);
+    }
+    assert.equal((await repo.listScoutListEntries(ERASE)).length, 2);
     const filePath = path.join(uploadsDir, ERASE, 'scouting', 'websports', `${fileId}.csv`);
     await stat(filePath); // present before
 
     await repo.eraseTenantData(ERASE);
 
     assert.deepEqual(await repo.listScoutFiles(ERASE), []);
+    assert.deepEqual(await repo.listScoutListEntries(ERASE), []);
     const settings = await repo.getScoutSettings(ERASE);
     assert.equal(settings.franchise, undefined);
     assert.deepEqual(settings.unions, []);
@@ -816,10 +838,64 @@ describe('scouting source', () => {
     });
   });
 
-  test('register: active registrations only (inactive, placeholder and pending rows left out)', async () => {
+  test('register: active rows, and a player moving under an open clearance at the origin', async () => {
     const { items } = await allPages('register');
-    // Sipho's row is clearance-pending (the clearance below flipped it), so not listed.
-    assert.deepEqual(items, [{ name: 'Thabo Nkosi', club: 'Alpha CC', since: '2026-01-10' }]);
+    // Inactive and placeholder rows are left out. Sipho's row at Beta is clearance-pending (the
+    // seeded clearance flipped it): still registered there, moving to Alpha.
+    assert.deepEqual(items, [
+      { name: 'Thabo Nkosi', club: 'Alpha CC', since: '2026-01-10' },
+      {
+        name: 'Sipho Dube',
+        club: 'Beta CC',
+        since: '2026-01-10',
+        status: 'clearance-pending',
+        pendingTo: 'Alpha CC',
+      },
+    ]);
+  });
+
+  test('register: the pending arrival at the destination and a stray pending row are left out', async () => {
+    const slug = 'scoutpending';
+    await repo.putTenantConfig(tenantConfig(slug, true));
+    await repo.createClub(slug, baseClub('orig', 'Origin CC'));
+    await repo.createClub(slug, baseClub('dest', 'Destination CC'));
+    const nk = '9601015009082';
+    await repo.createPlayer(slug, player('orig', nk, 'Moving', 'Player'));
+    await repo.createClearance(slug, {
+      id: 'clr-move',
+      playerNaturalKey: nk,
+      playerName: 'Moving Player',
+      idNumber: nk,
+      fromClubId: 'orig',
+      toClubId: 'dest',
+      fromClubName: 'Origin CC',
+      toClubName: 'Destination CC',
+      requestedAt: '2026-11-05T09:30:00.000Z',
+      requestedBy: 'rep@dest.test',
+      feesCleared: false,
+      misconductCleared: false,
+      status: 'pending',
+    } as PlayerClearance);
+    // The arrival row a public registration writes up front at the destination.
+    await repo.createPlayer(
+      slug,
+      player('dest', nk, 'Moving', 'Player', { status: 'clearance-pending' }),
+    );
+    // A clearance-pending row with no open clearance from its club (state unknown): left out.
+    await repo.createPlayer(
+      slug,
+      player('dest', '9701015009081', 'Stray', 'Pending', { status: 'clearance-pending' }),
+    );
+    const { items } = await allPages('register', slug);
+    assert.deepEqual(items, [
+      {
+        name: 'Moving Player',
+        club: 'Origin CC',
+        since: '2026-01-10',
+        status: 'clearance-pending',
+        pendingTo: 'Destination CC',
+      },
+    ]);
   });
 
   test('register: an erased player is absent', async () => {
@@ -901,5 +977,498 @@ describe('scouting source', () => {
     const whole = await allPages('scorecards', slug);
     assert.equal(whole.pages, 1);
     assert.equal(whole.items.length, 7);
+  });
+});
+
+describe('scorecard v2 (dots, perOver, balls)', () => {
+  const SLUG = 'scoutv2';
+  type Inn = {
+    batters: Array<Record<string, unknown>>;
+    bowlers: Array<Record<string, unknown>>;
+    perOver?: unknown;
+    balls?: unknown;
+  };
+  const ball = (over: number, n: number): unknown[] => [
+    over,
+    n,
+    'Thabo Nkosi',
+    'Pieter Jones',
+    n % 4,
+    n === 6 ? 'wd' : '',
+    n === 6 ? 1 : 0,
+    0,
+    n % 4 ? n % 8 : -1,
+  ];
+  const v2Innings = (team: string, balls: unknown[][]) => {
+    const inn = innings(team) as unknown as Inn & Record<string, unknown>;
+    const { playerRef: _ref, ...bat } = inn.batters[0];
+    return {
+      ...inn,
+      batters: [{ ...bat, dots: 17 }],
+      bowlers: [{ ...inn.bowlers[0], dots: 11 }],
+      perOver: [
+        [1, 6, 0],
+        [2, 11, 1],
+      ],
+      balls,
+    };
+  };
+  const logs: string[] = [];
+  /** Fetch `body` as medicoach's answer for match `mm-<fixtureId>` and store it. */
+  async function fetchCard(fixtureId: string, body: unknown) {
+    const { fetchAndStoreScorecard } = await import('../src/medicoach-sync/scorecard-fetch.js');
+    const fakeFetch = (async () =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })) as unknown as typeof fetch;
+    return fetchAndStoreScorecard(
+      {
+        repo,
+        url: 'https://medicoach.example.test',
+        secret: 'test-secret',
+        fetch: fakeFetch,
+        log: (l) => logs.push(l),
+      },
+      SLUG,
+      's1',
+      fixtureId,
+      `mm-${fixtureId}`,
+      'mt-1',
+    );
+  }
+  async function projected(fixtureId: string) {
+    const res = await req(`${base(SLUG)}/source?part=scorecards`, { headers: headers() });
+    assert.equal(res.status, 200);
+    const { items } = (await res.json()) as {
+      items: Array<{ fixtureId: string; innings: Inn[] }>;
+    };
+    const card = items.find((c) => c.fixtureId === fixtureId);
+    assert.ok(card, `card ${fixtureId} projected`);
+    return card;
+  }
+
+  before(async () => {
+    await repo.putTenantConfig(tenantConfig(SLUG, true));
+  });
+
+  test('a v2 card is stored as sent and projected with dots, perOver and balls', async () => {
+    const balls = [ball(0, 1), ball(0, 2), ball(0, 6)];
+    const body = {
+      available: true,
+      matchId: 'mm-v2',
+      innings: [v2Innings('Alpha CC', balls)],
+    };
+    assert.equal(await fetchCard('v2', body), 'stored');
+    const stored = (await repo.getFixtureScorecard(SLUG, 's1', 'v2'))!;
+    assert.deepEqual(stored.innings![0].balls, balls);
+    assert.equal(stored.innings![0].batters[0].dots, 17);
+
+    const inn = (await projected('v2')).innings[0];
+    assert.equal(inn.batters[0].dots, 17);
+    assert.equal(inn.bowlers[0].dots, 11);
+    assert.deepEqual(inn.perOver, [
+      [1, 6, 0],
+      [2, 11, 1],
+    ]);
+    assert.deepEqual(inn.balls, balls);
+  });
+
+  test('a v1 card (no v2 fields) parses, stores and projects unchanged', async () => {
+    const inn = innings('Beta CC') as unknown as Record<string, unknown> & Inn;
+    const { playerRef: _ref, ...bat } = inn.batters[0];
+    const body = { available: true, matchId: 'mm-v1', innings: [{ ...inn, batters: [bat] }] };
+    assert.equal(await fetchCard('v1', body), 'stored');
+    const got = (await projected('v1')).innings[0];
+    for (const k of ['perOver', 'balls']) assert.equal(k in got, false, k);
+    assert.equal('dots' in got.batters[0], false);
+    assert.equal('dots' in got.bowlers[0], false);
+  });
+
+  test('a malformed v2 field fails the contract (nothing stored)', async () => {
+    const body = {
+      available: true,
+      matchId: 'mm-bad',
+      innings: [{ ...v2Innings('Alpha CC', [[0, 0, 'A', 'B', 1, '', 0, 0, 3]]) }],
+    };
+    assert.equal(await fetchCard('bad', body), 'error');
+    assert.equal(await repo.getFixtureScorecard(SLUG, 's1', 'bad'), null);
+  });
+
+  test('projection drops malformed stored dots / perOver / balls (absent, never a partial list)', async () => {
+    const inn = v2Innings('Alpha CC', [ball(0, 1), [0, 2, 'A', 'B', 1, 'zz', 0, 0, 3]]);
+    await repo.putFixtureScorecard(SLUG, {
+      ...scorecard('junk', true, 's1'),
+      innings: [
+        {
+          ...inn,
+          batters: [{ ...inn.batters[0], dots: -1 }],
+          bowlers: [{ ...inn.bowlers[0], dots: 2.5 }],
+          perOver: [
+            [1, 6, 0],
+            [0, 1],
+          ],
+        },
+      ],
+    } as unknown as StoredFixtureScorecard);
+    const got = (await projected('junk')).innings[0];
+    assert.equal('dots' in got.batters[0], false);
+    assert.equal('dots' in got.bowlers[0], false);
+    assert.equal('perOver' in got, false);
+    assert.equal('balls' in got, false);
+  });
+
+  test('an oversized card is stored without balls (dots and perOver kept) and logged', async () => {
+    const { SCORECARD_ITEM_MAX_BYTES } = await import('../src/medicoach-sync/scorecard-fetch.js');
+    const balls: unknown[][] = [];
+    for (let o = 0; balls.length < 9000; o++) for (let n = 1; n <= 6; n++) balls.push(ball(o, n));
+    const body = { available: true, matchId: 'mm-big', innings: [v2Innings('Alpha CC', balls)] };
+    assert.ok(Buffer.byteLength(JSON.stringify(body)) > SCORECARD_ITEM_MAX_BYTES);
+    logs.length = 0;
+    assert.equal(await fetchCard('big', body), 'stored');
+    const stored = (await repo.getFixtureScorecard(SLUG, 's1', 'big'))!;
+    assert.equal(stored.innings![0].balls, undefined);
+    assert.equal(stored.innings![0].bowlers[0].dots, 11);
+    assert.deepEqual(stored.innings![0].perOver, [
+      [1, 6, 0],
+      [2, 11, 1],
+    ]);
+    assert.ok(Buffer.byteLength(JSON.stringify(stored)) <= SCORECARD_ITEM_MAX_BYTES);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0], /stored without balls/);
+    assert.equal(logs[0].includes('Thabo'), false, 'no player name in the log');
+  });
+
+  test('player erasure scrubs the person out of the deliveries too', async () => {
+    await repo.createClub(SLUG, baseClub('alpha', 'Alpha CC'));
+    await repo.createPlayer(SLUG, player('alpha', '9801015009080', 'Thabo', 'Nkosi'));
+    await repo.erasePlayerData(SLUG, '9801015009080', { by: 'operator@platform' });
+    const stored = (await repo.getFixtureScorecard(SLUG, 's1', 'v2'))!;
+    const names = (stored.innings![0].balls ?? []).map((b) => b[2]);
+    assert.ok(names.length > 0);
+    assert.ok(names.every((n) => n === repo.ERASED_NAME));
+    assert.equal(JSON.stringify(stored).includes('Thabo'), false);
+  });
+});
+
+describe('scouting settings: franchise phrases', () => {
+  const put = (franchise: unknown) =>
+    req(`${base(OTHER)}/settings`, {
+      method: 'PUT',
+      headers: headers(),
+      body: JSON.stringify({ franchise }),
+    });
+
+  test('phrases are accepted, trimmed and whitespace-collapsed', async () => {
+    for (const [sent, kept] of [
+      ['Western Province', 'Western Province'],
+      ['DP World Lions', 'DP World Lions'],
+      ['lions', 'lions'],
+      ['  Boland   Rocks ', 'Boland Rocks'],
+      ["St. George's-Park", "St. George's-Park"],
+      ['Éclair 11', 'Éclair 11'],
+      ['x'.repeat(60), 'x'.repeat(60)],
+    ]) {
+      const res = await put(sent);
+      assert.equal(res.status, 200, sent);
+      assert.equal(((await res.json()) as { franchise?: string }).franchise, kept);
+    }
+  });
+
+  test('markup, 61 characters and a leading symbol are refused', async () => {
+    for (const bad of ['<script>', 'x'.repeat(61), '-Lions', 'L', 'Lions!']) {
+      const res = await put(bad);
+      assert.equal(res.status, 400, bad);
+    }
+  });
+
+  test('blank (empty or spaces) clears it', async () => {
+    assert.equal((await put('Lions')).status, 200);
+    const res = await put('   ');
+    assert.equal(res.status, 200);
+    assert.equal('franchise' in ((await res.json()) as object), false);
+  });
+});
+
+describe('shared scouting lists', () => {
+  const SLUG = 'scoutlists';
+  const OP2 = devAuthAs('op-2', 'second@platform', [
+    { tenantId: '*', role: 'operator', clubIds: [] },
+  ]);
+  type Entry = { list: string; key: string; status?: string; at: string; by: string };
+  const change = (list: string, body: unknown, auth = OPERATOR, slug = SLUG) =>
+    req(`${base(slug)}/lists/${list}`, {
+      method: 'POST',
+      headers: headers(auth),
+      body: JSON.stringify(body),
+    });
+  const entries = async (slug = SLUG) => {
+    const res = await req(`${base(slug)}/lists`, { headers: headers() });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { entries: Entry[] }).entries;
+  };
+  async function history(id: string, slug = SLUG) {
+    const res = await req(
+      `/platform/tenants/${slug}/audit/entity/scouting-list/${encodeURIComponent(id)}?limit=50`,
+      { headers: headers() },
+    );
+    assert.equal(res.status, 200, await res.clone().text());
+    return (
+      (await res.json()) as {
+        items: Array<{
+          id: string;
+          at: string;
+          action: string;
+          visibility: string;
+          targets: Array<{ type: string; id: string; label?: string; op: string }>;
+        }>;
+      }
+    ).items;
+  }
+  async function changesOf(at: string, id: string, slug = SLUG) {
+    const res = await req(`/platform/tenants/${slug}/audit/entry/${encodeURIComponent(at)}/${id}`, {
+      headers: headers(),
+    });
+    assert.equal(res.status, 200);
+    const { detail } = (await res.json()) as {
+      detail: { targets: Array<{ changes: unknown[] }> } | null;
+    };
+    return detail?.targets[0]?.changes ?? [];
+  }
+
+  before(async () => {
+    await repo.putTenantConfig(tenantConfig(SLUG, true));
+  });
+
+  test('round trip: add to each list, read back, by = operator email', async () => {
+    let res = await change('watchlist', { op: 'add', key: 'Thabo Nkosi|Gauteng' });
+    assert.equal(res.status, 201);
+    const added = (await res.json()) as Entry;
+    assert.equal(added.list, 'watchlist');
+    assert.equal(added.key, 'Thabo Nkosi|Gauteng');
+    assert.equal(added.by, 'operator@platform');
+    assert.equal('status' in added, false);
+    assert.ok(!Number.isNaN(Date.parse(added.at)));
+    res = await change('shortlist', { op: 'add', key: 'school:st-johns' });
+    assert.equal(res.status, 201);
+    res = await change('tracking', { op: 'add', key: 'Sipho Dube|Lions', status: 'tracked' });
+    assert.equal(res.status, 201);
+    assert.equal(((await res.json()) as Entry).status, 'tracked');
+
+    const got = await entries();
+    assert.deepEqual(
+      got.map((e) => [e.list, e.key, e.status ?? null]),
+      [
+        ['shortlist', 'school:st-johns', null],
+        ['tracking', 'Sipho Dube|Lions', 'tracked'],
+        ['watchlist', 'Thabo Nkosi|Gauteng', null],
+      ],
+    );
+    for (const e of got)
+      for (const k of Object.keys(e))
+        assert.ok(['list', 'key', 'status', 'at', 'by'].includes(k), `unexpected field ${k}`);
+    // Adding again changes nothing (same entry back, same `at`).
+    res = await change('watchlist', { op: 'add', key: 'Thabo Nkosi|Gauteng' });
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as Entry).at, added.at);
+    // Another client sees none of it.
+    assert.deepEqual(await entries(OTHER), []);
+  });
+
+  test('two operators adding at once: both entries survive', async () => {
+    const [a, b] = await Promise.all([
+      change('watchlist', { op: 'add', key: 'Concurrent One|Hub' }),
+      change('watchlist', { op: 'add', key: 'Concurrent Two|Hub' }, OP2),
+    ]);
+    assert.equal(a.status, 201);
+    assert.equal(b.status, 201);
+    const got = await entries();
+    const one = got.find((e) => e.key === 'Concurrent One|Hub');
+    const two = got.find((e) => e.key === 'Concurrent Two|Hub');
+    assert.equal(one?.by, 'operator@platform');
+    assert.equal(two?.by, 'second@platform');
+  });
+
+  test('remove is idempotent and audited once', async () => {
+    assert.equal((await change('shortlist', { op: 'add', key: 'club:gone' })).status, 201);
+    for (let i = 0; i < 2; i++) {
+      const res = await change('shortlist', { op: 'remove', key: 'club:gone' });
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { removed: 'club:gone' });
+    }
+    assert.equal(
+      (await entries()).some((e) => e.key === 'club:gone'),
+      false,
+    );
+    const items = await history('shortlist:club:gone');
+    assert.deepEqual(
+      items.map((e) => [e.action, e.targets[0].op]),
+      [
+        ['scouting.list-change', 'delete'],
+        ['scouting.list-change', 'create'],
+      ],
+    );
+    // Removing a key that was never there is fine too.
+    const res = await change('watchlist', { op: 'remove', key: 'Never|There' });
+    assert.deepEqual(await res.json(), { removed: 'Never|There' });
+  });
+
+  test('a tracking status change is audited old → new, operator-only', async () => {
+    const key = 'Status Change|Lions';
+    assert.equal((await change('tracking', { op: 'add', key, status: 'tracked' })).status, 201);
+    const res = await change('tracking', { op: 'add', key, status: 'called-up' }, OP2);
+    assert.equal(res.status, 200);
+    const updated = (await res.json()) as Entry;
+    assert.equal(updated.status, 'called-up');
+    assert.equal(updated.by, 'second@platform');
+    assert.equal((await change('tracking', { op: 'remove', key })).status, 200);
+
+    const items = await history(`tracking:${key}`);
+    assert.deepEqual(
+      items.map((e) => e.targets[0].op),
+      ['delete', 'update', 'create'],
+    );
+    for (const e of items) {
+      assert.equal(e.visibility, 'operator');
+      assert.equal(e.action, 'scouting.list-change');
+      assert.equal(e.targets[0].type, 'scouting-list');
+      assert.equal(e.targets[0].label, key);
+    }
+    const [del, upd, add] = items;
+    assert.deepEqual(await changesOf(add.at, add.id), [{ field: 'status', to: 'Tracking' }]);
+    assert.deepEqual(await changesOf(upd.at, upd.id), [
+      { field: 'status', from: 'Tracking', to: 'Called up' },
+    ]);
+    assert.deepEqual(await changesOf(del.at, del.id), [{ field: 'status', from: 'Called up' }]);
+  });
+
+  test('validation errors are 400s', async () => {
+    const cases: Array<[string, unknown]> = [
+      ['nosuchlist', { op: 'add', key: 'x' }],
+      ['watchlist', null],
+      ['watchlist', { op: 'toggle', key: 'x' }],
+      ['watchlist', { op: 'add', key: '' }],
+      ['watchlist', { op: 'add', key: '   ' }],
+      ['watchlist', { op: 'add', key: 42 }],
+      ['watchlist', { op: 'add', key: 'k'.repeat(201) }],
+      ['watchlist', { op: 'add', key: 'x', status: 'tracked' }],
+      ['shortlist', { op: 'add', key: 'x', status: 'tracked' }],
+      ['tracking', { op: 'add', key: 'x' }],
+      ['tracking', { op: 'add', key: 'x', status: 'signed' }],
+    ];
+    for (const [list, body] of cases) {
+      const res = await change(list, body);
+      assert.equal(res.status, 400, `${list} ${JSON.stringify(body)}`);
+      assert.ok(((await res.json()) as { error: string }).error.length > 0);
+    }
+    // 200 characters exactly is fine.
+    assert.equal((await change('watchlist', { op: 'add', key: 'k'.repeat(200) })).status, 201);
+  });
+
+  test('a full list refuses a new key (409 list_full) but still updates and removes', async () => {
+    const slug = 'scoutfull';
+    await repo.putTenantConfig(tenantConfig(slug, true));
+    const at = '2026-12-01T00:00:00.000Z';
+    const keys = Array.from({ length: 2000 }, (_, i) => `Player ${i}|Hub`);
+    for (let i = 0; i < keys.length; i += 100)
+      await Promise.all(
+        keys.slice(i, i + 100).map((key) =>
+          repo.putScoutListEntry(slug, {
+            list: 'tracking',
+            key,
+            status: 'tracked',
+            at,
+            by: 'seed',
+          }),
+        ),
+      );
+    const res = await change(
+      'tracking',
+      { op: 'add', key: 'One More|Hub', status: 'tracked' },
+      OPERATOR,
+      slug,
+    );
+    assert.equal(res.status, 409);
+    assert.equal(((await res.json()) as { code: string }).code, 'list_full');
+    // Updating an entry already there is not an addition.
+    const upd = await change(
+      'tracking',
+      { op: 'add', key: keys[0], status: 'called-up' },
+      OPERATOR,
+      slug,
+    );
+    assert.equal(upd.status, 200);
+    // Other lists have their own room.
+    assert.equal(
+      (await change('watchlist', { op: 'add', key: 'One More|Hub' }, OPERATOR, slug)).status,
+      201,
+    );
+    // Remove one, and the new key fits.
+    assert.equal(
+      (await change('tracking', { op: 'remove', key: keys[1] }, OPERATOR, slug)).status,
+      200,
+    );
+    const again = await change(
+      'tracking',
+      { op: 'add', key: 'One More|Hub', status: 'tracked' },
+      OPERATOR,
+      slug,
+    );
+    assert.equal(again.status, 201);
+  });
+
+  test('player erasure removes watchlist / tracking entries naming the person and scrubs their audit', async () => {
+    const nk = '9901015009089';
+    await repo.createClub(SLUG, baseClub('alpha', 'Alpha CC'));
+    await repo.createPlayer(SLUG, player('alpha', nk, 'Lerato', 'Mokoena'));
+    const longKey = `Lerato Mokoena|${'h'.repeat(185)}`; // audit id over 200 bytes: hashed sk
+    for (const [list, body] of [
+      ['watchlist', { op: 'add', key: 'Lerato Mokoena|Gauteng' }],
+      ['watchlist', { op: 'add', key: longKey }],
+      ['tracking', { op: 'add', key: 'lerato  MOKOENA|Lions', status: 'tracked' }],
+      ['watchlist', { op: 'add', key: 'Old Hub|Lerato Mokoena' }],
+      // Kept: a longer name, and the shortlist (club keys).
+      ['watchlist', { op: 'add', key: 'Lerato Mokoenaville|Gauteng' }],
+      ['shortlist', { op: 'add', key: 'Lerato Mokoena|club' }],
+    ] as const)
+      assert.equal((await change(list, body)).status, 201, `${list} ${body.key}`);
+    // Removed before the erasure: only the audit trail still names it.
+    assert.equal(
+      (await change('watchlist', { op: 'remove', key: 'Old Hub|Lerato Mokoena' })).status,
+      200,
+    );
+    assert.equal((await history('watchlist:Lerato Mokoena|Gauteng')).length, 1);
+
+    const counts = await repo.erasePlayerData(SLUG, nk, { by: 'operator@platform' });
+    assert.equal(counts?.scoutListEntries, 3);
+    assert.ok((counts?.auditEntries ?? 0) >= 5, JSON.stringify(counts));
+
+    const left = (await entries()).map((e) => `${e.list}:${e.key}`);
+    for (const gone of [
+      'watchlist:Lerato Mokoena|Gauteng',
+      `watchlist:${longKey}`,
+      'tracking:lerato  MOKOENA|Lions',
+    ])
+      assert.equal(left.includes(gone), false, gone);
+    assert.ok(left.includes('watchlist:Lerato Mokoenaville|Gauteng'));
+    assert.ok(left.includes('shortlist:Lerato Mokoena|club'));
+
+    // No pointer is left under the person's keys, and no audit entry names them any more
+    // (the kept entries' own keys aside).
+    for (const id of [
+      'watchlist:Lerato Mokoena|Gauteng',
+      `watchlist:${longKey}`,
+      'tracking:lerato  MOKOENA|Lions',
+      'watchlist:Old Hub|Lerato Mokoena',
+    ])
+      assert.deepEqual(await history(id), [], id);
+    const feed = await req(`/platform/tenants/${SLUG}/audit?limit=200`, { headers: headers() });
+    assert.equal(feed.status, 200);
+    const text = JSON.stringify(await feed.json())
+      .replaceAll('Lerato Mokoenaville', '')
+      .replaceAll('Lerato Mokoena|club', '');
+    assert.equal(/lerato\s+mokoena/i.test(text), false, 'feed still names the person');
+    // A re-run finds nothing more.
+    assert.equal(await repo.erasePlayerData(SLUG, nk, { by: 'operator@platform' }), null);
   });
 });

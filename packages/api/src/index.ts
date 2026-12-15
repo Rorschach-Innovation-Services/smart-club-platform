@@ -60,15 +60,21 @@ import {
 import * as repo from './repo.js';
 import {
   SCOUT_FILE_KINDS,
+  SCOUT_LIST_MAX_ENTRIES,
+  SCOUT_LIST_NAMES,
   SOURCE_PARTS,
   ScoutValidationError,
   decodeSourceCursor,
   encodeSourceCursor,
+  isScoutListName,
+  openOutboundClearances,
   pageInMemory,
   parseScoutFileSummary,
+  parseScoutListChange,
   parseScoutSettings,
   sourcePageBytes,
   toScoutFile,
+  toScoutListEntry,
   toSourceClearance,
   toSourceClient,
   toSourceClub,
@@ -79,6 +85,9 @@ import {
   type ScoutFileKind,
   type ScoutFileSummary,
   type ScoutFileWithUrl,
+  type ScoutListChange,
+  type ScoutListEntry,
+  type ScoutLists,
   type ScoutPresignRequest,
   type ScoutPresignResponse,
   type ScoutSettings,
@@ -123,6 +132,7 @@ import {
   registrationReviewChanges,
   seasonRunAuditView,
   scoutFileChanges,
+  scoutListChanges,
   scoutSettingsChanges,
   seasonRunChanges,
   seriesChanges,
@@ -13660,6 +13670,75 @@ app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
   return c.json(settings);
 });
 
+/** GET …/scouting/lists — every entry of the client's shared watchlist, shortlist and tracking. */
+app.get('/platform/tenants/:slug/scouting/lists', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const stored = (await repo.listScoutListEntries(slug)).sort(
+    (a, b) => a.list.localeCompare(b.list) || a.at.localeCompare(b.at),
+  );
+  const res: ScoutLists = { entries: stored.map(toScoutListEntry) };
+  return c.json(res);
+});
+
+/**
+ * POST …/scouting/lists/:list — one change to one shared list: add a key (or set a tracking
+ * entry's status) or remove one. One item per entry, so two operators adding at once never
+ * overwrite each other. Add answers the stored entry; remove answers `{ removed: key }` and is
+ * idempotent. A list holds at most SCOUT_LIST_MAX_ENTRIES (409 `list_full`; a soft cap — two
+ * adds racing at the limit can both land).
+ */
+app.post('/platform/tenants/:slug/scouting/lists/:list', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const list = c.req.param('list');
+  if (!isScoutListName(list))
+    throw new HttpError(400, `list must be one of ${SCOUT_LIST_NAMES.join(', ')}`);
+  const body: unknown = await c.req.json().catch(() => null);
+  let change: ScoutListChange;
+  try {
+    change = parseScoutListChange(list, body);
+  } catch (err) {
+    if (err instanceof ScoutValidationError) throw new HttpError(400, err.message);
+    throw err;
+  }
+  const auditId = `${list}:${change.key}`;
+  if (change.op === 'remove') {
+    const removed = await repo.deleteScoutListEntry(slug, list, change.key);
+    if (removed)
+      auditTarget({
+        type: 'scouting-list',
+        id: auditId,
+        label: change.key,
+        op: 'delete',
+        changes: scoutListChanges(removed, null),
+      });
+    return c.json({ removed: change.key });
+  }
+  const existing = await repo.getScoutListEntry(slug, list, change.key);
+  // Already there with the same status: nothing changes (no new `at`/`by`, no audit target).
+  if (existing && existing.status === change.status) return c.json(toScoutListEntry(existing));
+  if (!existing && (await repo.countScoutList(slug, list)) >= SCOUT_LIST_MAX_ENTRIES)
+    throw new HttpError(409, `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`, {
+      code: 'list_full',
+      message: `this list is full (${SCOUT_LIST_MAX_ENTRIES} entries)`,
+    });
+  const entry: ScoutListEntry = {
+    list,
+    key: change.key,
+    ...(change.status ? { status: change.status } : {}),
+    at: now(),
+    by: c.get('auth')?.email ?? 'operator',
+  };
+  const replaced = await repo.putScoutListEntry(slug, entry);
+  auditTarget({
+    type: 'scouting-list',
+    id: auditId,
+    label: change.key,
+    op: replaced ? 'update' : 'create',
+    changes: scoutListChanges(replaced, entry),
+  });
+  return c.json(toScoutListEntry(entry), replaced ? 200 : 201);
+});
+
 /** DynamoDB page size for the scorecards part (cards are a few KB; the byte budget decides). */
 const SCOUT_SCORECARD_QUERY_LIMIT = 100;
 
@@ -13696,10 +13775,16 @@ app.get('/platform/tenants/:slug/scouting/source', async (c) => {
       );
     }
     case 'register': {
-      const clubs = await repo.listClubs(slug);
+      const [clubs, clearances] = await Promise.all([
+        repo.listClubs(slug),
+        repo.listAllClearances(slug),
+      ]);
+      const openOutbound = openOutboundClearances(clearances);
       const entries: SourceRegisterEntry[] = [];
       for (const club of clubs)
-        entries.push(...toSourceRegister(club, await repo.listPlayers(slug, club.id)));
+        entries.push(
+          ...toSourceRegister(club, await repo.listPlayers(slug, club.id), openOutbound),
+        );
       return c.json(pageInMemory(part, entries, cursor));
     }
     case 'clearances':

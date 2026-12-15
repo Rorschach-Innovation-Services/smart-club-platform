@@ -83,6 +83,8 @@ export interface SourceScorecardInnings {
     strikeRate: number;
     howOut: string;
     dismissal?: string;
+    /** Dot balls faced. Optional (Medicoach scorecard v2, additive): absent = unknown, never 0. */
+    dots?: number;
   }[];
   bowlers: {
     order: number;
@@ -94,8 +96,23 @@ export interface SourceScorecardInnings {
     economy: number;
     wides: number;
     noBalls: number;
+    /** Dot balls bowled. Optional (Medicoach scorecard v2, additive): absent = unknown, never 0. */
+    dots?: number;
   }[];
   fallOfWickets: { wicket: number; runs: number; overs: string; batterName: string }[];
+  /**
+   * Optional (Medicoach scorecard v2, additive): [over number (1-based), runs in the over,
+   * wickets in the over] for every over bowled. Absent = unknown.
+   */
+  perOver?: [number, number, number][];
+  /**
+   * Optional (Medicoach scorecard v2, additive): every delivery, in order —
+   * [over (0-based), ball in over (1-based, legal and illegal), batter, bowler, runs off the bat,
+   *  extra type ('' | 'wd' | 'nb' | 'b' | 'lb' | 'pen'), extra runs, wicket 0|1, zone].
+   * Zone is 0–7 in Medicoach's order (third man … fine leg), -1 when no scoring shot.
+   * The same tuple as ScoutInnings.balls (scouting-matches.ts). Absent = unknown.
+   */
+  balls?: [number, number, string, string, number, string, number, number, number][];
 }
 
 /** Available scorecards only. */
@@ -114,6 +131,12 @@ export interface SourceRegisterEntry {
   club: string;
   /** YYYY-MM-DD the registration was created. */
   since?: string;
+  /**
+   * 'active' (absent = active) or 'clearance-pending': registered at `club` while a clearance
+   * to `pendingTo` is open — Pro → Exits shows "moving to <pendingTo> (clearance pending)".
+   */
+  status?: 'active' | 'clearance-pending';
+  pendingTo?: string;
 }
 
 export interface SourceClearance {
@@ -176,7 +199,12 @@ export interface ScoutCommitRequest {
 /* ─── Settings: GET|PUT /platform/tenants/:slug/scouting/settings ─── */
 
 export interface ScoutSettings {
-  /** One lowercase word that names the client's franchise in pro scorecards, e.g. "lions". */
+  /**
+   * The client's franchise as it appears in pro scorecard team names, e.g. "Lions",
+   * "Western Province", "Titans". 2–60 characters: letters, digits, spaces, hyphens, apostrophes,
+   * full stops. A team is the franchise when its name contains this phrase as whole words
+   * (case-insensitive), e.g. "DP World Lions" for "Lions".
+   */
   franchise?: string;
   /** Union names as they appear in results / WebSports exports, e.g. "Gauteng". */
   unions: string[];
@@ -191,4 +219,42 @@ export interface ScoutSettings {
   schoolCompetitions: string[];
   /** WebSports: a player counts for the union from this many league games (default 10). */
   websportsMinLeagueGames: number;
+}
+
+/* ─── Shared lists: /platform/tenants/:slug/scouting/lists ─── */
+
+/**
+ * Per-client lists every operator shares (they used to live in one browser's localStorage).
+ * watchlist: player keys from Player scouting (`<hub>|<name>`, scouting-player.tsx watchKey);
+ * shortlist: club keys from Schools / Pyramid (results-scouting.tsx);
+ * tracking: pro player keys → status (pro-team-page.tsx).
+ */
+export type ScoutListName = 'watchlist' | 'shortlist' | 'tracking';
+export type ScoutTrackStatus = 'tracked' | 'called-up';
+
+export interface ScoutListEntry {
+  list: ScoutListName;
+  /** ≤ 200 chars. */
+  key: string;
+  /** tracking only. */
+  status?: ScoutTrackStatus;
+  /** ISO instant added or last changed. */
+  at: string;
+  by: string;
+}
+
+/** GET …/lists → every entry of the three lists. */
+export interface ScoutLists {
+  entries: ScoutListEntry[];
+}
+
+/**
+ * POST …/lists/:list — one change, so two operators never overwrite each other:
+ * add (or update a tracking status) or remove one key. Answers the stored entry, or
+ * { removed: key }. At most 2,000 entries per list.
+ */
+export interface ScoutListChange {
+  op: 'add' | 'remove';
+  key: string;
+  status?: ScoutTrackStatus;
 }

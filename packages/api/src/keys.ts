@@ -600,6 +600,23 @@ export const scoutSettingsKey = (tenant: string) => ({
   sk: 'SCOUTCFG',
 });
 
+/**
+ * One entry of a client's shared Scouting list (watchlist / shortlist / tracking, ADR 0025).
+ * The key is free text the browser builds (a player or club name plus a qualifier), so the sk
+ * carries its SHA-1 (hex: fixed length, no separator characters) and the raw key is stored as
+ * an attribute. Its own partition: one Query lists every list, erasure drops it whole.
+ */
+export const scoutListKey = (tenant: string, list: string, key: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  sk: `LIST#${list}#${createHash('sha1').update(key).digest('hex')}`,
+});
+
+/** pk + sk-prefix to query every shared-list entry in a tenant (add `<list>#` for one list). */
+export const scoutListsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  skPrefix: 'LIST#',
+});
+
 /** The medicoach sync puller's cursor (the last `nextCursor` it fully processed). */
 export const syncCursorKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#SYNC`,
