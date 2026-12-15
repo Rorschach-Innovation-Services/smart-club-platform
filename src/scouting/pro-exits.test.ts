@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import type { ScoutInnings } from './scouting-matches';
 import type { ProMatch } from './pro-scorecards';
 import { detectSquads } from './pro-team';
-import { exitReport, normName, statusOf } from './pro-exits';
+import { exitReport, movingLabel, normName, statusOf } from './pro-exits';
 
 // Invented teams and players.
 const inn = (bat: string, fld: string, batters: string[], bowlers: string[]): ScoutInnings => ({
@@ -121,6 +121,41 @@ describe('exits', () => {
     const cal = r.rows.find((x) => x.name === 'Cal Gone')!;
     expect(cal.whereNow).toBe('still-playing');
     expect(cal.sightings.map((s) => s.kind)).toEqual(['club', 'clearance', 'register']);
+  });
+
+  it('shows a player with a clearance pending as moving, neither gone nor staying', () => {
+    const r = exitReport(sqMore, more, {
+      register: [
+        // Gone from the squad, registered at a club, a clearance out open.
+        {
+          name: 'Cal Gone',
+          club: 'Ridgeview CC',
+          since: '2024-01-01',
+          status: 'clearance-pending',
+          pendingTo: 'Hilltop CC',
+        },
+        // Still in the squad, moving too: not "in the squad" any more.
+        {
+          name: 'Ben Stay',
+          club: 'Old Summit CC',
+          status: 'clearance-pending',
+          pendingTo: 'Bay CC',
+        },
+        // An active registration stays as before.
+        { name: 'Dee New', club: 'Old Summit CC', status: 'active' },
+      ],
+    });
+    const by = Object.fromEntries(r.rows.map((x) => [x.name, x]));
+    expect(by['Cal Gone']).toMatchObject({ whereNow: 'moving', pendingTo: 'Hilltop CC' });
+    expect(by['Cal Gone'].sightings[0]).toMatchObject({
+      kind: 'register',
+      where: 'Ridgeview CC → Hilltop CC',
+      detail: 'Smart Club player register, moving to Hilltop CC (clearance pending)',
+    });
+    expect(by['Ben Stay']).toMatchObject({ whereNow: 'moving', pendingTo: 'Bay CC' });
+    expect(by['Dee New'].whereNow).toBe('in-squad');
+    expect(by['Dee New'].pendingTo).toBeUndefined();
+    expect(movingLabel('Hilltop CC')).toBe('moving to Hilltop CC (clearance pending)');
   });
 
   it('counts who was kept, who arrived and who left each season', () => {

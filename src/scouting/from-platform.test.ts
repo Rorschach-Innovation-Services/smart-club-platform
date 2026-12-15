@@ -9,10 +9,13 @@ import {
   eventsFromPlatform,
   mergePathMatches,
   ownClubs,
+  parseFiles,
   pathMatchesFromFixtures,
   withDefaults,
 } from './from-platform';
+import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { parseResults, tierOf } from './pathways';
+import { hasOvers } from './scouting-matches';
 import { focusEvents, focusOf } from './scouting-focus';
 import type {
   SourceClient,
@@ -228,6 +231,103 @@ describe('synced scorecards as events', () => {
   });
 });
 
+describe('Medicoach scorecard v2: dots, overs and deliveries when the card has them', () => {
+  type Ball = NonNullable<SourceScorecardInnings['balls']>[number];
+  const ball = (over: number, n: number, bat: string, bowl: string, runs: number, w = 0): Ball => [
+    over,
+    n,
+    bat,
+    bowl,
+    runs,
+    '',
+    0,
+    w,
+    runs ? 2 : -1,
+  ];
+  const v2 = (
+    base: SourceScorecardInnings,
+    extra: Partial<SourceScorecardInnings>,
+  ): SourceScorecardInnings => ({
+    ...base,
+    batters: base.batters.map((b, i) => ({ ...b, dots: 30 + i })),
+    bowlers: base.bowlers.map((b) => ({ ...b, dots: 25 })),
+    ...extra,
+  });
+  const [i1, i2] = MEDI_FIRST.innings;
+  const balls1 = [
+    ball(0, 1, 'Ann Medi', 'Cal River', 4),
+    ball(0, 2, 'Ann Medi', 'Cal River', 0, 1),
+  ];
+  const balls2 = [ball(0, 1, 'Dan River', 'Fay Medi', 1), ball(1, 1, 'Eve River', 'Fay Medi', 0)];
+  const matchOf = (inns: SourceScorecardInnings[]) =>
+    eventsFromPlatform({
+      client: CLIENT,
+      clubs: CLUBS,
+      fixtures: [fixture()],
+      scorecards: [scorecard(inns)],
+    }).events[0];
+
+  it('maps a full v2 card: dots, per-over and deliveries, and the match is ball by ball', () => {
+    const ev = matchOf([
+      v2(i1, { perOver: [[1, 5, 1]], balls: balls1 }),
+      v2(i2, { perOver: [[1, 1, 0]], balls: balls2 }),
+    ]);
+    const m = ev.matches[0];
+    expect(m.detail).toBe('balls');
+    expect(hasOvers(m)).toBe(true);
+    const [a, b] = m.innings!;
+    expect(a.batting.map((x) => x.dots)).toEqual([30, 31]);
+    expect(a.bowling[0].dots).toBe(25);
+    expect(a.perOver).toEqual([[1, 5, 1]]);
+    expect(a.balls).toEqual(balls1);
+    expect(b.balls).toEqual(balls2);
+    // Dot figures are known, so the event can say its dot-ball rate.
+    expect(ev.totals.dotPct).not.toBeNull();
+  });
+
+  it('works the overs out from the deliveries when the card has deliveries but no per-over', () => {
+    const m = matchOf([v2(i1, { balls: balls1 }), v2(i2, { balls: balls2 })]).matches[0];
+    expect(m.innings![0].perOver).toEqual([[1, 4, 1]]);
+    expect(m.innings![1].perOver).toEqual([
+      [1, 1, 0],
+      [2, 0, 0],
+    ]);
+  });
+
+  it('a mixed card: what one innings has is shown, what the other lacks stays unknown', () => {
+    // Innings 1 is v2 with dots and per-over (no deliveries); innings 2 is a plain v1 innings.
+    const ev = matchOf([v2(i1, { perOver: [[1, 5, 1]] }), i2]);
+    const m = ev.matches[0];
+    expect(m.detail).toBe('scorecard');
+    // Per-over charts draw from the innings that has an over record.
+    expect(hasOvers(m)).toBe(true);
+    const [a, b] = m.innings!;
+    expect(a.bowling[0].dots).toBe(25);
+    expect(a.batting[0].dots).toBe(30);
+    expect(a.balls).toBeUndefined();
+    expect(b.perOver).toEqual([]);
+    expect(b.balls).toBeUndefined();
+    for (const x of b.bowling) expect(x.dots).toBeNull();
+    for (const x of b.batting) expect(x.dots).toBeUndefined();
+    // One innings' dots unknown: the event's dot rate is unknown, not a partial number.
+    expect(ev.totals.dotPct).toBeNull();
+  });
+
+  it('deliveries on one innings only: still scorecard detail', () => {
+    const m = matchOf([v2(i1, { balls: balls1 }), v2(i2, {})]).matches[0];
+    expect(m.detail).toBe('scorecard');
+    expect(m.innings![0].balls).toEqual(balls1);
+    expect(m.innings![1].balls).toBeUndefined();
+  });
+
+  it('dots alone: dot figures shown, no over charts', () => {
+    const m = matchOf([v2(i1, {}), v2(i2, {})]).matches[0];
+    expect(m.detail).toBe('scorecard');
+    expect(hasOvers(m)).toBe(false);
+    expect(m.innings!.every((i) => i.bowling.every((b) => b.dots === 25))).toBe(true);
+  });
+});
+
 describe('results on the pathway', () => {
   const settings = withDefaults({
     schoolCompetitions: ['schools league'],
@@ -321,5 +421,45 @@ describe('WebSports: telling the client’s sides apart', () => {
     );
     expect([...ownClubs(results, 10)]).toEqual(['hawks']);
     expect(ownClubs(results, 11).size).toBe(0);
+  });
+});
+
+describe('uploaded files: ball-by-ball counted only when attached', () => {
+  const pair = hawksPair();
+  const file = (kind: 'pro', name: string, text: string, n: number) => ({
+    fileId: `f${n}`,
+    kind,
+    name,
+    text,
+  });
+
+  it('counts a ball-by-ball that pairs with its scorecard', () => {
+    const r = parseFiles(
+      [
+        file('pro', pair.scorecard.name, pair.scorecard.text, 1),
+        file('pro', pair.ballByBall.name, pair.ballByBall.text, 2),
+      ],
+      [],
+      withDefaults({}),
+      CLIENT,
+    );
+    expect(r.withBalls).toBe(1);
+    expect(r.proMatches[0].innings?.some((i) => (i.balls?.length ?? 0) > 0)).toBe(true);
+  });
+
+  it('does not count a ball-by-ball that conflicts with its scorecard (not attached)', () => {
+    const wrong = pair.scorecard.text.replace('"TOTAL","","20"', '"TOTAL","","160"');
+    const r = parseFiles(
+      [
+        file('pro', pair.scorecard.name, wrong, 1),
+        file('pro', pair.ballByBall.name, pair.ballByBall.text, 2),
+      ],
+      [],
+      withDefaults({}),
+      CLIENT,
+    );
+    expect(r.notes.join(' ')).toMatch(/doesn.t add up/);
+    expect(r.withBalls).toBe(0);
+    expect(r.proMatches.every((m) => !m.innings?.some((i) => i.balls?.length))).toBe(true);
   });
 });

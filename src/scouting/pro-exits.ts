@@ -8,7 +8,8 @@
  * fading = in between. "Where now" looks for the same name everywhere else
  * the platform can see: another franchise in the scorecards after they left, a scouting pool
  * (club cricket), a senior scouting competition, the Smart Club player register and its
- * clearances. Names are matched exactly (accents, case and punctuation ignored) — a common
+ * clearances. A player whose registration has a clearance pending is "moving to <club>
+ * (clearance pending)" — neither gone nor staying. Names are matched exactly (accents, case and punctuation ignored) — a common
  * name can match the wrong person, so every sighting shows its source to check.
  */
 import { shortTeam, type ProMatch } from './pro-scorecards';
@@ -30,6 +31,9 @@ export interface RegisterEntry {
   name: string;
   club: string;
   since?: string;
+  /** 'clearance-pending': still registered at `club`, with a clearance to `pendingTo` open. */
+  status?: 'active' | 'clearance-pending';
+  pendingTo?: string;
 }
 
 export interface ClearanceEntry {
@@ -55,8 +59,17 @@ export interface ExitRow {
   daysSince: number;
   status: ExitStatus;
   sightings: Sighting[];
-  whereNow: 'in-squad' | 'still-playing' | 'no-trace';
+  /**
+   * 'moving': the register has a clearance pending to `pendingTo` — shown as "moving to X
+   * (clearance pending)", neither gone nor staying, whatever their squad status.
+   */
+  whereNow: 'in-squad' | 'still-playing' | 'no-trace' | 'moving';
+  /** Where an open clearance is taking them (register status 'clearance-pending'). */
+  pendingTo?: string;
 }
+
+/** "moving to Rivers CC (clearance pending)". */
+export const movingLabel = (to: string) => `moving to ${to} (clearance pending)`;
 
 export interface ExitReport {
   asOf: string;
@@ -183,14 +196,20 @@ export function exitReport(
       }),
     );
   }
-  (sources.register ?? []).forEach((r) =>
+  // Open clearances on the register, by name: the club they're moving to.
+  const pending = new Map<string, string>();
+  (sources.register ?? []).forEach((r) => {
+    const moving = r.status === 'clearance-pending' && !!r.pendingTo?.trim();
+    if (moving) pending.set(normName(r.name), r.pendingTo!.trim());
     push(r.name, {
       kind: 'register',
-      where: r.club,
+      where: moving ? `${r.club} → ${r.pendingTo!.trim()}` : r.club,
       date: r.since,
-      detail: 'Smart Club player register',
-    }),
-  );
+      detail: moving
+        ? `Smart Club player register, ${movingLabel(r.pendingTo!.trim())}`
+        : 'Smart Club player register',
+    });
+  });
   (sources.clearances ?? []).forEach((c) =>
     push(c.name, {
       kind: 'clearance',
@@ -219,6 +238,7 @@ export function exitReport(
     // Evidence they're still playing: anything dated after their last squad game, or a
     // current registration.
     const recent = sightings.some((s) => s.kind === 'register' || (s.date ?? '') > last);
+    const pendingTo = pending.get(normName(name));
     return {
       name,
       games: h.games.size,
@@ -231,7 +251,14 @@ export function exitReport(
       daysSince,
       status,
       sightings,
-      whereNow: status === 'active' ? 'in-squad' : recent ? 'still-playing' : 'no-trace',
+      whereNow: pendingTo
+        ? 'moving'
+        : status === 'active'
+          ? 'in-squad'
+          : recent
+            ? 'still-playing'
+            : 'no-trace',
+      ...(pendingTo ? { pendingTo } : {}),
     };
   });
   rows.sort((a, b) => a.last.localeCompare(b.last) * -1 || a.name.localeCompare(b.name));

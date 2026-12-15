@@ -1,7 +1,7 @@
 /**
  * One client's own scouting dashboard. The operator views a single client at a time, and the
- * client's Scouting settings say what counts as theirs: its franchise's squads (by one word in
- * the squad names), its club players from the scouting reports, its sides in the events, and its
+ * client's Scouting settings say what counts as theirs: its franchise's squads (by a phrase,
+ * as whole words, in the squad names), its club players from the scouting reports, its sides in the events, and its
  * schools and clubs.
  *
  * Events derived from the client's own scorecards carry `union = <client slug>` and are always
@@ -19,7 +19,10 @@ export interface Focus {
   tenant: string;
   /** How the dashboard names the client, e.g. "Lions". */
   label: string;
-  /** The franchise's word in its squad names ("DP World Lions" → "lions"); null when unset. */
+  /**
+   * The franchise as the settings name it ("Lions", "Western Province"), trimmed; null when
+   * unset. Matched as whole words, case and accents ignored (isOurFranchise).
+   */
   franchise: string | null;
   /** The provincial unions whose club players and events count as ours. */
   unions: string[];
@@ -33,7 +36,7 @@ export const focusOf = (
 ): Focus => ({
   tenant: slug,
   label,
-  franchise: settings.franchise?.trim().toLowerCase() || null,
+  franchise: settings.franchise?.trim().replace(/\s+/g, ' ') || null,
   unions: settings.unions ?? [],
 });
 
@@ -43,9 +46,32 @@ export const inUnion = (focus: Focus | null, union: string | undefined) =>
     (union.toLowerCase() === focus.tenant.toLowerCase() ||
       focus.unions.some((u) => u.toLowerCase() === union.toLowerCase())));
 
+/** Lowercase words, accents and punctuation dropped: "DP World Lions!" → ["dp","world","lions"]. */
+const nameWords = (s: string) =>
+  s
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+
+/**
+ * True when `name` contains `phrase` as whole words, in order (case, accents and punctuation
+ * ignored): "Lions" is in "DP World Lions" but not in "Lionsgate"; "Western Province" is in
+ * "Western Province Pro".
+ */
+export function hasPhrase(name: string, phrase: string): boolean {
+  const want = nameWords(phrase);
+  if (!want.length) return false;
+  const have = nameWords(name);
+  for (let i = 0; i + want.length <= have.length; i++)
+    if (want.every((w, k) => have[i + k] === w)) return true;
+  return false;
+}
+
 /** A franchise team name is ours ("DP World Lions Women" for the Lions). */
 export const isOurFranchise = (focus: Focus | null, team: string) =>
-  !focus || (!!focus.franchise && team.toLowerCase().split(/\s+/).includes(focus.franchise));
+  !focus || (!!focus.franchise && hasPhrase(team, focus.franchise));
 
 /** Scouting pools, narrowed to the client's players. */
 export function focusPools(focus: Focus | null, pools: ScoutPool[]): ScoutPool[] {

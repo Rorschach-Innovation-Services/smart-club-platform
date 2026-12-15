@@ -9,7 +9,8 @@ import { useSearchParams } from 'react-router-dom';
 import { Icon, Pill } from '../atoms';
 import type { ScoutPool } from './scout-pool';
 import { focusEvents, focusPools, isOurFranchise } from './scouting-focus';
-import { scopedKey, useScoutingData } from './data';
+import { useScoutingData } from './data';
+import type { ScoutTrackStatus } from './source-types';
 import { AddDataLink, NeedsReport } from './notices';
 import {
   PRO_FORMATS,
@@ -137,37 +138,23 @@ const fmtDay = (d: string) =>
   });
 const overs = (balls: number) => `${Math.floor(balls / 6)}${balls % 6 ? `.${balls % 6}` : ''}`;
 
-/* ── Tracking (per browser, like the scouting watchlist) ── */
+/* ── Tracking (the client's shared list, scout-lists.tsx) ── */
 
-type TrackStatus = 'tracked' | 'called-up';
-/** Per client: `smartclub.<slug>.pro.tracking.v1`. */
-export const trackStorageKey = (slug: string) => scopedKey(slug, 'pro.tracking.v1');
-function readTrack(key: string): Record<string, { status: TrackStatus; at: string }> {
-  try {
-    return JSON.parse(localStorage.getItem(key) || '{}') ?? {};
-  } catch {
-    return {};
-  }
-}
+type TrackStatus = ScoutTrackStatus;
 function useTracking() {
-  const key = trackStorageKey(useScoutingData().slug);
-  const [map, setMap] = useState(() => readTrack(key));
-  const save = (next: typeof map) => {
-    setMap(next);
-    try {
-      localStorage.setItem(key, JSON.stringify(next));
-    } catch {
-      /* storage unavailable — kept for this visit */
-    }
-  };
+  const { entries, change } = useScoutingData().lists;
+  const map = useMemo(() => {
+    const m: Record<string, { status: TrackStatus; at: string }> = {};
+    for (const e of entries)
+      if (e.list === 'tracking') m[e.key] = { status: e.status ?? 'tracked', at: e.at };
+    return m;
+  }, [entries]);
   return {
     map,
     status: (key: string) => map[key]?.status ?? null,
     set: (key: string, status: TrackStatus | null) => {
-      const next = { ...map };
-      if (status) next[key] = { status, at: new Date().toISOString() };
-      else delete next[key];
-      save(next);
+      // Shown at once; undone with an error on show if the server refuses (ScoutListsNotice).
+      void change('tracking', status ? { op: 'add', key, status } : { op: 'remove', key });
     },
   };
 }
@@ -413,7 +400,7 @@ function ProTeamView() {
           <p>
             No franchise is set for {data.client.name}, so none of the {allSquads.length} squad
             {allSquads.length === 1 ? '' : 's'} in the uploaded scorecards is shown as theirs. Set
-            the franchise word in the Scouting settings.
+            the franchise (as it appears in team names) in the Scouting settings.
           </p>
         ) : franchiseMatches > 0 && franchiseMatches < MIN_SQUAD_MATCHES ? (
           <p>

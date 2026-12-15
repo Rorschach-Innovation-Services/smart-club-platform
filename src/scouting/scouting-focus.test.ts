@@ -56,9 +56,28 @@ describe('the focus', () => {
     expect(LIONS).toMatchObject({
       tenant: 'lions',
       label: 'Lions',
-      franchise: 'lions',
+      franchise: 'Lions',
       unions: ['Gauteng'],
     });
+  });
+
+  it('matches a franchise phrase as whole words, in any case and with or without accents', () => {
+    const wp = focusOf('wp', 'WP', { franchise: '  Western   Province ', unions: [] });
+    expect(wp.franchise).toBe('Western Province');
+    expect(isOurFranchise(wp, 'Western Province Pro')).toBe(true);
+    expect(isOurFranchise(wp, 'WESTERN PROVINCE women')).toBe(true);
+    expect(isOurFranchise(wp, 'Province Western')).toBe(false);
+    expect(isOurFranchise(wp, 'Western Provinces')).toBe(false);
+    const dp = focusOf('lions', 'Lions', { franchise: 'DP World Lions', unions: [] });
+    expect(isOurFranchise(dp, 'DP World Lions Women')).toBe(true);
+    expect(isOurFranchise(dp, 'World Lions')).toBe(false);
+    // Lowercase, a word not a substring.
+    const lions = focusOf('lions', 'Lions', { franchise: 'lions', unions: [] });
+    expect(isOurFranchise(lions, 'DP World Lions')).toBe(true);
+    expect(isOurFranchise(lions, 'Lionsgate XI')).toBe(false);
+    // Accents and punctuation don't matter.
+    const ost = focusOf('x', 'X', { franchise: 'Équipe Côte', unions: [] });
+    expect(isOurFranchise(ost, 'Equipe-Cote Pro')).toBe(true);
   });
 
   it('counts events carrying the client slug as the client’s, whatever the settings', () => {

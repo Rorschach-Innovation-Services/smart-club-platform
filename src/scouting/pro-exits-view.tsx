@@ -11,6 +11,7 @@ import {
   ACTIVE_MISSED,
   EXITED_DAYS,
   exitReport,
+  movingLabel,
   type ExitRow,
   type SightingKind,
 } from './pro-exits';
@@ -39,7 +40,10 @@ const STATUS_LABEL = {
   exited: 'Gone 12+ months',
 } as const;
 
-type Filter = 'gone' | 'fading' | 'exited' | 'all';
+type Filter = 'gone' | 'fading' | 'exited' | 'moving' | 'all';
+
+/** A clearance is pending: shown as moving, neither gone nor in the squad. */
+const isMoving = (r: ExitRow) => r.whereNow === 'moving';
 
 export function ExitsView({
   squad,
@@ -67,18 +71,26 @@ export function ExitsView({
     [squad, all, register, clearances, focus, pools, data.events, data.pools],
   );
   const { rows, flow, seasons, asOf } = report;
-  const gone = rows.filter((r) => r.status !== 'active');
+  // Players with a clearance pending are counted apart: moving, not gone and not staying.
+  const moving = rows.filter(isMoving);
+  const settled = rows.filter((r) => !isMoving(r));
+  const gone = settled.filter((r) => r.status !== 'active');
   const counts = {
-    active: rows.filter((r) => r.status === 'active').length,
-    fading: rows.filter((r) => r.status === 'fading').length,
-    exited: rows.filter((r) => r.status === 'exited').length,
+    active: settled.filter((r) => r.status === 'active').length,
+    fading: settled.filter((r) => r.status === 'fading').length,
+    exited: settled.filter((r) => r.status === 'exited').length,
+    moving: moving.length,
     playing: gone.filter((r) => r.whereNow === 'still-playing').length,
     trace: gone.filter((r) => r.whereNow === 'no-trace').length,
   };
   const needle = q.trim().toLowerCase();
   const shown = rows.filter(
     (r) =>
-      (filter === 'all' || (filter === 'gone' && r.status !== 'active') || r.status === filter) &&
+      (filter === 'all' ||
+        (filter === 'moving'
+          ? isMoving(r)
+          : !isMoving(r) &&
+            ((filter === 'gone' && r.status !== 'active') || r.status === filter))) &&
       (!needle || r.name.toLowerCase().includes(needle)),
   );
   const maxUp = Math.max(1, ...flow.map((f) => f.retained + f.arrived));
@@ -128,6 +140,9 @@ export function ExitsView({
           value={`${counts.playing} playing`}
           sub={`${counts.trace} with no trace since`}
         />
+        {counts.moving > 0 && (
+          <Tile label="Moving" value={counts.moving} sub="clearance pending in the register" />
+        )}
       </div>
 
       <div className="card">
@@ -214,6 +229,24 @@ export function ExitsView({
         </div>
       </div>
 
+      {moving.length > 0 && (
+        <div className="card">
+          <div className="card-head">
+            <div>
+              <div className="card-title">Moving — clearance pending</div>
+              <div className="card-sub">
+                A clearance to another club is open in the Smart Club register
+              </div>
+            </div>
+          </div>
+          <div className="card-body pro-where">
+            {moving.map((r) => (
+              <WhereCard key={r.name} r={r} onOpen={openPlayer} />
+            ))}
+          </div>
+        </div>
+      )}
+
       <div className="sc-two">
         <div className="card">
           <div className="card-head">
@@ -276,6 +309,7 @@ export function ExitsView({
                   ['gone', 'Out of the squad'],
                   ['exited', 'Gone 12+ months'],
                   ['fading', 'Dropped out'],
+                  ...(counts.moving ? ([['moving', 'Moving']] as [Filter, string][]) : []),
                   ['all', 'Everyone'],
                 ] as [Filter, string][]
               ).map(([k, l]) => (
@@ -339,18 +373,16 @@ export function ExitsView({
                     </div>
                   </td>
                   <td>
-                    <span
-                      className={`pro-sig ${r.status === 'active' ? 'promote' : r.status === 'exited' ? 'drop' : 'watch'}`}
-                    >
-                      {STATUS_LABEL[r.status]}
-                    </span>
+                    <StatusPill r={r} />
                   </td>
                   <td className="ump-sub">
-                    {r.whereNow === 'in-squad'
-                      ? '—'
-                      : r.sightings[0]
-                        ? `${KIND_LABEL[r.sightings[0].kind]}: ${r.sightings[0].where}${r.sightings[0].date ? ` (${fmtDay(r.sightings[0].date)})` : ''}`
-                        : 'No trace since'}
+                    {isMoving(r)
+                      ? movingLabel(r.pendingTo ?? '')
+                      : r.whereNow === 'in-squad'
+                        ? '—'
+                        : r.sightings[0]
+                          ? `${KIND_LABEL[r.sightings[0].kind]}: ${r.sightings[0].where}${r.sightings[0].date ? ` (${fmtDay(r.sightings[0].date)})` : ''}`
+                          : 'No trace since'}
                   </td>
                 </tr>
               ))}
@@ -366,6 +398,18 @@ export function ExitsView({
   );
 }
 
+/** The squad status, or "Moving" while a clearance is pending. */
+function StatusPill({ r }: { r: ExitRow }) {
+  if (isMoving(r)) return <span className="pro-sig watch">Moving</span>;
+  return (
+    <span
+      className={`pro-sig ${r.status === 'active' ? 'promote' : r.status === 'exited' ? 'drop' : 'watch'}`}
+    >
+      {STATUS_LABEL[r.status]}
+    </span>
+  );
+}
+
 function WhereCard({ r, onOpen }: { r: ExitRow; onOpen: (name: string) => void }) {
   return (
     <div className={`pro-where-card ${r.whereNow}`}>
@@ -373,10 +417,9 @@ function WhereCard({ r, onOpen }: { r: ExitRow; onOpen: (name: string) => void }
         <button type="button" className="pro-name" onClick={() => onOpen(r.name)}>
           {r.name}
         </button>
-        <span className={`pro-sig ${r.status === 'exited' ? 'drop' : 'watch'}`}>
-          {STATUS_LABEL[r.status]}
-        </span>
+        <StatusPill r={r} />
       </div>
+      {isMoving(r) && <div className="pro-moving">{movingLabel(r.pendingTo ?? '')}</div>}
       <div className="ump-sub">
         {r.games} games for the squad · last {fmtDay(r.last)} ({r.lastFormat}) · missed {r.missed}{' '}
         since

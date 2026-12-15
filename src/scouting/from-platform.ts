@@ -4,9 +4,13 @@
  *
  * Two sources, both the client's own:
  *   1. Derived — synced scorecards (Medicoach / CSA) with their fixtures and the client's clubs.
- *      The wire has batting, bowling and fall of wickets only: no dot balls, no overs, no
- *      deliveries. So derived matches carry `detail: 'scorecard'`, bowlers' `dots: null`, an
- *      empty `perOver` and no `balls` — unknown, never zero-filled.
+ *      A v1 card has batting, bowling and fall of wickets only: no dot balls, no overs, no
+ *      deliveries. Such matches carry `detail: 'scorecard'`, bowlers' `dots: null`, an empty
+ *      `perOver` and no `balls` — unknown, never zero-filled. A v2 card (Medicoach, additive)
+ *      may add dots per batter/bowler, `perOver` and `balls`, per innings: each is mapped when
+ *      present and stays unknown when absent. A match is `detail: 'balls'` only when every
+ *      innings carries its deliveries; otherwise 'scorecard' (dot figures still show where the
+ *      card has them; over charts draw from whatever `perOver` there is).
  *   2. Uploaded — the operator's files for the client: franchise scorecard / ball-by-ball CSVs
  *      (pro), union results CSVs (results), WebSports ball-by-ball (websports).
  *
@@ -202,7 +206,8 @@ function inningsFrom(inn: SourceScorecardInnings, bat: string, fld: string): Sco
       f4: b.fours,
       f6: b.sixes,
       out: notOut(b.howOut) ? 'not out' : b.howOut.trim(),
-      // Dots faced aren't on the wire: left out (unknown), never 0.
+      // Dots faced only on a v2 card: absent stays left out (unknown), never 0.
+      ...(typeof b.dots === 'number' ? { dots: b.dots } : {}),
     }));
   const bowling: ScoutBowlRow[] = [...inn.bowlers]
     .sort((a, b) => a.order - b.order)
@@ -214,8 +219,9 @@ function inningsFrom(inn: SourceScorecardInnings, bat: string, fld: string): Sco
       w: b.wickets,
       wd: b.wides,
       nb: b.noBalls,
-      dots: null,
+      dots: typeof b.dots === 'number' ? b.dots : null,
     }));
+  const balls = inn.balls?.length ? inn.balls : undefined;
   return {
     bat,
     fld,
@@ -237,10 +243,30 @@ function inningsFrom(inn: SourceScorecardInnings, bat: string, fld: string): Sco
       batter: w.batterName,
       over: w.overs,
     })),
-    // No over-by-over record on a scorecard: unknown (empty), never zeros.
-    perOver: [],
+    // The over-by-over record from a v2 card (or its deliveries); absent: unknown (empty),
+    // never zeros.
+    perOver: inn.perOver?.length ? inn.perOver : balls ? perOverFromBalls(balls) : [],
+    ...(balls ? { balls } : {}),
   };
 }
+
+/** [over (1-based), runs, wickets] per over, from the deliveries (over is 0-based there). */
+function perOverFromBalls(balls: NonNullable<ScoutInnings['balls']>): [number, number, number][] {
+  const by = new Map<number, [number, number, number]>();
+  for (const [over, , , , bat, , extraRuns, wicket] of balls) {
+    const row = by.get(over) ?? [over + 1, 0, 0];
+    row[1] += bat + extraRuns;
+    row[2] += wicket;
+    by.set(over, row);
+  }
+  return [...by.values()].sort((a, b) => a[0] - b[0]);
+}
+
+/** 'balls' when every innings carries its deliveries; else 'scorecard'. */
+const detailOf = (sc: SourceScorecard): 'scorecard' | 'balls' =>
+  sc.innings.length > 0 && sc.innings.every((i) => (i.balls?.length ?? 0) > 0)
+    ? 'balls'
+    : 'scorecard';
 
 /** The format word a match is filed under ("T20", "40-Over"); "" when nothing says. */
 export function formatLabel(f: SourceFixture): string {
@@ -279,7 +305,7 @@ export function scoutMatchFrom(
       innings: sc.innings.map((inn, k) =>
         inningsFrom(inn, label(sides[k]), label(other(sides[k]))),
       ),
-      detail: 'scorecard',
+      detail: detailOf(sc),
     },
   };
 }
@@ -546,7 +572,7 @@ export interface ParsedFiles {
   proMatches: ProMatch[];
   results: PathMatch[];
   events: ScoutingEvent[];
-  /** Files that had ball-by-ball (pro ball-by-ball, WebSports). */
+  /** Files whose ball-by-ball is in use (pro ball-by-ball actually attached, WebSports kept). */
   withBalls: number;
   errors: string[];
   notes: string[];
@@ -573,7 +599,15 @@ export function parseFiles(
       errors.push(`${it.name}: ${it.summary || 'not a scorecard or ball-by-ball file'}`);
     else if (it.outcome === 'conflict') notes.push(`${it.name}: ${it.warnings.join(' ')}`);
   }
-  withBalls += reads.filter((r) => r.kind === 'ball-by-ball' && !r.error).length;
+  // A ball-by-ball file counts only when the plan attached it (a new match, or the deliveries
+  // of a stored scorecard) — not when it conflicts with its scorecard and is left out.
+  withBalls += new Set(
+    plan.items
+      .filter(
+        (it) => it.kind === 'ball-by-ball' && (it.outcome === 'new' || it.outcome === 'adds-balls'),
+      )
+      .map((it) => it.name),
+  ).size;
   const proMatches = plan.save.sort(
     (a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id),
   );
@@ -600,4 +634,52 @@ export function parseFiles(
     if (r.note) notes.push(r.note);
   }
   return { proMatches, results, events, withBalls, errors, notes };
+}
+
+/* ─── Names found in the client's data (settings suggestions) ─── */
+
+/**
+ * Distinct names the client's own data uses, for the settings to suggest from. Sorted, deduped
+ * (case-insensitively; the first spelling seen is kept).
+ *
+ * `unions` is always empty: neither upload format carries a union or association column (the
+ * results export has Site, Competition, Division, Match Type, Date, Team 1/2 …; WebSports has
+ * Competition, League, GameID, teams and deliveries), and no derived part names one.
+ */
+export interface DetectedNames {
+  /** Team names in the uploaded pro scorecards and ball-by-ball (both sides, every match). */
+  proTeams: string[];
+  unions: string[];
+  /** Competition and division names from uploaded results and the client's own series. */
+  competitions: string[];
+  /** The client's own clubs. */
+  clubs: string[];
+}
+
+const distinctSorted = (names: Iterable<string | undefined | null>): string[] => {
+  const by = new Map<string, string>();
+  for (const n of names) {
+    const t = n?.trim().replace(/\s+/g, ' ');
+    if (!t) continue;
+    const k = t.toLocaleLowerCase();
+    if (!by.has(k)) by.set(k, t);
+  }
+  return [...by.values()].sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
+};
+
+export function detectedNames(input: {
+  proMatches: Pick<ProMatch, 'home' | 'away'>[];
+  results: Pick<PathMatch, 'competition' | 'division'>[];
+  fixtures: Pick<SourceFixture, 'seriesName' | 'leagueName' | 'division'>[];
+  clubs: Pick<SourceClub, 'name'>[];
+}): DetectedNames {
+  return {
+    proTeams: distinctSorted(input.proMatches.flatMap((m) => [m.home, m.away])),
+    unions: [],
+    competitions: distinctSorted([
+      ...input.results.flatMap((m) => [m.competition, m.division]),
+      ...input.fixtures.flatMap((f) => [f.seriesName, f.leagueName, f.division]),
+    ]),
+    clubs: distinctSorted(input.clubs.map((c) => c.name)),
+  };
 }

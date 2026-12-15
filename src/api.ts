@@ -17,6 +17,10 @@ import type {
   ScoutCommitRequest,
   ScoutFile,
   ScoutFileWithUrl,
+  ScoutListChange,
+  ScoutListEntry,
+  ScoutListName,
+  ScoutLists,
   ScoutPresignRequest,
   ScoutPresignResponse,
   ScoutSettings,
@@ -2052,6 +2056,20 @@ export const platformScoutingSettings = (slug: string) =>
   request<ScoutSettings>(`${scoutingPath(slug)}/settings`);
 export const platformSaveScoutingSettings = (slug: string, body: ScoutSettings) =>
   request<ScoutSettings>(`${scoutingPath(slug)}/settings`, { method: 'PUT', body });
+// Shared lists (watch list, shortlist, pro tracking), every operator's for the client. One
+// change per POST (add / update a tracking status, or remove one key) so two operators never
+// overwrite each other; answers the stored entry or { removed: key }.
+export const platformScoutingLists = (slug: string) =>
+  request<ScoutLists>(`${scoutingPath(slug)}/lists`);
+export const platformScoutingChangeList = (
+  slug: string,
+  list: ScoutListName,
+  change: ScoutListChange,
+) =>
+  request<ScoutListEntry | { removed: string }>(
+    `${scoutingPath(slug)}/lists/${encodeURIComponent(list)}`,
+    { method: 'POST', body: change },
+  );
 /**
  * The text of a stored scouting CSV from its download URL (GET …/files). A presigned S3 URL is
  * absolute; the dev:local sink's URL is absolute too (the API's own origin), but a relative one

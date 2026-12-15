@@ -33,6 +33,8 @@ vi.mock('./api', async () => {
     platformScoutingCommit: vi.fn(),
     platformScoutingDeleteFile: vi.fn(),
     platformScoutingSettings: vi.fn(),
+    platformScoutingLists: vi.fn(),
+    platformScoutingChangeList: vi.fn(),
     platformSaveScoutingSettings: vi.fn(),
     fetchScoutingFileText: vi.fn(),
     uploadToPresigned: vi.fn(),
@@ -72,6 +74,7 @@ beforeEach(() => {
   vi.mocked(api.platformGetTenant).mockResolvedValue(config({ scouting: true }));
   vi.mocked(api.platformScoutingSettings).mockResolvedValue(SETTINGS);
   vi.mocked(api.platformScoutingFiles).mockResolvedValue({ files: [] });
+  vi.mocked(api.platformScoutingLists).mockResolvedValue({ entries: [] });
   vi.mocked(api.platformScoutingSource).mockImplementation(async (_slug, part: SourcePart) => ({
     part,
     items: part === 'client' ? [{ slug: 'acme', name: 'Acme Union' }] : [],
@@ -455,22 +458,22 @@ describe('the data page', () => {
     expect(toast).toHaveBeenCalledWith('Deleted Earlier scorecard.csv');
   });
 
-  it('validates the franchise word, then saves the settings', async () => {
+  it('validates the franchise (a phrase is fine), then saves the settings', async () => {
     vi.mocked(api.platformSaveScoutingSettings).mockImplementation(async (_s, body) => body);
     const { user, toast } = renderAt('/platform/tenants/acme/scouting/data');
     const franchise = await screen.findByLabelText('Franchise word');
-    await user.type(franchise, 'Highveld Hawks');
+    await user.type(franchise, '#Hawks');
     await user.type(screen.getByLabelText('Union names'), 'Gauteng, Easterns');
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('One lowercase word');
+    expect(await screen.findByRole('alert')).toHaveTextContent('as it appears in team names');
     expect(api.platformSaveScoutingSettings).not.toHaveBeenCalled();
 
     await user.clear(franchise);
-    await user.type(franchise, 'hawks');
+    await user.type(franchise, 'Highveld Hawks');
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() =>
       expect(api.platformSaveScoutingSettings).toHaveBeenCalledWith('acme', {
-        franchise: 'hawks',
+        franchise: 'Highveld Hawks',
         unions: ['Gauteng', 'Easterns'],
         tierKeywords: { highSchool: [], premier: [] },
         schoolCompetitions: [],
@@ -495,6 +498,7 @@ describe('query keys', () => {
     expect(qk.platformScouting('acme')).toEqual(scoutingKeys.all('acme'));
     expect(qk.platformScoutingFiles('acme')).toEqual(scoutingKeys.files('acme'));
     expect(qk.platformScoutingSettings('acme')).toEqual(scoutingKeys.settings('acme'));
+    expect(qk.platformScoutingLists('acme')).toEqual(scoutingKeys.lists('acme'));
     expect(qk.platformScoutingFile('acme', 'f', 's')).toEqual(scoutingKeys.file('acme', 'f', 's'));
   });
 });

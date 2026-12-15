@@ -4,7 +4,7 @@
  * never sample data.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
@@ -12,7 +12,7 @@ import { renderWithProviders, testQueryClient } from '../test-utils';
 import { ScoutingApp } from './index';
 import { scoutingKeys } from './data';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
-import { fakeLoaders, type FakeSource } from './__fixtures__/scouting-test-kit';
+import { fakeLoaders, listStore, type FakeSource } from './__fixtures__/scouting-test-kit';
 import type { ScoutFileWithUrl, SourceFixture, SourceScorecardInnings } from './source-types';
 
 const renderApp = (source: FakeSource, query = '', onOpenData?: () => void) => {
@@ -195,14 +195,17 @@ describe('a client’s synced scorecards', () => {
     expect(screen.getByText(/Route to professional: needs player-journey records/)).toBeTruthy();
   });
 
-  it('keeps each client’s watch list to itself', async () => {
-    renderApp(DERIVED, '?event=platform-s1');
+  it('saves the watch list to the client’s shared lists, not the browser', async () => {
+    const lists = listStore();
+    const loaders = renderApp({ ...DERIVED, lists }, '?event=platform-s1');
     const user = userEvent.setup();
     await user.click(await screen.findByRole('tab', { name: 'Player register' }));
     const watch = screen.getAllByRole('button', { name: /watch/i })[0];
     await user.click(watch);
-    const keys = Object.keys(localStorage);
-    expect(keys).toEqual(['smartclub.owls.scouting.watchlist.v1']);
+    await waitFor(() => expect(lists.entries).toHaveLength(1));
+    expect(lists.entries[0]).toMatchObject({ list: 'watchlist', key: expect.stringMatching(/\|/) });
+    expect(loaders.calls.filter((c) => c.startsWith('list:'))).toHaveLength(1);
+    expect(Object.keys(localStorage)).toEqual([]);
   });
 });
 

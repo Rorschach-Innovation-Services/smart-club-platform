@@ -15,6 +15,7 @@ import { QuadrantMap, type MapPt, type Tone } from './pro-charts';
 import { focusEvents } from './scouting-focus';
 import { useScoutingData } from './data';
 import { NoDataYet, ProvenanceBar } from './notices';
+import { ScoutListsNotice } from './scout-lists';
 import type { ScoutPlayer, ScoutingEvent, ScoutProfile } from './types';
 import {
   LEADERS,
@@ -996,6 +997,7 @@ export function OperatorScoutingPage() {
                   : 'Performance across leagues and tournaments — leaderboards, performance maps, team profiles and the selection shortlist.'}
           </p>
           <ProvenanceBar />
+          <ScoutListsNotice />
         </div>
         {view === 'scouting' && events.length > 0 && (
           <div className="ph-actions sc-event">

@@ -7,8 +7,9 @@ import { ScoutingDataProvider, type ScoutingLoaders } from './data';
 import { OperatorScoutingPage } from './scouting-page';
 import './scouting.css';
 
-export type { ScoutingLoaders } from './data';
-export { scoutingKeys } from './data';
+export type { ScoutingLoaders, ScoutListsState } from './data';
+export { scoutingKeys, useDetectedNames } from './data';
+export type { DetectedNames } from './from-platform';
 
 export function ScoutingApp({
   slug,
@@ -20,7 +21,7 @@ export function ScoutingApp({
   /** Opens the client's data page (uploads and settings). */
   onOpenData?: () => void;
 }) {
-  // Keyed by client: switching clients starts afresh (watch lists and shortlists are per client).
+  // Keyed by client: switching clients starts afresh (the shared lists are per client).
   return (
     <ScoutingDataProvider key={slug} slug={slug} loaders={loaders} onOpenData={onOpenData}>
       <OperatorScoutingPage />

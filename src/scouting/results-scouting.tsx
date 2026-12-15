@@ -37,7 +37,8 @@ import {
 } from './pathways';
 import { PlayerPerformance, SchoolPlayersGlance, SchoolRoster } from './journeys-page';
 import { Figure, HeatGrid, Pyramid, WeekColumns, type PyramidRow } from './pathways-charts';
-import { scopedKey, useScoutingData } from './data';
+import { useScoutingData } from './data';
+import { useListKeys } from './scout-lists';
 import { isOurFranchise } from './scouting-focus';
 import { QuadrantMap, RankBars, Tile, type MapPt, type Tone } from './pro-charts';
 
@@ -71,37 +72,21 @@ const addDays = (d: string, n: number) => {
   return x.toISOString().slice(0, 10);
 };
 
-/* ── Shortlist: institutions to follow, per browser (like the scouting watchlist) ── */
-
-/** Per client: `smartclub.<slug>.pathways.shortlist.v1`. */
-export const shortlistStorageKey = (slug: string) => scopedKey(slug, 'pathways.shortlist.v1');
-function readTracked(key: string): string[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(key) || '[]');
-    return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
-  } catch {
-    return [];
-  }
-}
+/* ── Shortlist: institutions to follow (the client's shared list, scout-lists.tsx) ── */
 export interface Tracked {
   keys: string[];
   has: (clubKey: string) => boolean;
   toggle: (clubKey: string) => void;
 }
 export function useTracked(): Tracked {
-  const storageKey = shortlistStorageKey(useScoutingData().slug);
-  const [keys, setKeys] = useState<string[]>(() => readTracked(storageKey));
+  const { change } = useScoutingData().lists;
+  const keys = useListKeys('shortlist');
   return {
     keys,
     has: (k) => keys.includes(k),
     toggle: (k) => {
-      const next = keys.includes(k) ? keys.filter((x) => x !== k) : [...keys, k];
-      setKeys(next);
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        /* storage unavailable — the list still works for this visit */
-      }
+      // Shown at once; undone with an error on show if the server refuses (ScoutListsNotice).
+      void change('shortlist', { op: keys.includes(k) ? 'remove' : 'add', key: k });
     },
   };
 }

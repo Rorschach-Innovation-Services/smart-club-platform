@@ -3,7 +3,8 @@
 import { useState } from 'react';
 import { Icon, Pill, useEscapeClose } from '../atoms';
 import type { ScoutPlayer, ScoutingEvent } from './types';
-import { scopedKey, useScoutSlug } from './data';
+import { useScoutingData } from './data';
+import { useListKeys } from './scout-lists';
 import type { ScoutMatch } from './scouting-matches';
 import {
   oversOf,
@@ -24,20 +25,9 @@ export const REC_TONE: Record<string, string> = {
   Monitor: 'muted',
 };
 
-/* ── Watch list (per browser and per client; name|hub keys survive across events) ── */
+/* ── Watch list (the client's shared list, scout-lists.tsx; name|hub keys survive across events) ── */
 
-/** The watch list's storage key for one client: `smartclub.<slug>.scouting.watchlist.v1`. */
-export const watchStorageKey = (slug: string) => scopedKey(slug, 'scouting.watchlist.v1');
 export const watchKey = (p: Pick<ScoutPlayer, 'name' | 'hub'>) => `${p.name}|${p.hub}`;
-
-function readWatch(key: string): string[] {
-  try {
-    const v = JSON.parse(localStorage.getItem(key) || '[]');
-    return Array.isArray(v) ? v : [];
-  } catch {
-    return [];
-  }
-}
 
 export interface Watchlist {
   keys: string[];
@@ -46,20 +36,15 @@ export interface Watchlist {
 }
 
 export function useWatchlist(): Watchlist {
-  const storageKey = watchStorageKey(useScoutSlug());
-  const [keys, setKeys] = useState<string[]>(() => readWatch(storageKey));
+  const { change } = useScoutingData().lists;
+  const keys = useListKeys('watchlist');
   return {
     keys,
     has: (p) => keys.includes(watchKey(p)),
     toggle: (p) => {
       const k = watchKey(p);
-      const next = keys.includes(k) ? keys.filter((x) => x !== k) : [...keys, k];
-      setKeys(next);
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        /* storage unavailable — the list still works for this visit */
-      }
+      // Shown at once; undone with an error on show if the server refuses (ScoutListsNotice).
+      void change('watchlist', { op: keys.includes(k) ? 'remove' : 'add', key: k });
     },
   };
 }

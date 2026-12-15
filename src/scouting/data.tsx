@@ -40,15 +40,17 @@
  * settings, keyed by the client's slug. Anything that fails is listed in `errors` (and on the
  * provenance bar): the views never present partial data as complete.
  */
-import { createContext, useContext, useMemo, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { fetchFileTextFresh } from './file-text';
 import {
+  detectedNames,
   eventsFromPlatform,
   mergePathMatches,
   parseFiles,
   pathMatchesFromFixtures,
   withDefaults,
+  type DetectedNames,
   type LoadedFile,
 } from './from-platform';
 import type { JourneyPlayer } from './journeys';
@@ -59,6 +61,10 @@ import type { ScoutPool } from './scout-pool';
 import { focusOf, type Focus } from './scouting-focus';
 import type {
   ScoutFileWithUrl,
+  ScoutListChange,
+  ScoutListEntry,
+  ScoutListName,
+  ScoutLists,
   ScoutSettings,
   SourceClearance,
   SourceClient,
@@ -78,6 +84,30 @@ export interface ScoutingLoaders {
   listFiles(): Promise<{ files: ScoutFileWithUrl[] }>;
   fetchFileText(url: string): Promise<string>;
   getSettings(): Promise<ScoutSettings>;
+  /** The client's shared lists (watch list, shortlist, pro tracking), every operator's. */
+  getLists(): Promise<ScoutLists>;
+  /** One change to one list: answers the stored entry, or `{ removed: key }`. */
+  changeList(
+    list: ScoutListName,
+    change: ScoutListChange,
+  ): Promise<ScoutListEntry | { removed: string }>;
+}
+
+/** The client's shared lists as the views use them (scout-lists.tsx has the hooks). */
+export interface ScoutListsState {
+  entries: ScoutListEntry[];
+  /** True until the lists first load. */
+  loading: boolean;
+  /** Why the lists didn't load; null when they did (or are loading). */
+  loadError: string | null;
+  /** The last change that failed (and was undone); null when none. */
+  error: string | null;
+  /**
+   * One change, shown at once and undone if the server refuses it (the error says so).
+   * Resolves true once stored.
+   */
+  change(list: ScoutListName, change: ScoutListChange): Promise<boolean>;
+  clearError(): void;
 }
 
 export interface Provenance {
@@ -122,6 +152,10 @@ export interface ScoutingData {
   empty: boolean;
   /** Opens the client's data page (uploads, settings), when the host provides one. */
   onOpenData?: () => void;
+  /** Names found in the client's data, for the settings to suggest (from-platform detectedNames). */
+  detected: DetectedNames;
+  /** The client's shared lists. Not part of `loading`: the dashboards don't wait for them. */
+  lists: ScoutListsState;
 }
 
 /** Exported for tests that need to add what a client can't have yet (pools, journeys). */
@@ -136,7 +170,16 @@ export function useScoutingData(): ScoutingData {
 /** The client's slug, for per-client browser storage keys. */
 export const useScoutSlug = () => useScoutingData().slug;
 
-/** A per-client localStorage key: `smartclub.<slug>.<name>`. */
+/**
+ * Distinct pro team, competition/division and club names in the client's data (unions: always
+ * empty — no format carries one). For settings suggestions.
+ */
+export const useDetectedNames = (): DetectedNames => useScoutingData().detected;
+
+/**
+ * A per-client localStorage key: `smartclub.<slug>.<name>`. Only for moving the lists this
+ * browser kept before they were shared (scout-lists.tsx); nothing new is stored in the browser.
+ */
 export const scopedKey = (slug: string, name: string) => `smartclub.${slug}.${name}`;
 
 const PARTS: SourcePart[] = ['client', 'clubs', 'fixtures', 'scorecards', 'register', 'clearances'];
@@ -175,7 +218,30 @@ export const scoutingKeys = {
   file: (slug: string, fileId: string, sha256: string) =>
     ['platform-scouting', slug, 'file', fileId, sha256] as const,
   settings: (slug: string) => ['platform-scouting', slug, 'settings'] as const,
+  lists: (slug: string) => ['platform-scouting', slug, 'lists'] as const,
 };
+
+const LIST_LABEL: Record<ScoutListName, string> = {
+  watchlist: 'watch list',
+  shortlist: 'shortlist',
+  tracking: 'tracking list',
+};
+
+/** The lists with `key` on `list` set to `entry` (in place), or taken off (null). */
+function withEntry(
+  cur: ScoutLists | undefined,
+  list: ScoutListName,
+  key: string,
+  entry: ScoutListEntry | null,
+): ScoutLists {
+  const entries = cur?.entries ?? [];
+  const at = entries.findIndex((e) => e.list === list && e.key === key);
+  if (at < 0) return { entries: entry ? [...entries, entry] : entries };
+  const next = [...entries];
+  if (entry) next[at] = entry;
+  else next.splice(at, 1);
+  return { entries: next };
+}
 
 export function ScoutingDataProvider({
   slug,
@@ -227,6 +293,64 @@ export function ScoutingDataProvider({
     staleTime: 5 * 60_000,
     retry: false,
   });
+  // Shared by every operator: read fresh more often than the data, and on focus.
+  const listsQ = useQuery({
+    queryKey: scoutingKeys.lists(slug),
+    queryFn: () => loaders.getLists(),
+    staleTime: 30_000,
+    retry: false,
+  });
+  const [listError, setListError] = useState<string | null>(null);
+  const changeList = useCallback(
+    async (list: ScoutListName, change: ScoutListChange): Promise<boolean> => {
+      const key = scoutingKeys.lists(slug);
+      // A refetch in flight would overwrite the optimistic entry; the first load is left alone.
+      if (queryClient.getQueryData(key)) await queryClient.cancelQueries({ queryKey: key });
+      const before =
+        queryClient
+          .getQueryData<ScoutLists>(key)
+          ?.entries.find((e) => e.list === list && e.key === change.key) ?? null;
+      const put = (entry: ScoutListEntry | null) =>
+        queryClient.setQueryData<ScoutLists>(key, (cur) => withEntry(cur, list, change.key, entry));
+      put(
+        change.op === 'add'
+          ? {
+              list,
+              key: change.key,
+              ...(change.status ? { status: change.status } : {}),
+              at: new Date().toISOString(),
+              by: before?.by ?? '',
+            }
+          : null,
+      );
+      try {
+        const res = await loaders.changeList(list, change);
+        put('removed' in res ? null : res);
+        return true;
+      } catch (e) {
+        put(before);
+        const who = change.key.split('|')[0];
+        setListError(
+          `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${message(e)}. The change was undone; try again.`,
+        );
+        return false;
+      }
+    },
+    [queryClient, slug, loaders],
+  );
+  const lists = useMemo<ScoutListsState>(
+    () => ({
+      entries: listsQ.data?.entries ?? [],
+      loading: listsQ.isPending,
+      loadError: listsQ.error
+        ? `Shared lists (watch list, shortlist, tracking) couldn’t be loaded: ${message(listsQ.error)}`
+        : null,
+      error: listError,
+      change: changeList,
+      clearError: () => setListError(null),
+    }),
+    [listsQ.data, listsQ.isPending, listsQ.error, listError, changeList],
+  );
 
   const loading =
     parts.some((q) => q.isPending) ||
@@ -246,7 +370,7 @@ export function ScoutingDataProvider({
     ...texts.map((q) => (q.error ? message(q.error) : '')),
   ].join('|');
 
-  const value = useMemo<ScoutingData>(() => {
+  const base = useMemo<Omit<ScoutingData, 'lists'>>(() => {
     const byPart = Object.fromEntries(PARTS.map((p, i) => [p, parts[i]])) as Record<
       SourcePart,
       (typeof parts)[number]
@@ -295,6 +419,9 @@ export function ScoutingDataProvider({
       name: r.name,
       club: r.club,
       since: r.since,
+      ...(r.status === 'clearance-pending' && r.pendingTo
+        ? { status: r.status, pendingTo: r.pendingTo }
+        : {}),
     }));
     const clearances: ClearanceEntry[] = data<SourceClearance>('clearances').map((c) => ({
       name: c.name,
@@ -339,10 +466,13 @@ export function ScoutingDataProvider({
       empty:
         !loading && !events.length && !proMatches.length && !pathMatches.length && !manifest.length,
       onOpenData,
+      detected: detectedNames({ proMatches, results: parsed.results, fixtures, clubs }),
     };
     // The queries' results are captured by their update stamps and errors.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [slug, stamp, errStamp, loading, manifest, onOpenData]);
+  // The lists change often and cheaply: kept out of the parse above.
+  const value = useMemo<ScoutingData>(() => ({ ...base, lists }), [base, lists]);
 
   return <ScoutingDataContext.Provider value={value}>{children}</ScoutingDataContext.Provider>;
 }

@@ -6,7 +6,7 @@
  */
 import { detectKind, planImport, readFile, type LibraryMatch, type ReadFile } from './match-import';
 import { csvRows, isResultsExport, parseResults, type TierKeywords } from './pathways';
-import { csvRows as scorecardRows } from './pro-scorecards';
+import { csvRows as scorecardRows, oversToBalls, shortTeam, type ProMatch } from './pro-scorecards';
 import type { ScoutFileKind, ScoutFileSummary } from './source-types';
 import { parseWebSports } from './websports';
 
@@ -24,6 +24,11 @@ export type Classified =
       read?: ReadFile;
       /** Results: data rows that were not a match (no teams or date) or repeated an id. */
       unreadable?: number;
+      /**
+       * Worth checking, not blocking (the file can still be uploaded): e.g. "This scorecard may be
+       * incomplete: …" (scorecardIncomplete).
+       */
+      warnings?: string[];
     }
   | { ok: false; reason: string };
 
@@ -67,6 +72,30 @@ export function scorecardCutOff(text: string): string | null {
   }. Export it again.`;
 }
 
+/**
+ * A scorecard innings that stops short without the innings being over — fewer than 10
+ * wickets, fewer overs than the match's limit (when the limit is known), and either the first
+ * innings or a chase that hadn't reached its target. A copy cut short looks like this; so does a
+ * rain-reduced game, hence a warning, not a refusal. A chase that got there, a side bowled out
+ * or an innings that used its overs is complete. null when nothing looks short.
+ */
+export function scorecardIncomplete(m: ProMatch): string | null {
+  const limit = m.overs;
+  if (!limit || !m.innings?.length || m.innings.length > 2) return null;
+  const [first, second] = m.innings;
+  for (const [k, inn] of m.innings.entries()) {
+    const balls = oversToBalls(inn.overs);
+    if (inn.wkts >= 10 || balls >= limit * 6) continue;
+    if (k === 1 && second && inn.total > first.total) continue;
+    const where =
+      k === 0
+        ? `the first innings (${shortTeam(inn.bat)}) stops at ${inn.total}/${inn.wkts} in ${inn.overs} of ${limit} overs`
+        : `the chase (${shortTeam(inn.bat)}) stops at ${inn.total}/${inn.wkts} in ${inn.overs} of ${limit} overs, short of ${first.total + 1}`;
+    return `This scorecard may be incomplete: ${where}. Check the export if the game wasn't shortened.`;
+  }
+  return null;
+}
+
 /** Which of the three kinds a CSV is, and what it holds. */
 export function classify(name: string, text: string, keywords: TierKeywords): Classified {
   const pro = detectKind(text);
@@ -75,11 +104,16 @@ export function classify(name: string, text: string, keywords: TierKeywords): Cl
     if (read.error) return { ok: false, reason: read.error };
     const cut = pro === 'scorecard' ? scorecardCutOff(text) : null;
     if (cut) return { ok: false, reason: cut };
+    const warnings =
+      pro === 'scorecard'
+        ? read.matches.map(scorecardIncomplete).filter((w): w is string => !!w)
+        : [];
     return {
       ok: true,
       kind: 'pro',
       label: pro === 'scorecard' ? 'Scorecard' : 'Ball by ball',
       read,
+      ...(warnings.length ? { warnings } : {}),
       summary: {
         matches: read.matches.length,
         withBalls: pro === 'ball-by-ball' ? read.matches.length : 0,

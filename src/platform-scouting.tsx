@@ -28,6 +28,8 @@ export function scoutingLoaders(slug: string): ScoutingLoaders {
     listFiles: () => api.platformScoutingFiles(slug),
     fetchFileText: (url) => api.fetchScoutingFileText(url),
     getSettings: () => api.platformScoutingSettings(slug),
+    getLists: () => api.platformScoutingLists(slug),
+    changeList: (list, change) => api.platformScoutingChangeList(slug, list, change),
   };
 }
 

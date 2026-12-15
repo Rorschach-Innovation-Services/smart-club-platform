@@ -549,7 +549,7 @@ function FilesCard({
 /* ─── Settings ─── */
 
 /** The API's rule (scouting-source.ts): one lowercase word, 2–31 characters. */
-const FRANCHISE_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const FRANCHISE_RE = /^[\p{L}\p{N}][\p{L}\p{N} '\-.]{1,59}$/u;
 
 const listOf = (s: string) =>
   s
@@ -613,7 +613,7 @@ function SettingsCard({
     const next: Record<string, string> = {};
     if (f && !FRANCHISE_RE.test(f))
       next.franchise =
-        'One lowercase word: letters, digits or hyphens, 2–31 characters, starting with a letter (e.g. “lions”).';
+        'The franchise as it appears in team names: 2–60 letters, digits, spaces, hyphens, apostrophes or full stops, starting with a letter or digit (e.g. “Lions” or “Western Province”).';
     if (!Number.isInteger(n) || n < 1 || n > 100) next.minGames = 'A whole number from 1 to 100.';
     setErrors(next);
     setSaveErr(null);
@@ -646,7 +646,7 @@ function SettingsCard({
       <SettingsField
         id="sc-franchise"
         label="Franchise word"
-        help="The one word in the franchise's team names in pro scorecards (“lions” for DP World Lions). Empty: no pro squad is treated as the client's."
+        help="The franchise's name as it appears in pro scorecard team names, matched as whole words in any case (“Lions” matches DP World Lions; “Western Province” matches Western Province Pro). Empty: no pro squad is treated as the client's."
         error={errors.franchise}
       >
         <input

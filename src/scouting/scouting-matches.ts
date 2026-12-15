@@ -61,16 +61,21 @@ export interface ScoutMatch {
   innings: ScoutInnings[] | null;
   summary?: { bat: string; total: number; wkts: number; overs: string }[];
   /**
-   * How much the source records: 'scorecard' = batting, bowling and fall of wickets only (synced
-   * scorecards: no dot balls, no overs, no deliveries); 'balls' = every delivery. Absent on
+   * How much the source records: 'scorecard' = batting, bowling and fall of wickets, plus dot
+   * balls and over-by-over where a v2 synced card has them (no deliveries); 'balls' = every
+   * delivery. Absent on
    * older data, which is read by what its innings carry.
    */
   detail?: 'scorecard' | 'balls';
 }
 
-/** True when the match has an over-by-over record (worm, Manhattan, phases can be drawn). */
-export const hasOvers = (m: Pick<ScoutMatch, 'detail' | 'innings'>) =>
-  m.detail !== 'scorecard' && (m.innings ?? []).some((i) => i.perOver.length > 0);
+/**
+ * True when the match has an over-by-over record (worm, Manhattan, phases can be drawn). A
+ * scorecard-detail match can have one too (a Medicoach v2 card's `perOver`); one without has an
+ * empty `perOver`, never zeros.
+ */
+export const hasOvers = (m: Pick<ScoutMatch, 'innings'>) =>
+  (m.innings ?? []).some((i) => i.perOver.length > 0);
 
 /** Why an over-based chart isn't drawn. */
 export const SCORECARD_ONLY = 'n/a — scorecard only';

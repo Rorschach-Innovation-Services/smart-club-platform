@@ -115,6 +115,7 @@ export const qk = {
   platformScouting: (slug: string) => ['platform-scouting', slug],
   platformScoutingFiles: (slug: string) => ['platform-scouting', slug, 'files'],
   platformScoutingSettings: (slug: string) => ['platform-scouting', slug, 'settings'],
+  platformScoutingLists: (slug: string) => ['platform-scouting', slug, 'lists'],
   platformScoutingFile: (slug: string, fileId: string, sha256: string) => [
     'platform-scouting',
     slug,

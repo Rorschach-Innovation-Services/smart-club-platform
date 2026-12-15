@@ -18,6 +18,7 @@ import type { ScoutPool } from '../scout-pool';
 import type {
   ScoutFileKind,
   ScoutFileWithUrl,
+  ScoutListEntry,
   ScoutSettings,
   SourceClearance,
   SourceClient,
@@ -42,7 +43,23 @@ export interface FakeSource {
   fail?: SourcePart[];
   /** Items per page, to exercise `next`. */
   pageSize?: number;
+  /**
+   * The client's shared lists, as the server holds them. Pass the same store to two loaders
+   * to play two operators; it is changed in place.
+   */
+  lists?: ListStore;
 }
+
+/** The server's side of the shared lists, for tests. */
+export interface ListStore {
+  entries: ScoutListEntry[];
+  /** Set to make every change fail (the server refusing it). */
+  failChanges?: string;
+  /** Set to make loading the lists fail. */
+  failLoad?: string;
+}
+
+export const listStore = (entries: ScoutListEntry[] = []): ListStore => ({ entries });
 
 export const TEST_CLIENT: SourceClient = { slug: 'testclub', name: 'Test Club' };
 
@@ -58,6 +75,7 @@ export function fakeLoaders(src: FakeSource = {}): ScoutingLoaders & { calls: st
     clearances: src.clearances ?? [],
   };
   const size = src.pageSize ?? 1000;
+  const store = src.lists ?? listStore();
   const files: ScoutFileWithUrl[] = (src.files ?? []).map((f, i) => ({
     fileId: `f${i + 1}`,
     kind: f.kind,
@@ -86,6 +104,30 @@ export function fakeLoaders(src: FakeSource = {}): ScoutingLoaders & { calls: st
     async fetchFileText(url) {
       calls.push(`file:${url}`);
       return src.files![Number(url.slice('mem://'.length))].text;
+    },
+    async getLists() {
+      calls.push('lists');
+      if (store.failLoad) throw new Error(store.failLoad);
+      return { entries: store.entries.map((e) => ({ ...e })) };
+    },
+    async changeList(list, change) {
+      calls.push(`list:${list}:${change.op}:${change.key}`);
+      if (store.failChanges) throw new Error(store.failChanges);
+      const i = store.entries.findIndex((e) => e.list === list && e.key === change.key);
+      if (change.op === 'remove') {
+        if (i >= 0) store.entries.splice(i, 1);
+        return { removed: change.key };
+      }
+      const entry: ScoutListEntry = {
+        list,
+        key: change.key,
+        ...(list === 'tracking' ? { status: change.status ?? 'tracked' } : {}),
+        at: '2026-12-15T10:00:00Z',
+        by: 'operator@example.test',
+      };
+      if (i >= 0) store.entries[i] = entry;
+      else store.entries.push(entry);
+      return entry;
     },
     async getSettings() {
       calls.push('settings');

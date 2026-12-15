@@ -4,12 +4,12 @@
  * and the squad and the scouting pool are never drawn on one scale.
  */
 import { describe, it, expect, beforeEach } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import { ProTeamPage } from './pro-team-page';
 import { SAMPLE_POOL, SAMPLE_PRO_MATCHES } from './__fixtures__/pro-sample';
-import { renderScouting, type FakeSource } from './__fixtures__/scouting-test-kit';
+import { listStore, renderScouting, type FakeSource } from './__fixtures__/scouting-test-kit';
 import type { ProMatch } from './pro-scorecards';
 
 // The invented matches arrive as an uploaded file (a standard match file), read and paired
@@ -89,16 +89,22 @@ describe('Professional team', () => {
 
   it('tracks a scouted player and calls them up; they show on the selection shortlist', async () => {
     const user = userEvent.setup();
-    await renderPage('&ptab=callups');
+    const lists = listStore();
+    await renderPage('&ptab=callups', { ...SOURCE, lists });
     const pool = screen.getByRole('table', { name: 'Scouting pool' });
     const firstRow = within(pool).getAllByRole('row')[1];
     const name = within(firstRow).getByText((_, el) => el?.tagName === 'STRONG').textContent!;
     await user.click(within(firstRow).getByRole('button', { name: '+ Track' }));
     await user.click(within(firstRow).getByRole('button', { name: 'Call up' }));
     expect(within(firstRow).getByRole('button', { name: 'Called up' })).toBeTruthy();
-    const saved = JSON.parse(localStorage.getItem('smartclub.testclub.pro.tracking.v1')!);
-    expect(Object.values(saved)).toEqual([expect.objectContaining({ status: 'called-up' })]);
-    expect(Object.keys(saved)[0]).toMatch(new RegExp(`^${name}\\|`));
+    // Saved to the client's shared tracking list (not the browser).
+    await waitFor(() =>
+      expect(lists.entries).toEqual([
+        expect.objectContaining({ list: 'tracking', status: 'called-up' }),
+      ]),
+    );
+    expect(lists.entries[0].key).toMatch(new RegExp(`^${name}\\|`));
+    expect(localStorage.length).toBe(0);
     await user.click(screen.getByRole('tab', { name: 'Overview' }));
     const shortlist = screen.getByText('Call-up shortlist').closest('.card') as HTMLElement;
     expect(within(shortlist).getByText(name)).toBeTruthy();
@@ -207,6 +213,26 @@ describe('Exits', () => {
     expect(screen.getByText('Players used')).toBeTruthy();
     expect(screen.getByText(/register couldn’t be loaded/)).toBeTruthy();
   });
+
+  it('shows a squad player with a clearance pending as moving, with where to', async () => {
+    const user = userEvent.setup();
+    const men = SAMPLE_PRO_MATCHES.find(
+      (m) => m.gender === 'men' && m.innings?.[0].bat === 'Highveld Hawks',
+    )!;
+    const name = men.innings![0].batting[0].n;
+    await renderPage('&ptab=exits', {
+      ...SOURCE,
+      register: [{ name, club: 'Old Summit CC', status: 'clearance-pending', pendingTo: 'Bay CC' }],
+    });
+    const card = screen.getByText('Moving — clearance pending').closest('.card') as HTMLElement;
+    expect(within(card).getByText(name)).toBeTruthy();
+    expect(within(card).getByText('moving to Bay CC (clearance pending)')).toBeTruthy();
+    await user.click(screen.getByRole('tab', { name: 'Moving' }));
+    const table = screen.getByRole('table', { name: 'Careers in the squad' });
+    const rows = within(table).getAllByRole('row').slice(1);
+    expect(rows).toHaveLength(1);
+    expect(within(rows[0]).getByText('moving to Bay CC (clearance pending)')).toBeTruthy();
+  });
 });
 
 describe('the client’s franchise', () => {
@@ -224,6 +250,15 @@ describe('the client’s franchise', () => {
     await renderPage('', {
       files: [proFile(renamed)],
       settings: { franchise: 'lions', unions: [] },
+    });
+    const tabs = within(screen.getByRole('tablist', { name: 'Squad' })).getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent)).toEqual(['LionsMen']);
+  });
+
+  it('matches a franchise phrase as whole words (“DP World Lions”)', async () => {
+    await renderPage('', {
+      files: [proFile(renamed)],
+      settings: { franchise: 'DP World Lions', unions: [] },
     });
     const tabs = within(screen.getByRole('tablist', { name: 'Squad' })).getAllByRole('tab');
     expect(tabs.map((t) => t.textContent)).toEqual(['LionsMen']);
