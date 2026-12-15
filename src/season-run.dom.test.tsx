@@ -35,12 +35,13 @@ import type {
   TenantConfig,
 } from './types';
 
+// Block 2 ends far enough ahead that "today" never ends the calendar.
 const calendar: SeasonCalendar = {
   id: 'cal',
   label: '2026/27',
   blocks: [
     { id: 'b1', label: 'Block 1', start: '2026-09-12', end: '2026-12-12' },
-    { id: 'b2', label: 'Block 2', start: '2027-01-16', end: '2027-03-27' },
+    { id: 'b2', label: 'Block 2', start: '2027-01-16', end: '2099-03-27' },
   ],
   breaks: [{ label: 'Festive break', start: '2026-12-13', end: '2027-01-15' }],
   excludeDates: [],
@@ -2297,7 +2298,7 @@ describe('StartSeasonModal — one step: league, season, summary, start', () => 
 
     const line = screen.getByText('Split league with mid-season swap · 50 overs').parentElement!;
     expect(line).toHaveTextContent(
-      `Split league with mid-season swap · 50 overs (v1) · 2026/27 · ${formatIsoDate('2026-09-12')} → ${formatIsoDate('2027-03-27')}`,
+      `Split league with mid-season swap · 50 overs (v1) · 2026/27 · ${formatIsoDate('2026-09-12')} → ${formatIsoDate('2099-03-27')}`,
     );
     const summary = line.closest('.sr-callout')!;
     expect(summary).toHaveTextContent(/12 sides registered for Premier League/);
