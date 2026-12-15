@@ -18,16 +18,19 @@
  * mismatch means this copy no longer judges cards the way medicoach does.
  */
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { join } from 'node:path';
+import {
+  bundleMcSummary,
+  probeShaOf,
+  repoRoot as root,
+  resolveMcDir,
+  summaryModuleDir,
+} from './mc-summary-bundle.mjs';
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const mcDir = resolve(root, process.env.MC_DIR ?? '../medicoach');
-const moduleDir = join(mcDir, 'packages/types/src/cricket-summary');
+const mcDir = resolveMcDir();
+const moduleDir = summaryModuleDir(mcDir);
 const entry = join(moduleDir, 'index.ts');
 const outDir = join(root, 'src/vendor/medicoach-cricket-summary');
 
@@ -52,24 +55,11 @@ const header = [
 const tmp = mkdtempSync(join(tmpdir(), 'mc-summary-'));
 try {
   // 1. The bundle: one ES module, no imports left (the module is pure).
-  const result = await build({
-    entryPoints: [entry],
-    bundle: true,
-    format: 'esm',
-    platform: 'neutral',
-    target: 'es2020',
-    write: false,
-    legalComments: 'none',
-    logLevel: 'warning',
-  });
-  const code = result.outputFiles[0].text;
-  if (/^\s*import\s/m.test(code)) throw new Error('the bundle still imports something');
+  const code = await bundleMcSummary(mcDir);
 
   // 2. VALIDATOR_SHA: hash this bundle's own probe, the way medicoach hashes its copy.
-  const probeFile = join(tmp, 'probe.mjs');
-  writeFileSync(probeFile, code);
-  const { summaryValidatorProbe } = await import(pathToFileURL(probeFile).href);
-  const validatorSha = createHash('sha256').update(summaryValidatorProbe()).digest('hex');
+  const validatorSha = await probeShaOf(code);
+  if (!validatorSha) throw new Error('the module exports no summaryValidatorProbe()');
 
   // 3. One rolled-up .d.ts.
   const tsconfig = join(tmp, 'tsconfig.json');
