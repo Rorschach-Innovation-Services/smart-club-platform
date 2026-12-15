@@ -1,0 +1,167 @@
+# ADR 0025 — Result corrections from smart club, written through medicoach
+
+**Status:** Proposed (December 2026). Built on `feat/result-correction` (smart club) and
+`feat/sc-result-correction` (medicoach), not yet deployed. Contract:
+`docs/integrations/medicoach-sync-contract.md` §9. **Amends ADR 0016**, whose ownership table
+says a result is "read-only in every UI".
+
+## Context
+
+ADR 0016 makes medicoach the owner of every synced result. Smart club stores what the pull
+brings (`FIXRESULT#`) and shows it read-only. When a scorer gets a card wrong, the league office
+has to find someone with medicoach access, or wait for an administrator override on medicoach,
+while the wrong result sits in smart club's standings.
+
+The office wants to fix the result itself, from the Results tab, without smart club becoming a
+second owner of results. Two owners would mean two truths and a merge rule nobody can explain.
+
+## Decision
+
+### Medicoach stays the owner
+
+A correction is not a smart club write to `FIXRESULT#`. Smart club sends a summary scorecard to
+medicoach (`POST /integrations/smartclub/fixtures/:externalRef/summary-correction`, HMAC-signed
+like every §1–§8 route), and medicoach confirms it on the fixture's scoring match exactly as a
+scorer's confirm would. The corrected result then reaches smart club through §1 `/changes` like
+any other result. ADR 0016's ownership table still holds; only "read-only in every UI" changes:
+a tenant admin can now ask the owner to change it.
+
+`GET …/summary-correction` is the prefill: the confirmed summary card, else the ball-by-ball book
+converted to a card, else the typed result's totals and method, else an empty card (`origin`
+`summary` / `live` / `manual` / `none`). A scorer's open draft is never the prefill; it is
+flagged as `openScorerDraft`.
+
+Smart club's routes are `GET` and `POST /series/:id/fixtures/:fixtureId/result/correction`
+(`packages/api/src/index.ts`). Both need the union's `medicoachSync` feature (409
+`medicoach_sync_off`), a sync-mapped series (409 `fixture_not_synced`) and a configured medicoach
+connection (409 `medicoach_not_configured`). Medicoach's refusals pass through with their status
+and code; medicoach unreachable or off-contract is 502 `medicoach_unreachable`.
+
+### Who
+
+Tenant admins only: both routes sit behind `requireAdmin`, and the SPA offers **Correct result**
+only when the admin handlers are wired in. Club users and public links never see it.
+
+### The window
+
+From 00:00 on the fixture's day to 00:00 on the fixture's day + 8, in the fixture's timezone
+(`opensAt ≤ now < closesAt`), so "until 7 days after the match". Medicoach is the authority
+(`correctionWindowFor`, using the fixture's institution timezone). Smart club pre-checks the same
+rule in SAST (`correctionWindow` in the API, `correctionWindowOpen` in the SPA) so a hidden button
+and a 409 agree. An undated fixture (date TBC, or none) fails closed on both sides: `open: false`
+with both bounds `null`, 409 `CORRECTION_WINDOW_CLOSED` / `correction_window_closed`.
+
+### A summary card supersedes a live book
+
+When the fixture was scored ball by ball, the correction flips the match to
+`cricketScoringMode: "summary"` and stamps `supersededLiveAt` in the same transaction as the
+card. The deliveries are kept, but:
+
+- every later live write is refused, at write time as well as on read
+  (`lib/cricket-scoring-mode-guard.ts`: each persisting live write carries a not-summary-mode
+  condition, which maps back to 409 `CRICKET_SCORING_MODE_CONFLICT`);
+- readers use the card and ignore the superseded book: the scorecard read seam, player stats,
+  the computed summary, public reads and Smart Club `/live`. The overlay shows nothing rather
+  than the old ball-by-ball score.
+
+An unfinished book (stalled, rained off, abandoned) is superseded like any other, provided it has
+not moved since the prefill.
+
+### Administrator overrides are cleared, fenced on what was read
+
+A medicoach administrator's result override (`overridden: true` in the prefill) is CLEARED by a
+correction: the override marker and the match's result lock are removed together, in the same
+transaction. The write is fenced on the override as read: none, or exactly the one shown. An
+override set or replaced since the GET refuses the POST (409 `CRICKET_SUMMARY_REV_CONFLICT`). A
+locked match with no override on the fixture means an override is landing (it locks the match
+first), so the correction is refused rather than racing it.
+
+### Side-effects
+
+Medicoach runs the usual post-confirm tail (`runConfirmedSummaryTail`: score, register, the
+summary recompute that stamps the fixture for `/changes`, a playoff's tie-break, guests,
+Rewards) with the full-time WhatsApp and the news article always suppressed. A correction is
+silent on medicoach.
+
+Smart club's captain's-report hooks run as for any synced result. The corrected result arrives
+through the normal puller, inside the sync cron Lambda, which carries the WhatsApp and email
+config, so the 20:00 gate and "never twice" apply unchanged.
+
+### Safety
+
+- **All checks, then one conditional transaction.** In order: idempotency replay, the window,
+  every pure check (strict validation, reconcile, team sheet, the winner-change /
+  downstream-played rule), the open scorer draft (refused unless `overwriteScorerDraft`), the
+  `liveRev` and override fences. Only then one `Transaction.write`: the rev-fenced card, the live
+  supersede, the fixture claim and/or override clear, and the idempotency record. All or nothing.
+  Never a reopen → save → confirm chain with a discard rollback: a discard soft-deletes a fixture
+  match with no confirmed card.
+- **`rev` and `liveRev` fences.** The POST sends back the prefill's `rev` (the summary card's
+  revision) and, when it would supersede a live book, its `liveRev`. A ball recorded, a card
+  saved, the fixture's link or its override changed since the GET: 409
+  `CRICKET_SUMMARY_REV_CONFLICT`, and the editor offers "Reload latest".
+- **Idempotency key.** The SPA generates one key per opening; medicoach binds it to the request
+  body for 30 days. The same key and body is a replay (the stored outcome, nothing rewritten); the
+  same key with another body is 409 `IDEMPOTENCY_KEY_REUSED`. The idempotency record is written in
+  the transaction with `tailDone: false`. If the tail then throws or times out, a replay finishes
+  it before answering, so a retry of a 5xx or a timeout with the same key is always safe.
+- **A created match is removed on failure.** A fixture with no medicoach match gets the scoring
+  team's summary match created first (as a scorer's "Enter scorecard" would), and only after every
+  pure check has passed. If the correction then fails, that match is hard-deleted, conditionally,
+  and only when THIS request created it (`smartClubCorrectionCreatedBy` equals the request's claim)
+  and it is still exactly as created. A resumed or raced-in match is left alone.
+- **Confirm only the stamped result.** Medicoach's answer carries `result.recordedAt`, the exact
+  stamp §1 will carry. Smart club stores a pending confirmation (`RESULTCORR#<series>#<fixture>`
+  in the `FIXRESULT` partition, keyed to the idempotency key) and confirms in the admin's name
+  (`RESULTCONF#`, note "Corrected in Smart Club") only a stored result whose `recordedAt` equals
+  it. Any other result (a scorer's later save) is not confirmed and reads as changed. The pending
+  row is claimed conditionally, so concurrent sync runs confirm once; the puller applies it as
+  results land, and the route applies it immediately in case the cron got there first. An
+  unapplied row older than 7 days is deleted when a different result lands (garbage collection
+  only).
+- **Async sync invoke.** After a correction the route queues one tenant run of the existing sync
+  Lambda (`InvocationType: 'Event'`, `sync-trigger.ts`), never a pull inside the request: a pull
+  can outlast API Gateway's 30 s, and the cron Lambda holds the notice config. The SPA polls the
+  Results tab (every 3 s, up to 45 s) for the exact stamped result. If the invoke fails, or
+  `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute cron still brings it.
+
+### Validation: medicoach's own module, vendored
+
+The editor judges the card with medicoach's pure `packages/types/src/cricket-summary` module,
+bundled into `src/vendor/medicoach-cricket-summary/` by `npm run vendor:mc-summary`
+(`scripts/vendor-medicoach-summary.mjs`, esbuild plus dts-bundle-generator, both files checked
+in, never hand-edited). Medicoach re-validates on submit (422 `CRICKET_SUMMARY_INVALID` /
+`CRICKET_SUMMARY_UNBALANCED`), so the vendored copy is for feedback, not authority.
+
+Drift is detected, not prevented: the prefill carries `validatorSha`, the sha256 (hex) of
+medicoach's `summaryValidatorProbe()`, and the vendor script records the same hash of the bundled
+probe as `VALIDATOR_SHA`. On a mismatch the editor still works but logs a warning and sends one
+Sentry message so someone re-vendors.
+
+### Audit
+
+Smart club audits the POST (ADR 0023) as a `fixture-result` target, op `correct`, with summary,
+scores, winner and method before and after. A retry it already recorded writes no diff.
+Medicoach audits `CRICKET_SUMMARY_SC_CORRECTION`, plus `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`
+when an override was cleared, recording the actor.
+
+## Consequences
+
+- **The actor's name is the admin's email.** Smart club keeps no display names for console users,
+  so `actor.name` and `actor.email` are both the email. Medicoach stores it as the card's
+  `confirmedBy` (`smartclub:<email>`) and in its audit rows. It is personal data, never logged or
+  sent to Sentry.
+- **A medicoach audit row can be lost.** Medicoach writes its audit row after the transaction
+  commits and before the tail. If the process dies between the commit and the audit, the
+  correction stands without it, and a replay finishes the tail but does not write the audit again.
+  Smart club's own audit entry still names the admin.
+- **Bundle size.** The vendored validator is about 226 KB (`index.js`). The correction dialog is
+  lazy-loaded (`React.lazy` in `FixturesHub.tsx`), so only an admin who opens it pays for it.
+- **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
+  endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
+  unused until smart club calls them.
+- Re-vendoring is a manual step whenever medicoach changes the summary module. The Sentry warning
+  is the only signal that it was missed.
+- A correction in the last minutes of the window can pass smart club's pre-check and still be
+  refused by medicoach (fixture timezone versus SAST, clock skew). Medicoach's 409 is shown as
+  the same "outside the window" message.
