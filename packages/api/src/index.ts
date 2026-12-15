@@ -8978,8 +8978,7 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         : 'this fixture has no date, so its result cannot be corrected here',
       { code: 'correction_window_closed', window },
     );
-  // The result smart club holds now: the audit's "before", and the pending confirmation's
-  // baseline (read BEFORE medicoach writes, so the corrected result can't be mistaken for it).
+  // The result smart club holds now: the audit's "before" (read BEFORE medicoach writes).
   const before = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
   const beforeView = before ? toResultView(before) : null;
   const email = ra.email || 'unknown';
@@ -9010,16 +9009,19 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   }
   // A retry of a correction smart club already recorded (same key): nothing to arm or audit
   // again. A replay smart club never recorded (its first answer was lost) is recorded now.
+  // The pending "confirmed for the admin" names the EXACT result medicoach stamped
+  // (`result.recordedAt`): only that result is ever confirmed in the admin's name. No result
+  // (§1 would report none) ⇒ nothing to confirm.
   const pendingNow = await repo.getPendingCorrection(ra.tenant, seriesId, fixtureId);
   const alreadyRecorded = pendingNow?.idempotencyKey === body.idempotencyKey;
-  if (!alreadyRecorded) {
+  if (!alreadyRecorded && outcome.result) {
     await repo.putPendingCorrection(ra.tenant, {
       seriesId,
       fixtureId,
       idempotencyKey: body.idempotencyKey,
       correctedAt: now(),
       correctedBy: email,
-      baseRecordedAt: beforeView?.recordedAt ?? null,
+      expectedRecordedAt: isoInstant(outcome.result.recordedAt),
       resultText: outcome.resultText,
     });
     // The cron may already have stored the corrected result while medicoach answered.
@@ -9032,10 +9034,10 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
 });
 
 /**
- * Audit a result correction (target `fixture-result`, op `correct`): the result text before →
- * after from medicoach's answer, and the figures smart club held before (scores, winner,
- * method). The corrected figures arrive with the sync; the sync itself is not audited.
- * `withDiff` false (a retry smart club already recorded): the target only, with no diff.
+ * Audit a result correction (target `fixture-result`, op `correct`): scores, winner, method
+ * and result line before → after. "Before" is what smart club held (the line: medicoach's
+ * `previousResultText`, i.e. §1's summary before); "after" is medicoach's `result`, exactly what
+ * the sync will store. `withDiff` false (a retry smart club already recorded): no diff.
  */
 function auditResultCorrection(
   series: Series,
@@ -9070,7 +9072,13 @@ function auditResultCorrection(
               winner: before?.winner ?? null,
               method: before?.method ?? null,
             },
-            { summary: outcome.resultText },
+            {
+              summary: outcome.result?.summary ?? null,
+              homeScore: outcome.result?.homeScore ?? null,
+              awayScore: outcome.result?.awayScore ?? null,
+              winner: outcome.result?.winner ?? null,
+              method: outcome.result?.method ?? null,
+            },
             { fields: ['summary', 'homeScore', 'awayScore', 'winner', 'method'] },
           )
         : [],

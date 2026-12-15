@@ -84,6 +84,7 @@ export type {
 } from '../packages/engine/src/umpires';
 // Result corrections (contract §9): the API's own import-free type module, shared as-is.
 export type {
+  CorrectedResult,
   CorrectionOrigin,
   CorrectionWindow,
   MedicoachCorrectionErrorCode,

@@ -1765,6 +1765,29 @@ export async function markPendingCorrectionApplied(
   }
 }
 
+/** Delete a stale pending correction, only while it is still that correction and unapplied. */
+export async function deletePendingCorrectionIfUnapplied(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
+        ConditionExpression: 'idempotencyKey = :k AND attribute_not_exists(appliedAt)',
+        ExpressionAttributeValues: { ':k': idempotencyKey },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
 // ── Medicoach sync: fixture scorecards (FIXSCORECARD#) ──
 
 /** Store (replace) a fixture's scorecard row — the latest fetch always wins. */

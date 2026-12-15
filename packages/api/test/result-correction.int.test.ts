@@ -11,12 +11,13 @@
  *               `{ ok, corrected, syncQueued }`; queues ONE async invoke of the sync Lambda.
  *  Errors     — medicoach's 422/409 pass through with status, code and extras; 5xx and
  *               unreachable are 502 `medicoach_unreachable`.
- *  Audit      — `fixture-result.correct` with the result text before → after and the figures
- *               held before; a retried correction is not recorded twice.
- *  Confirm    — the corrected result is confirmed for the admin when the sync lands it (no
- *               "changed since confirmed"), once; a later result is flagged again; a result
- *               the cron stored while medicoach answered is confirmed at once; an expired
- *               pending correction confirms nothing.
+ *  Audit      — `fixture-result.correct` with scores, winner, method and result line before →
+ *               after (after = medicoach's `result`); a retried correction is not recorded twice.
+ *  Confirm    — ONLY the result medicoach stamped (`result.recordedAt`) is confirmed for the
+ *               admin when the sync lands it, once; any other result (a scorer's) stays
+ *               unconfirmed and reads "changed since confirmed"; a result the cron stored while
+ *               medicoach answered is confirmed at once; `result: null` arms nothing; a stale
+ *               unapplied pending row is garbage-collected.
  *  Retry      — the same idempotency key answered `replay: true` is a 200 and arms nothing new.
  */
 import { test, before, after, beforeEach, describe } from 'node:test';
@@ -147,12 +148,24 @@ const prefill = (ref: string) => ({
   currentResult: { summary: 'Alpha CC won by 6 wickets', winner: 'home', method: 'normal' },
   validatorSha: 'abc123',
 });
+/** The stamp medicoach puts on the corrected result (sent without millis, on purpose). */
+const R1_WIRE = '2026-12-14T09:00:00Z';
+const R1 = '2026-12-14T09:00:00.000Z';
+const correctedResult = (recordedAt = R1_WIRE, summary = 'Beta CC won by 2 runs') => ({
+  recordedAt,
+  homeScore: '148/8 (20)',
+  awayScore: '150/7 (20)',
+  winner: 'away',
+  method: 'normal',
+  summary,
+});
 const outcome = (over: Record<string, unknown> = {}) => ({
   data: {
     confirmed: { result: { winner: 'away' } },
     rev: 4,
     resultText: 'Beta CC won by 2 runs',
     previousResultText: 'Alpha CC won by 6 wickets',
+    result: correctedResult(),
     replay: false,
     ...over,
   },
@@ -439,9 +452,10 @@ describe('the prefill', () => {
 /* ───────────────────────────── Submit ───────────────────────────── */
 
 describe('submitting a correction', () => {
-  const R1 = '2026-12-14T09:00:00.000Z';
   before(async () => {
     await repo.putFixtureResultIfNewer(T, stored('s-cor', 'f1', R0));
+    // The office had confirmed the old result.
+    await json(call('POST', '/series/s-cor/fixtures/f1/result/confirm', { recordedAt: R0 }));
   });
 
   test('forwards the draft with the admin as the actor, answers { ok, corrected, syncQueued } and queues ONE async sync run', async () => {
@@ -492,7 +506,7 @@ describe('submitting a correction', () => {
     assert.equal((await resultOf('f1'))!.summary, 'Alpha CC won by 6 wickets');
   });
 
-  test('is audited as fixture-result.correct: result text before → after, the figures held before', async () => {
+  test('is audited as fixture-result.correct: scores, winner, method and result line before → after', async () => {
     const page = await json<{ items: AuditEntry[] }>(
       call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent('s-cor#f1')}?limit=50`),
     );
@@ -511,11 +525,34 @@ describe('submitting a correction', () => {
       from: 'Alpha CC won by 6 wickets',
       to: 'Beta CC won by 2 runs',
     });
-    assert.deepEqual(byField.get('homeScore'), { field: 'homeScore', from: '150/4 (20)' });
-    assert.deepEqual(byField.get('winner'), { field: 'winner', from: 'home' });
+    assert.deepEqual(byField.get('homeScore'), {
+      field: 'homeScore',
+      from: '150/4 (20)',
+      to: '148/8 (20)',
+    });
+    assert.deepEqual(byField.get('awayScore'), {
+      field: 'awayScore',
+      from: '149/9 (20)',
+      to: '150/7 (20)',
+    });
+    assert.deepEqual(byField.get('winner'), { field: 'winner', from: 'home', to: 'away' });
+    // Unchanged fields are not listed.
+    assert.equal(byField.get('method'), undefined);
   });
 
-  test('the corrected result is confirmed for the admin when the sync lands it, and only that one', async () => {
+  test("a DIFFERENT result landing first (a scorer's save) is NOT confirmed for the admin", async () => {
+    // Older than the corrected stamp, so the corrected result can still land after it.
+    await pull('f1', '2026-12-14T08:30:00.000Z', 'Alpha CC won by 5 wickets');
+    const r = (await resultOf('f1'))!;
+    assert.equal(r.summary, 'Alpha CC won by 5 wickets');
+    assert.equal(r.confirmation, null);
+    assert.equal(r.changedSinceConfirmed, true);
+    const pending = await repo.getPendingCorrection(T, 's-cor', 'f1');
+    assert.equal(pending?.expectedRecordedAt, R1);
+    assert.equal(pending?.appliedAt, undefined);
+  });
+
+  test("the corrected result (exactly medicoach's stamp) is confirmed for the admin when the sync lands it", async () => {
     await pull('f1', R1, 'Beta CC won by 2 runs');
     let r = (await resultOf('f1'))!;
     assert.equal(r.summary, 'Beta CC won by 2 runs');
@@ -559,13 +596,48 @@ describe('submitting a correction', () => {
         ...stored('s-cor', 'f1', R2),
         summary: 'Alpha CC won by 1 wicket',
       });
-      return { status: 200, body: outcome({ resultText: 'Alpha CC won by 1 wicket' }) };
+      return {
+        status: 200,
+        body: outcome({
+          resultText: 'Alpha CC won by 1 wicket',
+          result: correctedResult(R2, 'Alpha CC won by 1 wicket'),
+        }),
+      };
     };
     await json(call('POST', correctionPath('f1'), draftBody('key-race-0001')));
     const r = (await resultOf('f1'))!;
     assert.equal(r.summary, 'Alpha CC won by 1 wicket');
     assert.equal(r.confirmation?.confirmedBy, 'office@union.test');
     assert.equal(r.changedSinceConfirmed, false);
+  });
+
+  test('a cron-stored result that is NOT the stamped one is not confirmed at once', async () => {
+    const R3 = '2026-12-14T13:00:00.000Z';
+    reply = async () => {
+      await repo.putFixtureResultIfNewer(T, {
+        ...stored('s-cor', 'f1', R3),
+        summary: 'Scorer says Alpha CC won by 9 runs',
+      });
+      return {
+        status: 200,
+        body: outcome({ result: correctedResult('2026-12-14T13:30:00Z') }),
+      };
+    };
+    await json(call('POST', correctionPath('f1'), draftBody('key-race-0002')));
+    const r = (await resultOf('f1'))!;
+    assert.equal(r.summary, 'Scorer says Alpha CC won by 9 runs');
+    assert.equal(r.confirmation, null);
+    assert.equal(r.changedSinceConfirmed, true);
+  });
+
+  test('result: null (medicoach would report no result) arms nothing', async () => {
+    const pendingBefore = await repo.getPendingCorrection(T, 's-cor', 'f1');
+    reply = () => ({ status: 200, body: outcome({ result: null }) });
+    const body = await json<{ ok: boolean }>(
+      call('POST', correctionPath('f1'), draftBody('key-null-0001')),
+    );
+    assert.equal(body.ok, true);
+    assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
   });
 
   test('without a sync function (local dev) nothing is queued: syncQueued false', async () => {
@@ -641,13 +713,14 @@ describe('medicoach refusals pass through', () => {
 /* ───────────────────────────── Pending confirmation rules ───────────────────────────── */
 
 describe('the pending "confirm for the admin"', () => {
+  const EXPECTED = '2026-12-14T10:00:30.000Z';
   const base = (over = {}) => ({
     seriesId: 's-cor',
     fixtureId: 'f-unit',
     idempotencyKey: 'key-unit-0001',
     correctedAt: '2026-12-14T10:00:00.000Z',
     correctedBy: 'office@union.test',
-    baseRecordedAt: R0,
+    expectedRecordedAt: EXPECTED,
     resultText: 'Beta CC won by 2 runs',
     ...over,
   });
@@ -656,59 +729,35 @@ describe('the pending "confirm for the admin"', () => {
     fixtureId: 'f-unit',
     recordedAt,
   });
+  const apply = (recordedAt: string, at = '2026-12-14T10:02:00.000Z') =>
+    confirmMod.applyPendingCorrectionConfirmation(repo, T, result(recordedAt), new Date(at));
 
-  test('the result held before the correction is not the corrected one', async () => {
+  test('any result other than the stamped one is never confirmed (older, newer, the one held before)', async () => {
     await repo.putPendingCorrection(T, base());
-    const out = await confirmMod.applyPendingCorrectionConfirmation(
-      repo,
-      T,
-      result(R0),
-      new Date('2026-12-14T10:01:00.000Z'),
-    );
-    assert.equal(out, 'not-yet');
+    for (const other of [R0, '2026-12-14T10:00:29.999Z', '2026-12-14T10:01:00.000Z'])
+      assert.equal(await apply(other), 'other-result', other);
     assert.equal(await repo.getResultConfirmation(T, 's-cor', 'f-unit'), null);
+    assert.equal((await repo.getPendingCorrection(T, 's-cor', 'f-unit'))?.appliedAt, undefined);
   });
 
-  test('a result arriving after the pending correction expired confirms nothing', async () => {
+  test('the stamped result is confirmed once (any spelling of the same instant); a second run does not re-confirm', async () => {
+    await repo.putPendingCorrection(T, base());
+    assert.equal(await apply('2026-12-14T10:00:30Z'), 'applied');
+    assert.equal(await apply(EXPECTED), 'already');
+    const conf = (await repo.getResultConfirmation(T, 's-cor', 'f-unit'))!;
+    assert.equal(conf.recordedAt, '2026-12-14T10:00:30Z');
+    assert.equal(conf.confirmedBy, 'office@union.test');
+  });
+
+  test('the TTL only garbage-collects: a stale unapplied row is deleted when another result lands', async () => {
+    await repo.deleteResultConfirmation(T, 's-cor', 'f-unit');
     await repo.putPendingCorrection(T, base());
     const late = new Date(
       Date.parse('2026-12-14T10:00:00.000Z') + confirmMod.PENDING_CORRECTION_TTL_MS + 1,
-    );
-    const out = await confirmMod.applyPendingCorrectionConfirmation(
-      repo,
-      T,
-      result('2026-12-14T12:30:00.000Z'),
-      late,
-    );
-    assert.equal(out, 'expired');
+    ).toISOString();
+    assert.equal(await apply('2026-12-21T12:00:00.000Z', late), 'expired');
+    assert.equal(await repo.getPendingCorrection(T, 's-cor', 'f-unit'), null);
     assert.equal(await repo.getResultConfirmation(T, 's-cor', 'f-unit'), null);
-  });
-
-  test('applies once: a second sync run storing another result does not re-confirm', async () => {
-    await repo.putPendingCorrection(T, base());
-    const at = new Date('2026-12-14T10:02:00.000Z');
-    assert.equal(
-      await confirmMod.applyPendingCorrectionConfirmation(
-        repo,
-        T,
-        result('2026-12-14T10:00:30.000Z'),
-        at,
-      ),
-      'applied',
-    );
-    assert.equal(
-      await confirmMod.applyPendingCorrectionConfirmation(
-        repo,
-        T,
-        result('2026-12-14T10:01:30.000Z'),
-        at,
-      ),
-      'already',
-    );
-    assert.equal(
-      (await repo.getResultConfirmation(T, 's-cor', 'f-unit'))!.recordedAt,
-      '2026-12-14T10:00:30.000Z',
-    );
   });
 
   test('deleting the series takes the pending correction with it', async () => {

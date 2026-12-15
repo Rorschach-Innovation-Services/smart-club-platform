@@ -5,7 +5,7 @@ This is the source of truth for both repos. Copy the `examples/*.json` files ver
 example with its own zod schema (drift fails CI).
 
 ## Direction & auth
-- Smart club is always the CALLER (§1–9); medicoach never calls smart club except to forward
+- Smart club is always the CALLER (§1–8); medicoach never calls smart club except to forward
   WhatsApp statuses (below).
 - One shared secret: smart club SST secret `MedicoachSyncSecret` == medicoach SST secret `SmartClubSyncSecret`.
   Base URL on smart club: SST secret `MedicoachSyncUrl` (e.g. https://api.medicoach.co.za). Empty secret/url ⇒ the caller
@@ -185,12 +185,15 @@ Smart club owns fixture existence. `created` and `deleted` are success outcomes 
 - 404 when no SYNCED fixture of that tournament (one with a smart club `ref`) OWNED BY THAT TENANT is
   linked to that match, or the match was deleted. Also 404 when the fixture's result was set by a
   medicoach administrator over its live match (a result override): that result is a manual one — §1
-  sends it with `source: "manual"` and no `medicoachMatchId` — so its ball-by-ball is not served.
+  sends it with `source: "manual"` and no `medicoachMatchId` — so its scorecard is not served.
   Clearing the override restores the live result (re-recorded after the clear) and the scorecard.
   Another tenant's match is the same constant 404 as a
   match that does not exist: nothing about it is revealed.
-- Scorecards are computed from the ball-by-ball record on every call (never stored); Time Cricket reads
-  its paged ball log. Cricket only.
+- Scorecards are computed on every call (never stored) from the match's record: its ball-by-ball book,
+  or its CONFIRMED summary scorecard (a scorebook entered after the game, or a §9 result correction).
+  When a §9 correction supersedes a ball-by-ball book, the confirmed card is the scorecard from then
+  on; the old balls are kept by medicoach but never served. Time Cricket reads its paged ball log.
+  Cricket only.
 
 Response 200 — a match with no ball bowled yet:
 ```ts
@@ -328,8 +331,14 @@ Medicoach rules:
   untouched.
 - `erase`: soft-remove mapped memberships; anonymise the player (name → "Erased player"; clear
   dob/gender/race/nationality/contact/guardian/idNumber/email); release identity claims; delete BOTH ref rows. Stats stay
-  on the anonymised id. An erase whose ref is already gone is `erased` (idempotent no-op), never
-  a matcher run.
+  on the anonymised id. On the athlete's last ref, Medicoach also renames the player on every
+  roster copy it can reach (X-35b): tournament rosters the player's clubs host or take part in,
+  league rosters (other tenants' leagues included) and their competition projections, §8 squad
+  rows, memberships. Each entry keeps its id, shirt number, position and squad tick; only the name
+  becomes "Erased player". If that rename fails the entry answers `error`; a retry is then
+  `erased` (the tombstone), and Medicoach finishes the rename itself from a pending marker on the
+  player (an Administrator resume). An erase whose ref is already gone is `erased` (idempotent
+  no-op), never a matcher run.
 - `stale`, `unchanged`, `removed`, `erased` are success outcomes for the caller (drop from outbox);
   `needs-review` drops to the caller's review queue; `unmapped-team` parks; `error` = retry later.
 - A `changedAt` more than 5 minutes ahead of medicoach's clock is refused with `error`.
@@ -668,8 +677,13 @@ Rules:
 - Refs are never logged, stored on the squad row, or served to browsers: medicoach stores and
   serves medicoach player ids + names only.
 - **Player erasure**: smart club re-pushes a rebuilt upsert (fresh `submittedAt`, the erased
-  player absent) for a submitted squad whose match is still ahead; historical squad rows are
-  covered by the §4 player-record erase.
+  player absent) for a submitted squad whose match is still ahead. Stored squad rows, historical
+  ones included, are covered on the Medicoach side: the §4 `erase` (and every Medicoach-side
+  player erasure) renames the player's entry on them to "Erased player", keeping the `playerId`,
+  conditioned on the stored `submittedAt` so a newer submission is never overwritten. A push that
+  maps a ref to a player Medicoach has erased stores that entry as "Erased player" too, never the
+  name sent. If Medicoach cannot check who is erased, the push answers 503 (retryable) and writes
+  nothing.
 - Interplay with §7: a prefilled squad means fewer players are added with "add player" after
   scoring begins, so `addedDuringMatch` shrinks for these fixtures — that is the point.
 - 400 for a body that does not match the schema (field paths only), an invalid `submittedAt`, or a
@@ -687,25 +701,24 @@ Response 200 (examples: `fixture-squad-response-applied.json`, `fixture-squad-re
 }
 ```
 
-## 9. Result corrections: GET/POST /integrations/smartclub/fixtures/:externalRef/summary-correction
+## 9. Result corrections (smart club → medicoach)
 
-A union admin corrects a recent fixture's result from smart club with medicoach's summary
-scorecard (Setup, 1st innings, 2nd innings, Result). Medicoach stays the owner of the result: it
-validates the card, stores it as the fixture's confirmed summary and the corrected result reaches
-smart club through §1 like any other result. Same signing as every other endpoint. PERSONAL DATA
-(player names in the roster and the draft): never log a body.
+A smart club tenant admin corrects a cricket fixture's result by confirming a summary scorecard on
+medicoach. Medicoach stays the source of truth: the card is confirmed on the fixture's scoring match
+exactly as a scorer's confirm would be, and the corrected result reaches smart club through §1
+`/changes` like any other result (the POST also answers it, see `result` below).
 
-`externalRef` is smart club's fixture ref (see Refs), the same value smart club sends in §2.
-URL-encode it in the path; the signed `pathAndQuery` is the path exactly as sent.
+Same HMAC signing as every route here. `externalRef` is smart club's fixture ref (the value sent in
+§2 `POST /schedule`), URL-encoded in the path.
 
-### GET …/summary-correction?tenant=<tenant>
+### GET /integrations/smartclub/fixtures/:externalRef/summary-correction?tenant=<t>
 
 200:
 ```jsonc
 { "data": {
   "externalRef": "string",
   "fixture": { "date": "YYYY-MM-DD" | null, "homeName": "string", "awayName": "string", "competitionName": "string" | null },
-  "window": { "opensAt": "ISO", "closesAt": "ISO", "open": true },
+  "window": { "opensAt": "ISO" | null, "closesAt": "ISO" | null, "open": true },
   "scoringSide": "home" | "away",
   "sides": { "us": "string", "them": "string" },
   "competitionOversPerSide": 20 | null,
@@ -719,14 +732,29 @@ URL-encode it in the path; the signed `pathAndQuery` is the path exactly as sent
   "validatorSha": "string"
 } }
 ```
-- `roster` holds the scoring institution's players only. Opponent players use `opponent-…` ids
-  (medicoach `contract.ts:15` rules), which the client generates from typed names.
-- `rev` is the expected rev for the POST. It is 0 when no summary exists yet.
-- The window opens at the start of the fixture day and closes at the start of fixture day + 8 days,
-  in the fixture's timezone. An undated fixture gives `open: false` with `opensAt` and `closesAt`
-  set to `null`.
+- `scoringSide`: the side whose medicoach team owns the card — the fixture's linked match's team, else
+  the home team when it is on medicoach, else the away team. Neither side on medicoach → 409 `NO_MC_TEAM`.
+  A mirror (the other team's copy of a match) is never the scoring match.
+- `roster`: the scoring team's players only (`id` = medicoach player id, PERSONAL DATA). Opponent
+  players use `opponent-…` ids, which the client generates from typed names.
+- `draft` and `origin`, in priority order: the CONFIRMED summary card (`summary`); else the ball-by-ball
+  book converted to a card (`live`, opposition ids already `opponent-…`); else the typed result's totals
+  and method (`manual`); else an empty card (`none`). A scorer's open draft is never the prefill; it is
+  flagged by `openScorerDraft`.
+- `rev`: send it back in the POST. 0 when the fixture has no summary yet.
+- `overridden`: a medicoach administrator set this fixture's result. A correction CLEARS that override.
+- `currentResult`: the result §1 reports for the fixture right now (`summary` and `method` as §1 sends
+  them), or null when it reports none.
+- `window`: opens at 00:00 on the fixture's day and closes at 00:00 on the fixture's day + 8, in the
+  fixture's timezone (`opensAt` ≤ now < `closesAt`). An undated fixture (date TBC, or none) has
+  `open: false` and both bounds `null`.
+- `validatorSha`: sha256 (hex) of `summaryValidatorProbe()` from medicoach's
+  `packages/types/src/cricket-summary` (the module smart club bundles). Hash the bundled probe the same
+  way: equal means the bundled validator agrees with medicoach's.
+- Errors: 404 `FIXTURE_NOT_FOUND` (unmapped, another tenant's, deleted, or not cricket), 409 `NO_MC_TEAM`,
+  400 `BAD_REQUEST`.
 
-### POST …/summary-correction
+### POST /integrations/smartclub/fixtures/:externalRef/summary-correction
 
 Body:
 ```jsonc
@@ -736,27 +764,59 @@ Body:
 ```
 200:
 ```jsonc
-{ "data": { "confirmed": { /* CricketSummaryScorecard */ }, "rev": 1,
-  "resultText": "Home won by 12 runs", "previousResultText": "string" | null,
-  "replay": false } }
+{ "data": {
+  "confirmed": { /* CricketSummaryScorecard */ },
+  "rev": 1,
+  "resultText": "Home won by 12 runs",
+  "previousResultText": "string" | null,
+  "result": {
+    "recordedAt": "ISO",
+    "homeScore": "string" | null, "awayScore": "string" | null,
+    "winner": "home" | "away" | "tie" | "none" | null,
+    "method": "string" | null,
+    "summary": "string"
+  } | null,
+  "replay": false
+} }
 ```
-- `replay` is `true` when the same `idempotencyKey` was already applied. The stored outcome is
-  returned and nothing is written.
+- `resultText`: the card's own result line, with the fixture's side names.
+- `previousResultText`: §1's `summary` for the fixture before the correction (null when it had no result).
+- `result`: the fixture's result exactly as §1 `/changes` emits it after the correction — the same
+  score formatting ("184/6 (20)", "178 all out (19.2)"), `winner`, `method` and `summary` — with
+  `recordedAt` = the `resultRecordedAt` the correction stamped, i.e. the `recordedAt` §1 will carry for
+  it. Store these values as they are: they equal the feed's byte for byte. (`summary` is a string here;
+  should §1 ever send `null` for it, this carries `""`.) `null` only if §1 would report no result.
+- `replay: true`: this `idempotencyKey` was already applied with the SAME body. The stored outcome
+  (including `result`) is returned and nothing is written. Keys are honoured for 30 days.
+- What a correction does, in ONE all-or-nothing write: confirms the card on the scoring match (fenced
+  on `rev`), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
+  save is refused; the balls are kept but never read), claims the fixture for the card when it was not
+  yet its result (replacing a typed result), and CLEARS an administrator's result override (the override
+  marker and the book's lock together). Then the usual result follow-up runs (standings, §1 stamp, the
+  tie-break of a playoff), WITHOUT the full-time WhatsApp or a news article. Audited in medicoach as
+  `CRICKET_SUMMARY_SC_CORRECTION` (and, when an override was cleared, also
+  `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`), recording the actor.
+- `actor.email` is stored as the card's `confirmedBy` (`smartclub:<email>`) and in the audit. PERSONAL DATA.
+- A fixture with no medicoach match yet gets the scoring team's summary match created first (as a
+  scorer's "Enter scorecard" would), only once every check below has passed.
 
-Errors are `{ "error": "human text", "code": "CODE", ...extra }`:
+Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1's nested shape):
 
-| HTTP | code | extra |
-|---|---|---|
-| 404 | FIXTURE_NOT_FOUND | |
-| 409 | CORRECTION_WINDOW_CLOSED | `window` |
-| 409 | NO_MC_TEAM | |
-| 409 | SCORER_DRAFT_OPEN | |
-| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current) |
-| 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | |
-| 409 | IDEMPOTENCY_KEY_REUSED | the same key sent with a different body |
-| 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` |
-| 422 | CRICKET_SUMMARY_UNBALANCED | `reconcile` (SummaryReconcile) |
-| 400 | BAD_REQUEST | zod issues |
+| HTTP | code | extra | when |
+|---|---|---|---|
+| 404 | FIXTURE_NOT_FOUND | | as GET |
+| 409 | CORRECTION_WINDOW_CLOSED | `window` | outside the window, or undated |
+| 409 | NO_MC_TEAM | | as GET |
+| 409 | SCORER_DRAFT_OPEN | | a scorer's draft is open and `overwriteScorerDraft` is not `true` |
+| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current) | the card, the fixture's link or its override changed since the GET: re-GET |
+| 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | | the winner would change and a game fed by it was played |
+| 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body |
+| 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, or the fixture is Time Cricket |
+| 422 | CRICKET_SUMMARY_UNBALANCED | `reconcile` (SummaryReconcile) | the card doesn't add up |
+| 400 | BAD_REQUEST | `issues` (zod) | the body is malformed |
+
+Order of checks: replay → window → validity / balance / team sheet / downstream → open scorer draft →
+the write. A refused request writes nothing.
 
 ## WhatsApp status forwarding (medicoach → smart club)
 

@@ -817,6 +817,7 @@ export function summaryCorrectionPathAndQuery(externalRef: string, tenant: strin
 }
 
 export type {
+  CorrectedResult,
   CorrectionOrigin,
   CorrectionWindow,
   MedicoachCorrectionErrorCode,
@@ -875,6 +876,16 @@ export const CorrectionOutcomeSchema = z.object({
   rev: z.number().int().nonnegative(),
   resultText: z.string(),
   previousResultText: z.string().nullable(),
+  result: z
+    .object({
+      recordedAt: z.string().datetime({ offset: true }),
+      homeScore: z.string().nullable(),
+      awayScore: z.string().nullable(),
+      winner: z.enum(['home', 'away', 'tie', 'none']).nullable(),
+      method: z.string().nullable(),
+      summary: z.string(),
+    })
+    .nullable(),
   replay: z.boolean(),
 });
 

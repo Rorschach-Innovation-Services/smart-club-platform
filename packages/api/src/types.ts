@@ -1501,8 +1501,12 @@ export interface PendingCorrectionConfirmation {
   correctedAt: string;
   /** The admin who corrected it (their email), the confirmation's `confirmedBy`. */
   correctedBy: string;
-  /** `recordedAt` of the result smart club held BEFORE the correction; null when none. */
-  baseRecordedAt: string | null;
+  /**
+   * The `recordedAt` medicoach stamped on the corrected result (its §9 answer's
+   * `result.recordedAt`, canonical spelling). ONLY a stored result with exactly this stamp is
+   * confirmed for the admin; any other result (a scorer's, say) stays unconfirmed.
+   */
+  expectedRecordedAt: string;
   /** Medicoach's result text for the corrected card. */
   resultText: string;
   /** Set once the corrected result landed and was confirmed (the item is kept as the marker). */

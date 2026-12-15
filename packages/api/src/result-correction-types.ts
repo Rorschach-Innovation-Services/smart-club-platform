@@ -51,7 +51,10 @@ export interface ResultCorrectionPrefill {
     winner: 'home' | 'away' | 'tie' | 'none';
     method: string;
   } | null;
-  /** Git SHA of medicoach's cricket-summary validator. */
+  /**
+   * sha256 (hex) of `summaryValidatorProbe()` from medicoach's cricket-summary module — NOT a
+   * git SHA. Hash the vendored bundle's probe the same way: equal ⇒ the validators agree.
+   */
   validatorSha: string;
 }
 
@@ -67,6 +70,19 @@ export interface ResultCorrectionSubmitBody {
   overwriteScorerDraft?: boolean;
 }
 
+/**
+ * The fixture's result after a correction, exactly as §1 `/changes` will emit it (byte for
+ * byte); `recordedAt` is the stamp §1 will carry for it.
+ */
+export interface CorrectedResult {
+  recordedAt: string;
+  homeScore: string | null;
+  awayScore: string | null;
+  winner: 'home' | 'away' | 'tie' | 'none' | null;
+  method: string | null;
+  summary: string;
+}
+
 /** §9 POST `data`: what medicoach stored. */
 export interface ResultCorrectionOutcome {
   /** A medicoach `CricketSummaryScorecard` (opaque here). */
@@ -74,6 +90,8 @@ export interface ResultCorrectionOutcome {
   rev: number;
   resultText: string;
   previousResultText: string | null;
+  /** The corrected result as §1 will send it; null only when §1 would report no result. */
+  result: CorrectedResult | null;
   /** True when medicoach had already applied this idempotency key (nothing written again). */
   replay: boolean;
 }
