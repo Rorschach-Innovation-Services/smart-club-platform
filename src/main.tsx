@@ -1424,6 +1424,8 @@ function Shell({
   // clubs list, where AdminClubsList renders it.
   const [showShareLink, setShowShareLink] = useStateApp(false);
 
+  // The signed-in user's profile (App already loaded it: same cache entry, no extra fetch).
+  const meQuery = useQuery({ queryKey: qk.me(), queryFn: api.getMe });
   const playersQuery = useQuery({
     queryKey: qk.players(clubId),
     queryFn: () => api.getPlayers(clubId),
@@ -1595,6 +1597,8 @@ function Shell({
   ) {
     const res = await api.submitResultCorrection(seriesId, fixtureId, body);
     invalidate(qk.audit());
+    // The API keeps the name given as the admin's displayName: prefill it next time.
+    invalidate(qk.me());
     const expected = res.corrected.result?.recordedAt;
     // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
     const signal = correctionPollAbort.current.signal;
@@ -3187,6 +3191,7 @@ function Shell({
             onUnconfirmResult={unconfirmResult}
             onLoadCorrection={role === 'admin' ? api.getResultCorrection : undefined}
             onSubmitCorrection={role === 'admin' ? submitResultCorrection : undefined}
+            myDisplayName={meQuery.data?.displayName}
           />
         );
       if (view === 'umpires' && vertical.sport === 'cricket')

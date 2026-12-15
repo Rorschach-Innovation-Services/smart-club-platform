@@ -297,7 +297,14 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   const reviewBar = dialog.getByTestId('rc-review');
   await expect(reviewBar).toContainText('Was: Phoenix CC won by 20 runs');
   await expect(reviewBar).toContainText('Now: Phoenix CC won by 11 runs');
-  await reviewBar.getByRole('button', { name: 'Confirm correction' }).click();
+  // The admin's name is required: medicoach records it as who corrected the result.
+  const yourName = reviewBar.getByLabel('Your name (shown in Medicoach’s records)');
+  const confirmBtn = reviewBar.getByRole('button', { name: 'Confirm correction' });
+  await yourName.fill('');
+  await expect(confirmBtn).toBeDisabled();
+  await yourName.fill('  E2E   Office Admin ');
+  await expect(confirmBtn).toBeEnabled();
+  await confirmBtn.click();
 
   await expect(page.getByText('Result corrected — Phoenix CC won by 11 runs')).toBeVisible();
   await expect(dialog).toHaveCount(0);
@@ -314,7 +321,7 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
     liveRev: number;
     idempotencyKey: string;
     draft: { innings: Array<{ total: { runs: number } }> };
-    actor: { email: string };
+    actor: { name: string; email: string };
     overwriteScorerDraft?: boolean;
   };
   expect(body).toMatchObject({ tenant: TENANT, rev: 3, liveRev: LIVE_REV });
@@ -322,6 +329,7 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   expect(body.draft.innings[0].total.runs).toBe(31);
   expect(body.draft.innings[1].total.runs).toBe(20);
   expect(body.actor.email).toMatch(/@/);
+  expect(body.actor.name).toBe('E2E Office Admin');
   expect(body.overwriteScorerDraft).toBeUndefined();
 
   // The corrected result comes back through the sync (the local stack has no sync Lambda to

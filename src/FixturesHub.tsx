@@ -112,6 +112,8 @@ export interface HubManage {
     fixtureId: string,
     body: ResultCorrectionSubmitBody,
   ) => Promise<ResultCorrectionResponse>;
+  /** The signed-in admin's saved display name: prefills the correction's "Your name". */
+  myDisplayName?: string;
 }
 
 /**
@@ -236,6 +238,7 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
             submit={manage.onSubmitCorrection}
             onClose={close}
             onCorrected={(res) => saved(`Result corrected — ${res.corrected.resultText}`)}
+            defaultActorName={manage.myDisplayName}
           />
         </Suspense>
       );

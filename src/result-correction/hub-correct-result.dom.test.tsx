@@ -93,6 +93,8 @@ function renderHub(admin = true) {
       },
       syncQueued: true,
     } satisfies ResultCorrectionResponse),
+    // The signed-in admin's saved name (from /me), threaded down to the dialog.
+    myDisplayName: 'Office Admin',
   };
   const toast = vi.fn();
   renderWithProviders(
@@ -150,11 +152,15 @@ describe('"Correct result" in the Results tab', () => {
     expect(h.onLoadCorrection).toHaveBeenCalledWith('s1', 'f1');
 
     await user.click(screen.getByRole('button', { name: 'Review correction' }));
+    expect(screen.getByLabelText('Your name (shown in Medicoach’s records)')).toHaveValue(
+      'Office Admin',
+    );
     await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
     await waitFor(() =>
       expect(h.toast).toHaveBeenCalledWith('Result corrected — Alpha CC won by 11 runs'),
     );
     expect(h.onSubmitCorrection.mock.calls[0].slice(0, 2)).toEqual(['s1', 'f1']);
+    expect(h.onSubmitCorrection.mock.calls[0][2].actorName).toBe('Office Admin');
     await waitFor(() => expect(screen.queryByText(/Summary scorecard/)).toBeNull());
   });
 

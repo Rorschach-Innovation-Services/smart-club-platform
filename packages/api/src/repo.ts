@@ -89,6 +89,7 @@ import {
   resultConfirmationKey,
   resultConfirmationsListKey,
   pendingCorrectionKey,
+  correctionIntentKey,
   scorerKey,
   scorerGsi1,
   scorersListGsi1pk,
@@ -221,6 +222,7 @@ import type {
   Scorer,
   ResultConfirmation,
   PendingCorrectionConfirmation,
+  CorrectionIntent,
   CaptainsReport,
   CaptainsReportDelivery,
   SquadRequest,
@@ -1830,6 +1832,90 @@ export async function deletePendingCorrectionIfUnapplied(
   } catch (err) {
     if (isCcf(err)) return false;
     throw err;
+  }
+}
+
+/** A correction's intent snapshot lives this long (medicoach binds a key for 30 days). */
+export const CORRECTION_INTENT_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * Store a correction's intent snapshot (the "before"), once per idempotency key: a retry with
+ * the same key keeps the first snapshot. Returns the snapshot that is stored, this one or the
+ * first. Self-expires (DynamoDB TTL on `expiresAt`).
+ */
+export async function putCorrectionIntent(
+  tenant: string,
+  intent: CorrectionIntent,
+): Promise<CorrectionIntent> {
+  const key = correctionIntentKey(tenant, intent.seriesId, intent.fixtureId, intent.idempotencyKey);
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...key,
+          ...intent,
+          expiresAt: Math.floor(Date.parse(intent.at) / 1000) + CORRECTION_INTENT_TTL_SECONDS,
+        },
+        ConditionExpression: 'attribute_not_exists(sk)',
+      }),
+    );
+    return intent;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+  const existing = await getCorrectionIntent(
+    tenant,
+    intent.seriesId,
+    intent.fixtureId,
+    intent.idempotencyKey,
+  );
+  // Gone between the refused put and the read (deleted, or expired): this one stands in.
+  return existing ?? intent;
+}
+
+export async function getCorrectionIntent(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+): Promise<CorrectionIntent | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: correctionIntentKey(tenant, seriesId, fixtureId, idempotencyKey),
+    }),
+  );
+  if (!res.Item) return null;
+  const { expiresAt: _ttl, ...rest } = stripKeys<CorrectionIntent & { expiresAt?: number }>(
+    res.Item,
+  )!;
+  return rest;
+}
+
+/**
+ * Drop a correction's intent snapshot, only while it is the one taken at `at` (medicoach
+ * refused the correction, so the next attempt with this key snapshots afresh).
+ */
+export async function deleteCorrectionIntent(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+  at: string,
+): Promise<void> {
+  try {
+    await ddb.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: correctionIntentKey(tenant, seriesId, fixtureId, idempotencyKey),
+        ConditionExpression: '#at = :at',
+        ExpressionAttributeNames: { '#at': 'at' },
+        ExpressionAttributeValues: { ':at': at },
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) throw err;
   }
 }
 
@@ -4747,13 +4833,14 @@ export async function deleteSeriesSyncState(
   // The office's confirmations of those results go with them, and any pending correction.
   for (const c of await listResultConfirmations(tenant))
     if (c.seriesId === seriesId) keys.push(resultConfirmationKey(tenant, c.seriesId, c.fixtureId));
-  for (const i of await queryAll({
-    TableName: TABLE,
-    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-    ExpressionAttributeValues: { ':p': results.pk, ':s': `RESULTCORR#${seriesId}#` },
-    ProjectionExpression: 'pk, sk',
-  }))
-    keys.push({ pk: i.pk as string, sk: i.sk as string });
+  for (const prefix of [`RESULTCORR#${seriesId}#`, `RESULTCORRINTENT#${seriesId}#`])
+    for (const i of await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': results.pk, ':s': prefix },
+      ProjectionExpression: 'pk, sk',
+    }))
+      keys.push({ pk: i.pk as string, sk: i.sk as string });
   const scorecards = fixtureScorecardsListKey(tenant);
   for (const i of await queryAll({
     TableName: TABLE,
@@ -9539,6 +9626,29 @@ export async function putUser(user: UserProfile): Promise<void> {
     }),
   );
   await reconcileUserMarkers(user);
+}
+
+/**
+ * Set the user's display name (already normalised) on the USER# META item, and nothing else:
+ * a targeted update, so it never races a membership change the way a whole-profile put would.
+ * Only an existing profile is updated (`attribute_exists(pk)`). Returns whether it was written.
+ */
+export async function setUserDisplayName(sub: string, displayName: string): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(sub),
+        UpdateExpression: 'SET displayName = :n',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':n': displayName },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
 }
 
 /**

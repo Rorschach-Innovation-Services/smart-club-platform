@@ -461,8 +461,10 @@ the manual invite form for an unparseable file.
 
 ## `GET /me` — current user (authenticated)
 
-Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`),
-falling back to token-derived values if no `USER#` record exists yet.
+Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`, and
+`displayName` once they have given one), falling back to token-derived values if no `USER#`
+record exists yet. `displayName` is the name an admin types when correcting a result (ADR 0025):
+the correction route saves it, and the dialog prefills it from here.
 
 ## `PATCH /me` — update onboarding-seen (authenticated)
 

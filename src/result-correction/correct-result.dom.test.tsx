@@ -37,7 +37,11 @@ const okResponse: ResultCorrectionResponse = {
   syncQueued: true,
 };
 
-function open(prefills: ResultCorrectionPrefill | ResultCorrectionPrefill[], submit = vi.fn()) {
+function open(
+  prefills: ResultCorrectionPrefill | ResultCorrectionPrefill[],
+  submit = vi.fn(),
+  defaultActorName: string | null = 'Thandi Mokoena',
+) {
   const list = Array.isArray(prefills) ? prefills : [prefills];
   const load = vi.fn();
   list.forEach((p) => load.mockResolvedValueOnce(p));
@@ -54,6 +58,7 @@ function open(prefills: ResultCorrectionPrefill | ResultCorrectionPrefill[], sub
       submit={submit}
       onClose={onClose}
       onCorrected={onCorrected}
+      defaultActorName={defaultActorName ?? undefined}
     />,
   );
   return { load, submit, onClose, onCorrected };
@@ -219,9 +224,57 @@ describe('blockers', () => {
     expect(h.onClose).toHaveBeenCalled();
     const [sid, fid, body] = submit.mock.calls[0];
     expect([sid, fid]).toEqual(['s1', 'f1']);
-    expect(body).toMatchObject({ rev: 7, liveRev: 42, overwriteScorerDraft: true });
+    expect(body).toMatchObject({
+      rev: 7,
+      liveRev: 42,
+      overwriteScorerDraft: true,
+      actorName: 'Thandi Mokoena',
+    });
     expect(body.idempotencyKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
     expect(body.draft.innings[0].total.runs).toBe(31);
+  });
+});
+
+describe('your name (the actor medicoach records)', () => {
+  async function toReview(defaultActorName: string | null) {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    const h = open(testPrefill(), submit, defaultActorName);
+    await screen.findByText(/Summary scorecard/);
+    await balance(user);
+    await user.click(reviewBtn());
+    const review = screen.getByTestId('rc-review');
+    const name = within(review).getByLabelText('Your name (shown in Medicoach’s records)');
+    const confirm = within(review).getByRole('button', { name: 'Confirm correction' });
+    return { user, h, submit, name, confirm };
+  }
+
+  it('is prefilled from the profile and sent as actorName', async () => {
+    const { user, submit, name, confirm } = await toReview('Thandi Mokoena');
+    expect(name).toHaveValue('Thandi Mokoena');
+    expect(name).toBeRequired();
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    expect(submit.mock.calls[0][2].actorName).toBe('Thandi Mokoena');
+  });
+
+  it('is required: blank (or only spaces) keeps Confirm shut; a typed name is sent trimmed', async () => {
+    const { user, submit, name, confirm } = await toReview(null);
+    expect(name).toHaveValue('');
+    expect(confirm).toBeDisabled();
+    await user.type(name, '   ');
+    expect(confirm).toBeDisabled();
+    await user.type(name, 'Sipho  Dlamini ');
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    expect(submit.mock.calls[0][2].actorName).toBe('Sipho Dlamini');
+  });
+
+  it('accepts at most 80 characters', async () => {
+    const { name } = await toReview(null);
+    expect(name).toHaveAttribute('maxLength', '80');
   });
 });
 

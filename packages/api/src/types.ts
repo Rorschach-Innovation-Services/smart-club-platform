@@ -110,6 +110,11 @@ export interface UserProfile {
    * (status 'pending'). Drives the Team & Access "Active / Not signed in" pill.
    */
   lastLoginAt?: string;
+  /**
+   * The name the user goes by, as they typed it (trimmed, ≤ 80 chars, no control characters):
+   * sent to medicoach as the actor of a result correction. Absent until they give one.
+   */
+  displayName?: string;
 }
 
 /**
@@ -1515,6 +1520,29 @@ export interface PendingCorrectionConfirmation {
   appliedRecordedAt?: string;
   /** Set once the correction route audited it: a retry audits only while this is unset. */
   auditedAt?: string;
+}
+
+/**
+ * The result smart club held before a correction was sent to medicoach (contract §9), stored
+ * per idempotency key BEFORE the call. A retry with the same key reuses it, so the audit's
+ * "before" is the original result even when the cron stored the corrected one in between.
+ * Garbage-collected by DynamoDB TTL (`expiresAt`, 30 days: medicoach's idempotency binding).
+ */
+export interface CorrectionIntent {
+  seriesId: string;
+  fixtureId: string;
+  idempotencyKey: string;
+  /** null: smart club held no result for the fixture. */
+  before: {
+    homeScore: string | null;
+    awayScore: string | null;
+    winner: string | null;
+    method: string | null;
+    summary: string | null;
+    recordedAt: string | null;
+  } | null;
+  /** When the snapshot was taken (ISO). */
+  at: string;
 }
 
 /**

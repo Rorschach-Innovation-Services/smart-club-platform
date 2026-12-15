@@ -191,9 +191,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'fixture-result.unconfirm',
     entity: { type: 'fixture-result', param: ['id', 'fixtureId'] },
   },
+  // Audited by the handler, once per applied correction (`fixture-result.correct`, claimed via
+  // the pending row's `auditedAt`): a replay, a retry or a medicoach refusal changed nothing
+  // here and writes no entry. A registry action would write one for every request.
   'POST /series/:id/fixtures/:fixtureId/result/correction': {
-    action: 'fixture-result.correct',
-    entity: { type: 'fixture-result', param: ['id', 'fixtureId'] },
+    skip: 'the handler records fixture-result.correct once per applied correction',
   },
   'POST /clubs/:id/clash-hints': { skip: HINTS },
   'POST /competitions/preview': { skip: PARSE },

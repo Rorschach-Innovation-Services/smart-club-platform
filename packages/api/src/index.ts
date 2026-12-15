@@ -380,7 +380,9 @@ import type {
   Umpire,
   Scorer,
   FixtureResultView,
+  CorrectionIntent,
 } from './types.js';
+import { normalizeDisplayName } from './display-name.js';
 import { teamIdsForClub, resolveTeam } from './teams.js';
 import { applySetSide, orphanSides, parseSetSide } from './set-side.js';
 import { orgCopy } from './branding.js';
@@ -8974,6 +8976,9 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
     !(typeof body.liveRev === 'number' && Number.isInteger(body.liveRev) && body.liveRev >= 0)
   )
     throw new HttpError(400, "liveRev must be the prefill's liveRev");
+  if (body.actorName !== undefined && typeof body.actorName !== 'string')
+    throw new HttpError(400, 'actorName must be text');
+  const actorName = typeof body.actorName === 'string' ? normalizeDisplayName(body.actorName) : '';
   const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
   const window = correctionWindow(fixture.date);
   if (!window.open)
@@ -8984,9 +8989,26 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         : 'this fixture has no date, so its result cannot be corrected here',
       { code: 'correction_window_closed', window },
     );
-  // The result smart club holds now: the audit's "before" (read BEFORE medicoach writes).
-  const before = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
-  const beforeView = before ? toResultView(before) : null;
+  // The audit's "before": the result smart club holds now, snapshotted per idempotency key
+  // BEFORE medicoach is asked. A retry with the same key keeps the first snapshot, so a lost
+  // answer followed by the cron storing the corrected result cannot turn "before" into "after".
+  const held = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
+  const intent = await repo.putCorrectionIntent(ra.tenant, {
+    seriesId,
+    fixtureId,
+    idempotencyKey: body.idempotencyKey,
+    before: held
+      ? {
+          homeScore: held.homeScore ?? null,
+          awayScore: held.awayScore ?? null,
+          winner: held.winner ?? null,
+          method: held.method ?? null,
+          summary: held.summary ?? null,
+          recordedAt: held.recordedAt ?? null,
+        }
+      : null,
+    at: now(),
+  });
   const email = ra.email || 'unknown';
   let outcome: ResultCorrectionOutcome;
   try {
@@ -9002,8 +9024,8 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
           ? { overwriteScorerDraft: body.overwriteScorerDraft }
           : {}),
         draft: body.draft,
-        // Smart club keeps no display names for console users: the email names them.
-        actor: { name: email, email },
+        // The name the admin gave in the dialog; the email when they gave none.
+        actor: { name: actorName || email, email },
       },
       deps,
     );
@@ -9013,8 +9035,17 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
       });
     outcome = res.data;
   } catch (err) {
+    // A definite refusal changed nothing in medicoach, and the dialog may resend the same key
+    // with an edited card: drop the snapshot so that attempt reads "before" afresh. Kept when
+    // the outcome is unknown (5xx, unreachable) or the key is already bound to an applied
+    // correction (IDEMPOTENCY_KEY_REUSED): a retry of that one still needs the original.
+    if (err instanceof MedicoachCorrectionError && err.code !== 'IDEMPOTENCY_KEY_REUSED')
+      await repo
+        .deleteCorrectionIntent(ra.tenant, seriesId, fixtureId, body.idempotencyKey, intent.at)
+        .catch((e: unknown) => Sentry.captureException(e));
     return correctionHttpError(err);
   }
+  if (actorName) await rememberDisplayName(ra.sub, actorName);
   // The pending "confirmed for the admin" names the EXACT result medicoach stamped
   // (`result.recordedAt`): only that result is ever confirmed in the admin's name. No result
   // (§1 would report none) ⇒ nothing to confirm. The row is also the audit's once-only marker:
@@ -9049,7 +9080,12 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
       );
   }
   // Audit before confirming: an entry recorded here is flushed even if the confirmation throws.
-  if (audit) auditResultCorrection(series, fixtureId, beforeView, outcome);
+  // The route is a `skip` in the registry, so this is the ONLY entry the request writes: one
+  // per applied correction; a replay, a retry or a refusal records nothing and writes nothing.
+  if (audit) {
+    auditSet({ action: 'fixture-result.correct' });
+    auditResultCorrection(series, fixtureId, intent.before, outcome);
+  }
   if (ours) {
     // The cron may already have stored the corrected result while medicoach answered.
     const current = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
@@ -9060,6 +9096,20 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
 });
 
 /**
+ * Keep the name an admin gave in the correction dialog on their profile (`displayName`), so the
+ * next correction prefills it. Best effort, after medicoach accepted the correction: a failure
+ * only means the name is asked for again. Written only when it differs.
+ */
+async function rememberDisplayName(sub: string, displayName: string): Promise<void> {
+  try {
+    const user = await repo.getUser(sub);
+    if (user && user.displayName !== displayName) await repo.setUserDisplayName(sub, displayName);
+  } catch (err) {
+    Sentry.captureException(err);
+  }
+}
+
+/**
  * Audit a result correction (target `fixture-result`, op `correct`): scores, winner, method
  * and result line before → after. "Before" is what smart club held (the line: medicoach's
  * `previousResultText`, i.e. §1's summary before); "after" is medicoach's `result`, exactly what
@@ -9068,7 +9118,7 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
 function auditResultCorrection(
   series: Series,
   fixtureId: string,
-  before: FixtureResultView | null,
+  before: CorrectionIntent['before'],
   outcome: ResultCorrectionOutcome,
 ): void {
   safeAudit(() => {

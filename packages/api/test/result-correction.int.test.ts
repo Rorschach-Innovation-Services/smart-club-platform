@@ -12,7 +12,11 @@
  *  Errors     — medicoach's 422/409 pass through with status, code and extras; 5xx and
  *               unreachable are 502 `medicoach_unreachable`.
  *  Audit      — `fixture-result.correct` with scores, winner, method and result line before →
- *               after (after = medicoach's `result`); a retried correction is not recorded twice.
+ *               after (after = medicoach's `result`): exactly ONE entry per applied correction;
+ *               a replay, a retry or a refusal writes none. "Before" is snapshotted per key
+ *               before medicoach is asked, so a lost answer + cron + retry keeps the original.
+ *  Actor      — the dialog's name (normalised) is medicoach's `actor.name` and is kept as the
+ *               admin's `displayName`; without one, the email.
  *  Confirm    — ONLY the result medicoach stamped (`result.recordedAt`) is confirmed for the
  *               admin when the sync lands it, once; any other result (a scorer's) stays
  *               unconfirmed and reads "changed since confirmed"; a result the cron stored while
@@ -251,6 +255,14 @@ const resultOf = async (fixtureId: string) => {
 
 const correctionPath = (fixtureId: string, seriesId = 's-cor') =>
   `/series/${seriesId}/fixtures/${fixtureId}/result/correction`;
+
+/** How many `fixture-result.correct` entries the fixture-result `id` has. */
+const correctEntryCount = async (id: string) =>
+  (
+    await json<{ items: AuditEntry[] }>(
+      call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent(id)}?limit=50`),
+    )
+  ).items.filter((e) => e.action === 'fixture-result.correct').length;
 
 before(async () => {
   stub = createServer((req, res) => {
@@ -583,15 +595,15 @@ describe('submitting a correction', () => {
     const page = await json<{ items: AuditEntry[] }>(
       call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent('s-cor#f1')}?limit=50`),
     );
-    // The first attempt audited it (auditedAt is set): the retry's entry carries no diff.
+    // The first attempt audited it (auditedAt is set): the retry writes no entry at all.
     assert.ok(pendingBefore?.auditedAt);
     const corrects = page.items.filter((e) => e.action === 'fixture-result.correct');
-    assert.equal(corrects.length, 2);
+    assert.equal(corrects.length, 1);
     const { detail } = await json<{ detail: AuditDetail | null }>(
       call('GET', `/admin/audit/entry/${encodeURIComponent(corrects[0].at)}/${corrects[0].id}`),
     );
     assert.equal(corrects[0].targets.find((t) => t.id === 's-cor#f1')?.op, 'correct');
-    assert.deepEqual(detail?.targets.find((t) => t.id === 's-cor#f1')?.changes ?? [], []);
+    assert.ok((detail?.targets.find((t) => t.id === 's-cor#f1')?.changes ?? []).length > 0);
   });
 
   test('a corrected result the cron stored while medicoach answered is confirmed at once', async () => {
@@ -684,6 +696,7 @@ describe('medicoach refusals pass through', () => {
   for (const [code, status, extra] of cases)
     test(`${status} ${code}: same status, code and extras; nothing armed, no sync queued`, async () => {
       const pendingBefore = await repo.getPendingCorrection(T, 's-cor', 'f1');
+      const entriesBefore = await correctEntryCount('s-cor#f1');
       reply = () => ({ status, body: { error: `medicoach says ${code}`, code, ...extra } });
       const body = await json<Record<string, unknown>>(
         call('POST', correctionPath('f1'), draftBody(`key-${code.toLowerCase().slice(0, 20)}`)),
@@ -692,6 +705,7 @@ describe('medicoach refusals pass through', () => {
       assert.deepEqual(body, { error: `medicoach says ${code}`, code, ...extra });
       assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
       assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
+      assert.equal(await correctEntryCount('s-cor#f1'), entriesBefore, 'no audit entry');
     });
 
   test("liveRev (the prefill's live-book revision) is forwarded as sent, null included", async () => {
@@ -716,6 +730,7 @@ describe('medicoach refusals pass through', () => {
   });
 
   test('a medicoach 5xx or an unreachable medicoach is 502 medicoach_unreachable', async () => {
+    const entriesBefore = await correctEntryCount('s-cor#f1');
     reply = () => ({ status: 503, body: { error: 'down' } });
     const down = await json<{ code: string }>(
       call('POST', correctionPath('f1'), draftBody('key-5xx-0001')),
@@ -733,6 +748,98 @@ describe('medicoach refusals pass through', () => {
       process.env.MEDICOACH_SYNC_URL = stubUrl;
     }
     assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+    // Nothing is known to have changed: the 502s write no audit entry either.
+    assert.equal(await correctEntryCount('s-cor#f1'), entriesBefore);
+  });
+});
+
+describe("the actor: the admin's name, not their email", () => {
+  const ADMIN2 = devAuth('sub-admin-2', 'second@union.test', [
+    { tenantId: T, role: 'admin', clubIds: [] },
+  ]);
+  before(async () => {
+    await repo.putSeries(T, series('s-actor'));
+    await repo.putUser({
+      sub: 'sub-admin',
+      email: 'office@union.test',
+      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    } as Parameters<typeof repo.putUser>[0]);
+  });
+  const actorSent = () => JSON.parse(seen[seen.length - 1].body).actor;
+
+  test('the name is forwarded as actor.name (normalised) and kept as the profile displayName, shown by /me', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0001', { actorName: '  Thandi\u0007   Mokoena \n' }),
+      ),
+    );
+    assert.deepEqual(actorSent(), { name: 'Thandi Mokoena', email: 'office@union.test' });
+    assert.equal((await repo.getUser('sub-admin'))?.displayName, 'Thandi Mokoena');
+    const me = await json<{ displayName?: string }>(call('GET', '/me'));
+    assert.equal(me.displayName, 'Thandi Mokoena');
+  });
+
+  test('a long name is capped at 80 characters; a changed name replaces the saved one', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    const long = 'N'.repeat(100);
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0002', { actorName: long }),
+      ),
+    );
+    assert.equal(actorSent().name, 'N'.repeat(80));
+    assert.equal((await repo.getUser('sub-admin'))?.displayName, 'N'.repeat(80));
+  });
+
+  test('a refused correction does not save the name', async () => {
+    reply = () => ({ status: 409, body: { error: 'draft open', code: 'SCORER_DRAFT_OPEN' } });
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0003', { actorName: 'Someone Else' }),
+      ),
+      409,
+    );
+    assert.equal((await repo.getUser('sub-admin'))?.displayName, 'N'.repeat(80));
+  });
+
+  test('no name (or a blank one) falls back to the email; a profile that does not exist is not created', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0004', { actorName: ' \t ' }),
+        ADMIN2,
+      ),
+    );
+    assert.deepEqual(actorSent(), { name: 'second@union.test', email: 'second@union.test' });
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0005', { actorName: 'Second Admin' }),
+        ADMIN2,
+      ),
+    );
+    assert.equal(actorSent().name, 'Second Admin');
+    assert.equal(await repo.getUser('sub-admin-2'), null);
+  });
+
+  test('a non-text actorName is a 400 and medicoach is never asked', async () => {
+    seen = [];
+    await json(
+      call('POST', correctionPath('f1', 's-actor'), draftBody('key-actor-0006', { actorName: 7 })),
+      400,
+    );
+    assert.equal(seen.length, 0);
   });
 });
 
@@ -745,8 +852,8 @@ describe('partial failures and delayed retries', () => {
   });
 
   /**
-   * The correction entries for a fixture, each with its diff. Every request is an entry (the
-   * route is audited); the diff is what the route records once per correction.
+   * The correction entries for a fixture, each with its diff. Only an applied correction is an
+   * entry (the handler records it once); replays, retries and refusals write none.
    */
   const corrections = async (id: string) => {
     const page = await json<{ items: AuditEntry[] }>(
@@ -819,12 +926,10 @@ describe('partial failures and delayed retries', () => {
     pending = await repo.getPendingCorrection(T, 's-pf', 'f1');
     assert.ok(pending?.appliedAt);
 
-    // Two requests, two entries; the diff is recorded exactly once (by the failed attempt).
+    // Two requests, ONE entry, with the diff (recorded by the attempt that failed later on).
     const entries = await corrections('s-pf#f1');
-    assert.equal(entries.length, 2);
-    const diffs = withDiff(entries);
-    assert.equal(diffs.length, 1);
-    assert.ok(diffs[0].some((c) => c.field === 'summary'));
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].some((c) => c.field === 'summary'));
   });
 
   test("a delayed retry of an older key never replaces the newer correction's pending row", async () => {
@@ -851,10 +956,107 @@ describe('partial failures and delayed retries', () => {
     await json(call('POST', correctionPath('f1', 's-stale'), draftBody('key-stale-k1')));
     assert.deepEqual(await repo.getPendingCorrection(T, 's-stale', 'f1'), k2Row);
     assert.equal(k2Row?.expectedRecordedAt, '2026-12-14T11:00:00.000Z');
-    // K1 and K2 each recorded their diff once; the late replay records none.
+    // K1 and K2 each recorded their diff once; the late replay writes no entry.
     const entries = await corrections('s-stale#f1');
-    assert.equal(entries.length, 3);
+    assert.equal(entries.length, 2);
     assert.equal(withDiff(entries).length, 2);
+  });
+
+  test('a lost answer, the cron storing the corrected result, then the retry: "before" is the ORIGINAL result', async () => {
+    await repo.putSeries(T, series('s-lost'));
+    await repo.putFixtureResultIfNewer(T, stored('s-lost', 'f1', R0));
+    // Medicoach applies the correction, but its answer never arrives (smart club sees a 5xx).
+    reply = () => ({ status: 503, body: { error: 'gateway timeout' } });
+    await json(call('POST', correctionPath('f1', 's-lost'), draftBody('key-lost-0001')), 502);
+    const snap = await repo.getCorrectionIntent(T, 's-lost', 'f1', 'key-lost-0001');
+    assert.equal(snap?.before?.recordedAt, R0, 'the snapshot survives an unknown outcome');
+    assert.equal((await corrections('s-lost#f1')).length, 0, 'no entry for the lost attempt');
+    // The cron stores the corrected result before the retry arrives.
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-lost', 'f1', R1),
+      homeScore: '148/8 (20)',
+      awayScore: '150/7 (20)',
+      winner: 'away',
+      summary: 'Beta CC won by 2 runs',
+    });
+    // The retry: medicoach replays the correction it already applied.
+    reply = () => ({ status: 200, body: outcome({ replay: true }) });
+    await json(call('POST', correctionPath('f1', 's-lost'), draftBody('key-lost-0001')));
+    const entries = await corrections('s-lost#f1');
+    assert.equal(entries.length, 1);
+    const byField = new Map(entries[0].map((c) => [c.field, c]));
+    assert.deepEqual(byField.get('homeScore'), {
+      field: 'homeScore',
+      from: '150/4 (20)',
+      to: '148/8 (20)',
+    });
+    assert.deepEqual(byField.get('awayScore'), {
+      field: 'awayScore',
+      from: '149/9 (20)',
+      to: '150/7 (20)',
+    });
+    assert.deepEqual(byField.get('winner'), { field: 'winner', from: 'home', to: 'away' });
+    // A second retry of the same key changes nothing and writes nothing.
+    await json(call('POST', correctionPath('f1', 's-lost'), draftBody('key-lost-0001')));
+    assert.equal((await corrections('s-lost#f1')).length, 1);
+  });
+
+  test('a refusal drops the snapshot, so the same key re-sent after an edit snapshots afresh', async () => {
+    await repo.putSeries(T, series('s-refuse'));
+    await repo.putFixtureResultIfNewer(T, stored('s-refuse', 'f1', R0));
+    reply = () => ({
+      status: 422,
+      body: { error: 'unbalanced', code: 'CRICKET_SUMMARY_UNBALANCED', reconcile: {} },
+    });
+    await json(call('POST', correctionPath('f1', 's-refuse'), draftBody('key-refuse-001')), 422);
+    assert.equal(await repo.getCorrectionIntent(T, 's-refuse', 'f1', 'key-refuse-001'), null);
+    assert.equal((await corrections('s-refuse#f1')).length, 0, 'a refusal writes no entry');
+    // Meanwhile a scorer's newer result lands; the edited card is sent with the same key.
+    const R_SCORER = '2026-12-14T08:00:00.000Z';
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-refuse', 'f1', R_SCORER),
+      homeScore: '151/4 (20)',
+    });
+    reply = () => ({ status: 200, body: outcome() });
+    await json(call('POST', correctionPath('f1', 's-refuse'), draftBody('key-refuse-001')));
+    const snap = await repo.getCorrectionIntent(T, 's-refuse', 'f1', 'key-refuse-001');
+    assert.equal(snap?.before?.recordedAt, R_SCORER);
+    const entries = await corrections('s-refuse#f1');
+    assert.equal(entries.length, 1);
+    assert.deepEqual(
+      entries[0].find((c) => c.field === 'homeScore'),
+      { field: 'homeScore', from: '151/4 (20)', to: '148/8 (20)' },
+    );
+  });
+
+  test('IDEMPOTENCY_KEY_REUSED keeps the snapshot: the key belongs to an applied correction', async () => {
+    await repo.putSeries(T, series('s-reuse'));
+    await repo.putFixtureResultIfNewer(T, stored('s-reuse', 'f1', R0));
+    reply = () => ({ status: 409, body: { error: 'reused', code: 'IDEMPOTENCY_KEY_REUSED' } });
+    await json(call('POST', correctionPath('f1', 's-reuse'), draftBody('key-reuse-0001')), 409);
+    const snap = await repo.getCorrectionIntent(T, 's-reuse', 'f1', 'key-reuse-0001');
+    assert.equal(snap?.before?.recordedAt, R0);
+    assert.equal(typeof (snap as unknown as { expiresAt?: number }).expiresAt, 'undefined');
+    // Garbage collection: the item carries the table's TTL attribute, 30 days after the snapshot.
+    const { DynamoDBDocumentClient, GetCommand } = await import('@aws-sdk/lib-dynamodb');
+    const { DynamoDBClient } = await import('@aws-sdk/client-dynamodb');
+    const { correctionIntentKey } = await import('../src/keys.js');
+    const raw = await DynamoDBDocumentClient.from(
+      new DynamoDBClient({
+        endpoint: process.env.DYNAMO_ENDPOINT,
+        region: 'localhost',
+        credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+      }),
+    ).send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: correctionIntentKey(T, 's-reuse', 'f1', 'key-reuse-0001'),
+      }),
+    );
+    assert.equal(
+      raw.Item?.expiresAt,
+      Math.floor(Date.parse(snap!.at) / 1000) + repo.CORRECTION_INTENT_TTL_SECONDS,
+    );
   });
 });
 
@@ -906,11 +1108,19 @@ describe('the pending "confirm for the admin"', () => {
     assert.equal(await repo.getResultConfirmation(T, 's-cor', 'f-unit'), null);
   });
 
-  test('deleting the series takes the pending correction with it', async () => {
+  test('deleting the series takes the pending correction and the intent snapshots with it', async () => {
     await repo.putSeries(T, series('s-gone'));
     await repo.putPendingCorrection(T, { ...base(), seriesId: 's-gone', fixtureId: 'f1' });
+    await repo.putCorrectionIntent(T, {
+      seriesId: 's-gone',
+      fixtureId: 'f1',
+      idempotencyKey: 'key-gone-0001',
+      before: null,
+      at: '2026-12-14T10:00:00.000Z',
+    });
     assert.equal((await call('DELETE', '/series/s-gone')).status, 200);
     assert.equal(await repo.getPendingCorrection(T, 's-gone', 'f1'), null);
+    assert.equal(await repo.getCorrectionIntent(T, 's-gone', 'f1', 'key-gone-0001'), null);
   });
 });
 

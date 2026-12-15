@@ -138,34 +138,79 @@ medicoach's `summaryValidatorProbe()`, and the vendor script records the same ha
 probe as `VALIDATOR_SHA`. On a mismatch the editor still works but logs a warning and sends one
 Sentry message so someone re-vendors.
 
+It is also caught locally, before a deploy. `src/result-correction/vendor-drift.test.ts`, part of
+the root vitest run, bundles medicoach's module from `MC_DIR` (default `../medicoach`) in memory,
+using the vendor script's own code (`scripts/mc-summary-bundle.mjs`). It hashes the probe and
+fails if the hash differs from `VALIDATOR_SHA`, naming `npm run vendor:mc-summary`. It is
+skipped, with the reason in the test name, when there is no checkout at `MC_DIR` or the checkout
+predates §9 (no probe). The deploy runbook (`docs/guides/deploy-and-spike.md`) runs it first.
+
 ### Audit
 
 Smart club audits the POST (ADR 0023) as a `fixture-result` target, op `correct`, with summary,
-scores, winner and method before and after. A retry it already recorded writes no diff.
+scores, winner and method before and after: exactly one entry per applied correction. The route
+is a `skip` in the audit registry, so the middleware writes only what the handler records. The
+handler records (`auditSet` + `auditTarget`) only when this request claims the pending row's
+`auditedAt`, or, when there is no row to track, when medicoach did not answer `replay`. Nothing
+else writes an entry: a retry or a replay, a medicoach refusal (4xx: nothing changed), or
+medicoach unreachable (5xx: unknown; the retry with the same key records it).
+
+There is no "started" row (that is only for `bulk` routes). One would close as `failed` on
+every refusal, which is the noise this removes. A correction that commits in medicoach but whose
+request dies before the claim is recorded by the retry, which the dialog sends with the same key
+and medicoach answers as a replay. The remaining hole is narrow: the claim is written but the
+process dies before the middleware flushes. That correction then has no smart club entry, and
+medicoach's audit still records it.
+
+"Before" is the result smart club held when the correction was first sent, not when the answer
+came back. Before calling medicoach the route writes an intent snapshot,
+`RESULTCORRINTENT#<series>#<fixture>#<key>` in the `FIXRESULT` partition:
+`{ idempotencyKey, before: { homeScore, awayScore, winner, method, summary, recordedAt } | null,
+at }`, written `attribute_not_exists`. A retry with the same key reads the first snapshot, so a
+lost answer followed by the cron storing the corrected result cannot turn "before" into "after".
+A definite medicoach refusal (any §9 error except `IDEMPOTENCY_KEY_REUSED`) deletes the snapshot
+taken at that `at`. The dialog keeps one key per opening and resends it with the edited card,
+and that attempt must snapshot afresh. The snapshot expires through the table's DynamoDB TTL
+(`expiresAt`, 30 days, medicoach's idempotency binding), and deleting the series deletes it.
 Medicoach audits `CRICKET_SUMMARY_SC_CORRECTION`, plus `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`
 when an override was cleared, recording the actor.
 
 ## Consequences
 
-- **The actor's name is the admin's email.** Smart club keeps no display names for console users,
-  so `actor.name` and `actor.email` are both the email. Medicoach stores it as the card's
-  `confirmedBy` (`smartclub:<email>`) and in its audit rows. It is personal data, never logged or
-  sent to Sentry.
+- **The actor is the admin's own name.** The dialog's review step requires "Your name (shown in
+  Medicoach's records)". It is prefilled from the profile's `displayName` (`GET /me`) and sent
+  as `actorName`. The API normalises it (control characters removed, whitespace collapsed,
+  trimmed, at most 80 characters) and sends `actor: { name: actorName || email, email }`. After
+  medicoach accepts the correction, the API saves the name as the profile's `displayName` (a
+  targeted update, best effort, only when it differs, never creating a profile). Medicoach
+  stores the name in the card's `confirmedBy` and its audit rows. Both the name and the email are
+  personal data, never logged or sent to Sentry. A caller that sends no name (an older SPA)
+  still gets the email.
+- **Medicoach binds the key to the body, actor included.** If medicoach's answer is lost and
+  the admin then edits their name before retrying, the retry is a different body and comes back
+  409 `IDEMPOTENCY_KEY_REUSED`. The correction stands and the retry is only refused.
 - **A medicoach audit row can be lost.** Medicoach writes its audit row after the transaction
   commits and before the tail. If the process dies between the commit and the audit, the
   correction stands without it, and a replay finishes the tail but does not write the audit again.
   Smart club's own audit entry still names the admin.
+- **A smart club audit entry can be lost, narrowly.** Smart club claims `auditedAt` and then the
+  middleware flushes the entry after the response. A Lambda that dies between the two leaves the
+  correction without a smart club entry, and a retry does not write it again. Medicoach's audit
+  still records it.
 - **Bundle size.** The vendored validator is about 226 KB (`index.js`). The correction dialog is
   lazy-loaded (`React.lazy` in `FixturesHub.tsx`), so only an admin who opens it pays for it.
 - **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
   endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
   unused until smart club calls them.
-- Re-vendoring is a manual step whenever medicoach changes the summary module. The Sentry warning
-  is the only signal that it was missed.
+- **Re-vendoring is still manual, and drift is now caught locally.** The drift test fails the
+  root vitest run when `MC_DIR` holds a §9 medicoach whose validator differs from the vendored
+  copy. It is skipped when `MC_DIR` has no §9 module, which includes today's `../medicoach` on
+  `development` until §9 merges there, so it only protects someone who points it at the
+  medicoach being deployed. The deploy runbook says to do that. The Sentry warning remains the
+  production signal.
 - A correction in the last minutes of the window can pass smart club's pre-check and still be
   refused by medicoach (fixture timezone versus SAST, clock skew). Medicoach's 409 is shown as
   the same "outside the window" message.
-- If medicoach's first answer is lost and the cron stores the corrected result before the retry
-  arrives, smart club's audit "before" values are read after the correction landed, so they can
-  equal the "after" values. `previousResultText`, which comes from medicoach, still shows the true
-  prior result.
+- **Closed:** a retried request no longer writes an extra, diff-less audit entry. A lost answer
+  followed by the cron storing the corrected result no longer makes the audit's "before" equal
+  its "after" (the intent snapshot).

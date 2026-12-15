@@ -75,6 +75,11 @@ export interface ResultCorrectionSubmitBody {
   idempotencyKey: string;
   /** Replace an open scorer draft in medicoach (otherwise 409 SCORER_DRAFT_OPEN). */
   overwriteScorerDraft?: boolean;
+  /**
+   * The admin's name as medicoach should record it (the dialog requires it). Trimmed, control
+   * characters removed, capped at 80; blank ⇒ the admin's email. Saved as their `displayName`.
+   */
+  actorName?: string;
 }
 
 /**

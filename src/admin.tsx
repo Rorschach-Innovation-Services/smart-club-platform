@@ -396,6 +396,7 @@ interface AdminFixturesProps {
   /** Result correction with medicoach's summary scorecard (contract §9); admins only. */
   onLoadCorrection?: HubManage['onLoadCorrection'];
   onSubmitCorrection?: HubManage['onSubmitCorrection'];
+  myDisplayName?: HubManage['myDisplayName'];
 }
 
 // Export row shape shared by the per-series and whole-season exports — the same
@@ -581,6 +582,7 @@ export function AdminFixtures({
   onUnconfirmResult,
   onLoadCorrection,
   onSubmitCorrection,
+  myDisplayName,
   loadNotifyStatus = api.getOfficialsNotifyStatus,
 }: AdminFixturesProps) {
   const vt = useVertical().terms;
@@ -659,6 +661,7 @@ export function AdminFixtures({
       onUnconfirmResult,
       onLoadCorrection,
       onSubmitCorrection,
+      myDisplayName,
       toast,
       loadNotifyStatus: onSaveOfficials || onSaveScorers ? loadNotifyStatus : undefined,
     },

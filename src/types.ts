@@ -299,6 +299,8 @@ export interface UserProfile {
   onboardingSeen: Record<string, boolean>;
   /** First-ever sign-in (ISO). Absent ⇒ invited but never signed in ('pending'). */
   lastLoginAt?: string;
+  /** The name they go by (≤ 80 chars): the actor medicoach shows for a result correction. */
+  displayName?: string;
 }
 
 /** A short how-to-use-the-app tutorial video, surfaced on the public /tutorials page. */

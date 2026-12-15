@@ -12,11 +12,16 @@
  *
  * The draft lives here only (no autosave): Cancel leaves medicoach untouched. One idempotency
  * key per opening, so a retried submit is never applied twice.
+ *
+ * The review step asks for the admin's name (required, prefilled from their profile's
+ * `displayName`): medicoach records it as who made the correction, and the API keeps it on the
+ * profile for next time.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Btn, Modal } from '../atoms';
 import { ErrorBox } from '../FixtureManage';
 import { Sentry } from '../sentry';
+import { DISPLAY_NAME_MAX, normalizeDisplayName } from '../../packages/api/src/display-name';
 import type {
   ResultCorrectionPrefill,
   ResultCorrectionResponse,
@@ -54,6 +59,8 @@ export interface CorrectResultDialogProps {
   onClose: () => void;
   /** Medicoach confirmed the correction (the dialog closes itself). */
   onCorrected: (res: ResultCorrectionResponse) => void;
+  /** The admin's saved `displayName` (from /me): prefills "Your name". */
+  defaultActorName?: string;
 }
 
 type Step = SummaryConfirmBlockerStep;
@@ -95,8 +102,15 @@ export function CorrectResultDialog({
   submit,
   onClose,
   onCorrected,
+  defaultActorName,
 }: CorrectResultDialogProps) {
   const [idempotencyKey] = useState(newIdempotencyKey);
+  const [actorName, setActorName] = useState(defaultActorName ?? '');
+  const actorTouched = useRef(false);
+  // The profile may arrive after the dialog opened: take it unless the admin already typed.
+  useEffect(() => {
+    if (!actorTouched.current && defaultActorName) setActorName(defaultActorName);
+  }, [defaultActorName]);
   const [prefill, setPrefill] = useState<ResultCorrectionPrefill | null>(null);
   const [initial, setInitial] = useState<SummaryDraftCard | null>(null);
   const [draft, setDraft] = useState<SummaryDraftCard | null>(null);
@@ -172,6 +186,7 @@ export function CorrectResultDialog({
   const needsOverwrite = !!prefill?.openScorerDraft && !overwrite;
   const confirmable = !!status?.confirmable && !oversReasonMissing && blockers.length === 0;
   const canReview = windowOpen && confirmable && !needsOverwrite;
+  const actorNameClean = normalizeDisplayName(actorName);
   const dirty = draft !== initial;
 
   const edit = (fn: (d: SummaryDraftCard) => SummaryDraftCard) => {
@@ -180,7 +195,7 @@ export function CorrectResultDialog({
   };
 
   async function confirm() {
-    if (!prefill || !draft || !canReview) return;
+    if (!prefill || !draft || !canReview || !actorNameClean) return;
     setBusy(true);
     setErr(null);
     try {
@@ -190,6 +205,7 @@ export function CorrectResultDialog({
         liveRev: prefill.liveRev ?? null,
         idempotencyKey,
         ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
+        actorName: actorNameClean,
       });
       onCorrected(res);
       onClose();
@@ -268,12 +284,34 @@ export function CorrectResultDialog({
           Now: <strong>{now}</strong>
         </span>
       </div>
+      <label className="fm-field">
+        Your name (shown in Medicoach&rsquo;s records)
+        <input
+          type="text"
+          autoComplete="name"
+          required
+          maxLength={DISPLAY_NAME_MAX}
+          value={actorName}
+          disabled={busy}
+          aria-invalid={actorNameClean ? undefined : true}
+          data-testid="rc-actor-name"
+          onChange={(e) => {
+            actorTouched.current = true;
+            setActorName(e.currentTarget.value);
+          }}
+        />
+      </label>
       {errorBox(err)}
       <div className="rc-foot-actions">
         <Btn tone="outline" type="button" onClick={() => setReviewing(false)} disabled={busy}>
           Back to the scorecard
         </Btn>
-        <Btn tone="ink" type="button" onClick={() => void confirm()} disabled={busy || !canReview}>
+        <Btn
+          tone="ink"
+          type="button"
+          onClick={() => void confirm()}
+          disabled={busy || !canReview || !actorNameClean}
+        >
           {busy ? 'Confirming…' : 'Confirm correction'}
         </Btn>
       </div>

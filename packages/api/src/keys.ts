@@ -566,6 +566,22 @@ export const pendingCorrectionKey = (tenant: string, seriesId: string, fixtureId
   sk: `RESULTCORR#${seriesId}#${fixtureId}`,
 });
 
+/**
+ * A correction's intent snapshot (contract §9): the result smart club held BEFORE asking
+ * medicoach, one item per idempotency key, written before the call so a retry with the same
+ * key audits against the original "before". Same partition (tenant erasure takes it); the
+ * `RESULTCORRINTENT#` prefix never matches a `RESULTCORR#<series>#` query.
+ */
+export const correctionIntentKey = (
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORRINTENT#${seriesId}#${fixtureId}#${idempotencyKey}`,
+});
+
 export const resultConfirmationsListKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#FIXRESULT`,
   skPrefix: 'RESULTCONF#',
