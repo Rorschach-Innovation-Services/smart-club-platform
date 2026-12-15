@@ -725,6 +725,7 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   "roster": [ { "id": "string", "name": "string" } ],
   "draft": { /* SummaryDraftCard */ },
   "rev": 0,
+  "liveRev": 0 | null,
   "origin": "summary" | "live" | "manual" | "none",
   "openScorerDraft": false,
   "overridden": false,
@@ -742,6 +743,10 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   and method (`manual`); else an empty card (`none`). A scorer's open draft is never the prefill; it is
   flagged by `openScorerDraft`.
 - `rev`: send it back in the POST. 0 when the fixture has no summary yet.
+- `liveRev`: the ball-by-ball book's revision when the POST would SUPERSEDE a live book (the scoring
+  match exists and is not a summary match; `origin` is then normally `live`), else `null`. Send it
+  back in the POST: a ball recorded after the GET moves it, and the POST is refused. An unfinished
+  book (stalled, rained off, abandoned) is superseded like any other, as long as it did not move.
 - `overridden`: a medicoach administrator set this fixture's result. A correction CLEARS that override.
 - `currentResult`: the result §1 reports for the fixture right now (`summary` and `method` as §1 sends
   them), or null when it reports none.
@@ -758,7 +763,7 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
 
 Body:
 ```jsonc
-{ "tenant": "string", "rev": 0, "idempotencyKey": "uuid",
+{ "tenant": "string", "rev": 0, "liveRev": 0, "idempotencyKey": "uuid",
   "overwriteScorerDraft": false, "draft": { /* SummaryDraftCard, strict-valid */ },
   "actor": { "name": "string", "email": "string" } }
 ```
@@ -786,10 +791,17 @@ Body:
   `recordedAt` = the `resultRecordedAt` the correction stamped, i.e. the `recordedAt` §1 will carry for
   it. Store these values as they are: they equal the feed's byte for byte. (`summary` is a string here;
   should §1 ever send `null` for it, this carries `""`.) `null` only if §1 would report no result.
+- `liveRev` (optional): the GET's `liveRev`. REQUIRED, and must equal the book's current revision,
+  when the correction supersedes a live book; ignored otherwise (send the GET's `null`, or omit it).
+  It is part of the body an `idempotencyKey` is bound to.
 - `replay: true`: this `idempotencyKey` was already applied with the SAME body. The stored outcome
-  (including `result`) is returned and nothing is written. Keys are honoured for 30 days.
+  (including `result`) is returned and the correction is not written again. Keys are honoured for 30
+  days. If the first request's follow-up (below) did not finish — it failed or timed out after the
+  card was committed — the replay finishes it before answering, so retrying a 5xx or a timeout with
+  the SAME key and body is always safe and is how the §1 stamp is guaranteed.
 - What a correction does, in ONE all-or-nothing write: confirms the card on the scoring match (fenced
-  on `rev`), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
+  on `rev`, on `liveRev` when superseding a book, and on the fixture's override as read — none, or
+  exactly the one shown as `overridden`), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
   save is refused; the balls are kept but never read), claims the fixture for the card when it was not
   yet its result (replacing a typed result), and CLEARS an administrator's result override (the override
   marker and the book's lock together). Then the usual result follow-up runs (standings, §1 stamp, the
@@ -808,7 +820,7 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 409 | CORRECTION_WINDOW_CLOSED | `window` | outside the window, or undated |
 | 409 | NO_MC_TEAM | | as GET |
 | 409 | SCORER_DRAFT_OPEN | | a scorer's draft is open and `overwriteScorerDraft` is not `true` |
-| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current) | the card, the fixture's link or its override changed since the GET: re-GET |
+| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded, or `liveRev` missing), the fixture's link, or its override (one set, or replaced) changed since the GET: re-GET |
 | 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | | the winner would change and a game fed by it was played |
 | 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body |
 | 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, or the fixture is Time Cricket |
@@ -816,7 +828,9 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 400 | BAD_REQUEST | `issues` (zod) | the body is malformed |
 
 Order of checks: replay → window → validity / balance / team sheet / downstream → open scorer draft →
-the write. A refused request writes nothing.
+`liveRev` / override fences → the write (which re-asserts `rev`, `liveRev` and the override). A
+refused request writes nothing; a summary match created for a correction that is then refused is
+removed again.
 
 ## WhatsApp status forwarding (medicoach → smart club)
 
