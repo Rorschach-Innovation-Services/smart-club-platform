@@ -1576,6 +1576,15 @@ function Shell({
       .confirmResult(seriesId, fixtureId, recordedAt)
       .finally(() => invalidate(qk.series()));
   }
+  // Polls started by result corrections run under this controller; it is aborted (and
+  // replaced) on unmount, sign-out (the user changes) or a tenant switch, so no poll keeps
+  // refetching for a session that has gone.
+  const correctionPollAbort = useRef(new AbortController());
+  useEffect(() => {
+    const ctrl = new AbortController();
+    correctionPollAbort.current = ctrl;
+    return () => ctrl.abort();
+  }, [hostTenantId, userEmail]);
   // Result correction (contract §9): the dialog shows refusals itself. On success the API has
   // queued a sync run; refetch the series every 3 s (up to 45 s) until the fixture carries the
   // exact result medicoach stamped, so the Results tab shows the correction without a reload.
@@ -1587,6 +1596,8 @@ function Shell({
     const res = await api.submitResultCorrection(seriesId, fixtureId, body);
     invalidate(qk.audit());
     const expected = res.corrected.result?.recordedAt;
+    // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
+    const signal = correctionPollAbort.current.signal;
     void (async () => {
       await invalidate(qk.series());
       if (!expected) return;
@@ -1605,7 +1616,7 @@ function Shell({
           await invalidate(qk.series());
           return landed();
         },
-        { intervalMs: 3_000, timeoutMs: 45_000 },
+        { intervalMs: 3_000, timeoutMs: 45_000, signal },
       );
     })();
     return res;

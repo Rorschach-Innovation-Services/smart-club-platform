@@ -10,8 +10,9 @@
  *  - ONLY a stored result whose `recordedAt` equals `expectedRecordedAt` is confirmed in the
  *    admin's name. Any other result (a scorer's later save, an older one) is never confirmed
  *    here and reads as "changed since confirmed" — the admin vouched for one result only;
- *  - once: the pending row is marked applied (conditional on the same key, not yet applied),
- *    so two concurrent sync runs confirm it once, and a retried correction never re-arms it;
+ *  - once: the confirmation is written, THEN the pending row is marked applied (conditional on
+ *    the same key, not yet applied). A failed confirmation write leaves the row unapplied, so a
+ *    later sync run or the route's retry confirms it; a retried correction never re-arms it;
  *  - PENDING_CORRECTION_TTL_MS only garbage-collects: a row still unapplied that long after
  *    the correction (its result was superseded before smart club pulled it) is deleted when a
  *    different result is stored. It never widens what gets confirmed.
@@ -72,16 +73,10 @@ export async function applyPendingCorrectionConfirmation(
     return 'other-result';
   }
   const at = now.toISOString();
-  // Claim first: only one caller confirms.
-  const claimed = await repo.markPendingCorrectionApplied(
-    tenant,
-    stored.seriesId,
-    stored.fixtureId,
-    pending.idempotencyKey,
-    at,
-    recordedAt,
-  );
-  if (!claimed) return 'already';
+  // Confirm first, then mark applied. The confirmation is idempotent for this recordedAt (the
+  // same confirmation, re-put), so if it throws the row stays unapplied and the next caller (a
+  // sync run, or the route's retry) confirms it; marking first would strand it applied but
+  // unconfirmed. Two concurrent callers may both write the same confirmation; only one claims.
   await repo.putResultConfirmation(tenant, {
     seriesId: stored.seriesId,
     fixtureId: stored.fixtureId,
@@ -90,5 +85,13 @@ export async function applyPendingCorrectionConfirmation(
     confirmedBy: pending.correctedBy,
     note: CORRECTION_CONFIRM_NOTE,
   });
-  return 'applied';
+  const claimed = await repo.markPendingCorrectionApplied(
+    tenant,
+    stored.seriesId,
+    stored.fixtureId,
+    pending.idempotencyKey,
+    at,
+    recordedAt,
+  );
+  return claimed ? 'applied' : 'already';
 }

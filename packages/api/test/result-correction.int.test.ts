@@ -583,6 +583,8 @@ describe('submitting a correction', () => {
     const page = await json<{ items: AuditEntry[] }>(
       call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent('s-cor#f1')}?limit=50`),
     );
+    // The first attempt audited it (auditedAt is set): the retry's entry carries no diff.
+    assert.ok(pendingBefore?.auditedAt);
     const corrects = page.items.filter((e) => e.action === 'fixture-result.correct');
     assert.equal(corrects.length, 2);
     const { detail } = await json<{ detail: AuditDetail | null }>(
@@ -735,6 +737,126 @@ describe('medicoach refusals pass through', () => {
 });
 
 /* ───────────────────────────── Pending confirmation rules ───────────────────────────── */
+
+describe('partial failures and delayed retries', () => {
+  before(async () => {
+    await repo.putSeries(T, series('s-pf'));
+    await repo.putSeries(T, series('s-stale'));
+  });
+
+  /**
+   * The correction entries for a fixture, each with its diff. Every request is an entry (the
+   * route is audited); the diff is what the route records once per correction.
+   */
+  const corrections = async (id: string) => {
+    const page = await json<{ items: AuditEntry[] }>(
+      call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent(id)}?limit=50`),
+    );
+    const out: AuditChange[][] = [];
+    for (const e of page.items.filter((x) => x.action === 'fixture-result.correct')) {
+      const { detail } = await json<{ detail: AuditDetail | null }>(
+        call('GET', `/admin/audit/entry/${encodeURIComponent(e.at)}/${e.id}`),
+      );
+      out.push(detail?.targets.find((t) => t.id === id)?.changes ?? []);
+    }
+    return out;
+  };
+  const withDiff = (entries: AuditChange[][]) => entries.filter((c) => c.length > 0);
+
+  /** Run `fn` with the first RESULTCONF# write for `seriesId` failing (once). */
+  async function withConfirmationFailingOnce<T>(seriesId: string, fn: () => Promise<T>) {
+    const { DynamoDBDocumentClient } = await import('@aws-sdk/lib-dynamodb');
+    const proto = DynamoDBDocumentClient.prototype as unknown as {
+      send: (cmd: unknown, ...rest: unknown[]) => Promise<unknown>;
+    };
+    const original = proto.send;
+    let failed = 0;
+    proto.send = function (this: unknown, cmd: unknown, ...rest: unknown[]) {
+      const c = cmd as { input: { Item?: { sk?: string } }; constructor: { name: string } };
+      if (
+        failed === 0 &&
+        c.constructor.name === 'PutCommand' &&
+        c.input.Item?.sk?.startsWith(`RESULTCONF#${seriesId}#`)
+      ) {
+        failed++;
+        return Promise.reject(new Error('ProvisionedThroughputExceededException'));
+      }
+      return original.call(this, cmd, ...rest);
+    };
+    try {
+      return await fn();
+    } finally {
+      proto.send = original;
+      assert.equal(failed, 1, 'the confirmation write was never attempted');
+    }
+  }
+
+  test('a confirmation write that throws is finished by the retry: confirmed and audited exactly once', async () => {
+    reply = async () => {
+      // The cron stores the corrected result while medicoach answers.
+      await repo.putFixtureResultIfNewer(T, {
+        ...stored('s-pf', 'f1', R1),
+        summary: 'Beta CC won by 2 runs',
+      });
+      return { status: 200, body: outcome() };
+    };
+    const first = await withConfirmationFailingOnce('s-pf', async () =>
+      call('POST', correctionPath('f1', 's-pf'), draftBody('key-pf-0001')),
+    );
+    assert.equal(first.status, 500, await first.text());
+    let pending = await repo.getPendingCorrection(T, 's-pf', 'f1');
+    assert.equal(pending?.idempotencyKey, 'key-pf-0001');
+    assert.equal(pending?.appliedAt, undefined, 'not marked applied without a confirmation');
+    assert.ok(pending?.auditedAt);
+    assert.equal(await repo.getResultConfirmation(T, 's-pf', 'f1'), null);
+
+    // The client retries with the same key; medicoach answers it as a replay.
+    reply = () => ({ status: 200, body: outcome({ replay: true }) });
+    await json(call('POST', correctionPath('f1', 's-pf'), draftBody('key-pf-0001')));
+    const conf = await repo.getResultConfirmation(T, 's-pf', 'f1');
+    assert.equal(conf?.confirmedBy, 'office@union.test');
+    assert.equal(conf?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
+    pending = await repo.getPendingCorrection(T, 's-pf', 'f1');
+    assert.ok(pending?.appliedAt);
+
+    // Two requests, two entries; the diff is recorded exactly once (by the failed attempt).
+    const entries = await corrections('s-pf#f1');
+    assert.equal(entries.length, 2);
+    const diffs = withDiff(entries);
+    assert.equal(diffs.length, 1);
+    assert.ok(diffs[0].some((c) => c.field === 'summary'));
+  });
+
+  test("a delayed retry of an older key never replaces the newer correction's pending row", async () => {
+    const K1_STAMP = '2026-12-14T10:00:00Z';
+    const K2_STAMP = '2026-12-14T11:00:00Z';
+    reply = () => ({
+      status: 200,
+      body: outcome({ result: correctedResult(K1_STAMP, 'K1') }),
+    });
+    await json(call('POST', correctionPath('f1', 's-stale'), draftBody('key-stale-k1')));
+    reply = () => ({
+      status: 200,
+      body: outcome({ result: correctedResult(K2_STAMP, 'K2') }),
+    });
+    await json(call('POST', correctionPath('f1', 's-stale'), draftBody('key-stale-k2')));
+    const k2Row = await repo.getPendingCorrection(T, 's-stale', 'f1');
+    assert.equal(k2Row?.idempotencyKey, 'key-stale-k2');
+
+    // K1's retry arrives late: medicoach replays K1's (older) answer.
+    reply = () => ({
+      status: 200,
+      body: outcome({ replay: true, result: correctedResult(K1_STAMP, 'K1') }),
+    });
+    await json(call('POST', correctionPath('f1', 's-stale'), draftBody('key-stale-k1')));
+    assert.deepEqual(await repo.getPendingCorrection(T, 's-stale', 'f1'), k2Row);
+    assert.equal(k2Row?.expectedRecordedAt, '2026-12-14T11:00:00.000Z');
+    // K1 and K2 each recorded their diff once; the late replay records none.
+    const entries = await corrections('s-stale#f1');
+    assert.equal(entries.length, 3);
+    assert.equal(withDiff(entries).length, 2);
+  });
+});
 
 describe('the pending "confirm for the admin"', () => {
   const EXPECTED = '2026-12-14T10:00:30.000Z';

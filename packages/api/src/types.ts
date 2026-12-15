@@ -1513,6 +1513,8 @@ export interface PendingCorrectionConfirmation {
   appliedAt?: string;
   /** `recordedAt` of the result it confirmed. */
   appliedRecordedAt?: string;
+  /** Set once the correction route audited it: a retry audits only while this is unset. */
+  auditedAt?: string;
 }
 
 /**

@@ -9015,28 +9015,46 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   } catch (err) {
     return correctionHttpError(err);
   }
-  // A retry of a correction smart club already recorded (same key): nothing to arm or audit
-  // again. A replay smart club never recorded (its first answer was lost) is recorded now.
   // The pending "confirmed for the admin" names the EXACT result medicoach stamped
   // (`result.recordedAt`): only that result is ever confirmed in the admin's name. No result
-  // (§1 would report none) ⇒ nothing to confirm.
-  const pendingNow = await repo.getPendingCorrection(ra.tenant, seriesId, fixtureId);
-  const alreadyRecorded = pendingNow?.idempotencyKey === body.idempotencyKey;
-  if (!alreadyRecorded && outcome.result) {
-    await repo.putPendingCorrection(ra.tenant, {
-      seriesId,
-      fixtureId,
-      idempotencyKey: body.idempotencyKey,
-      correctedAt: now(),
-      correctedBy: email,
-      expectedRecordedAt: isoInstant(outcome.result.recordedAt),
-      resultText: outcome.resultText,
-    });
+  // (§1 would report none) ⇒ nothing to confirm. The row is also the audit's once-only marker:
+  //  - this key's row exists (a retry): arm nothing new, but finish what the first attempt may
+  //    not have (its audit, if `auditedAt` is unset; its confirmation, if not yet applied);
+  //  - otherwise write it, conditionally: a newer correction's row (a later stamp) is kept, so a
+  //    delayed retry of an older key never replaces it.
+  // With no row of ours to track (no result, or a newer correction holds the row), audit with
+  // the diff unless medicoach says this was a replay of a correction it already applied.
+  let ours = false;
+  let audit = !outcome.replay;
+  if (outcome.result) {
+    const pendingNow = await repo.getPendingCorrection(ra.tenant, seriesId, fixtureId);
+    ours =
+      pendingNow?.idempotencyKey === body.idempotencyKey ||
+      (await repo.putPendingCorrection(ra.tenant, {
+        seriesId,
+        fixtureId,
+        idempotencyKey: body.idempotencyKey,
+        correctedAt: now(),
+        correctedBy: email,
+        expectedRecordedAt: isoInstant(outcome.result.recordedAt),
+        resultText: outcome.resultText,
+      }));
+    if (ours)
+      audit = await repo.markPendingCorrectionAudited(
+        ra.tenant,
+        seriesId,
+        fixtureId,
+        body.idempotencyKey,
+        now(),
+      );
+  }
+  // Audit before confirming: an entry recorded here is flushed even if the confirmation throws.
+  if (audit) auditResultCorrection(series, fixtureId, beforeView, outcome);
+  if (ours) {
     // The cron may already have stored the corrected result while medicoach answered.
     const current = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
     if (current) await applyPendingCorrectionConfirmation(repo, ra.tenant, current);
   }
-  auditResultCorrection(series, fixtureId, beforeView, outcome, !alreadyRecorded);
   const syncQueued = await queueTenantSync(ra.tenant, 'result-correction');
   return c.json({ ok: true, corrected: outcome, syncQueued } satisfies ResultCorrectionResponse);
 });
@@ -9045,14 +9063,13 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
  * Audit a result correction (target `fixture-result`, op `correct`): scores, winner, method
  * and result line before → after. "Before" is what smart club held (the line: medicoach's
  * `previousResultText`, i.e. §1's summary before); "after" is medicoach's `result`, exactly what
- * the sync will store. `withDiff` false (a retry smart club already recorded): no diff.
+ * the sync will store. Recorded once per correction (the route decides when).
  */
 function auditResultCorrection(
   series: Series,
   fixtureId: string,
   before: FixtureResultView | null,
   outcome: ResultCorrectionOutcome,
-  withDiff: boolean,
 ): void {
   safeAudit(() => {
     const fixture = ((series.fixtures ?? []) as Array<Record<string, unknown>>).find(
@@ -9071,25 +9088,23 @@ function auditResultCorrection(
       id: `${series.id}#${fixtureId}`,
       ...(match.label ? match : {}),
       op: 'correct',
-      changes: withDiff
-        ? diffFields(
-            {
-              summary: outcome.previousResultText ?? before?.summary ?? null,
-              homeScore: before?.homeScore ?? null,
-              awayScore: before?.awayScore ?? null,
-              winner: before?.winner ?? null,
-              method: before?.method ?? null,
-            },
-            {
-              summary: outcome.result?.summary ?? null,
-              homeScore: outcome.result?.homeScore ?? null,
-              awayScore: outcome.result?.awayScore ?? null,
-              winner: outcome.result?.winner ?? null,
-              method: outcome.result?.method ?? null,
-            },
-            { fields: ['summary', 'homeScore', 'awayScore', 'winner', 'method'] },
-          )
-        : [],
+      changes: diffFields(
+        {
+          summary: outcome.previousResultText ?? before?.summary ?? null,
+          homeScore: before?.homeScore ?? null,
+          awayScore: before?.awayScore ?? null,
+          winner: before?.winner ?? null,
+          method: before?.method ?? null,
+        },
+        {
+          summary: outcome.result?.summary ?? null,
+          homeScore: outcome.result?.homeScore ?? null,
+          awayScore: outcome.result?.awayScore ?? null,
+          winner: outcome.result?.winner ?? null,
+          method: outcome.result?.method ?? null,
+        },
+        { fields: ['summary', 'homeScore', 'awayScore', 'winner', 'method'] },
+      ),
       mentions: [{ type: 'series', id: String(series.id), label: series.name }],
     });
   });

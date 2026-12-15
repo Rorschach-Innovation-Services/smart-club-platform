@@ -35,4 +35,30 @@ describe('pollUntil', () => {
     await expect(done).resolves.toBe(false);
     expect(calls).toBe(4);
   });
+
+  it('stops at once when aborted (unmount, sign-out, tenant switch): no further checks', async () => {
+    vi.useFakeTimers();
+    const ctrl = new AbortController();
+    let calls = 0;
+    const done = pollUntil(() => (++calls, false), {
+      intervalMs: 3000,
+      timeoutMs: 45000,
+      signal: ctrl.signal,
+    });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(calls).toBe(2);
+    ctrl.abort();
+    await expect(done).resolves.toBe(false);
+    await vi.advanceTimersByTimeAsync(45000);
+    expect(calls).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('never checks when the signal is already aborted', async () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    const check = vi.fn(() => true);
+    await expect(pollUntil(check, { signal: ctrl.signal })).resolves.toBe(false);
+    expect(check).not.toHaveBeenCalled();
+  });
 });

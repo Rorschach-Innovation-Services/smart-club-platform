@@ -15,19 +15,34 @@ export function sameInstant(a: string | null | undefined, b: string | null | und
 /**
  * Call `check` now and then every `intervalMs` until it answers true or `timeoutMs` has passed.
  * Resolves true when the condition was met, false on timeout. A failing check counts as "not yet".
+ * An aborted `signal` (unmount, sign-out, tenant switch) stops it at once: it resolves false and
+ * never calls `check` again.
  */
 export async function pollUntil(
   check: () => Promise<boolean> | boolean,
-  { intervalMs = 3_000, timeoutMs = 45_000 }: { intervalMs?: number; timeoutMs?: number } = {},
+  {
+    intervalMs = 3_000,
+    timeoutMs = 45_000,
+    signal,
+  }: { intervalMs?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
+    if (signal?.aborted) return false;
     try {
       if (await check()) return true;
     } catch {
       /* a failed refetch is just "not yet" */
     }
-    if (Date.now() + intervalMs > deadline) return false;
-    await new Promise((r) => setTimeout(r, intervalMs));
+    if (signal?.aborted || Date.now() + intervalMs > deadline) return false;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, intervalMs);
+      signal?.addEventListener('abort', done, { once: true });
+    });
   }
 }

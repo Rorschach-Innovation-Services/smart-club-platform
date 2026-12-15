@@ -96,8 +96,8 @@ export function ErrorBox({ err }: { err: ReturnType<typeof explainWriteError> | 
       <div>{err.text}</div>
       {err.clashes && (
         <ul>
-          {err.clashes.map((c) => (
-            <li key={c}>{c}</li>
+          {err.clashes.map((c, i) => (
+            <li key={`${i}:${c}`}>{c}</li>
           ))}
         </ul>
       )}

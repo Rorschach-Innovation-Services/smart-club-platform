@@ -1718,17 +1718,62 @@ export async function getPendingCorrection(
   return stripKeys<PendingCorrectionConfirmation>(res.Item);
 }
 
-/** Replace the fixture's pending correction (the newest correction wins). */
+/**
+ * Write the fixture's pending correction, only when there is none, it is this same correction
+ * (same key), or it names an OLDER corrected result (`expectedRecordedAt`, canonical ISO, so the
+ * string compare is chronological). The newest correction wins: a delayed retry of an older
+ * correction never replaces a newer one's row. Returns whether the row was written.
+ */
 export async function putPendingCorrection(
   tenant: string,
   pending: PendingCorrectionConfirmation,
-): Promise<void> {
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...pendingCorrectionKey(tenant, pending.seriesId, pending.fixtureId), ...pending },
-    }),
-  );
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...pendingCorrectionKey(tenant, pending.seriesId, pending.fixtureId), ...pending },
+        ConditionExpression:
+          'attribute_not_exists(sk) OR idempotencyKey = :k OR expectedRecordedAt < :e',
+        ExpressionAttributeValues: {
+          ':k': pending.idempotencyKey,
+          ':e': pending.expectedRecordedAt,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Claim the audit of a pending correction: sets `auditedAt` only while it is still the same
+ * correction and not yet audited. Returns whether this call claimed it (and so must audit).
+ */
+export async function markPendingCorrectionAudited(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+  auditedAt: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
+        UpdateExpression: 'SET auditedAt = :a',
+        ConditionExpression: 'idempotencyKey = :k AND attribute_not_exists(auditedAt)',
+        ExpressionAttributeValues: { ':a': auditedAt, ':k': idempotencyKey },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
 }
 
 /**
