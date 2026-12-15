@@ -84,7 +84,7 @@ const schemaFor = (file: string) =>
 describe('contract examples', () => {
   const files = readdirSync(EXAMPLES).filter((f) => f.endsWith('.json'));
 
-  test('all eighteen shared examples are present', () => {
+  test('all nineteen shared examples are present', () => {
     assert.deepEqual(files.sort(), [
       'changes-knockout-reschedule.json',
       'changes-live-result.json',
@@ -103,6 +103,7 @@ describe('contract examples', () => {
       'schedule-push-create-delete-response.json',
       'schedule-push-request.json',
       'schedule-push-response.json',
+      'scorecard-ball-detail.json',
       'scorecard-live-match.json',
     ]);
   });
@@ -221,7 +222,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      'd7a70a79f3891d353f5629e7b72c01ac6bde924248e2c7ffdb19d97ad4968f5f',
+      '8ff3c95a05f6bc25b692a40db293fa1068b369d45862c24890fe5596037f2758',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
@@ -256,6 +257,8 @@ describe('shared contract checksum', () => {
       '449cb674ff66463c265628bedd98e7c8553a061d090950ab97db8e389e54d91f',
     'medicoach-sync-examples/schedule-push-response.json':
       '866e6f3d00ba1f2de54d7f0e56f201d53d62f1dd51d5ccf6892a3baf583713aa',
+    'medicoach-sync-examples/scorecard-ball-detail.json':
+      'cf17c3830631a96160edbb99f64c8a9c3f623d738300f1882299e4787bc02f97',
     'medicoach-sync-examples/scorecard-live-match.json':
       'a65e2ae06a10de53a59b33a441a297d568ceb51a00e81e98e00c6c2e93d311af',
   };

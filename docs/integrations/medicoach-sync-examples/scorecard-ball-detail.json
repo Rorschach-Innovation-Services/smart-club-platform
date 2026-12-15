@@ -1,0 +1,113 @@
+{
+  "available": true,
+  "matchId": "3f9c2a4e-8b1d-4c6a-9e2f-5a7b8c9d0e1f",
+  "innings": [
+    {
+      "battingTeamName": "Umzinto",
+      "totalRuns": 17,
+      "wickets": 2,
+      "overs": "1.2",
+      "extras": {
+        "byes": 2,
+        "legByes": 1,
+        "wides": 1,
+        "noBalls": 1,
+        "penalties": 0,
+        "total": 5
+      },
+      "batters": [
+        {
+          "order": 1,
+          "name": "A. Smith",
+          "runs": 4,
+          "ballsFaced": 3,
+          "fours": 1,
+          "sixes": 0,
+          "strikeRate": 133.33,
+          "howOut": "run out (E. Dlamini)",
+          "dismissal": "run out",
+          "dots": 2
+        },
+        {
+          "order": 2,
+          "name": "B. Jones",
+          "runs": 2,
+          "ballsFaced": 4,
+          "fours": 0,
+          "sixes": 0,
+          "strikeRate": 50,
+          "howOut": "not out",
+          "dots": 2
+        },
+        {
+          "order": 3,
+          "name": "C. Naidoo",
+          "runs": 6,
+          "ballsFaced": 2,
+          "fours": 0,
+          "sixes": 1,
+          "strikeRate": 300,
+          "howOut": "c E. Dlamini b G. Patel",
+          "dismissal": "caught",
+          "dots": 1
+        }
+      ],
+      "bowlers": [
+        {
+          "order": 1,
+          "name": "D. Mokoena",
+          "overs": "1.0",
+          "maidens": 0,
+          "runsConceded": 8,
+          "wickets": 0,
+          "economy": 8,
+          "wides": 1,
+          "noBalls": 1,
+          "dots": 4
+        },
+        {
+          "order": 2,
+          "name": "G. Patel",
+          "overs": "0.2",
+          "maidens": 0,
+          "runsConceded": 6,
+          "wickets": 1,
+          "economy": 18,
+          "wides": 0,
+          "noBalls": 0,
+          "dots": 1
+        }
+      ],
+      "fallOfWickets": [
+        {
+          "wicket": 1,
+          "runs": 9,
+          "overs": "0.5",
+          "batterName": "A. Smith"
+        },
+        {
+          "wicket": 2,
+          "runs": 17,
+          "overs": "1.2",
+          "batterName": "C. Naidoo"
+        }
+      ],
+      "perOver": [
+        [1, 11, 1],
+        [2, 6, 1]
+      ],
+      "balls": [
+        [0, 1, "A. Smith", "D. Mokoena", 4, "", 0, 0, 5],
+        [0, 2, "A. Smith", "D. Mokoena", 0, "wd", 1, 0, -1],
+        [0, 3, "A. Smith", "D. Mokoena", 0, "", 0, 0, -1],
+        [0, 4, "A. Smith", "D. Mokoena", 0, "lb", 1, 0, -1],
+        [0, 5, "B. Jones", "D. Mokoena", 2, "", 0, 0, 6],
+        [0, 6, "B. Jones", "D. Mokoena", 0, "nb", 1, 0, -1],
+        [0, 7, "B. Jones", "D. Mokoena", 0, "", 0, 1, -1],
+        [0, 8, "B. Jones", "D. Mokoena", 0, "b", 2, 0, -1],
+        [1, 1, "C. Naidoo", "G. Patel", 6, "", 0, 0, 7],
+        [1, 2, "C. Naidoo", "G. Patel", 0, "", 0, 1, -1]
+      ]
+    }
+  ]
+}
