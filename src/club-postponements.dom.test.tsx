@@ -5,7 +5,7 @@
  * mocked. A `.dom.` suite because `club.tsx` (ClubFixturesView) imports leaflet, which reads
  * `window` at module load.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, waitFor, within } from '@testing-library/react';
 import { renderWithProviders } from './test-utils';
 
@@ -114,6 +114,19 @@ function req(over: Record<string, unknown> = {}) {
   } as never;
 }
 
+/**
+ * The fixtures above are dated March 2027 and the views only offer Postpone (and its date
+ * pickers) for fixtures still ahead, so pin "today" to before them — on the real clock
+ * these suites would start failing on 2027-03-15. Only Date is faked; timers stay real.
+ */
+function pinTodayBeforeFixtures() {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-03-01T08:00:00Z'));
+  });
+  afterEach(() => vi.useRealTimers());
+}
+
 describe('needsAttention / postponementAttentionCount', () => {
   it('counts open requests awaiting this side and unacknowledged union rulings', () => {
     expect(needsAttention(req(), 'home-club')).toBe(true);
@@ -141,6 +154,8 @@ describe('needsAttention / postponementAttentionCount', () => {
 });
 
 describe('RequestPostponementModal', () => {
+  pinTodayBeforeFixtures();
+
   beforeEach(() => {
     vi.mocked(createPostponement).mockReset();
     vi.mocked(getClashHints).mockClear();
@@ -224,6 +239,8 @@ describe('RequestPostponementModal', () => {
 });
 
 describe('PostponementsPanel', () => {
+  pinTodayBeforeFixtures();
+
   beforeEach(() => {
     for (const fn of [
       acceptPostponement,
@@ -401,6 +418,8 @@ describe('PostponementsPanel', () => {
 });
 
 describe('ClubFixturesView — postponement wiring', () => {
+  pinTodayBeforeFixtures();
+
   function renderFixtures(postponements?: unknown) {
     return renderWithProviders(
       <ClubFixturesView
