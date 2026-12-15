@@ -96,13 +96,15 @@ refused with "Not a recognised export: …".
 Professional team needs the **Franchise** setting as well as the pro uploads. A team counts
 as a squad from 3 uploaded matches. Professional team tells you which case you are in:
 
-- no franchise set: "Set <client>'s franchise first." with the number of squads in the
-  uploads and a **Set the franchise** button, which opens the data page at the settings with
+- no franchise set: "Set <client>’s franchise first." with the teams the uploaded matches
+  name ("The uploads name Hawks and Kestrels, but none is shown as <client>’s until…"; when
+  no team has 3 matches yet it adds "A squad needs at least 3 matches.") and a **Set the
+  franchise** button, which opens the data page at the settings with
   the **Franchise** field ready;
 - the franchise has 1 or 2 uploaded matches: "“Lions” has 2 uploaded matches; a squad shows
   from 3."
 - no squad matches the franchise: "None of the squads in the uploaded scorecards is
-  <client>'s franchise (“Lions”)."
+  <client>’s franchise (“Lions”)."
 
 ## Settings
 
@@ -145,7 +147,7 @@ in its competitions, Schools the school matches, Professional team the franchise
 Pathways everything across the stages. A tab with nothing shows a grey 0; hover a count for
 what it counts. If Player scouting has no competitions but other areas have data, it says "No
 synced scorecards or WebSports uploads for <client> yet. The counts on the tabs above show
-where <client>'s data is."
+where <client>’s data is."
 
 With nothing at all for the client, each area shows a card headed "No scorecards or uploads
 for <client> yet", one line on what feeds each area, and an **Add data** button that opens the
@@ -161,7 +163,7 @@ shows at once; if the server refuses it, it is undone and the page says, for exa
 again." (**Dismiss** clears it). A list holds up to 2,000 entries.
 
 These lists used to be kept in each browser. If yours still has some for this client, the
-header shows "N saved entries from this browser" with **Move to <client>'s shared lists**
+header shows "N saved entries from this browser" with **Move to <client>’s shared lists**
 (entries already on the shared list are left as they are) and **Discard**.
 
 ### Players moving clubs

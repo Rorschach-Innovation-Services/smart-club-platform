@@ -10,6 +10,7 @@ import { Icon, Pill } from '../atoms';
 import type { ScoutPool } from './scout-pool';
 import { focusEvents, focusPools, isOurFranchise } from './scouting-focus';
 import { useScoutingData } from './data';
+import { possessive } from './possessive';
 import type { ScoutTrackStatus } from './source-types';
 import { AddDataLink, NeedsReport } from './notices';
 import {
@@ -313,7 +314,8 @@ const useAllProMatches = () => useScoutingData().proMatches;
 
 export function ProTeamPage() {
   const data = useScoutingData();
-  if (data.loading) return <div className="ss-empty">Loading {data.client.name}’s scorecards…</div>;
+  if (data.loading)
+    return <div className="ss-empty">Loading {possessive(data.client.name)} scorecards…</div>;
   return <ProTeamView />;
 }
 
@@ -341,6 +343,16 @@ function ProTeamView() {
         : 0,
     [all, focus],
   );
+  // The teams the uploaded matches name ("Hawks and Kestrels"), for the set-the-franchise note:
+  // detectSquads needs MIN_SQUAD_MATCHES, so a squad count alone can read 0 beside a real upload.
+  const uploadedTeams = useMemo(() => {
+    const names = [...new Set(all.flatMap((m) => [shortTeam(m.home), shortTeam(m.away)]))];
+    return names.length > 4
+      ? `${names.slice(0, 4).join(', ')} and ${names.length - 4} more`
+      : names.length > 1
+        ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
+        : names[0] || 'no teams';
+  }, [all]);
   const pools = useMemo(() => focusPools(focus, data.pools), [focus, data.pools]);
   const events = useMemo(
     () => focusEvents(focus, data.events, data.pools),
@@ -402,10 +414,11 @@ function ProTeamView() {
         ) : !focus.franchise ? (
           <div className="sc-cta" role="region" aria-label="Set the franchise">
             <p>
-              <strong>Set {data.client.name}&apos;s franchise first.</strong> The uploads hold{' '}
-              {allSquads.length} squad{allSquads.length === 1 ? '' : 's'}, but none is shown as{' '}
-              {data.client.name}&apos;s until the Scouting settings name the franchise as it appears
-              in team names (e.g. “Lions” for DP World Lions).
+              <strong>Set {possessive(data.client.name)} franchise first.</strong> The uploads name{' '}
+              {uploadedTeams}, but none is shown as {possessive(data.client.name)} until the
+              Scouting settings name the franchise as it appears in team names (e.g. “Lions” for DP
+              World Lions).
+              {!allSquads.length && ` A squad needs at least ${MIN_SQUAD_MATCHES} matches.`}
             </p>
             <AddDataLink section="settings" label="Set the franchise" tone="teal" />
           </div>
@@ -416,7 +429,8 @@ function ProTeamView() {
           </p>
         ) : (
           <p>
-            None of the squads in the uploaded scorecards is {data.client.name}’s franchise (“
+            None of the squads in the uploaded scorecards is {possessive(data.client.name)}{' '}
+            franchise (“
             {focus.franchise}”).
           </p>
         )}

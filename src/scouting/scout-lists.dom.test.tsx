@@ -162,7 +162,7 @@ describe('moving this browser’s old lists', () => {
     // Nothing is uploaded until the operator asks.
     expect(loaders.calls.filter((c) => c.startsWith('list:'))).toEqual([]);
     await user.click(
-      within(offer).getByRole('button', { name: "Move to Test Club's shared lists" }),
+      within(offer).getByRole('button', { name: 'Move to Test Club’s shared lists' }),
     );
     await waitFor(() =>
       expect(p.scope.queryByRole('region', { name: 'Saved entries from this browser' })).toBeNull(),

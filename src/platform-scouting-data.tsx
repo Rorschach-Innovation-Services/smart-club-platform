@@ -29,6 +29,7 @@ import {
 } from './platform-scouting';
 import { ScoutingDataProvider, useScoutingData } from './scouting/data';
 import { fetchFileTextFresh } from './scouting/file-text';
+import { possessive } from './scouting/possessive';
 import { shortTeam } from './scouting/pro-scorecards';
 import { planImport, type PlanItem } from './scouting/match-import';
 import type {
@@ -770,7 +771,7 @@ function SettingsCard({
   return (
     <Card
       title="Scouting settings"
-      sub={`What counts as ${name}'s own in the uploaded files. Lists take one entry per line (or comma-separated).`}
+      sub={`What counts as ${possessive(name)} own in the uploaded files. Lists take one entry per line (or comma-separated).`}
     >
       <SettingsField
         id="sc-franchise"
@@ -986,8 +987,8 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
           Scouting <em>data</em>
         </h1>
         <p className="ph-desc">
-          The CSVs {name}&apos;s scouting dashboards read, and the settings that say which teams are{' '}
-          {name}&apos;s own.
+          The CSVs {possessive(name)} scouting dashboards read, and the settings that say which
+          teams are {possessive(name)} own.
         </p>
       </div>
       <div className="ph-actions">
@@ -1039,9 +1040,9 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
         <div className="settings-layout">
           {!settings.franchise && (
             <div className="insights-callout sc-setup-first" role="note">
-              <strong>Set up {name} first.</strong> Name {name}&apos;s franchise below (as it
-              appears in the pro scorecards&apos; team names) so Professional team knows which
-              squads are {name}&apos;s, then upload. The fields suggest names found in {name}&apos;s
+              <strong>Set up {name} first.</strong> Name {possessive(name)} franchise below (as it
+              appears in the pro scorecards’ team names) so Professional team knows which squads are{' '}
+              {possessive(name)}, then upload. The fields suggest names found in {possessive(name)}
               data.
             </div>
           )}

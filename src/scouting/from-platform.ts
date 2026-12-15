@@ -28,6 +28,7 @@
  * from the first innings' side and count as guessed.
  */
 import { planImport, readFile, type ReadFile } from './match-import';
+import { possessive } from './possessive';
 import {
   ageOf,
   clubName,
@@ -542,7 +543,7 @@ export function websportsEvent(
       games: 0,
       note: own.size
         ? `${file.name}: no game by a ${client.name} side — nothing kept.`
-        : `${file.name}: no side has ${settings.websportsMinLeagueGames}+ league games in ${client.name}'s results, so none of its games can be told apart — upload a results export first.`,
+        : `${file.name}: no side has ${settings.websportsMinLeagueGames}+ league games in ${possessive(client.name)} results, so none of its games can be told apart — upload a results export first.`,
     };
   const sides = [
     ...new Set(games.flatMap((g) => [g.home, g.away, ...(g.innings ?? []).map((i) => i.bat)])),

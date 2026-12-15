@@ -12,6 +12,7 @@
 import { useMemo, useState } from 'react';
 import { Btn } from '../atoms';
 import { scopedKey, useScoutingData } from './data';
+import { possessive } from './possessive';
 import type { ScoutListChange, ScoutListName, ScoutTrackStatus } from './source-types';
 
 /** The keys on one shared list, oldest first. */
@@ -125,7 +126,7 @@ export function ScoutListsNotice() {
             {n} saved {n === 1 ? 'entry' : 'entries'} from this browser
           </span>
           <Btn tone="outline" size="sm" type="button" disabled={busy} onClick={move}>
-            {busy ? 'Moving…' : `Move to ${client.name}'s shared lists`}
+            {busy ? 'Moving…' : `Move to ${possessive(client.name)} shared lists`}
           </Btn>
           <Btn tone="ghost" size="sm" type="button" disabled={busy} onClick={discard}>
             Discard

@@ -11,6 +11,7 @@ import {
   hawksPair,
   type Ball,
 } from '../src/scouting/__fixtures__/pro-csv-fixtures';
+import { possessive } from '../src/scouting/possessive';
 import {
   API_BASE,
   RUN,
@@ -1040,7 +1041,7 @@ test('settings come first and suggest names from the uploads; each area’s tab 
   // Professional team says to set the franchise, and takes you to it.
   await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}&view=pro`);
   const cta = page.getByRole('region', { name: 'Set the franchise' });
-  await expect(cta).toContainText(`Set ${name}'s franchise first.`, { timeout: 30_000 });
+  await expect(cta).toContainText(`Set ${possessive(name)} franchise first.`, { timeout: 30_000 });
   await cta.getByRole('button', { name: 'Set the franchise' }).click();
   await expect(page).toHaveURL(/\/scouting\/data#scouting-settings$/);
 

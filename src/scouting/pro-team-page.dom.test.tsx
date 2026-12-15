@@ -273,10 +273,24 @@ describe('the client’s franchise', () => {
     });
     expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
     const cta = screen.getByRole('region', { name: 'Set the franchise' });
-    expect(cta).toHaveTextContent(/Set Test Club's franchise first/);
+    expect(cta).toHaveTextContent(/Set Test Club’s franchise first/);
     // Straight to the settings on the data page.
     await userEvent.setup().click(within(cta).getByRole('button', { name: 'Set the franchise' }));
     expect(openData).toHaveBeenCalledWith('settings');
+  });
+
+  it('names the teams in one uploaded match when no franchise is set, not a squad count', async () => {
+    // Coastal Kestrels v Highveld Hawks: one match, too few for any squad.
+    await renderScouting(<ProTeamPage />, {
+      source: { files: [proFile(SAMPLE_PRO_MATCHES.slice(0, 1))], settings: { unions: [] } },
+      route: '/platform/tenants/testclub/scouting?view=pro',
+    });
+    const cta = screen.getByRole('region', { name: 'Set the franchise' });
+    expect(cta).toHaveTextContent(
+      'The uploads name Kestrels and Hawks, but none is shown as Test Club’s until',
+    );
+    expect(cta).toHaveTextContent('A squad needs at least 3 matches.');
+    expect(cta).not.toHaveTextContent(/\d+ squads?/);
   });
 
   it('says how many matches the franchise has when there are too few for a squad', async () => {

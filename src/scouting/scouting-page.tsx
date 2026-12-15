@@ -26,6 +26,7 @@ import { ExportButton, PrintButton, PrintFoot, PrintFrame } from './export-actio
 import { leaderboardSheets, watchShortlistSheets } from './export-sheets';
 import { ScoutListsNotice } from './scout-lists';
 import type { ScoutPlayer, ScoutingEvent, ScoutProfile } from './types';
+import { possessive } from './possessive';
 import {
   LEADERS,
   leaderDef,
@@ -1113,7 +1114,7 @@ export function OperatorScoutingPage() {
       </div>
 
       {data.loading ? (
-        <div className="ss-empty">Loading {orgName}’s scouting data…</div>
+        <div className="ss-empty">Loading {possessive(orgName)} scouting data…</div>
       ) : data.empty ? (
         <NoDataYet />
       ) : view === 'pro' ? (
@@ -1125,7 +1126,7 @@ export function OperatorScoutingPage() {
       ) : !event ? (
         <div className="ss-empty">
           No synced scorecards or WebSports uploads for {orgName} yet. The counts on the tabs above
-          show where {orgName}&apos;s data is.
+          show where {possessive(orgName)} data is.
         </div>
       ) : (
         <>
