@@ -1,88 +1,79 @@
-# Scouting: Schools, Pathways and the Lions dashboard
+# Scouting: Schools, Pathways and the client's own view
 
-**Status:** prototype, October 2026. Frontend only: no API, schema or infra changes. Ships with
-invented sample data; real data is git-ignored (see _Data_).
+**Status:** operator-only, per client (December 2026). The design is
+[ADR 0025](../architecture/0025-operator-scouting.md); how to run it for a client is the
+[operator guide](../guides/scouting.md). This doc covers the method. The first version
+(October 2026) was a standalone prototype with sample data; that model is gone.
 
 ## Read this first (two minutes)
 
-**What it adds.** The Scouting page gains two areas and one behaviour:
+**What it covers.** Two of the four Scouting areas, and how a client's own view works:
 
-| Area                   | URL              | What it is                                                                                                                                                                                                                     |
-| ---------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **Schools**            | `?view=schools`  | School cricket from the union's results export, laid out like Player scouting (ladders, leaderboards, maps, teams, shortlist).                                                                                                 |
-| **Pathways**           | `?view=pathways` | Milestones (the bar at each stage), **Players** (performance and participation by age bracket), **Route to professional** (where each player is, came from, and where the pipeline leaks), Improvers, and the pyramid beneath. |
-| **A union's own view** | any              | For the `lions` tenant, every Scouting area shows the Lions only. Other tenants see everything.                                                                                                                                |
+| Area                      | URL              | What it is                                                                                                                                                                                                                     |
+| ------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Schools**               | `?view=schools`  | School cricket from the client's results, laid out like Player scouting (ladders, leaderboards, maps, teams, shortlist).                                                                                                       |
+| **Pathways**              | `?view=pathways` | Milestones (the bar at each stage), **Players** (performance and participation by age bracket), **Route to professional** (where each player is, came from, and where the pipeline leaks), Improvers, and the pyramid beneath. |
+| **The client's own view** | any              | Every area shows the client's own players, sides and franchise, as its Scouting settings define them.                                                                                                                          |
 
-**To run it.** `npm run dev:local:demo`, sign in as admin, open Scouting. With no real data it
-shows the invented "Highveld" sample and says so. To see the Lions view, sign in to the `lions`
-tenant (`?tenant=lions` on a bare host).
+**To run it.** An operator opens `/platform/tenants/<slug>/scouting` for a client with the
+`scouting` flag on. With no data it says "No scorecards or uploads for <client> yet" and links
+to the data page. There is no sample data outside tests.
 
-**To check it.** `npm run typecheck && npx vitest run` (1,773 tests on a fresh clone). Nothing in `packages/api`
-changed. `eslint`: 0 errors, the same 103 pre-existing warnings as `main`.
+**To check it.** `npx vitest run src/scouting && npm run typecheck && npm run lint`.
 
-**What needs a decision from you.** Nothing to deploy differently. Two things to know:
+**Files, in reading order.** All under `src/scouting/`.
 
-1. Real data (scorecards, results, the national report) is read from `src/scouting-local/`,
-   which is git-ignored. A production build made on a machine that has that folder bundles the
-   data into the JS. The match library (API, PR #4) is the right home for scorecards; results
-   exports and the report still need an upload path. See _Open points_.
-2. To give another union its own view, add one line to `FOCUS_BY_TENANT` in
-   `src/scouting-focus.ts`.
-
-**Files, in reading order.**
-
-| File                             | Role                                                                                      |
-| -------------------------------- | ----------------------------------------------------------------------------------------- |
-| `src/scouting-focus.ts`          | The union filter (`FOCUS_BY_TENANT`, `focusEvents`, `focusPools`, `isOurFranchise`).      |
-| `src/pathways.ts`                | Reads a results export; tiers, ages, formats, clubs; ladders, summaries, pipeline. Pure.  |
-| `src/milestones.ts`              | Stages, the bar at each stage, ratings within a stage, outliers, improvers. Pure.         |
-| `src/websports.ts`               | Reads a WebSports ball-by-ball export into the match shape. Pure.                         |
-| `src/scouting-build.ts`          | Builds a scouting event from scorecards or from a report's players. Pure.                 |
-| `src/results-scouting.tsx`       | The Schools page and the pyramid page (one component, optional site lock).                |
-| `src/pathways-page.tsx`          | The Pathways page (Milestones · Players · Route to professional · Improvers · Pyramid).   |
-| `src/journeys.ts`                | Player journeys: tallies, bracket benchmarks, outliers, climbers, flow, funnel. Pure.     |
-| `src/journeys-sample.ts`         | The invented players (seeded, stable) behind the sample views.                            |
-| `src/journeys-data.ts`           | Real player records from `scouting-local/journeys*.ts`, or the sample.                    |
-| `src/journeys-page.tsx`          | The Players and Route to professional views.                                              |
-| `src/journeys-charts.tsx`        | Bracket ladder, participation, boom and bust, innings columns, flow, funnel, route strip. |
-| `src/pathways-charts.tsx`        | Pyramid, heat grid, weekly columns, milestone ladder, stage strips, percentile track.     |
-| `src/scouting-page.tsx`          | The area switch (Player scouting · Schools · Professional team · Pathways).               |
-| `scripts/websports-for-union.ts` | Keeps a union's games from a WebSports export; writes them into `scouting-local/`.        |
-
-Everything with a `.test.ts` / `.dom.test.tsx` beside it is tested on invented data.
+| File                   | Role                                                                                                      |
+| ---------------------- | --------------------------------------------------------------------------------------------------------- |
+| `data.tsx`             | `ScoutingDataProvider`: loads the client's data and files; the dependency audit is its top comment.       |
+| `from-platform.ts`     | Maps derived scorecards and fixtures, and parses uploaded files, into the shapes below. Pure.             |
+| `scouting-focus.ts`    | The client's own view (`focusOf`, `focusEvents`, `focusPools`, `isOurFranchise`), from settings.          |
+| `pathways.ts`          | Reads a results export; tiers, ages, formats, clubs; ladders, summaries, pipeline. Pure.                  |
+| `milestones.ts`        | Stages, the bar at each stage, ratings within a stage, outliers, improvers. Pure.                         |
+| `websports.ts`         | Reads a WebSports ball-by-ball export into the match shape. Pure.                                         |
+| `scouting-build.ts`    | Builds a scouting event from scorecards or from a report's players. Pure.                                 |
+| `results-scouting.tsx` | The Schools page and the pyramid page (one component, optional site lock).                                |
+| `pathways-page.tsx`    | The Pathways page (Milestones · Players · Route to professional · Improvers · Pyramid).                   |
+| `journeys.ts`          | Player journeys: tallies, bracket benchmarks, outliers, climbers, flow, funnel. Pure.                     |
+| `journeys-page.tsx`    | The Players and Route to professional views.                                                              |
+| `journeys-charts.tsx`  | Bracket ladder, participation, boom and bust, innings columns, flow, funnel, route strip.                 |
+| `pathways-charts.tsx`  | Pyramid, heat grid, weekly columns, milestone ladder, stage strips, percentile track.                     |
+| `notices.tsx`          | The provenance bar and the "no data", "needs a scouting report" and "needs player-journey records" notes. |
+| `scouting-page.tsx`    | The area switch (Player scouting · Schools · Professional team · Pathways).                               |
+| `__fixtures__/`        | Invented data for tests only. ESLint blocks imports from non-test files.                                  |
 
 ---
 
-## The union's own dashboard
+## The client's own view
 
-`src/scouting-focus.ts`. `FOCUS_BY_TENANT` maps a tenant to its franchise word and its
-provincial union(s); today `lions` → franchise "lions", union "Gauteng". With a focus:
+`src/scouting/scouting-focus.ts`. The focus comes from the client's slug, its name and its
+Scouting settings (`franchise`, `unions`). With a focus:
 
-- **Player scouting** offers the union's events, plus its club players from each scouting
-  report as a report-style event (players and clubs, no matches): for the Lions, the 101
-  Gauteng players in the national report. In a mixed event (a festival) the scorecards keep both
-  sides but only the union's players are listed.
-- **Professional team** shows only the franchise's squads (Lions men, Lions women). Other
-  franchises' games still set the format averages. Call-ups and exits use only the union's
-  players.
-- **Pathways** rates only the union's players; the pyramid's professional apex counts the
+- **Player scouting** offers the client's events: one per series from its synced scorecards
+  (union = the client's slug, so always its own), plus uploaded WebSports events. Scouting
+  reports would add the client's club players as a report-style event; those can't be loaded
+  yet. In a mixed event (a festival) the scorecards keep both sides but only the client's
+  players are listed (`ourTeams`).
+- **Professional team** shows only the franchise's squads (one word in the squad name, from
+  the `franchise` setting). Other franchises' games still set the format averages. With no
+  franchise set, no squad is the client's.
+- **Pathways** rates only the client's players; the pyramid's professional apex counts the
   franchise's matches.
-- **Schools** is the union's own results export already.
+- **Schools** is the client's own results already.
 
-The focus applies to real data only; with the samples nothing is filtered (a fresh clone still
-has something to show). `ScoutingEvent` gained two optional fields for this: `union` and
-`ourTeams` (codes of the union's sides).
+`ScoutingEvent` carries two optional fields for this: `union` and `ourTeams` (codes of the
+client's sides).
 
 ## Pathways → Milestones and Improvers
 
-`src/milestones.ts`. No source has dates of birth, so a **stage is a level of cricket**:
+`src/scouting/milestones.ts`. No source has dates of birth, so a **stage is a level of cricket**:
 
-| Stage                   | Source                                    | Note                                                   |
-| ----------------------- | ----------------------------------------- | ------------------------------------------------------ |
-| An age group (e.g. U13) | Age-group events in `scouting-local/*.ts` | Juniors qualify on half the senior sample.             |
-| Senior club             | Club and university matches               | A stage is drawn only with 8+ qualifying players.      |
-| Scouted club            | The national report (`pool-*.ts`)         | Its selection: the top of club cricket, not all of it. |
-| Professional            | The match library                         | Everyone in those games unless a focus narrows it.     |
+| Stage                   | Source                                          | Note                                                                                    |
+| ----------------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------- |
+| An age group (e.g. U13) | Age-group events (synced scorecards, WebSports) | Juniors qualify on half the senior sample.                                              |
+| Senior club             | Club and university matches                     | A stage is drawn only with 8+ qualifying players.                                       |
+| Scouted club            | A national scouting report (not loadable yet)   | Its selection: the top of club cricket, not all of it. Shows "needs a scouting report". |
+| Professional            | The client's pro scorecard uploads              | Everyone in those games unless a focus narrows it.                                      |
 
 Per stage, format and gender: the spread of each measure (10th–90th percentile, middle half,
 median) and the **top-10% mark, the benchmark**; every player **rated within their own stage**
@@ -100,7 +91,7 @@ carries to the next.
 
 The results export has teams and no players, so these two views run on a different input: **one
 record per player, season by season, across every setting** they appear in (school, club,
-representative weeks, the franchise). The rules and numbers are in `src/journeys.ts`.
+representative weeks, the franchise). The rules and numbers are in `src/scouting/journeys.ts`.
 
 **Players** (`?view=pathways&pw=players`). From the youngest age bracket (U9) to the franchise:
 
@@ -147,13 +138,12 @@ cricketers who stand out at their age bracket, with the eye); Leaderboards opens
 leaderboard (school, age group, balls faced, average, median, rating; a school filter; click a
 player for their journey and every innings) with the schools' own table behind a switch; a
 school's card under Teams lists its players. A school player is rated only against school players
-of the same age group. `schoolOnly` and `teamsOf` (`src/journeys.ts`) do the narrowing; the page
+of the same age group. `schoolOnly` and `teamsOf` (`src/scouting/journeys.ts`) do the narrowing; the page
 pieces are `PlayerPerformance({ scope: 'school' })`, `SchoolPlayersGlance` and `SchoolRoster` in
-`src/journeys-page.tsx`. The invented players attend the same invented schools as the sample
-results (three primaries to U13, five high schools after).
+`src/scouting/journeys-page.tsx`. Until player-journey records can be loaded, these three
+pieces show "needs player-journey records".
 
-**The data.** `src/journeys-data.ts` reads `src/scouting-local/journeys*.ts` (git-ignored), each
-exporting `JOURNEY_PLAYERS: JourneyPlayer[]`:
+**The data.** One record per player, `JourneyPlayer` in `src/scouting/journeys.ts`:
 
 ```ts
 { id, name, gender: 'men' | 'women',
@@ -161,14 +151,14 @@ exporting `JOURNEY_PLAYERS: JourneyPlayer[]`:
            format, games, bat: [{ r, b, out }], bowl: [{ b, r, w }] }] }
 ```
 
-with no such file it shows 245 **invented** players (eight schools, six clubs, one franchise,
-2016–2026) and says so. The sample is seeded, so the pages and the tests are stable. Turning real
-records into this shape (an upload, or a reader for the union's scorecards) is the open piece; see
-_Open points_.
+There is no way to load these records for a client yet, so the provider passes an empty list
+and the Players and Route views say "needs player-journey records". Building them from the
+client's scorecards (or an upload) is the open piece; see _Open points_. The tests run on
+invented players in `src/scouting/__fixtures__/journeys-sample.ts`.
 
 ## Schools, and Pathways → Pyramid & leagues
 
-`src/results-scouting.tsx`, laid out like Player scouting (Overview · Matches · Leaderboards ·
+`src/scouting/results-scouting.tsx`, laid out like Player scouting (Overview · Matches · Leaderboards ·
 Performance map · Teams · Shortlist) with sides and institutions where that page has players.
 One filter bar over everything (site, gender, tier, age, format, competition, dates, search,
 practice games), kept in the URL.
@@ -185,56 +175,63 @@ practice games), kept in the URL.
 
 ## Data
 
-| Source                   | Format                                                               | Reader                         | Lives in                         |
-| ------------------------ | -------------------------------------------------------------------- | ------------------------------ | -------------------------------- |
-| Union results export     | CSV, one row per match (Site, Competition, Division, teams, scores…) | `parseResults` (`pathways.ts`) | `scouting-local/results/*.csv`   |
-| Age-group / club events  | `ScoutingEvent` modules                                              | —                              | `scouting-local/*.ts`            |
-| National scouting report | `ScoutPool` module                                                   | `linesFromPool`                | `scouting-local/pool-*.ts`       |
-| Franchise scorecards     | Match library (API) or the exports' CSVs                             | `match-import.ts` (PR #4)      | `scouting-local/pro/*.csv`       |
-| WebSports ball by ball   | CSV of the Match Centre feed, one row per delivery                   | `parseWebSports`               | `scouting-local/websports/*.csv` |
+Everything is one client's own data. Nothing is bundled into the build.
+
+| Source                   | Format                                                               | Reader                             | Comes from                                   |
+| ------------------------ | -------------------------------------------------------------------- | ---------------------------------- | -------------------------------------------- |
+| Fixtures and results     | The client's own series, fixtures and stored results                 | `pathMatchesFromFixtures`          | Derived (`/scouting/source?part=fixtures`)   |
+| Synced scorecards        | Batting, bowling, fall of wickets (no dots, no overs)                | `eventsFromPlatform`               | Derived (`/scouting/source?part=scorecards`) |
+| Union results export     | CSV, one row per match (Site, Competition, Division, teams, scores…) | `parseResults` (`pathways.ts`)     | Upload, kind `results`                       |
+| WebSports ball by ball   | CSV of the Match Centre feed, one row per delivery                   | `parseWebSports`, `websportsEvent` | Upload, kind `websports`                     |
+| Franchise scorecards     | "Scorecard CSV" and "Ball by Ball" exports                           | `match-import.ts`                  | Upload, kind `pro`                           |
+| National scouting report | `ScoutPool`                                                          | `linesFromPool`                    | Not loadable yet                             |
+
+Uploaded results come first; the client's own fixtures are added when the same game (same
+date, same two sides) isn't already there (`mergePathMatches`). A derived fixture is a school
+match when its series, league or division names contain one of the settings'
+`schoolCompetitions` words; otherwise it is a club match.
 
 Rules worth knowing in the results reader: Team 1 is the side batting first; tiers come from
-competition and division names (`tierOf`; one line to move a competition); age from "U13A" /
-"Under 13"; format from the allotted overs, else the words, else the longer innings, else "not
-recorded" (about a quarter of club games); clubs grouped by name with grade, age, side number,
-gender and season tokens stripped (`clubName`, a heuristic, and the UI says so); a close finish
-is 10 runs or 2 wickets or less.
+competition and division names (`tierOf`: generic rules built in, plus the client's
+`tierKeywords` for high-school and premier); age from "U13A" / "Under 13"; format from the
+allotted overs, else the words, else the longer innings, else "not recorded" (about a quarter
+of club games); clubs grouped by name with grade, age, side number, gender and season tokens
+stripped (`clubName`, a heuristic, and the UI says so); a close finish is 10 runs or 2 wickets
+or less.
 
 WebSports: runs off the bat are separated from extras (the feed's `RunsOffBall` includes them);
 dismissals and shot areas come from the description (six areas onto six of the wheel's eight
 zones); a non-striker run out is recorded against the striker because the feed names only the
-striker. `scripts/websports-for-union.ts <websports.csv> <results.csv> <out-dir> <slug> [union]`
-keeps a union's games (a side is the union's when its club or school played 10+ league games in
-the union's results) and writes the CSV and an event module into `scouting-local/`.
-
-Samples: `src/pathways-sample.ts` (an invented union's results, in the export's own layout),
-`src/scouting-sample.ts`, `src/pro-sample.ts`. The real-data flags (`PATHWAYS_IS_SAMPLE`,
-`SCOUTING_IS_SAMPLE`, `POOLS_ARE_SAMPLE`, `PRO_IS_SAMPLE`) decide when the focus applies.
+striker. Only the client's games are kept: a side is the client's when its club or school
+played `websportsMinLeagueGames` (default 10) or more league games in the client's results,
+uploaded or derived (`ownClubs`, `websportsEvent` in `from-platform.ts`). With no results to
+tell sides apart, nothing is kept and the provenance bar says why.
 
 ## Tests
 
-| File                                | Covers                                                                                |
-| ----------------------------------- | ------------------------------------------------------------------------------------- |
-| `src/pathways.test.ts`              | The results reader, tiers, ages, formats, club naming, ladders, summaries, sample.    |
-| `src/milestones.test.ts`            | Lines from scorecards and pools, quantiles, ratings, outliers, benchmarks, improvers. |
-| `src/websports.test.ts`             | Ball codes, extras, dismissals, zones, fall of wickets, results, keeping games.       |
-| `src/scouting-focus.test.ts`        | The Lions focus; building events from scorecards and from a report.                   |
-| `src/results-scouting.dom.test.tsx` | The six views, the filter bar, a ladder, leaderboards, a club card, the shortlist.    |
-| `src/pathways-page.dom.test.tsx`    | Milestones, Improvers, the pyramid underneath.                                        |
-| `src/journeys.test.ts`              | Tallies, bust/boom, journeys, ratings, outliers, climbers, flow, funnel, routes.      |
-| `src/journeys-page.dom.test.tsx`    | The Pathways tabs, Players (ladder, table, detail), Route (watch list, filters).      |
-| `src/pro-team-page.dom.test.tsx`    | Includes: the Lions tenant sees only the Lions squads.                                |
+| File                                         | Covers                                                                                                    |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `src/scouting/pathways.test.ts`              | The results reader, tiers, ages, formats, club naming, ladders, summaries.                                |
+| `src/scouting/milestones.test.ts`            | Lines from scorecards and pools, quantiles, ratings, outliers, benchmarks, improvers.                     |
+| `src/scouting/websports.test.ts`             | Ball codes, extras, dismissals, zones, fall of wickets, results, keeping games.                           |
+| `src/scouting/scouting-focus.test.ts`        | The client focus from settings; building events from scorecards and from a report.                        |
+| `src/scouting/results-scouting.dom.test.tsx` | The six views, the filter bar, a ladder, leaderboards, a club card, the shortlist.                        |
+| `src/scouting/pathways-page.dom.test.tsx`    | Milestones, Improvers, the pyramid underneath.                                                            |
+| `src/scouting/journeys.test.ts`              | Tallies, bust/boom, journeys, ratings, outliers, climbers, flow, funnel, routes.                          |
+| `src/scouting/journeys-page.dom.test.tsx`    | The Pathways tabs, Players (ladder, table, detail), Route (watch list, filters).                          |
+| `src/scouting/from-platform.test.ts`         | Derived scorecards and fixtures: batting side matching, no zero-filled dots or overs, focus.              |
+| `src/scouting/data.dom.test.tsx`             | Empty states naming the client, provenance, every page of every part, load errors, per-client watch list. |
+| `src/scouting/pro-team-page.dom.test.tsx`    | Includes: only the franchise named in settings is the client's squad.                                     |
 
 ## Open points
 
-1. **Uploads.** Results exports, the national report and WebSports files are read from
-   `scouting-local/`. An operator upload (like the match library) would replace that, and keep
-   real data out of builds.
-2. **Player records for the lower stages.** The Players and Route views are built and shown on
-   invented players. The results export has no player names, and the only Lions school
-   scorecards so far are one festival game. Real records (school, club and representative games
-   per player, each with innings and spells) in the shape above, from scorecards in any format the
-   platform reads, would replace the sample. Also still to do: players' **location**, and an
+1. **Player records for the lower stages.** The Players and Route views, and the Schools player
+   pieces, need one record per player per season (the shape above). The results export has no
+   player names. Building the records from the client's synced scorecards, or taking them as an
+   upload, would turn these views on. Also still to do: players' **location**, and an
    automated, blind provisional-selection view on top of these ratings.
+2. **Scouting reports.** The Scouted-club stage and the club players' report event need a
+   `ScoutPool` upload.
 3. **Girls and women** have only the professional stage: no girls' event or women's report yet.
-4. **Shortlists and the watchlist are per browser.** They need an API to be shared.
+4. **Shortlists and the watch list are per browser** (`smartclub.<slug>.*` in `localStorage`).
+   They need an API to be shared between operators.

@@ -154,6 +154,66 @@ veterans requests; it scrubs captain's reports that name them and the `captainRe
 cover (past comm-log entries, `INVITE#` markers, data already exported to Medicoach). For an
 official, delete the `USER#` record + Cognito user.
 
+## Scouting and talent ID {#scouting}
+
+Operator Scouting ([ADR 0025](../architecture/0025-operator-scouting.md), operator guide
+[scouting.md](scouting.md)) rates players against each other and flags who to promote,
+watch or call up. That is **profiling** of identifiable players, and it includes **juniors**
+(school and age-group cricket from U9 up).
+
+**Who sees it.** Platform operators only, one client at a time, behind the `scouting` flag
+(off by default). Union admins and club reps cannot open it; the API answers `403` to them.
+Nothing uploaded for one client is readable under another.
+
+**Lawful basis: open question.** This guide does not settle it. Before turning the flag on
+for a client, the client contract (or a data processing addendum) should say that the
+platform profiles the client's players, juniors included, for talent identification, on the
+client's instruction. Questions for the client and its information officer:
+
+- the POPIA ground for profiling (and, for children, the s35 ground or guardian consent the
+  client relies on);
+- whether players and guardians are told, at registration or otherwise;
+- who at the client may receive the outputs, and how long uploaded files are kept.
+
+**What is held, and where.** All in af-south-1.
+
+| Data                                    | Where                                                                                      | Personal information                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Uploaded CSVs (pro, results, WebSports) | Uploads bucket (private), `<slug>/scouting/<kind>/<fileId>.csv`                            | Player names in pro scorecards, ball-by-ball and WebSports files; results exports hold team names only |
+| File manifest                           | DynamoDB, `TENANT#<slug>#SCOUTFILE`                                                        | File name, size, sha256, parse counts, uploader's email                                                |
+| Settings                                | DynamoDB, `TENANT#<slug>#SCOUTCFG`                                                         | None (franchise word, union names, keywords), plus the editor's email                                  |
+| Derived data                            | Not stored. Read from the client's own items on each load and projected through allowlists | See below                                                                                              |
+
+The derived projections send only: client slug and name; club id and name; fixtures (series,
+league, division, date, venue, side labels, club ids, overs, result); scorecards (batting team
+name, batters' and bowlers' names and figures, fall of wickets); register entries (player
+name, club name, registration date); clearances (player name, from and to club, date,
+status). No ID numbers, dates of birth, contact details, player refs or Medicoach ids
+(`packages/api/src/scouting-source.ts`; tests check the forbidden fields are absent).
+
+All analysis runs in the operator's browser. Nothing computed (ratings, signals, shortlists)
+is stored on the server.
+
+**Erasure.**
+
+- **Tenant erasure** (`eraseTenantData`) removes the manifest, the settings and every object
+  under `<slug>/scouting/`.
+- **Player erasure** (`DELETE /admin/players/:nk`) removes the player from derived data: the
+  register and clearances are erased at source, synced scorecards are scrubbed, and Scouting
+  re-reads them on every load.
+
+**Residuals.**
+
+- **Names inside uploaded CSVs.** Player erasure cannot reach them. The operator deletes the
+  file (or replaces it with a copy without the player) from the client's Scouting data page.
+  The erase request should be passed to the operator for any client with Scouting on.
+- **Browser storage.** Watch lists, school shortlists and pro tracking are kept in the
+  operator's browser `localStorage` under `smartclub.<slug>.*` keys. They hold player names on
+  operators' machines and no server erasure reaches them. Operators clear them when a player
+  is erased or a client leaves.
+- Uploaded files keep the uploader's email in the manifest until the file or the client is
+  deleted.
+
 ## Umpire and scorer registers {#officials}
 
 The union's umpire and scorer registers hold named individuals who are sent appointment

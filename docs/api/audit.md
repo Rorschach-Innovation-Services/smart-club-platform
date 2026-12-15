@@ -607,6 +607,9 @@ All operator-only (`visibility: 'operator'`), tenant from `:slug`.
 | `medicoach.reconcile`        | none                                                               | `counts: { checkedRefs, unmapped, unreachable }`                                                                                                                        |
 | `club.create`                | the club (`create`)                                                | as in "Clubs"                                                                                                                                                           |
 | `tutorial.upload`            | `tenant-config` (`upload`)                                         | none (the object key is not stored); `counts: { parts }`                                                                                                                |
+| `scouting.file-upload`       | none                                                               | none; who, when, outcome and the client only (`POST /platform/tenants/:slug/scouting/files`, the commit; presign is not audited)                                        |
+| `scouting.file-delete`       | none                                                               | none (`DELETE /platform/tenants/:slug/scouting/files/:fileId`)                                                                                                          |
+| `scouting.settings-update`   | none                                                               | none (`PUT /platform/tenants/:slug/scouting/settings`)                                                                                                                  |
 
 ## Visibility (live)
 

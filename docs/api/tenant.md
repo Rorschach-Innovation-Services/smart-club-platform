@@ -459,6 +459,104 @@ the manual invite form for an unparseable file.
 404 → no file on record for this document
 ```
 
+## Operator scouting (operator only)
+
+Seven routes under `/platform/tenants/:slug/scouting/`, behind the platform gate, backing the
+operator's Scouting area. Design: [ADR 0025](../architecture/0025-operator-scouting.md).
+Wire types: `packages/api/src/scouting-source.ts`, mirrored in `src/scouting/source-types.ts`
+(keep the two in step).
+
+Every route checks, in order:
+
+| Status | When                                                                                                                  |
+| ------ | --------------------------------------------------------------------------------------------------------------------- |
+| `403`  | not a platform operator (union admins and reps included)                                                              |
+| `404`  | `{ "error": "tenant not found" }`: unknown slug                                                                       |
+| `403`  | `{ "error": "scouting not enabled for this client", "code": "scouting_disabled" }`: flag `scouting` off (the default) |
+
+Commit, delete and settings writes are audited (`scouting.file-upload`,
+`scouting.file-delete`, `scouting.settings-update`, operator visibility). Presign is not.
+
+### `POST /platform/tenants/:slug/scouting/files/presign`
+
+Body `{ kind, name, bytes }`. `kind` is `pro` | `results` | `websports`; `name` must end in
+`.csv` (≤ 200 characters); `bytes` > 0 and ≤ 12 MB. Nothing is stored yet.
+
+```
+200 → { fileId, uploadUrl }     # 300 s presigned PUT, Content-Type text/csv
+400 → bad kind / name / size
+```
+
+The object key is `<slug>/scouting/<kind>/<fileId>.csv` (`dev:local`: `local/<slug>/…`, and
+`uploadUrl` points at the local sink).
+
+### `POST /platform/tenants/:slug/scouting/files`
+
+Commit an uploaded file. Body `{ fileId, kind, name, summary }`; `summary` is
+`{ matches?, rows?, withBalls?, from?, to? }` (whole numbers; `YYYY-MM-DD` dates), counted by
+the browser's parse. The server reads the stored object and sets `bytes` and `sha256` from it;
+any size or hash the browser sends is ignored.
+
+```
+201 → ScoutFile { fileId, kind, name, bytes, sha256, summary, uploadedAt, uploadedBy }
+200 → ScoutFile                 # already committed (retry)
+400 → malformed fileId / kind / name / summary; no uploaded object; empty or > 12 MB
+409 → { "error": "this file is already uploaded as \"<name>\"", "code": "duplicate",
+        "existing": { fileId, name } }
+```
+
+A `409` means the same bytes are already in this client's manifest. The new object is deleted.
+An empty or oversized object is deleted too.
+
+### `GET /platform/tenants/:slug/scouting/files`
+
+```
+200 → { files: [ ScoutFile & { url } ] }   # oldest first; url is a 300 s presigned GET
+```
+
+### `DELETE /platform/tenants/:slug/scouting/files/:fileId`
+
+Deletes the stored object and its manifest row. `200 → { ok: true }`; `404` when the file is
+not in this client's manifest (another client's `fileId` included).
+
+### `GET` / `PUT /platform/tenants/:slug/scouting/settings`
+
+```
+ScoutSettings {
+  franchise?: string,                 # one lowercase word, /^[a-z][a-z0-9-]{1,30}$/
+  unions: string[],                   # ≤ 20
+  tierKeywords: { highSchool: string[], premier: string[] },   # ≤ 30 each
+  schoolCompetitions: string[],       # ≤ 30
+  websportsMinLeagueGames: number     # whole number 1–100, default 10
+}
+```
+
+`GET` returns the stored settings with defaults filled (an unset client gets empty lists and
+`10`). `PUT` takes the same shape, drops unknown fields, trims entries (≤ 80 characters each)
+and returns what it stored. `400` with a plain message on any invalid field.
+
+### `GET /platform/tenants/:slug/scouting/source?part=<part>&cursor=<c>`
+
+The client's own platform data, projected through allowlists (no player refs, ID numbers,
+contact details, dates of birth or Medicoach ids).
+
+```
+200 → { part, items: [...], next? }   # follow `next` until it is absent
+400 → unknown part / invalid cursor
+```
+
+| `part`       | Item                                                                                                                                                                                                                                           |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client`     | `{ slug, name }`                                                                                                                                                                                                                               |
+| `clubs`      | `{ id, name, short? }`                                                                                                                                                                                                                         |
+| `fixtures`   | `{ seriesId, seriesName, leagueName?, division?, fixtureId, date, venue?, homeClubId?, awayClubId?, homeName, awayName, maxOvers?, result: { homeScore, awayScore, summary, winner, method, noResult } \| null }`; cancelled fixtures left out |
+| `scorecards` | `{ seriesId, fixtureId, fetchedAt, sourceUrl?, innings: [{ battingTeamName, totalRuns, wickets, overs, extras, batters[], bowlers[], fallOfWickets[] }] }`; available cards only                                                               |
+| `register`   | `{ name, club, since? }`; active registrations only                                                                                                                                                                                            |
+| `clearances` | `{ name, from, to, date, status }`                                                                                                                                                                                                             |
+
+Pages are cut by serialized size (3.5 MB by default, under the Lambda response cap). The
+cursor is opaque; scorecards page through DynamoDB, the other parts by offset.
+
 ## `GET /me` — current user (authenticated)
 
 Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`),
