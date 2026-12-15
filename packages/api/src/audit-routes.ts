@@ -395,6 +395,16 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /platform/tenants/:slug/tutorial-upload/abort': {
     skip: 'aborts an unfinished multipart upload; nothing is stored',
   },
+  'POST /platform/tenants/:slug/scouting/files/presign': { skip: PRESIGN },
+  'POST /platform/tenants/:slug/scouting/files': { action: 'scouting.file-upload', ...platform },
+  'DELETE /platform/tenants/:slug/scouting/files/:fileId': {
+    action: 'scouting.file-delete',
+    ...platform,
+  },
+  'PUT /platform/tenants/:slug/scouting/settings': {
+    action: 'scouting.settings-update',
+    ...platform,
+  },
   'POST /platform/tenants/:slug/doc-intake/presign': { skip: PRESIGN },
   'POST /platform/tenants/:slug/doc-intake/commit': {
     action: 'doc-intake.commit',

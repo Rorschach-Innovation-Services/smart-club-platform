@@ -93,6 +93,9 @@ import {
   scorersListGsi1pk,
   fixtureScorecardKey,
   fixtureScorecardsListKey,
+  scoutFileKey,
+  scoutFilesListKey,
+  scoutSettingsKey,
   syncCursorKey,
   syncHealthKey,
   mcAwaitKey,
@@ -237,6 +240,7 @@ import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { clearPublicAddressCache } from './public-address.js';
+import { toScoutSettings, type ScoutSettings, type StoredScoutFile } from './scouting-source.js';
 
 const TABLE = tableName();
 // DYNAMO_ENDPOINT points at a local DynamoDB (dynalite) for offline dev; any
@@ -1838,6 +1842,122 @@ async function listFixtureScorecardKeys(
   });
   return items.map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
 }
+
+/**
+ * One page of a tenant's scorecards, in sk order, starting AFTER `afterSk` (exclusive). For
+ * the operator Scouting source: the caller pages by a byte budget, so it reads small DynamoDB
+ * pages and carries the last sk in its own cursor. `nextSk` is absent once the partition is done.
+ */
+export async function listFixtureScorecardsPage(
+  tenant: string,
+  afterSk: string | undefined,
+  limit: number,
+): Promise<{ items: StoredFixtureScorecard[]; skOf: string[]; nextSk?: string }> {
+  const { pk, skPrefix } = fixtureScorecardsListKey(tenant);
+  const res = await ddb.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+      Limit: limit,
+      // The pk is rebuilt here from the tenant, never taken from a cursor.
+      ...(afterSk ? { ExclusiveStartKey: { pk, sk: afterSk } } : {}),
+    }),
+  );
+  const raw = res.Items ?? [];
+  const lastSk = res.LastEvaluatedKey?.sk;
+  return {
+    items: raw.map((i) => stripKeys<StoredFixtureScorecard>(i)!),
+    skOf: raw.map((i) => String(i.sk)),
+    ...(typeof lastSk === 'string' ? { nextSk: lastSk } : {}),
+  };
+}
+
+// ── Operator Scouting (ADR 0025): uploaded files manifest + settings ──
+
+export async function listScoutFiles(tenant: string): Promise<StoredScoutFile[]> {
+  const { pk, skPrefix } = scoutFilesListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  return items.map((i) => stripKeys<StoredScoutFile>(i)!);
+}
+
+export async function getScoutFile(
+  tenant: string,
+  kind: string,
+  fileId: string,
+): Promise<StoredScoutFile | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutFileKey(tenant, kind, fileId) }),
+  );
+  return stripKeys<StoredScoutFile>(res.Item);
+}
+
+/** Store a manifest row; refuses to overwrite an existing one (false when it already exists). */
+export async function putScoutFile(tenant: string, file: StoredScoutFile): Promise<boolean> {
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...file, ...scoutFileKey(tenant, file.kind, file.fileId) },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+export async function deleteScoutFile(tenant: string, kind: string, fileId: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: scoutFileKey(tenant, kind, fileId) }));
+}
+
+/** The client's Scouting settings, defaults filled when none are stored. */
+export async function getScoutSettings(tenant: string): Promise<ScoutSettings> {
+  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: scoutSettingsKey(tenant) }));
+  return toScoutSettings(stripKeys<Partial<ScoutSettings>>(res.Item));
+}
+
+export async function putScoutSettings(
+  tenant: string,
+  settings: ScoutSettings,
+  by: string,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: {
+        ...toScoutSettings(settings),
+        updatedAt: new Date().toISOString(),
+        updatedBy: by,
+        ...scoutSettingsKey(tenant),
+      },
+    }),
+  );
+}
+
+/** Every Scouting row of a tenant (manifest + settings) — for erasure. */
+async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const files = scoutFilesListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p',
+    ExpressionAttributeValues: { ':p': files.pk },
+    ProjectionExpression: 'pk, sk',
+  });
+  return [
+    ...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })),
+    scoutSettingsKey(tenant),
+  ];
+}
+
+/** The Uploads prefix every scouting CSV of a tenant lives under (the local sink maps it too). */
+export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
 
 /** The puller's cursor, or null before the first pull (⇒ a full resync). */
 export async function getSyncCursor(tenant: string): Promise<string | null> {
@@ -9806,6 +9926,11 @@ export async function eraseTenantData(tenant: string): Promise<number> {
   // Audit trail (TENANT#<t>#AUDIT#<yyyy-mm>): one partition per month, no gsi1/META listing —
   // enumerate every month from the feature's launch.
   for (const k of await listAuditKeys(tenant)) keys.push(k);
+  // Operator Scouting (ADR 0025): the uploaded-file manifest and settings partitions, and the
+  // raw CSVs under `<t>/scouting/` (in dev:local the same prefix resolves inside the sink dir,
+  // where `local/<t>/scouting/…` keys are stored).
+  for (const k of await listScoutPartitionKeys(tenant)) keys.push(k);
+  prefixes.push(scoutObjectPrefix(tenant));
 
   const unique = uniqueKeys(keys);
   await batchDelete(unique);

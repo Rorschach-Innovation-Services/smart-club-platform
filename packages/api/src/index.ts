@@ -19,7 +19,7 @@ import { handle } from 'hono/aws-lambda';
 import dayjs from 'dayjs';
 import dayjsUtc from 'dayjs/plugin/utc.js';
 import dayjsCustomParseFormat from 'dayjs/plugin/customParseFormat.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -58,6 +58,36 @@ import {
   type RequestAuth,
 } from './auth.js';
 import * as repo from './repo.js';
+import {
+  SCOUT_FILE_KINDS,
+  SOURCE_PARTS,
+  ScoutValidationError,
+  decodeSourceCursor,
+  encodeSourceCursor,
+  pageInMemory,
+  parseScoutFileSummary,
+  parseScoutSettings,
+  sourcePageBytes,
+  toScoutFile,
+  toSourceClearance,
+  toSourceClient,
+  toSourceClub,
+  toSourceFixtures,
+  toSourceRegister,
+  toSourceScorecard,
+  type ScoutCommitRequest,
+  type ScoutFileKind,
+  type ScoutFileSummary,
+  type ScoutFileWithUrl,
+  type ScoutPresignRequest,
+  type ScoutPresignResponse,
+  type ScoutSettings,
+  type SourcePage,
+  type SourcePart,
+  type SourceRegisterEntry,
+  type SourceScorecard,
+  type StoredScoutFile,
+} from './scouting-source.js';
 import { auditMiddleware, auditStartedMiddleware } from './audit-middleware.js';
 import {
   auditKnown,
@@ -13395,6 +13425,299 @@ app.post('/platform/tenants/:slug/tutorial-upload/abort', async (c) => {
     if ((err as { name?: string }).name !== 'NoSuchUpload') throw err;
   }
   return c.json({ ok: true });
+});
+
+// ─────────────── Operator Scouting (ADR 0025): files, settings, derived source ───────────────
+
+/** Per-file cap for a scouting CSV — the dev:local sink's own limit, so both paths agree. */
+const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB
+const SCOUT_FILE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const SCOUT_FILE_NAME_MAX = 200;
+
+/**
+ * The gate every scouting route passes (after the `/platform/*` operator guard): the client
+ * must exist (404) and have the `scouting` flag on (403, default off).
+ */
+async function scoutingTenant(c: Context<HonoEnv>): Promise<{ slug: string; cfg: TenantConfig }> {
+  const slug = c.req.param('slug') ?? '';
+  const cfg = await repo.getTenantConfig(slug);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  Sentry.setTag('tenant', slug);
+  if (!hasFeature(cfg, 'scouting', false))
+    throw new HttpError(403, 'scouting not enabled for this client', {
+      code: 'scouting_disabled',
+      message: 'scouting not enabled for this client',
+    });
+  return { slug, cfg };
+}
+
+/** A scouting CSV's object key — S3, or the dev:local sink's `local/` twin (doc-intake's rule). */
+const scoutObjectKey = (slug: string, kind: ScoutFileKind, fileId: string) =>
+  `${isLocalUploadsMode() ? 'local/' : ''}${slug}/scouting/${kind}/${fileId}.csv`;
+
+const isScoutKind = (v: unknown): v is ScoutFileKind =>
+  typeof v === 'string' && (SCOUT_FILE_KINDS as readonly string[]).includes(v);
+
+function scoutFileName(v: unknown): string {
+  const name = typeof v === 'string' ? v.trim() : '';
+  if (!name || !/\.csv$/i.test(name)) throw new HttpError(400, 'file name must end in .csv');
+  if (name.length > SCOUT_FILE_NAME_MAX)
+    throw new HttpError(400, `file name must be ${SCOUT_FILE_NAME_MAX} characters or fewer`);
+  return name;
+}
+
+/** The stored bytes of an uploaded scouting CSV, or null when there is no object. */
+async function readScoutObject(objectKey: string): Promise<Buffer | null> {
+  if (objectKey.startsWith('local/')) {
+    if (!isLocalUploadsMode()) return null;
+    try {
+      return await readFile(localUploadPathForKey(objectKey));
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const res = await s3.send(new GetObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
+    if (!res.Body) return null;
+    return Buffer.from(await res.Body.transformToByteArray());
+  } catch (err) {
+    const name = (err as { name?: string })?.name;
+    if (name === 'NotFound' || name === 'NoSuchKey') return null;
+    throw err;
+  }
+}
+
+/** A short-lived download URL for a stored scouting CSV (local: the unauthenticated sink GET). */
+async function scoutFileUrl(c: Context<HonoEnv>, objectKey: string): Promise<string> {
+  if (objectKey.startsWith('local/'))
+    return `${new URL(c.req.url).origin}/local-uploads/${objectKey}?ct=${encodeURIComponent('text/csv')}`;
+  return getSignedUrl(
+    s3,
+    new GetObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: objectKey,
+      ResponseContentType: 'text/csv',
+    }),
+    { expiresIn: 300 },
+  );
+}
+
+/** POST …/scouting/files/presign — a 300 s presigned PUT for one CSV (nothing is stored yet). */
+app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const body = (await c.req.json().catch(() => ({}))) as Partial<ScoutPresignRequest>;
+  if (!isScoutKind(body.kind))
+    throw new HttpError(400, `kind must be one of ${SCOUT_FILE_KINDS.join(', ')}`);
+  scoutFileName(body.name);
+  if (typeof body.bytes !== 'number' || !Number.isFinite(body.bytes) || body.bytes <= 0)
+    throw new HttpError(400, 'the file is empty');
+  if (body.bytes > SCOUT_FILE_MAX_BYTES)
+    throw new HttpError(
+      400,
+      `a file must be ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
+    );
+  const fileId = randomBytes(18).toString('base64url');
+  const objectKey = scoutObjectKey(slug, body.kind, fileId);
+  const uploadUrl = isLocalUploadsMode()
+    ? `${new URL(c.req.url).origin}/local-uploads/${objectKey}`
+    : await getSignedUrl(
+        s3,
+        new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: 'text/csv' }),
+        { expiresIn: 300 },
+      );
+  const res: ScoutPresignResponse = { fileId, uploadUrl };
+  return c.json(res);
+});
+
+/**
+ * POST …/scouting/files — commit an uploaded CSV to the manifest. The object must exist; its
+ * size and sha256 come from the stored bytes (anything the browser claims is ignored). The same
+ * content already in this client's manifest is a 409 and the new copy is removed.
+ */
+app.post('/platform/tenants/:slug/scouting/files', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const body = (await c.req.json().catch(() => ({}))) as Partial<ScoutCommitRequest>;
+  if (typeof body.fileId !== 'string' || !SCOUT_FILE_ID_RE.test(body.fileId))
+    throw new HttpError(400, 'fileId is missing or malformed');
+  if (!isScoutKind(body.kind))
+    throw new HttpError(400, `kind must be one of ${SCOUT_FILE_KINDS.join(', ')}`);
+  const name = scoutFileName(body.name);
+  let summary: ScoutFileSummary;
+  try {
+    summary = parseScoutFileSummary(body.summary);
+  } catch (err) {
+    if (err instanceof ScoutValidationError) throw new HttpError(400, err.message);
+    throw err;
+  }
+  const { fileId, kind } = body;
+  const existing = await repo.getScoutFile(slug, kind, fileId);
+  if (existing) return c.json(toScoutFile(existing));
+  const objectKey = scoutObjectKey(slug, kind, fileId);
+  const bytes = await readScoutObject(objectKey);
+  if (!bytes) throw new HttpError(400, 'no uploaded file for this fileId — upload it first');
+  if (bytes.length === 0 || bytes.length > SCOUT_FILE_MAX_BYTES) {
+    await deleteUploadedObject(objectKey);
+    throw new HttpError(
+      400,
+      `a file must be non-empty and ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`,
+    );
+  }
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const dup = (await repo.listScoutFiles(slug)).find((f) => f.sha256 === sha256);
+  if (dup) {
+    await deleteUploadedObject(objectKey);
+    throw new HttpError(409, `this file is already uploaded as "${dup.name}"`, {
+      code: 'duplicate',
+      existing: { fileId: dup.fileId, name: dup.name },
+    });
+  }
+  const file: StoredScoutFile = {
+    fileId,
+    kind,
+    name,
+    bytes: bytes.length,
+    sha256,
+    summary,
+    uploadedAt: now(),
+    uploadedBy: c.get('auth')?.email ?? 'operator',
+    objectKey,
+  };
+  if (!(await repo.putScoutFile(slug, file))) {
+    const stored = await repo.getScoutFile(slug, kind, fileId);
+    if (stored) return c.json(toScoutFile(stored));
+  }
+  return c.json(toScoutFile(file), 201);
+});
+
+/** GET …/scouting/files — the manifest with a 300 s download URL per file. */
+app.get('/platform/tenants/:slug/scouting/files', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const stored = (await repo.listScoutFiles(slug)).sort((a, b) =>
+    a.uploadedAt.localeCompare(b.uploadedAt),
+  );
+  const files: ScoutFileWithUrl[] = await Promise.all(
+    stored.map(async (f) => ({ ...toScoutFile(f), url: await scoutFileUrl(c, f.objectKey) })),
+  );
+  return c.json({ files });
+});
+
+/** DELETE …/scouting/files/:fileId — the stored object and its manifest row. */
+app.delete('/platform/tenants/:slug/scouting/files/:fileId', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const fileId = c.req.param('fileId');
+  const file = (await repo.listScoutFiles(slug)).find((f) => f.fileId === fileId);
+  if (!file) throw new HttpError(404, 'file not found');
+  // Only ever delete under this client's own prefix (the row is server-written; belt and braces).
+  const ownKey = [`${slug}/`, `local/${slug}/`].some(
+    (p) => file.objectKey === `${p}scouting/${file.kind}/${file.fileId}.csv`,
+  );
+  if (ownKey) await deleteUploadedObject(file.objectKey);
+  await repo.deleteScoutFile(slug, file.kind, file.fileId);
+  return c.json({ ok: true });
+});
+
+app.get('/platform/tenants/:slug/scouting/settings', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const settings: ScoutSettings = await repo.getScoutSettings(slug);
+  return c.json(settings);
+});
+
+app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
+  const { slug } = await scoutingTenant(c);
+  const body: unknown = await c.req.json().catch(() => null);
+  let settings: ScoutSettings;
+  try {
+    settings = parseScoutSettings(body);
+  } catch (err) {
+    if (err instanceof ScoutValidationError) throw new HttpError(400, err.message);
+    throw err;
+  }
+  await repo.putScoutSettings(slug, settings, c.get('auth')?.email ?? 'operator');
+  return c.json(settings);
+});
+
+/** DynamoDB page size for the scorecards part (cards are a few KB; the byte budget decides). */
+const SCOUT_SCORECARD_QUERY_LIMIT = 100;
+
+/**
+ * GET …/scouting/source?part=&cursor= — one client's own platform data, projected through
+ * allowlists (scouting-source.ts) and paged by serialized size. Scorecards page through
+ * DynamoDB (the cursor carries the sk to resume after plus how many items of that page were
+ * already sent); every other part is built in memory and offset-paged.
+ */
+app.get('/platform/tenants/:slug/scouting/source', async (c) => {
+  const { slug, cfg } = await scoutingTenant(c);
+  const part = c.req.query('part') as SourcePart | undefined;
+  if (!part || !SOURCE_PARTS.includes(part))
+    throw new HttpError(400, `part must be one of ${SOURCE_PARTS.join(', ')}`);
+  const rawCursor = c.req.query('cursor');
+  const cursor = rawCursor ? decodeSourceCursor(rawCursor, part) : null;
+  if (rawCursor && !cursor) throw new HttpError(400, 'invalid cursor');
+
+  switch (part) {
+    case 'client':
+      return c.json(pageInMemory(part, [toSourceClient(slug, cfg)], cursor));
+    case 'clubs':
+      return c.json(pageInMemory(part, (await repo.listClubs(slug)).map(toSourceClub), cursor));
+    case 'fixtures': {
+      const [series, results, clubs, runs] = await Promise.all([
+        repo.listSeries(slug),
+        repo.listFixtureResults(slug),
+        repo.listClubs(slug),
+        repo.listSeasonRuns(slug),
+      ]);
+      const runLeagueKeys = new Map(runs.map((r) => [r.id, r.leagueKey]));
+      return c.json(
+        pageInMemory(part, toSourceFixtures(series, results, clubs, runLeagueKeys, cfg), cursor),
+      );
+    }
+    case 'register': {
+      const clubs = await repo.listClubs(slug);
+      const entries: SourceRegisterEntry[] = [];
+      for (const club of clubs)
+        entries.push(...toSourceRegister(club, await repo.listPlayers(slug, club.id)));
+      return c.json(pageInMemory(part, entries, cursor));
+    }
+    case 'clearances':
+      return c.json(
+        pageInMemory(part, (await repo.listAllClearances(slug)).map(toSourceClearance), cursor),
+      );
+    case 'scorecards': {
+      const budget = sourcePageBytes();
+      const items: SourceScorecard[] = [];
+      let used = 2;
+      // Resume strictly after the last scorecard row already handled (rebuilt under this
+      // client's pk by the repo — a cursor can only name an sk).
+      let afterSk = cursor?.sk;
+      for (;;) {
+        const page = await repo.listFixtureScorecardsPage(
+          slug,
+          afterSk,
+          SCOUT_SCORECARD_QUERY_LIMIT,
+        );
+        for (let i = 0; i < page.items.length; i++) {
+          const card = toSourceScorecard(page.items[i]);
+          if (!card) continue;
+          const size = Buffer.byteLength(JSON.stringify(card)) + 1;
+          if (items.length > 0 && used + size > budget) {
+            const resumeSk = i > 0 ? page.skOf[i - 1] : afterSk;
+            const res: SourcePage<SourceScorecard> = {
+              part,
+              items,
+              next: encodeSourceCursor({ p: part, ...(resumeSk ? { sk: resumeSk } : {}) }),
+            };
+            return c.json(res);
+          }
+          used += size;
+          items.push(card);
+        }
+        if (!page.nextSk) break;
+        afterSk = page.nextSk;
+      }
+      const res: SourcePage<SourceScorecard> = { part, items };
+      return c.json(res);
+    }
+  }
 });
 
 /** One row of the bulk doc-intake presign request. */

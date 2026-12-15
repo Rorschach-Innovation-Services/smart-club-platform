@@ -578,6 +578,28 @@ export const fixtureScorecardsListKey = (tenant: string) => ({
   skPrefix: 'FIXSCORECARD#',
 });
 
+/**
+ * One operator-uploaded scouting CSV (ADR 0025): the manifest row for a raw file kept in the
+ * Uploads bucket under `<slug>/scouting/<kind>/<fileId>.csv`. Its own partition so the
+ * Scouting area lists a client's files with one Query and erasure drops it whole.
+ */
+export const scoutFileKey = (tenant: string, kind: string, fileId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  sk: `SCOUTFILE#${kind}#${fileId}`,
+});
+
+/** pk + sk-prefix to query every scouting file in a tenant. */
+export const scoutFilesListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  skPrefix: 'SCOUTFILE#',
+});
+
+/** The client's Scouting settings (focus, union names, tier keywords). One item. */
+export const scoutSettingsKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTCFG`,
+  sk: 'SCOUTCFG',
+});
+
 /** The medicoach sync puller's cursor (the last `nextCursor` it fully processed). */
 export const syncCursorKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#SYNC`,
