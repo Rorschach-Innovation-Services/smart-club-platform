@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from '@playwright/test';
-import base from './playwright.config';
+import base, { localAuthEnv } from './playwright.config';
 
 /**
  * The same suite on an ISOLATED stack (API :3433, vite :3301, dynalite :4767, stub medicoach
@@ -34,6 +34,10 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 180_000,
     env: {
+      // Local-auth defaults (see playwright.config.ts). VITE_API_URL is then FORCED below, not
+      // defaulted: the browser is not remapped by the preload, so it must reach :3433 directly
+      // even when a .env file points the default stack at :3333.
+      ...localAuthEnv('http://localhost:3433'),
       ...(process.env as Record<string, string>),
       NODE_OPTIONS: `--import ${PRELOAD}`,
       VITE_API_URL: 'http://localhost:3433',
