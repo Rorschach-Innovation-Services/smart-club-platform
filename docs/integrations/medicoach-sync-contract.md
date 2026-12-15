@@ -747,7 +747,9 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   match exists and is not a summary match; `origin` is then normally `live`), else `null`. Send it
   back in the POST: a ball recorded after the GET moves it, and the POST is refused. An unfinished
   book (stalled, rained off, abandoned) is superseded like any other, as long as it did not move.
-- `overridden`: a medicoach administrator set this fixture's result. A correction CLEARS that override.
+- `overridden`: a medicoach administrator set this fixture's result, or the scoring match's book is
+  still locked by one with no override standing (a stale lock). Show it as set by the union office
+  either way. A correction CLEARS that override, or that stale lock.
 - `currentResult`: the result §1 reports for the fixture right now (`summary` and `method` as §1 sends
   them), or null when it reports none.
 - `window`: opens at 00:00 on the fixture's day and closes at 00:00 on the fixture's day + 8, in the
@@ -800,14 +802,15 @@ Body:
   card was committed — the replay finishes it before answering, so retrying a 5xx or a timeout with
   the SAME key and body is always safe and is how the §1 stamp is guaranteed.
 - What a correction does, in ONE all-or-nothing write: confirms the card on the scoring match (fenced
-  on `rev`, on `liveRev` when superseding a book, and on the fixture's override as read — none, or
-  exactly the one shown as `overridden`), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
+  on `rev`, on `liveRev` when superseding a book, on the fixture's override as read — none, or
+  exactly the one shown as `overridden` — and on the book's lock as read), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
   save is refused; the balls are kept but never read), claims the fixture for the card when it was not
   yet its result (replacing a typed result), and CLEARS an administrator's result override (the override
-  marker and the book's lock together). Then the usual result follow-up runs (standings, §1 stamp, the
-  tie-break of a playoff), WITHOUT the full-time WhatsApp or a news article. Audited in medicoach as
-  `CRICKET_SUMMARY_SC_CORRECTION` (and, when an override was cleared, also
-  `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`), recording the actor.
+  marker and the book's lock together) or a stale lock (the book's lock, with no override on the
+  fixture). Audited in medicoach as `CRICKET_SUMMARY_SC_CORRECTION` (and, when an override or a stale
+  lock was cleared, also `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`), recording the actor, in that
+  same write: a committed correction always has its audit. Then the usual result follow-up runs
+  (standings, §1 stamp, the tie-break of a playoff), WITHOUT the full-time WhatsApp or a news article.
 - `actor.email` is stored as the card's `confirmedBy` (`smartclub:<email>`) and in the audit. PERSONAL DATA.
 - A fixture with no medicoach match yet gets the scoring team's summary match created first (as a
   scorer's "Enter scorecard" would), only once every check below has passed.
@@ -820,7 +823,7 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 409 | CORRECTION_WINDOW_CLOSED | `window` | outside the window, or undated |
 | 409 | NO_MC_TEAM | | as GET |
 | 409 | SCORER_DRAFT_OPEN | | a scorer's draft is open and `overwriteScorerDraft` is not `true` |
-| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded, or `liveRev` missing), the fixture's link, or its override (one set, or replaced) changed since the GET: re-GET |
+| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded, or `liveRev` missing), the fixture's link, its override (one set, or replaced), or the book's lock changed since the GET: re-GET |
 | 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | | the winner would change and a game fed by it was played |
 | 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body |
 | 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, or the fixture is Time Cricket |
@@ -828,7 +831,7 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 400 | BAD_REQUEST | `issues` (zod) | the body is malformed |
 
 Order of checks: replay → window → validity / balance / team sheet / downstream → open scorer draft →
-`liveRev` / override fences → the write (which re-asserts `rev`, `liveRev` and the override). A
+`liveRev` / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
 refused request writes nothing; a summary match created for a correction that is then refused is
 removed again.
 
