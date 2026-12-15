@@ -82,6 +82,18 @@ export type {
   Scorer,
   ScorerRef,
 } from '../packages/engine/src/umpires';
+// Result corrections (contract §9): the API's own import-free type module, shared as-is.
+export type {
+  CorrectionOrigin,
+  CorrectionWindow,
+  MedicoachCorrectionErrorCode,
+  ResultCorrectionErrorBody,
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+  SmartClubCorrectionErrorCode,
+} from '../packages/api/src/result-correction-types';
 // Captain's reports — the rating rules/shapes live in the engine; the stored report view is
 // what the API's club/admin/link routes return (recipient's opaque id stripped, late derived).
 export type { ReportUmpireEntry, AppointedUmpire } from '../packages/engine/src/captainsReport';

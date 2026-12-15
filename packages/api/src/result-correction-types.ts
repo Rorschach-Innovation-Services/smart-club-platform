@@ -1,0 +1,133 @@
+/**
+ * Result corrections (contract §9) — plain types, shared by the API and the web app.
+ *
+ * This module has NO imports on purpose: `src/types.ts` (the web app) re-exports from it, and
+ * the web type-check must not pull zod or node builtins in. The zod schemas that validate
+ * medicoach's answers live in `medicoach-sync-contract.ts` and are checked against these
+ * types at compile time.
+ *
+ * Medicoach owns the result and the summary scorecard format. Smart club treats the draft
+ * (`SummaryDraftCard`) and the confirmed card (`CricketSummaryScorecard`) as opaque JSON; the
+ * web app types them from the vendored medicoach validator.
+ */
+
+/** The correction window medicoach reports: fixture day 00:00 → day + 8 00:00 (local time). */
+export interface CorrectionWindow {
+  /** ISO instant; null for an undated fixture (then `open` is false). */
+  opensAt: string | null;
+  closesAt: string | null;
+  open: boolean;
+}
+
+/** Where the prefilled draft came from. */
+export type CorrectionOrigin = 'summary' | 'live' | 'manual' | 'none';
+
+/** §9 GET `data`, and the body of smart club's GET …/result/correction (passed through). */
+export interface ResultCorrectionPrefill {
+  externalRef: string;
+  fixture: {
+    date: string | null;
+    homeName: string;
+    awayName: string;
+    competitionName: string | null;
+  };
+  window: CorrectionWindow;
+  /** The side whose medicoach team keeps the scorecard. */
+  scoringSide: 'home' | 'away';
+  sides: { us: string; them: string };
+  competitionOversPerSide: number | null;
+  /** The scoring institution's players. Opponents are typed names (`opponent-…` ids). */
+  roster: Array<{ id: string; name: string }>;
+  /** A medicoach `SummaryDraftCard` (opaque here). */
+  draft: unknown;
+  /** Send back unchanged on submit; 0 when no summary exists yet. */
+  rev: number;
+  origin: CorrectionOrigin;
+  openScorerDraft: boolean;
+  /** The result was set by the union office in medicoach (an admin override). */
+  overridden: boolean;
+  currentResult: {
+    summary: string;
+    winner: 'home' | 'away' | 'tie' | 'none';
+    method: string;
+  } | null;
+  /** Git SHA of medicoach's cricket-summary validator. */
+  validatorSha: string;
+}
+
+/** Body of smart club's POST …/result/correction (smart club adds the tenant and the actor). */
+export interface ResultCorrectionSubmitBody {
+  /** A strict-valid medicoach `SummaryDraftCard`. */
+  draft: unknown;
+  /** The prefill's `rev`. */
+  rev: number;
+  /** Generated once per dialog: a retry of the same correction re-sends the same key. */
+  idempotencyKey: string;
+  /** Replace an open scorer draft in medicoach (otherwise 409 SCORER_DRAFT_OPEN). */
+  overwriteScorerDraft?: boolean;
+}
+
+/** §9 POST `data`: what medicoach stored. */
+export interface ResultCorrectionOutcome {
+  /** A medicoach `CricketSummaryScorecard` (opaque here). */
+  confirmed: unknown;
+  rev: number;
+  resultText: string;
+  previousResultText: string | null;
+  /** True when medicoach had already applied this idempotency key (nothing written again). */
+  replay: boolean;
+}
+
+/** 200 body of smart club's POST …/result/correction. */
+export interface ResultCorrectionResponse {
+  ok: true;
+  corrected: ResultCorrectionOutcome;
+  /**
+   * True when a sync run for this union was queued, so the corrected result reaches the
+   * Results tab within seconds. False on a stage without the sync function (local dev, a dry
+   * run) or when queuing failed: the 15-minute sync still brings it.
+   */
+  syncQueued: boolean;
+}
+
+/** Medicoach's §9 error codes (passed through with their HTTP status). */
+export type MedicoachCorrectionErrorCode =
+  | 'FIXTURE_NOT_FOUND'
+  | 'CORRECTION_WINDOW_CLOSED'
+  | 'NO_MC_TEAM'
+  | 'SCORER_DRAFT_OPEN'
+  | 'CRICKET_SUMMARY_REV_CONFLICT'
+  | 'CRICKET_SUMMARY_DOWNSTREAM_PLAYED'
+  | 'IDEMPOTENCY_KEY_REUSED'
+  | 'CRICKET_SUMMARY_INVALID'
+  | 'CRICKET_SUMMARY_UNBALANCED'
+  | 'BAD_REQUEST';
+
+/** Smart club's own refusals on the correction routes. */
+export type SmartClubCorrectionErrorCode =
+  /** 409: the union has the medicoach sync off. */
+  | 'medicoach_sync_off'
+  /** 409: medicoach does not hold this fixture's result (league not synced). */
+  | 'fixture_not_synced'
+  /** 409: this stage has no medicoach connection configured (dry run). */
+  | 'medicoach_not_configured'
+  /** 409: outside fixture day → day + 8 (SAST), or the fixture has no date. `window` rides along. */
+  | 'correction_window_closed'
+  /** 502: medicoach could not be reached, or answered outside the contract. */
+  | 'medicoach_unreachable';
+
+/**
+ * An error body from either correction route: `{ error, code, ...extra }`. Extras by code:
+ * `CRICKET_SUMMARY_INVALID` → `problems: string[]`; `CRICKET_SUMMARY_UNBALANCED` → `reconcile`
+ * (medicoach `SummaryReconcile`); `CRICKET_SUMMARY_REV_CONFLICT` → `rev` (current);
+ * `CORRECTION_WINDOW_CLOSED` / `correction_window_closed` → `window`.
+ */
+export interface ResultCorrectionErrorBody {
+  error: string;
+  code?: MedicoachCorrectionErrorCode | SmartClubCorrectionErrorCode;
+  problems?: string[];
+  reconcile?: unknown;
+  rev?: number;
+  window?: CorrectionWindow;
+  [extra: string]: unknown;
+}

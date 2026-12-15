@@ -5,7 +5,7 @@ This is the source of truth for both repos. Copy the `examples/*.json` files ver
 example with its own zod schema (drift fails CI).
 
 ## Direction & auth
-- Smart club is always the CALLER (§1–8); medicoach never calls smart club except to forward
+- Smart club is always the CALLER (§1–9); medicoach never calls smart club except to forward
   WhatsApp statuses (below).
 - One shared secret: smart club SST secret `MedicoachSyncSecret` == medicoach SST secret `SmartClubSyncSecret`.
   Base URL on smart club: SST secret `MedicoachSyncUrl` (e.g. https://api.medicoach.co.za). Empty secret/url ⇒ the caller
@@ -686,6 +686,77 @@ Response 200 (examples: `fixture-squad-response-applied.json`, `fixture-squad-re
   reason?: "stale" | "fixture-unmapped" | "scoring-started",   // only when applied is false
 }
 ```
+
+## 9. Result corrections: GET/POST /integrations/smartclub/fixtures/:externalRef/summary-correction
+
+A union admin corrects a recent fixture's result from smart club with medicoach's summary
+scorecard (Setup, 1st innings, 2nd innings, Result). Medicoach stays the owner of the result: it
+validates the card, stores it as the fixture's confirmed summary and the corrected result reaches
+smart club through §1 like any other result. Same signing as every other endpoint. PERSONAL DATA
+(player names in the roster and the draft): never log a body.
+
+`externalRef` is smart club's fixture ref (see Refs), the same value smart club sends in §2.
+URL-encode it in the path; the signed `pathAndQuery` is the path exactly as sent.
+
+### GET …/summary-correction?tenant=<tenant>
+
+200:
+```jsonc
+{ "data": {
+  "externalRef": "string",
+  "fixture": { "date": "YYYY-MM-DD" | null, "homeName": "string", "awayName": "string", "competitionName": "string" | null },
+  "window": { "opensAt": "ISO", "closesAt": "ISO", "open": true },
+  "scoringSide": "home" | "away",
+  "sides": { "us": "string", "them": "string" },
+  "competitionOversPerSide": 20 | null,
+  "roster": [ { "id": "string", "name": "string" } ],
+  "draft": { /* SummaryDraftCard */ },
+  "rev": 0,
+  "origin": "summary" | "live" | "manual" | "none",
+  "openScorerDraft": false,
+  "overridden": false,
+  "currentResult": { "summary": "string", "winner": "home"|"away"|"tie"|"none", "method": "string" } | null,
+  "validatorSha": "string"
+} }
+```
+- `roster` holds the scoring institution's players only. Opponent players use `opponent-…` ids
+  (medicoach `contract.ts:15` rules), which the client generates from typed names.
+- `rev` is the expected rev for the POST. It is 0 when no summary exists yet.
+- The window opens at the start of the fixture day and closes at the start of fixture day + 8 days,
+  in the fixture's timezone. An undated fixture gives `open: false` with `opensAt` and `closesAt`
+  set to `null`.
+
+### POST …/summary-correction
+
+Body:
+```jsonc
+{ "tenant": "string", "rev": 0, "idempotencyKey": "uuid",
+  "overwriteScorerDraft": false, "draft": { /* SummaryDraftCard, strict-valid */ },
+  "actor": { "name": "string", "email": "string" } }
+```
+200:
+```jsonc
+{ "data": { "confirmed": { /* CricketSummaryScorecard */ }, "rev": 1,
+  "resultText": "Home won by 12 runs", "previousResultText": "string" | null,
+  "replay": false } }
+```
+- `replay` is `true` when the same `idempotencyKey` was already applied. The stored outcome is
+  returned and nothing is written.
+
+Errors are `{ "error": "human text", "code": "CODE", ...extra }`:
+
+| HTTP | code | extra |
+|---|---|---|
+| 404 | FIXTURE_NOT_FOUND | |
+| 409 | CORRECTION_WINDOW_CLOSED | `window` |
+| 409 | NO_MC_TEAM | |
+| 409 | SCORER_DRAFT_OPEN | |
+| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current) |
+| 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | |
+| 409 | IDEMPOTENCY_KEY_REUSED | the same key sent with a different body |
+| 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` |
+| 422 | CRICKET_SUMMARY_UNBALANCED | `reconcile` (SummaryReconcile) |
+| 400 | BAD_REQUEST | zod issues |
 
 ## WhatsApp status forwarding (medicoach → smart club)
 

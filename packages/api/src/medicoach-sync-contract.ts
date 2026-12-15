@@ -792,3 +792,97 @@ export const FixtureSquadResponseSchema = z.object({
   reason: z.enum(['stale', 'fixture-unmapped', 'scoring-started']).optional(),
 });
 export type FixtureSquadResponse = z.infer<typeof FixtureSquadResponseSchema>;
+
+/* ─────────────────────────── §9 result corrections ─────────────────────────── */
+
+/**
+ * §9: a union admin corrects a fixture's result in smart club with medicoach's summary
+ * scorecard. Medicoach stays the owner: it validates the card, stores it as the confirmed
+ * summary and the corrected result reaches smart club through the normal pull. Same HMAC
+ * signing as every other endpoint.
+ *
+ *   GET  `${SUMMARY_CORRECTION_PATH_PREFIX}/<externalRef>/summary-correction?tenant=<t>` → prefill
+ *   POST `${SUMMARY_CORRECTION_PATH_PREFIX}/<externalRef>/summary-correction`             → submit
+ */
+export const SUMMARY_CORRECTION_PATH_PREFIX = '/integrations/smartclub/fixtures';
+
+/** The exact path (no query) of a §9 request for one fixture ref (URL-encoded). */
+export function summaryCorrectionPath(externalRef: string): string {
+  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${encodeURIComponent(externalRef)}/summary-correction`;
+}
+
+/** The exact path + query of a §9 GET (signed as sent). */
+export function summaryCorrectionPathAndQuery(externalRef: string, tenant: string): string {
+  return `${summaryCorrectionPath(externalRef)}?${new URLSearchParams({ tenant }).toString()}`;
+}
+
+export type {
+  CorrectionOrigin,
+  CorrectionWindow,
+  MedicoachCorrectionErrorCode,
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+} from './result-correction-types.js';
+
+const CorrectionWindowSchema = z.object({
+  opensAt: z.string().nullable(),
+  closesAt: z.string().nullable(),
+  open: z.boolean(),
+});
+
+/** §9 GET `data`. The draft is medicoach's `SummaryDraftCard`, opaque to smart club. */
+export const CorrectionPrefillSchema = z.object({
+  externalRef: z.string(),
+  fixture: z.object({
+    date: z.string().nullable(),
+    homeName: z.string(),
+    awayName: z.string(),
+    competitionName: z.string().nullable(),
+  }),
+  window: CorrectionWindowSchema,
+  scoringSide: z.enum(['home', 'away']),
+  sides: z.object({ us: z.string(), them: z.string() }),
+  competitionOversPerSide: z.number().int().positive().nullable(),
+  roster: z.array(z.object({ id: z.string(), name: z.string() })),
+  draft: z.unknown(),
+  rev: z.number().int().nonnegative(),
+  origin: z.enum(['summary', 'live', 'manual', 'none']),
+  openScorerDraft: z.boolean(),
+  overridden: z.boolean(),
+  currentResult: z
+    .object({
+      summary: z.string(),
+      winner: z.enum(['home', 'away', 'tie', 'none']),
+      method: z.string(),
+    })
+    .nullable(),
+  validatorSha: z.string(),
+});
+
+/** §9 POST body. */
+export interface CorrectionSubmitRequest {
+  tenant: string;
+  rev: number;
+  idempotencyKey: string;
+  overwriteScorerDraft?: boolean;
+  draft: unknown;
+  actor: { name: string; email: string };
+}
+
+/** §9 POST `data`. */
+export const CorrectionOutcomeSchema = z.object({
+  confirmed: z.unknown(),
+  rev: z.number().int().nonnegative(),
+  resultText: z.string(),
+  previousResultText: z.string().nullable(),
+  replay: z.boolean(),
+});
+
+/** Every §9 success is wrapped in `{ data }`. */
+export const CorrectionPrefillResponseSchema = z.object({ data: CorrectionPrefillSchema });
+export const CorrectionOutcomeResponseSchema = z.object({ data: CorrectionOutcomeSchema });
+
+/** A §9 error body: `{ error, code, ...extra }` (extras kept as sent). */
+export const CorrectionErrorSchema = z
+  .object({ error: z.string(), code: z.string() })
+  .passthrough();
