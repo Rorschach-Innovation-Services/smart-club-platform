@@ -8968,6 +8968,12 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
     throw new HttpError(400, 'idempotencyKey must be 8–128 letters, digits, - or _');
   if (body.overwriteScorerDraft !== undefined && typeof body.overwriteScorerDraft !== 'boolean')
     throw new HttpError(400, 'overwriteScorerDraft must be true or false');
+  if (
+    body.liveRev !== undefined &&
+    body.liveRev !== null &&
+    !(typeof body.liveRev === 'number' && Number.isInteger(body.liveRev) && body.liveRev >= 0)
+  )
+    throw new HttpError(400, "liveRev must be the prefill's liveRev");
   const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
   const window = correctionWindow(fixture.date);
   if (!window.open)
@@ -8989,6 +8995,8 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
       {
         tenant: ra.tenant,
         rev: body.rev,
+        // The live book's revision the admin saw: medicoach refuses if balls came in since.
+        ...(body.liveRev !== undefined ? { liveRev: body.liveRev as number | null } : {}),
         idempotencyKey: body.idempotencyKey,
         ...(body.overwriteScorerDraft !== undefined
           ? { overwriteScorerDraft: body.overwriteScorerDraft }

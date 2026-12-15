@@ -847,6 +847,8 @@ export const CorrectionPrefillSchema = z.object({
   roster: z.array(z.object({ id: z.string(), name: z.string() })),
   draft: z.unknown(),
   rev: z.number().int().nonnegative(),
+  /** The live book's revision at read time; null when the fixture has no ball-by-ball book. */
+  liveRev: z.number().int().nonnegative().nullable(),
   origin: z.enum(['summary', 'live', 'manual', 'none']),
   openScorerDraft: z.boolean(),
   overridden: z.boolean(),
@@ -864,6 +866,8 @@ export const CorrectionPrefillSchema = z.object({
 export interface CorrectionSubmitRequest {
   tenant: string;
   rev: number;
+  /** The prefill's `liveRev`, echoed (balls scored since ⇒ 409 CRICKET_SUMMARY_REV_CONFLICT). */
+  liveRev?: number | null;
   idempotencyKey: string;
   overwriteScorerDraft?: boolean;
   draft: unknown;

@@ -142,6 +142,7 @@ const prefill = (ref: string) => ({
   roster: [{ id: 'p1', name: 'Sipho Ndlovu' }],
   draft: { innings: [] },
   rev: 3,
+  liveRev: 17,
   origin: 'live',
   openScorerDraft: false,
   overridden: false,
@@ -409,6 +410,8 @@ describe('guards', () => {
       { draft: { a: 1 }, rev: -1, idempotencyKey: 'key-bad-0001' },
       { draft: { a: 1 }, rev: 3, idempotencyKey: 'short' },
       { draft: { a: 1 }, rev: 3, idempotencyKey: 'key-bad-0001', overwriteScorerDraft: 'yes' },
+      { draft: { a: 1 }, rev: 3, idempotencyKey: 'key-bad-0001', liveRev: -1 },
+      { draft: { a: 1 }, rev: 3, idempotencyKey: 'key-bad-0001', liveRev: '17' },
     ])
       assert.equal(
         (await call('POST', correctionPath('f1'), bad)).status,
@@ -670,7 +673,7 @@ describe('medicoach refusals pass through', () => {
     ['CRICKET_SUMMARY_UNBALANCED', 422, { reconcile: { innings: [{ diff: 4 }] } }],
     ['CRICKET_SUMMARY_INVALID', 422, { problems: ['Innings 1: total missing'] }],
     ['SCORER_DRAFT_OPEN', 409, {}],
-    ['CRICKET_SUMMARY_REV_CONFLICT', 409, { rev: 5 }],
+    ['CRICKET_SUMMARY_REV_CONFLICT', 409, { rev: 5, liveRev: 21 }],
     ['CORRECTION_WINDOW_CLOSED', 409, { window: { opensAt: null, closesAt: null, open: false } }],
     ['IDEMPOTENCY_KEY_REUSED', 409, {}],
     ['FIXTURE_NOT_FOUND', 404, {}],
@@ -688,6 +691,27 @@ describe('medicoach refusals pass through', () => {
       assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
       assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
     });
+
+  test("liveRev (the prefill's live-book revision) is forwarded as sent, null included", async () => {
+    for (const liveRev of [17, null]) {
+      seen.length = 0;
+      reply = () => ({
+        status: 409,
+        body: { error: 'balls since', code: 'CRICKET_SUMMARY_REV_CONFLICT', rev: 3, liveRev: 18 },
+      });
+      await json(
+        call('POST', correctionPath('f1'), draftBody(`key-liverev-${liveRev}`, { liveRev })),
+        409,
+      );
+      assert.equal(seen.length, 1);
+      assert.deepEqual(JSON.parse(seen[0].body).liveRev, liveRev);
+    }
+    // Left out by the client: left out on the wire.
+    seen.length = 0;
+    reply = () => ({ status: 409, body: { error: 'x', code: 'SCORER_DRAFT_OPEN' } });
+    await json(call('POST', correctionPath('f1'), draftBody('key-liverev-none')), 409);
+    assert.equal('liveRev' in JSON.parse(seen[0].body), false);
+  });
 
   test('a medicoach 5xx or an unreachable medicoach is 502 medicoach_unreachable', async () => {
     reply = () => ({ status: 503, body: { error: 'down' } });

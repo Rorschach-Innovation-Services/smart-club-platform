@@ -42,6 +42,11 @@ export interface ResultCorrectionPrefill {
   draft: unknown;
   /** Send back unchanged on submit; 0 when no summary exists yet. */
   rev: number;
+  /**
+   * The ball-by-ball book's revision when the prefill was read (null: no live book). Send it
+   * back unchanged: balls scored since then make the POST a 409 CRICKET_SUMMARY_REV_CONFLICT.
+   */
+  liveRev: number | null;
   origin: CorrectionOrigin;
   openScorerDraft: boolean;
   /** The result was set by the union office in medicoach (an admin override). */
@@ -64,6 +69,8 @@ export interface ResultCorrectionSubmitBody {
   draft: unknown;
   /** The prefill's `rev`. */
   rev: number;
+  /** The prefill's `liveRev`, echoed unchanged. */
+  liveRev?: number | null;
   /** Generated once per dialog: a retry of the same correction re-sends the same key. */
   idempotencyKey: string;
   /** Replace an open scorer draft in medicoach (otherwise 409 SCORER_DRAFT_OPEN). */
@@ -137,7 +144,7 @@ export type SmartClubCorrectionErrorCode =
 /**
  * An error body from either correction route: `{ error, code, ...extra }`. Extras by code:
  * `CRICKET_SUMMARY_INVALID` → `problems: string[]`; `CRICKET_SUMMARY_UNBALANCED` → `reconcile`
- * (medicoach `SummaryReconcile`); `CRICKET_SUMMARY_REV_CONFLICT` → `rev` (current);
+ * (medicoach `SummaryReconcile`); `CRICKET_SUMMARY_REV_CONFLICT` → `rev` and `liveRev` (current);
  * `CORRECTION_WINDOW_CLOSED` / `correction_window_closed` → `window`.
  */
 export interface ResultCorrectionErrorBody {
@@ -146,6 +153,7 @@ export interface ResultCorrectionErrorBody {
   problems?: string[];
   reconcile?: unknown;
   rev?: number;
+  liveRev?: number | null;
   window?: CorrectionWindow;
   [extra: string]: unknown;
 }
