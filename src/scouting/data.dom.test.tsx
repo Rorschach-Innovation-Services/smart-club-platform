@@ -4,13 +4,16 @@
  * never sample data.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
-import { renderWithProviders } from '../test-utils';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { renderWithProviders, testQueryClient } from '../test-utils';
 import { ScoutingApp } from './index';
+import { scoutingKeys } from './data';
+import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { fakeLoaders, type FakeSource } from './__fixtures__/scouting-test-kit';
-import type { SourceFixture, SourceScorecardInnings } from './source-types';
+import type { ScoutFileWithUrl, SourceFixture, SourceScorecardInnings } from './source-types';
 
 const renderApp = (source: FakeSource, query = '', onOpenData?: () => void) => {
   const loaders = fakeLoaders(source);
@@ -200,5 +203,65 @@ describe('a client’s synced scorecards', () => {
     await user.click(watch);
     const keys = Object.keys(localStorage);
     expect(keys).toEqual(['smartclub.owls.scouting.watchlist.v1']);
+  });
+});
+
+describe('uploaded files’ download URLs (presigned for 300 s)', () => {
+  /**
+   * The manifest was listed six minutes ago (the data page kept it in the cache) and the
+   * dashboards open now: the file's text isn't cached, and the URL that manifest carried has
+   * expired. The download must use a URL from a fresh listing, not the stale one.
+   */
+  it('lists the files again rather than use a URL older than its expiry', async () => {
+    const pair = hawksPair();
+    const file = (url: string): ScoutFileWithUrl => ({
+      fileId: 'f1',
+      kind: 'pro',
+      name: pair.scorecard.name,
+      bytes: pair.scorecard.text.length,
+      sha256: 'sha-1',
+      summary: { matches: 1 },
+      uploadedAt: '2026-12-01T10:00:00Z',
+      uploadedBy: 'operator@example.test',
+      url,
+    });
+    const loaders = fakeLoaders({});
+    const listFiles = vi.fn(async () => ({ files: [file('https://uploads.test/f1?sig=fresh')] }));
+    const fetchFileText = vi.fn(async (url: string) => {
+      if (!url.endsWith('sig=fresh')) throw new Error('download failed (403)');
+      return pair.scorecard.text;
+    });
+    const client = testQueryClient();
+    client.setQueryData(
+      scoutingKeys.files('testclub'),
+      { files: [file('https://uploads.test/f1?sig=old')] },
+      { updatedAt: Date.now() - 6 * 60_000 },
+    );
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={['/platform/tenants/testclub/scouting?view=pro']}>
+          <ScoutingApp slug="testclub" loaders={{ ...loaders, listFiles, fetchFileText }} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const bar = await screen.findByRole('status', { name: 'Data sources' });
+    await within(bar).findByText(/1 uploaded file/);
+    expect(bar.textContent).not.toMatch(/couldn’t be downloaded/);
+    expect(fetchFileText.mock.calls.map(([u]) => u)).toEqual(['https://uploads.test/f1?sig=fresh']);
+    expect(listFiles).toHaveBeenCalled();
+  });
+
+  it('uses the listed URL while the listing is recent', async () => {
+    const pair = hawksPair();
+    const loaders = fakeLoaders({ files: [{ kind: 'pro', ...pair.scorecard }] });
+    renderWithProviders(
+      <MemoryRouter initialEntries={['/platform/tenants/testclub/scouting?view=pro']}>
+        <ScoutingApp slug="testclub" loaders={loaders} />
+      </MemoryRouter>,
+    );
+    const bar = await screen.findByRole('status', { name: 'Data sources' });
+    await within(bar).findByText(/1 uploaded file/);
+    expect(loaders.calls.filter((c) => c === 'files')).toHaveLength(1);
+    expect(loaders.calls).toContain('file:mem://0');
   });
 });

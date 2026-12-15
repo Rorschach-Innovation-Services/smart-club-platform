@@ -17,6 +17,7 @@ import { ApiError } from './api';
 import { Btn, Card, Icon, Pill } from './atoms';
 import { formatDayYear, formatStamp } from './dates';
 import { ScoutingOff, isScoutingDisabled, useClientName } from './platform-scouting';
+import { fetchFileTextFresh } from './scouting/file-text';
 import { planImport, type PlanItem } from './scouting/match-import';
 import type {
   ScoutFileKind,
@@ -175,14 +176,19 @@ function UploadCard({
       ?.sources.map((s) => s.name)
       .join(', ');
 
-  const ready = cands.filter((c) => c.state === 'ready');
+  // A file whose match conflicts with one already uploaded (or another in this list) would be
+  // stored and never used — the dashboards keep the first copy — so it is held back, with the
+  // plan's reason on show.
+  const conflicted = (c: Candidate) =>
+    (planByName.get(c.file.name) ?? []).some((it) => it.outcome === 'conflict');
+  const ready = cands.filter((c) => c.state === 'ready' && !conflicted(c));
   const reading = cands.some((c) => c.state === 'reading');
 
   // Totals per kind across the files that can be uploaded.
   const totals = useMemo(() => {
     const t = new Map<ScoutFileKind, { files: number; s: ScoutFileSummary }>();
     for (const c of cands) {
-      if (!c.cls || (c.state !== 'ready' && c.state !== 'uploading')) continue;
+      if (!c.cls || (c.state !== 'ready' && c.state !== 'uploading') || conflicted(c)) continue;
       const cur = t.get(c.cls.kind) ?? { files: 0, s: { matches: 0, rows: 0, withBalls: 0 } };
       const s = c.cls.summary;
       cur.files++;
@@ -194,7 +200,9 @@ function UploadCard({
       t.set(c.cls.kind, cur);
     }
     return [...t.entries()];
-  }, [cands]);
+    // `conflicted` reads planByName.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cands, planByName]);
 
   async function uploadAll() {
     setBusy(true);
@@ -244,7 +252,11 @@ function UploadCard({
       case 'reading':
         return <span className="ml-sub">Reading…</span>;
       case 'ready':
-        return <Pill tone="muted">Ready</Pill>;
+        return conflicted(c) ? (
+          <Pill tone="coral">Can’t upload</Pill>
+        ) : (
+          <Pill tone="muted">Ready</Pill>
+        );
       case 'uploading':
         return <span className="ml-sub">{c.step}</span>;
       case 'uploaded':
@@ -754,7 +766,14 @@ export default function ScoutingDataPage({ toast }: { toast: Toast }) {
   const texts = useQueries({
     queries: proFiles.map((f) => ({
       queryKey: qk.platformScoutingFile(slug, f.fileId, f.sha256),
-      queryFn: () => api.fetchScoutingFileText(f.url),
+      queryFn: () =>
+        fetchFileTextFresh(
+          queryClient,
+          qk.platformScoutingFiles(slug),
+          f,
+          () => api.platformScoutingFiles(slug),
+          api.fetchScoutingFileText,
+        ),
       staleTime: Infinity,
       retry: false,
     })),

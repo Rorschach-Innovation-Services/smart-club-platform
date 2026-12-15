@@ -6,6 +6,7 @@
  */
 import { detectKind, planImport, readFile, type LibraryMatch, type ReadFile } from './match-import';
 import { csvRows, isResultsExport, parseResults, type TierKeywords } from './pathways';
+import { csvRows as scorecardRows } from './pro-scorecards';
 import type { ScoutFileKind, ScoutFileSummary } from './source-types';
 import { parseWebSports } from './websports';
 
@@ -46,12 +47,34 @@ export function precheck(name: string, bytes: number): string | null {
   return null;
 }
 
+/**
+ * A Scorecard CSV that stops part-way (a partial download, a copy cut short): an innings with no
+ * TOTAL row or no bowling table. The reader is lenient by design and would read such a file as a
+ * match with a total of 0 or no bowlers, so an upload checks for it first. null when whole.
+ */
+export function scorecardCutOff(text: string): string | null {
+  const innings: { team: string; total: boolean; bowling: boolean }[] = [];
+  for (const r of scorecardRows(text)) {
+    if (/^\d(st|nd|rd|th) innings$/i.test(r[1] ?? ''))
+      innings.push({ team: r[0], total: false, bowling: false });
+    else if (innings.length && r[0] === 'TOTAL') innings[innings.length - 1].total = true;
+    else if (innings.length && r[0] === 'Bowler') innings[innings.length - 1].bowling = true;
+  }
+  const cut = innings.find((i) => !i.total || !i.bowling);
+  if (!cut) return null;
+  return `This scorecard looks cut off: the ${cut.team} innings has no ${
+    cut.total ? 'bowling table' : 'TOTAL row'
+  }. Export it again.`;
+}
+
 /** Which of the three kinds a CSV is, and what it holds. */
 export function classify(name: string, text: string, keywords: TierKeywords): Classified {
   const pro = detectKind(text);
   if (pro === 'scorecard' || pro === 'ball-by-ball') {
     const read = readFile(name, text);
     if (read.error) return { ok: false, reason: read.error };
+    const cut = pro === 'scorecard' ? scorecardCutOff(text) : null;
+    if (cut) return { ok: false, reason: cut };
     return {
       ok: true,
       kind: 'pro',

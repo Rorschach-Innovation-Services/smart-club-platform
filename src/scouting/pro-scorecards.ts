@@ -130,7 +130,8 @@ export function parseScorecard(text: string, id: string): ProMatch | null {
   const vs = rows.findIndex((r) => r[0] === 'vs' && r.length <= 2);
   if (!date || vs < 1) return null;
   const home = rows[vs - 1][0];
-  const away = rows[vs + 1][0];
+  // A file cut off right after "vs" has no away row at all.
+  const away = rows[vs + 1]?.[0];
   if (!home || !away) return null;
 
   // Innings blocks are in the order they were batted. The "1st/2nd innings" label marks the

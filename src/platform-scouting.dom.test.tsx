@@ -8,7 +8,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Routes, Route } from 'react-router-dom';
+import { MemoryRouter, Routes, Route, useNavigate } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { queryClient, qk } from './query';
 import { PlatformPortal } from './platform';
@@ -26,6 +26,7 @@ vi.mock('./api', async () => {
   return {
     ...actual,
     platformGetTenant: vi.fn(),
+    platformUpdateTenant: vi.fn(),
     platformScoutingSource: vi.fn(),
     platformScoutingFiles: vi.fn(),
     platformScoutingPresign: vi.fn(),
@@ -132,6 +133,64 @@ describe('client settings: the Scouting card', () => {
     expect(
       await screen.findByText('Platform / Clients / Acme Union / Scouting'),
     ).toBeInTheDocument();
+  });
+});
+
+/** The browser's Back, for a MemoryRouter. */
+function BackButton() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate(-1)}>
+      browser back
+    </button>
+  );
+}
+
+describe('client settings: turning the flag off', () => {
+  it('leaves no cached scouting behind for an open Scouting page to show', async () => {
+    vi.mocked(api.platformScoutingFiles).mockResolvedValue({ files: [storedFile()] });
+    vi.mocked(api.fetchScoutingFileText).mockResolvedValue(PAIR.scorecard.text);
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={['/platform/tenants/acme/scouting']}>
+          <PlatformPortal
+            userEmail="op@acme.test"
+            signOutUser={vi.fn()}
+            hasTenantConsole={false}
+            hostSlug="acme"
+            hostTenantId="acme"
+          />
+          <BackButton />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    // The dashboards are a lazy chunk: the same allowance as the page tests below.
+    const bar = await screen.findByRole('status', { name: 'Data sources' }, { timeout: 10_000 });
+    await within(bar).findByText(/Earlier scorecard\.csv/, undefined, { timeout: 10_000 });
+
+    // The client's settings: Scouting & Talent ID off, saved.
+    await user.click(screen.getByRole('button', { name: 'Back to settings' }));
+    let row = (await screen.findByText('Scouting & Talent ID', undefined, {
+      timeout: 10_000,
+    })) as HTMLElement;
+    while (!within(row).queryByRole('button', { name: /^(On|Off)$/ })) row = row.parentElement!;
+    vi.mocked(api.platformUpdateTenant).mockResolvedValue(config({ scouting: false }));
+    vi.mocked(api.platformGetTenant).mockResolvedValue(config({ scouting: false }));
+    vi.mocked(api.platformScoutingSettings).mockRejectedValue(
+      new ApiError(403, 'scouting not enabled for this client', 'scouting_disabled'),
+    );
+    await user.click(within(row).getByRole('button', { name: 'On' }));
+    await user.click(screen.getByRole('button', { name: 'Save features' }));
+    await waitFor(() => expect(api.platformUpdateTenant).toHaveBeenCalled());
+
+    // Back to the Scouting page: the flag is off, and none of the data shows.
+    await user.click(screen.getByRole('button', { name: 'browser back' }));
+    expect(
+      await screen.findByText('Scouting is off for Acme Union.', undefined, { timeout: 10_000 }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Data sources' })).not.toBeInTheDocument();
+    expect(screen.queryByText(/Earlier scorecard/)).not.toBeInTheDocument();
   });
 });
 
@@ -287,6 +346,64 @@ describe('the data page', () => {
     );
     const row = (await screen.findByText('Members.csv')).closest('tr') as HTMLElement;
     await waitFor(() => expect(row).toHaveTextContent('Not a recognised export'));
+  });
+
+  it('refuses a scorecard that was cut off, saying so in plain words', async () => {
+    const lines = PAIR.scorecard.text.split('\n');
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await user.upload(await screen.findByLabelText('Choose CSV files'), [
+      // Stops inside the first innings' batting: no TOTAL row, no bowling.
+      csv('Cut in the batting.csv', lines.slice(0, 11).join('\n')),
+      // Stops after the second innings' TOTAL, before its bowling.
+      csv('Cut in the second innings.csv', lines.slice(0, 35).join('\n')),
+      // Stops right after the first team's name.
+      csv('Cut at the top.csv', lines.slice(0, 3).join('\n')),
+    ]);
+    const rowOf = async (name: string) =>
+      (await screen.findByText(name)).closest('tr') as HTMLElement;
+    const batting = await rowOf('Cut in the batting.csv');
+    await waitFor(() =>
+      expect(batting).toHaveTextContent(
+        'This scorecard looks cut off: the Highveld Hawks innings has no TOTAL row.',
+      ),
+    );
+    expect(batting).toHaveTextContent('Can’t upload');
+    expect(await rowOf('Cut in the second innings.csv')).toHaveTextContent(
+      'This scorecard looks cut off: the Coastal Kestrels innings has no bowling table.',
+    );
+    const top = await rowOf('Cut at the top.csv');
+    expect(top).toHaveTextContent('No innings found in this scorecard.');
+    expect(top).not.toHaveTextContent(/Cannot read|undefined/);
+    expect(screen.getByRole('button', { name: 'Upload' })).toBeDisabled();
+    expect(api.platformScoutingPresign).not.toHaveBeenCalled();
+  });
+
+  it('holds back a ball-by-ball that doesn’t add up to its scorecard', async () => {
+    vi.mocked(api.platformScoutingFiles).mockResolvedValue({ files: [storedFile()] });
+    vi.mocked(api.fetchScoutingFileText).mockResolvedValue(PAIR.scorecard.text);
+    // The same game's deliveries with three singles hit for six: 35 runs, not the card's 20.
+    const offBalls = PAIR.ballByBall.text
+      .split('\n')
+      .map((l, i) => (i > 0 && l.includes('"1st"') ? l.replace('","1","1","', '","6","6","') : l))
+      .join('\n');
+    const { user } = renderAt('/platform/tenants/acme/scouting/data');
+    await screen.findByText('Earlier scorecard.csv');
+    await waitFor(() => expect(api.fetchScoutingFileText).toHaveBeenCalled());
+    await user.upload(await screen.findByLabelText('Choose CSV files'), [
+      csv('Off balls.csv', offBalls),
+      csv('Fine balls.csv', PAIR.ballByBall.text),
+    ]);
+    const table = await screen.findByRole('table', { name: 'Files to upload' });
+    const off = within(table).getByText('Off balls.csv').closest('tr') as HTMLElement;
+    await waitFor(() => expect(off).toHaveTextContent('Conflicts'));
+    expect(off).toHaveTextContent("doesn't add up to the scorecard");
+    expect(off).toHaveTextContent('Can’t upload');
+    const fine = within(table).getByText('Fine balls.csv').closest('tr') as HTMLElement;
+    expect(fine).toHaveTextContent('Adds ball by ball');
+    expect(fine).toHaveTextContent('Ready');
+    // Only the file that pairs is offered (and counted).
+    expect(screen.getByRole('button', { name: 'Upload 1 file' })).toBeEnabled();
+    expect(screen.getByLabelText('Upload summary')).toHaveTextContent('Professional: 1 file');
   });
 
   it('shows a duplicate (409) as already uploaded under its name', async () => {

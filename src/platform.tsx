@@ -897,7 +897,13 @@ function TenantEditPage({ toast }: { toast: Toast }) {
    * helpers below spread the latest cached value before overriding.
    */
   async function save(patch: Partial<TenantConfig>): Promise<TenantConfig> {
+    const scoutingWas = latest().features?.scouting === true;
     const next = await api.platformUpdateTenant(slug, patch);
+    // The Scouting pages gate on the client's `scouting` flag through their own (5-minute)
+    // queries: when the flag changes, drop them all, so a page opened again — Back included —
+    // asks the API afresh instead of showing what it had cached under the old flag.
+    if ((next.features?.scouting === true) !== scoutingWas)
+      queryClient.removeQueries({ queryKey: qk.platformScouting(slug) });
     // Informational only (ADR 0008 phase 1 gap 4) — a calendar block edit landed on
     // dates a series already schedules against; the save still succeeded. Shared by
     // every save path (calendars/structures/league setups all funnel through here).

@@ -41,7 +41,8 @@
  * provenance bar): the views never present partial data as complete.
  */
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
-import { useQueries, useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchFileTextFresh } from './file-text';
 import {
   eventsFromPlatform,
   mergePathMatches,
@@ -187,6 +188,7 @@ export function ScoutingDataProvider({
   onOpenData?: () => void;
   children: ReactNode;
 }) {
+  const queryClient = useQueryClient();
   const parts = useQueries({
     queries: PARTS.map((part) => ({
       queryKey: scoutingKeys.part(slug, part),
@@ -204,9 +206,17 @@ export function ScoutingDataProvider({
   const manifest = useMemo(() => filesQ.data?.files ?? [], [filesQ.data]);
   const texts = useQueries({
     queries: manifest.map((f) => ({
-      // The text of a file never changes for its checksum; the URL does (it is presigned).
+      // The text of a file never changes for its checksum; the URL does (it is presigned, and
+      // may have expired by the time a file is first fetched — file-text.ts).
       queryKey: scoutingKeys.file(slug, f.fileId, f.sha256),
-      queryFn: () => loaders.fetchFileText(f.url),
+      queryFn: () =>
+        fetchFileTextFresh(
+          queryClient,
+          scoutingKeys.files(slug),
+          f,
+          () => loaders.listFiles(),
+          (url) => loaders.fetchFileText(url),
+        ),
       staleTime: Infinity,
       retry: false,
     })),
