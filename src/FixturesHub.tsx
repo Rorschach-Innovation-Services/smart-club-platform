@@ -11,7 +11,7 @@
  * scorers, confirm the result — through the same server paths as the series editor
  * (FixtureManage.tsx). Seasons, stages, allocation and release stay in Leagues & tournaments.
  */
-import { Suspense, lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type OfficialsNotifyStatusRow } from './api';
 import type {
   ResultCorrectionPrefill,
@@ -20,7 +20,10 @@ import type {
 } from './types';
 import { ErrorBoundary } from 'react-error-boundary';
 import { correctionWindowOpen } from './result-correction/window';
-import { sameInstant } from './result-correction/poll';
+import { resultReached } from './result-correction/poll';
+import { isChunkLoadError, lazyWithRetry } from './lazy-retry';
+// Types only: the dialog's code stays in its lazy chunk.
+import type { CorrectResultDialogProps } from './result-correction/CorrectResultDialog';
 import type { SummaryDraftCard } from './vendor/medicoach-cricket-summary';
 import { Btn, Modal } from './atoms';
 import { Sentry } from './sentry';
@@ -52,8 +55,9 @@ import {
   type IssueKey,
 } from './fixture-index';
 
-// The correction editor carries medicoach's vendored validator: loaded only when opened.
-const CorrectResultDialog = lazy(() =>
+// The correction editor carries medicoach's vendored validator: loaded only when opened. A
+// failed load is imported afresh by the crash dialog's "Try again" (lazyWithRetry).
+const CorrectResultDialog = lazyWithRetry<CorrectResultDialogProps>(() =>
   import('./result-correction/CorrectResultDialog').then((m) => ({
     default: m.CorrectResultDialog,
   })),
@@ -215,29 +219,35 @@ type Dialog =
   | { kind: 'edit'; row: FixtureRow }
   | { kind: 'remove'; row: FixtureRow }
   | { kind: 'umpires' | 'scorers'; row: FixtureRow }
-  | { kind: 'correct-result'; row: FixtureRow };
+  /** `enter`: the row has no result yet ("Result missing"); `correct`: it has one. */
+  | { kind: 'correct-result'; row: FixtureRow; mode: 'enter' | 'correct' };
 
 /**
- * Shown in place of the correction dialog when it crashed: the Results view stays up, nothing
- * was sent, and "Try again" reopens the dialog with the figures the admin had entered.
+ * Shown in place of the correction dialog when it crashed, or when its code could not be loaded
+ * (`chunk`): the Results view stays up, nothing was sent, and "Try again" reopens the dialog
+ * (loading it afresh) with the figures the admin had entered.
  */
 function CorrectionCrashed({
   title,
   eyebrow,
   kept,
+  chunk = false,
   onClose,
   onRetry,
 }: {
   title: string;
   eyebrow?: string;
   kept: boolean;
+  chunk?: boolean;
   onClose: () => void;
   onRetry: () => void;
 }) {
   return (
     <Modal eyebrow={eyebrow ?? 'Results'} title={title} maxWidth={560} onClose={onClose}>
       <div className="insights-callout alert" role="alert" data-testid="rc-crashed">
-        Something went wrong in the correction editor. Nothing was sent to Medicoach
+        {chunk
+          ? 'The correction editor couldn’t be loaded — check your connection. Nothing was sent to Medicoach'
+          : 'Something went wrong in the correction editor. Nothing was sent to Medicoach'}
         {kept ? ', and the figures you entered are kept — Try again reopens them' : ''}.
       </div>
       <div className="fm-actions">
@@ -311,26 +321,57 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           onSaved={saved}
         />
       );
-    else if (open.kind === 'correct-result' && manage.onLoadCorrection && manage.onSubmitCorrection)
+    else if (
+      open.kind === 'correct-result' &&
+      manage.onLoadCorrection &&
+      manage.onSubmitCorrection
+    ) {
+      const title = `${open.mode === 'enter' ? 'Enter result' : 'Correct result'} · ${open.row.home} v ${open.row.away}`;
       node = (
         // A crash in the editor must never take the Results view down with it.
         <ErrorBoundary
           key={correctionTry}
           onError={(e) =>
-            Sentry.captureException(e, { tags: { feature: 'result-correction', crash: 'dialog' } })
+            Sentry.captureException(e, {
+              tags: {
+                feature: 'result-correction',
+                // A chunk that failed to load (a network blip, a deploy) is not a code crash.
+                crash: isChunkLoadError(e) ? 'chunk-load' : 'dialog',
+              },
+            })
           }
-          fallbackRender={() => (
+          fallbackRender={({ error }) => (
             <CorrectionCrashed
-              title={`Correct result · ${open.row.home} v ${open.row.away}`}
+              title={title}
               eyebrow={open.row.seriesName}
               kept={!!correctionStash.current}
+              chunk={isChunkLoadError(error)}
               onClose={close}
-              onRetry={() => setCorrectionTry((n) => n + 1)}
+              onRetry={() => {
+                // A chunk that failed to load is imported afresh by the remount.
+                CorrectResultDialog.retry();
+                setCorrectionTry((n) => n + 1);
+              }}
             />
           )}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              // The editor's code is still loading: the dialog's shell, not a blank screen.
+              <Modal
+                eyebrow={open.row.seriesName ?? 'Results'}
+                title={title}
+                maxWidth={560}
+                onClose={close}
+              >
+                <p className="fm-lead" role="status" data-testid="rc-chunk-loading">
+                  Loading…
+                </p>
+              </Modal>
+            }
+          >
             <CorrectResultDialog
+              mode={open.mode}
               seriesId={open.row.seriesId}
               fixtureId={open.row.fixtureId}
               matchLabel={`${open.row.home} v ${open.row.away}`}
@@ -348,7 +389,7 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           </Suspense>
         </ErrorBoundary>
       );
-    else if (open.kind === 'remove')
+    } else if (open.kind === 'remove')
       node = (
         <RemoveFixtureDialog
           row={open.row}
@@ -593,9 +634,12 @@ function RowActions({
         label={`More for ${label}`}
         items={[
           ...(correctable
-            ? ([['Correct result', () => onDialog({ kind: 'correct-result', row: r })]] as Array<
-                [string, () => void]
-              >)
+            ? ([
+                [
+                  'Correct result',
+                  () => onDialog({ kind: 'correct-result', row: r, mode: 'correct' }),
+                ],
+              ] as Array<[string, () => void]>)
             : []),
           [`Open ${r.seriesName}`, () => onOpenSeries(r.seriesId)],
           [`Remove ${label}`, () => onDialog({ kind: 'remove', row: r }), 'danger'],
@@ -742,10 +786,10 @@ function FixtureLine({
           <Btn
             tone="outline"
             size="sm"
-            aria-label={`Correct the result of ${r.home} v ${r.away}`}
-            onClick={() => onDialog({ kind: 'correct-result', row: r })}
+            aria-label={`Enter the result of ${r.home} v ${r.away}`}
+            onClick={() => onDialog({ kind: 'correct-result', row: r, mode: 'enter' })}
           >
-            Correct result
+            Enter result
           </Btn>
         )}
       </div>
@@ -1235,7 +1279,7 @@ function ResultCard({
             Medicoach changed this result after it was confirmed — check it again.
           </div>
         )}
-        {awaitingStamp && !sameInstant(r.result?.recordedAt, awaitingStamp) && (
+        {awaitingStamp && !resultReached(r.result?.recordedAt, awaitingStamp) && (
           <CorrectionAwaitingSync onSyncNow={manage?.onSyncNow} />
         )}
         <RowActions

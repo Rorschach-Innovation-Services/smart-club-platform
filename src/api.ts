@@ -1134,6 +1134,11 @@ export const unconfirmResult = (seriesId: string, fixtureId: string) =>
 // CRICKET_SUMMARY_INVALID `problems`, CRICKET_SUMMARY_REV_CONFLICT `rev`/`liveRev`).
 const correctionPath = (seriesId: string, fixtureId: string) =>
   `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/correction`;
+/** The fixture's stored result, narrowly (null when none): what a correction's poll reads. */
+export const getFixtureResultStamp = (seriesId: string, fixtureId: string) =>
+  request<{ recordedAt: string; summary: string | null } | null>(
+    `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result`,
+  );
 export const getResultCorrection = (seriesId: string, fixtureId: string) =>
   request<ResultCorrectionPrefill>(correctionPath(seriesId, fixtureId));
 export const submitResultCorrection = (

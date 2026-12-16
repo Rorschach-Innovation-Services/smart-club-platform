@@ -186,15 +186,31 @@ describe('"Correct result" in the Results tab', () => {
     expect(within(menu).queryByRole('menuitem', { name: 'Correct result' })).toBeNull();
   });
 
-  it('"Result missing" offers it for a synced game inside the window', async () => {
+  it('"Result missing" offers "Enter result" for a synced game inside the window, titled "Enter result"', async () => {
     const user = userEvent.setup();
     const h = renderHub();
     const missing = screen.getByRole('region', { name: /without a result/i });
-    await user.click(
-      within(missing).getByRole('button', { name: 'Correct the result of Tongaat CC v Ilembe CC' }),
-    );
+    const btn = within(missing).getByRole('button', {
+      name: 'Enter the result of Tongaat CC v Ilembe CC',
+    });
+    expect(btn.textContent).toBe('Enter result');
+    await user.click(btn);
     await screen.findByText(/Summary scorecard/);
     expect(h.onLoadCorrection).toHaveBeenCalledWith('s1', 'f4');
+    expect(
+      screen.getByRole('dialog', { name: /^Enter result · Tongaat CC v Ilembe CC/ }),
+    ).toBeTruthy();
+  });
+
+  it('the ⋯ item on an existing result stays "Correct result", and so does its dialog title', async () => {
+    const user = userEvent.setup();
+    renderHub();
+    const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+    await screen.findByText(/Summary scorecard/);
+    expect(
+      screen.getByRole('dialog', { name: /^Correct result · Spartan Sporting CC v Tongaat CC/ }),
+    ).toBeTruthy();
   });
 
   it('is not offered on a fixture whose date is still TBC', async () => {
@@ -248,6 +264,15 @@ describe('"Correct result" in the Results tab', () => {
     expect(onSyncNow).toHaveBeenCalledTimes(1);
   });
 
+  it('no notice once the card holds a result NEWER than the correction (a scorer saved since)', () => {
+    renderHub(true, {
+      // The card's result (15:30) is later than the correction's stamp (15:00).
+      correctionsAwaitingSync: { 's1:f1': '2026-12-12T15:00:00Z' },
+      onSyncNow: vi.fn(),
+    });
+    expect(screen.queryByTestId('rc-awaiting-sync')).toBeNull();
+  });
+
   it('no notice once the card holds the corrected result (same instant, any spelling)', () => {
     renderHub(true, {
       correctionsAwaitingSync: { 's1:f1': '2026-12-12T15:30:00Z' },
@@ -298,10 +323,46 @@ describe('"Correct result" in the Results tab', () => {
       expect(document.activeElement).toBe(screen.getByRole('button', { name: MORE }));
     });
 
-    it('Close (the ×): back to the direct "Correct result" button', async () => {
+    it('Edit: closing the fixture editor puts focus back on its Edit button', async () => {
       const user = userEvent.setup();
       renderHub();
-      const name = 'Correct the result of Tongaat CC v Ilembe CC';
+      const name = 'Edit Spartan Sporting CC v Tongaat CC in Premier T20';
+      await user.click(screen.getByRole('button', { name }));
+      const dialog = await screen.findByRole('dialog', { name: /Edit fixture/ });
+      await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(document.activeElement).toBe(screen.getByRole('button', { name }));
+    });
+
+    it('Umpires: closing the appointment dialog puts focus back on the button that opened it', async () => {
+      const user = userEvent.setup();
+      renderHub(true, { onSaveOfficials: vi.fn().mockResolvedValue({}), umpires: [] });
+      // The "Result missing" line carries the officials.
+      const name = 'Add umpire to Tongaat CC v Ilembe CC';
+      await user.click(screen.getByRole('button', { name }));
+      expect(await screen.findByRole('dialog', { name: /Appoint umpires/ })).toBeTruthy();
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(document.activeElement).toBe(screen.getByRole('button', { name }));
+    });
+
+    it('Remove (a ⋯ item): "Keep it" puts focus back on the "More for …" button', async () => {
+      const user = userEvent.setup();
+      renderHub();
+      const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+      await user.click(
+        within(menu).getByRole('menuitem', { name: 'Remove Spartan Sporting CC v Tongaat CC' }),
+      );
+      const dialog = await screen.findByRole('dialog', { name: /Remove this fixture/ });
+      await user.click(within(dialog).getByRole('button', { name: 'Keep it' }));
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: MORE }));
+    });
+
+    it('Close (the ×): back to the direct "Enter result" button', async () => {
+      const user = userEvent.setup();
+      renderHub();
+      const name = 'Enter the result of Tongaat CC v Ilembe CC';
       const missing = screen.getByRole('region', { name: /without a result/i });
       await user.click(within(missing).getByRole('button', { name }));
       await screen.findByText(/Summary scorecard/);
@@ -316,6 +377,6 @@ describe('"Correct result" in the Results tab', () => {
     renderHub(false);
     const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
     expect(within(menu).queryByRole('menuitem', { name: 'Correct result' })).toBeNull();
-    expect(screen.queryByRole('button', { name: /^Correct the result of/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Enter the result of/ })).toBeNull();
   });
 });

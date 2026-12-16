@@ -3,8 +3,9 @@ import { Sentry } from './sentry'; // first — installs global error handlers b
 import { awaitingCarryNotice } from './medicoachAwaitingCarry';
 import { useState as useStateApp, useMemo as useMemoApp, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
-import type { ResultCorrectionSubmitBody, Scorer, Series, Umpire } from './types';
-import { pollUntil, sameInstant } from './result-correction/poll';
+import type { ResultCorrectionSubmitBody, Scorer, Umpire } from './types';
+import { CORRECTION_POLL_DELAYS_MS, pollUntil, resultReached } from './result-correction/poll';
+import { installChunkReloadHandler } from './lazy-retry';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -1599,8 +1600,9 @@ function Shell({
     return r;
   }
   // Result correction (contract §9): the dialog shows refusals itself. On success the API has
-  // queued a sync run; refetch the series every 3 s (up to 45 s) until the fixture carries the
-  // exact result medicoach stamped, so the Results tab shows the correction without a reload.
+  // queued a sync run; poll the fixture's result alone (3, 6, 12, 24 s apart: 45 s in all)
+  // until it carries the result medicoach stamped, then refetch the series ONCE, so the
+  // Results tab shows the correction without a reload or a refetch of every series per tick.
   async function submitResultCorrection(
     seriesId: string,
     fixtureId: string,
@@ -1621,29 +1623,23 @@ function Shell({
     // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
     const signal = correctionPollAbort.current.signal;
     void (async () => {
-      await invalidate(qk.series());
-      if (!expected) return;
-      const landed = () => {
-        const all = (queryClient.getQueryData(qk.series()) ?? []) as Series[];
-        const fx = all
-          .find((s) => s.id === seriesId)
-          ?.fixtures?.find((f) => (f as { id?: string }).id === fixtureId) as
-          | { result?: { recordedAt?: string } | null }
-          | undefined;
-        return sameInstant(fx?.result?.recordedAt, expected);
-      };
+      // Medicoach would report no result (e.g. a cleared card): nothing to wait for.
+      if (!expected) return void invalidate(qk.series());
       const arrived = await pollUntil(
-        async () => {
-          if (landed()) return true;
-          await invalidate(qk.series());
-          return landed();
-        },
-        { intervalMs: 3_000, timeoutMs: 45_000, signal },
+        async () =>
+          // The stamped result, or a later one (a scorer saved since): either way the card
+          // no longer shows the result the correction replaced.
+          resultReached(
+            (await api.getFixtureResultStamp(seriesId, fixtureId))?.recordedAt,
+            expected,
+          ),
+        { delaysMs: CORRECTION_POLL_DELAYS_MS, timeoutMs: 45_000, signal },
       );
+      if (signal.aborted) return;
+      if (arrived) await invalidate(qk.series());
       // Not back yet: say so on the card (with "Sync now") rather than leave the old result
       // looking current.
-      if (!arrived && !signal.aborted)
-        setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
+      else setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
     })();
     return res;
   }
@@ -4281,5 +4277,7 @@ function ComingSoon({ title, phase, unlocked, eta }) {
 // before we render, so sessions/links stay single-host. When it redirects, skip the
 // render entirely to avoid a flash of the app on the wrong origin.
 if (!redirectToCanonicalOrigin()) {
+  // A lazy chunk gone after a deploy: reload once for the new index (see lazy-retry.ts).
+  installChunkReloadHandler();
   createRoot(document.getElementById('root')).render(<App />);
 }
