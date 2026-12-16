@@ -11,7 +11,7 @@
  * A `.dom.` suite because `club.tsx` imports leaflet, which reads `window` at module
  * load — the same reason `club-seasons.dom.test.tsx` carries the suffix.
  */
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, onTestFinished, vi } from 'vitest';
 import { within } from '@testing-library/react';
 import { renderWithProviders } from './test-utils';
 import { ClubFixturesView } from './club';
@@ -192,7 +192,13 @@ function orderOf(el: HTMLElement, needle: string) {
 describe('ClubFixturesView — the fixture matchup', () => {
   it('reads home-first with the own side bold; no Side column', () => {
     // An AWAY fixture (Away CC is the home team) with a future date so the Next Match hero
-    // renders — it demonstrates the opponent coming first, then our own side.
+    // renders — it demonstrates the opponent coming first, then our own side. The clock is
+    // pinned before the fixture's date, so the test doesn't break when that day passes.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T08:00:00Z'));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const { getByText, queryByText, getAllByRole } = renderView(
       series({
         fixtures: [
