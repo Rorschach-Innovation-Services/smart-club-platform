@@ -2,7 +2,7 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ 6c23a38f27b5e3bb5a6843dd3e14aa6a5fd14dd9
+ * Source: medicoach packages/types/src/cricket-summary @ f8bb03b3c1dee941017b276ddefb54c79d9cc9db
  * Vendored: 2026-12-16
  */
 

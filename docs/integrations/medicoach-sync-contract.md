@@ -898,7 +898,7 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 409 | FIXTURE_SCORED_BY_OTHER_TEAM | | creating the scoring team's summary match: the other team's match is linked to the fixture |
 | 409 | CRICKET_SCORING_MODE_CONFLICT | | creating the summary match: the fixture's linked match is this team's ball-by-ball book seen only through its mirror |
 | 409 | CANNOT_LINK_SHADOW_MATCH | | the scoring match is an unofficial (shadow) book |
-| 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body |
+| 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body, or a key already used for ANOTHER fixture or tenant (see below) |
 | 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, a scorebook photo key is not the match's own, or the fixture is Time Cricket |
 | 422 | CRICKET_SUMMARY_UNBALANCED | `reconcile` (SummaryReconcile) | the card doesn't add up |
 | 503 | CRICKET_SUMMARY_SHEET_CHECK_FAILED | | the team sheet couldn't be checked just now: retry with the SAME key |
@@ -908,19 +908,30 @@ Every refusal on this route uses the flat shape (any other typed 4xx medicoach r
 answered flat too, with its own code); a 5xx without a `code` is a failure, not a refusal: retry it
 with the same key.
 
-Order of checks: replay → window → validity / balance / photo keys / Super Over / team sheet /
+Order of checks: replay → key used elsewhere → window → validity / balance / photo keys / Super Over / team sheet /
 downstream → open scorer draft → live book in progress → live book unfinished (consent) → `liveRev` present and current / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
 refused request writes nothing; a summary match created for a correction that is then refused is
 removed again.
+
+**A key is bound to one fixture.** Medicoach records, with each committed correction, which tenant
+and fixture its `idempotencyKey` was spent on (kept 30 days, as the replay). A later POST or
+reconcile that sends that key for a DIFFERENT fixture or tenant is 409 `IDEMPOTENCY_KEY_REUSED`.
+Keys spent before medicoach started recording this (corrections committed before this rule shipped)
+carry no record: reusing one of those on another fixture is not detected and is treated as a fresh
+key there. Smart club mints a new key per correction, so this only guards against a client bug.
 
 **Late live balls are kept, not lost.** Once a correction supersedes a live book, every live-scoring
 write to that match (the scoring app's live save and ball append, the match-day portal, the legacy
 scoring route, an offline book's bind / confirming save) is refused with the same 409
 `CRICKET_SCORING_MODE_CONFLICT` as before, now worded "This match's result was corrected by the union
 office. Your scoring was saved for review." The refused payload is stored on medicoach for its staff
-to review (never applied, never sent to smart club) and audited as `LIVE_SCORING_AFTER_CORRECTION`;
-an identical resend is stored once. A stored submission is kept 180 days from when medicoach received
-it, then deleted. Nothing changes on this contract's wire.
+to review (never applied, never sent to smart club). Medicoach keeps the LATEST refused book per scorer
+and write path (a newer one replaces it; an identical resend writes nothing) and up to 200 refused
+ball batches per match; the first late write from each scorer is audited as
+`LIVE_SCORING_AFTER_CORRECTION`. A payload medicoach could not store (a failed write, or a ball batch
+past the per-match cap) keeps the old summary-match wording, so the message never claims scoring was
+saved when it was not. A stored submission is kept 180 days from when medicoach received it, then
+deleted. Nothing changes on this contract's wire.
 
 ### POST /integrations/smartclub/fixtures/:externalRef/summary-correction/reconcile
 
@@ -951,8 +962,10 @@ Body (`tenant` and `idempotencyKey` only; anything else is 400 `BAD_REQUEST`):
   key was first used with is not compared (reconcile sends none).
 - There is no in-flight state: a correction's key record is written in the correction's own
   all-or-nothing write, together with its outcome, so it either exists with an outcome or not at all.
-- Errors (flat shape, as the POST): 409 `IDEMPOTENCY_KEY_REUSED` when the key was used for ANOTHER
-  fixture or tenant; 400 `BAD_REQUEST` (malformed body or ref).
+- Errors (flat shape, as the POST, checked in this order): 409 `IDEMPOTENCY_KEY_REUSED` when the key
+  was used for ANOTHER fixture or tenant (a key spent before that was recorded is not detected, as the
+  POST); 404 `FIXTURE_NOT_FOUND` when no correction committed under the key and the tenant / fixture
+  ref is unknown (as GET); 400 `BAD_REQUEST` (malformed body or ref).
 
 ## WhatsApp status forwarding (medicoach → smart club)
 
