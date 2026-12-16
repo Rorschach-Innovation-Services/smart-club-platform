@@ -443,7 +443,7 @@ describe('a submit whose outcome is unknown, or already applied', () => {
         name: 'Medicoach may already have saved this correction',
       });
       expect(ask.textContent).toContain(
-        'If you close now and it was saved, Smart Club won’t record it in Activity. Try again first — it’s safe and won’t apply it twice.',
+        'If Medicoach saved it, Smart Club will find it within 15 minutes and record it in Activity. Try again now to find out straight away.',
       );
       expect(screen.queryByText('Discard your changes?')).toBeNull();
       expect(onClose).not.toHaveBeenCalled();

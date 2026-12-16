@@ -28,8 +28,16 @@ export interface FixtureResult {
     legalBalls: number | null;
     deliveries: number | null;
   } | null;
-  /** The office's confirmation of THIS result (admin only). */
-  confirmation?: { confirmedAt: string; confirmedBy: string; note?: string } | null;
+  /**
+   * The office's confirmation of THIS result (admin only). `confirmedBy` is the confirmer's
+   * opaque id (an email on older rows); `confirmedByLabel` is who that is, for display.
+   */
+  confirmation?: {
+    confirmedAt: string;
+    confirmedBy: string;
+    confirmedByLabel?: string;
+    note?: string;
+  } | null;
   /** The office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed?: boolean;
 }
@@ -411,6 +419,15 @@ export function resultLines(
   };
 }
 
+/**
+ * Who confirmed a result, short: the profile's name, or an email's part before the `@` (as the
+ * row always showed it). The id itself is never shown.
+ */
+export function confirmerShort(conf: { confirmedBy: string; confirmedByLabel?: string }): string {
+  const label = conf.confirmedByLabel ?? conf.confirmedBy;
+  return label.includes('@') ? label.split('@')[0] : label;
+}
+
 /** One CSV line per fixture — the list as the union shares it (Monday confirmations). */
 export function toCsv(rows: FixtureRow[]): string {
   const esc = (v: unknown) => {
@@ -448,7 +465,9 @@ export function toCsv(rows: FixtureRow[]): string {
       r.result?.homeScore ?? '',
       r.result?.awayScore ?? '',
       r.result?.summary ?? '',
-      r.result?.confirmation?.confirmedBy ?? '',
+      r.result?.confirmation
+        ? (r.result.confirmation.confirmedByLabel ?? r.result.confirmation.confirmedBy)
+        : '',
     ]
       .map(esc)
       .join(','),

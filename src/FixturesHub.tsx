@@ -43,6 +43,7 @@ import {
   ISSUES,
   RESTED_DAYS,
   addDays,
+  confirmerShort,
   filterRows,
   groundUsage,
   inWeek,
@@ -458,7 +459,7 @@ function ConfirmControl({ r, manage }: { r: FixtureRow; manage?: HubManage }) {
   if (conf)
     return (
       <span className="fh-confirmed" title={conf.note ?? undefined}>
-        ✓ Confirmed by {conf.confirmedBy.split('@')[0]} · {stamp(conf.confirmedAt)}
+        ✓ Confirmed by {confirmerShort(conf)} · {stamp(conf.confirmedAt)}
         {manage.onUnconfirmResult && (
           <button
             className="fh-link"

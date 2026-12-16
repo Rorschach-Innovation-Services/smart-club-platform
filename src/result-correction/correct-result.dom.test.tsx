@@ -749,3 +749,120 @@ describe('a live book still being scored (§9 liveInProgress / LIVE_BOOK_IN_PROG
     expect(submit.mock.calls[1][2].liveRev).toBe(50);
   });
 });
+
+describe('an unfinished live book (§9 liveUnfinished / LIVE_BOOK_UNFINISHED)', () => {
+  const UNFINISHED_TEXT =
+    'This match was being scored ball by ball and the scorer never finished it. They may still have unsynced balls on their phone. If they sync later, Medicoach keeps their balls for review, but this correction stays the result.';
+  const replaceBox = () =>
+    screen.getByRole('checkbox', { name: 'Replace the unfinished live book' });
+
+  it('the prefill says so: Review stays shut until the admin ticks "Replace the unfinished live book", which is sent', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    open(
+      testPrefill({
+        draft: balancedTestDraft(0),
+        origin: 'live',
+        liveRev: 42,
+        liveUnfinished: true,
+        lastBallAt: '2026-12-13T15:30:00.000Z',
+      }),
+      submit,
+    );
+    const banner = await screen.findByTestId('rc-live-unfinished');
+    expect(banner.textContent).toContain(UNFINISHED_TEXT);
+    expect(replaceBox()).not.toBeChecked();
+    expect(replaceBox()).toBeRequired();
+    // The card itself is fine; the consent is what's missing.
+    expect(summary().textContent).toBe(
+      'Tick “Replace the unfinished live book” above to continue.',
+    );
+    expect(reviewBtn()).toBeDisabled();
+    await user.click(replaceBox());
+    expect(summary().textContent).toBe('Balanced — ready to review');
+    expect(reviewBtn()).toBeEnabled();
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit.mock.calls[0][2]).toMatchObject({ replaceUnfinishedLiveBook: true, liveRev: 42 });
+  });
+
+  it('a book still being scored is the stronger hold: its banner, not this one', async () => {
+    open(
+      testPrefill({
+        draft: balancedTestDraft(0),
+        liveInProgress: true,
+        liveUnfinished: true,
+        lastBallAt: '2026-12-14T09:30:00.000Z',
+      }),
+    );
+    await screen.findByTestId('rc-live-in-progress');
+    expect(screen.queryByTestId('rc-live-unfinished')).toBeNull();
+  });
+
+  it('no flag, no banner, and nothing extra is sent', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    open(testPrefill({ draft: balancedTestDraft(0) }), submit);
+    await screen.findByText(/Summary scorecard/);
+    expect(screen.queryByTestId('rc-live-unfinished')).toBeNull();
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect('replaceUnfinishedLiveBook' in submit.mock.calls[0][2]).toBe(false);
+  });
+
+  it('a 409 LIVE_BOOK_UNFINISHED on submit refetches the prefill and shows the same banner and checkbox; ticked, the resend consents', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(409, 'unfinished', 'LIVE_BOOK_UNFINISHED', {
+          lastBallAt: '2026-12-13T15:30:00.000Z',
+        }),
+      )
+      .mockResolvedValue(okResponse);
+    // An older prefill that did not say so; the fresh one (after the 409) does.
+    const h = open(
+      [
+        testPrefill({ draft: balancedTestDraft(0), liveRev: 42 }),
+        testPrefill({ draft: balancedTestDraft(0), liveRev: 42, liveUnfinished: true }),
+      ],
+      submit,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    const banner = await screen.findByTestId('rc-live-unfinished');
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(banner).toHaveFocus());
+    expect(banner.textContent).toContain(UNFINISHED_TEXT);
+    // Said by the banner, not as an error.
+    expect(screen.queryByTestId('rc-error')).toBeNull();
+    expect(reviewBtn()).toBeDisabled();
+    await user.click(replaceBox());
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect(submit.mock.calls[0][2].replaceUnfinishedLiveBook).toBeUndefined();
+    expect(submit.mock.calls[1][2]).toMatchObject({ replaceUnfinishedLiveBook: true });
+  });
+
+  it('the 409 holds the banner even if the fresh prefill does not say so (an older medicoach)', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(409, 'unfinished', 'LIVE_BOOK_UNFINISHED', { lastBallAt: null }),
+      )
+      .mockResolvedValue(okResponse);
+    open(testPrefill({ draft: balancedTestDraft(0) }), submit);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await screen.findByTestId('rc-live-unfinished');
+    expect(reviewBtn()).toBeDisabled();
+    await user.click(replaceBox());
+    expect(reviewBtn()).toBeEnabled();
+  });
+});

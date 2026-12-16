@@ -11,6 +11,7 @@ import {
   UNDATED,
   UNKNOWN_OUTCOME,
   explainCorrectionError,
+  LIVE_UNFINISHED_TEXT,
   liveInProgressText,
 } from './errors';
 
@@ -115,6 +116,18 @@ describe('explainCorrectionError', () => {
     expect(liveInProgressText(null)).toBe(
       'Being scored live in Medicoach. You can correct it once scoring has been idle for 2 hours.',
     );
+  });
+
+  it('LIVE_BOOK_UNFINISHED: the unfinished-book banner (with its checkbox), not an error or a lock', () => {
+    const v = explainCorrectionError(
+      new ApiError(409, 'x', 'LIVE_BOOK_UNFINISHED', { lastBallAt: '2026-12-13T15:30:00.000Z' }),
+      null,
+      'submit',
+    );
+    expect(v.text).toBe(LIVE_UNFINISHED_TEXT);
+    expect(v.liveUnfinished).toEqual({ lastBallAt: '2026-12-13T15:30:00.000Z' });
+    expect(v.retrySame).toBeUndefined();
+    expect(v.fatal).toBeUndefined();
   });
 
   it.each([

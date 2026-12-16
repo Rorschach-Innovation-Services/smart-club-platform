@@ -23,7 +23,11 @@ import { approveAndRelease, createSeries, fixture, getSeries, ground } from './f
  *   - §1 GET /changes — the result the puller stores ("Sync now");
  *   - §9 GET  …/summary-correction — a canned prefill (a card 9 runs out of balance);
  *   - §9 POST …/summary-correction — records the body, answers a deterministic correction, and
- *     queues the corrected result on /changes so the next sync brings it back.
+ *     queues the corrected result on /changes so the next sync brings it back. With
+ *     `unfinishedBook` set it refuses 409 LIVE_BOOK_UNFINISHED unless the body consents
+ *     (`replaceUnfinishedLiveBook: true`);
+ *   - §9 POST …/summary-correction/reconcile — `{ applied: false }` (the local stack has no
+ *     sync Lambda to sweep, so nothing calls it here).
  * The tenant gets `medicoachSync` on for the spec (restored in afterAll).
  */
 
@@ -35,6 +39,10 @@ let stub: Server;
 let changes: unknown = null;
 /** Set: medicoach reports its live book is still being scored, last saved at this instant. */
 let liveScoringAt: string | null = null;
+/** Set: the live book was never finished; a correction must consent to replacing it. */
+let unfinishedBook = false;
+/** Whether the prefill says so (an older medicoach, or a race, may not). */
+let advertiseUnfinished = false;
 const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
 let priorFeatures: Record<string, boolean> | undefined;
 let priorIntegrations: unknown;
@@ -115,6 +123,8 @@ function startStub(): Promise<void> {
     const send = (status: number, body: unknown) =>
       res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
     if (!check.ok) return send(401, { error: 'bad signature' });
+    if (/\/summary-correction\/reconcile$/.test(req.url ?? ''))
+      return send(200, { data: { applied: false } });
     const m = CORRECTION.exec(req.url ?? '');
     if (!m) return send(200, changes);
     const ref = decodeURIComponent(m[1]);
@@ -136,6 +146,7 @@ function startStub(): Promise<void> {
           origin: 'live',
           liveInProgress: liveScoringAt !== null,
           lastBallAt: liveScoringAt,
+          liveUnfinished: unfinishedBook && advertiseUnfinished,
           currentResult: { summary: 'Phoenix CC won by 20 runs', winner: 'home', method: 'normal' },
         }),
       });
@@ -146,6 +157,12 @@ function startStub(): Promise<void> {
         error: 'live book in progress',
         code: 'LIVE_BOOK_IN_PROGRESS',
         lastBallAt: liveScoringAt,
+      });
+    if (unfinishedBook && body.replaceUnfinishedLiveBook !== true)
+      return send(409, {
+        error: 'live book unfinished',
+        code: 'LIVE_BOOK_UNFINISHED',
+        lastBallAt: new Date(Date.now() - 5 * 3600_000).toISOString(),
       });
     // A real medicoach refuses a stale live book: echo-check the revision it handed out.
     if (body.liveRev !== LIVE_REV)
@@ -371,11 +388,17 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   await confirmed.getByRole('button', { name: 'Show' }).click();
   await expect(confirmed.getByText('Phoenix CC won by 11 runs')).toBeVisible();
   const fx = (await getSeries(request, s.id)).fixtures[0] as unknown as {
-    result?: { summary?: string; confirmation?: { confirmedBy?: string } | null };
+    result?: {
+      summary?: string;
+      confirmation?: { confirmedBy?: string; confirmedByLabel?: string } | null;
+    };
   };
   expect(fx.result?.summary).toBe('Phoenix CC won by 11 runs');
-  // The admin's own correction counts as confirmed by them.
-  expect(fx.result?.confirmation?.confirmedBy).toMatch(/@/);
+  // The admin's own correction counts as confirmed by them: stored by their opaque id, never
+  // their email (ADR 0025), and named for display from their profile.
+  expect(fx.result?.confirmation?.confirmedBy).toBeTruthy();
+  expect(fx.result?.confirmation?.confirmedBy).not.toMatch(/@/);
+  expect(fx.result?.confirmation?.confirmedByLabel).toBeTruthy();
 
   // The name is remembered: the next correction prefills it (saved on the profile, read by /me).
   await confirmed.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
@@ -432,6 +455,63 @@ test('a live book still being scored holds the correction until scoring stops', 
     await expect(dialog).toHaveCount(0);
   } finally {
     liveScoringAt = null;
+  }
+});
+
+test('an unfinished live book: the 409 brings up the banner and its required checkbox; ticked, the resend replaces it', async ({
+  page,
+  request,
+}) => {
+  const name = `E2E Correction unfinished ${RUN}`;
+  await seedPlayed(request, name, sastDay(-1));
+  // The prefill does not say so (an older medicoach, or the book went idle after it was read):
+  // medicoach's 409 on the submit is what brings the consent up.
+  unfinishedBook = true;
+  advertiseUnfinished = false;
+  const before = posts.length;
+  try {
+    await page.goto('/admin/fixtures?tab=results');
+    await page.getByPlaceholder('Search a team, ground or series').fill(name);
+    const toConfirm = page.getByRole('region', { name: 'Results to confirm' });
+    await toConfirm.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+    await page.getByRole('menuitem', { name: 'Correct result' }).click();
+    const dialog = page.getByRole('dialog', { name: /Correct result · Phoenix CC v Verulam CC/ });
+    await expect(dialog.getByTestId('rc-live-unfinished')).toHaveCount(0);
+    await dialog
+      .getByRole('navigation', { name: 'Scorecard steps' })
+      .getByRole('button', { name: /^1st innings/ })
+      .click();
+    await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+    await dialog.getByRole('button', { name: 'Review correction' }).click();
+    await dialog.getByLabel('Your name (shown in Medicoach’s records)').fill('E2E Office Admin');
+    await dialog.getByRole('button', { name: 'Confirm correction' }).click();
+
+    // Refused: the banner, the box to tick, and Review held until it is ticked.
+    advertiseUnfinished = true;
+    const banner = dialog.getByTestId('rc-live-unfinished');
+    await expect(banner).toContainText(
+      'This match was being scored ball by ball and the scorer never finished it. They may still have unsynced balls on their phone. If they sync later, Medicoach keeps their balls for review, but this correction stays the result.',
+    );
+    await expect(dialog.getByTestId('rc-error')).toHaveCount(0);
+    const review = dialog.getByRole('button', { name: 'Review correction' });
+    await expect(review).toBeDisabled();
+    await expect(dialog.getByTestId('rc-blocker-summary')).toHaveText(
+      'Tick “Replace the unfinished live book” above to continue.',
+    );
+    // The admin's figures survived the refetch.
+    await expect(dialog.getByTestId('rc-hero-result')).toHaveText('Phoenix CC won by 11 runs');
+    await banner.getByRole('checkbox', { name: 'Replace the unfinished live book' }).check();
+    await expect(review).toBeEnabled();
+    await review.click();
+    await dialog.getByRole('button', { name: 'Confirm correction' }).click();
+    await expect(page.getByText('Result corrected — Phoenix CC won by 11 runs')).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+
+    const sent = posts.slice(before).map((p) => p.body.replaceUnfinishedLiveBook);
+    expect(sent).toEqual([undefined, true]);
+  } finally {
+    unfinishedBook = false;
+    advertiseUnfinished = false;
   }
 });
 

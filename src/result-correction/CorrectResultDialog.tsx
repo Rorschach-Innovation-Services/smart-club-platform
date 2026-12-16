@@ -52,6 +52,7 @@ import {
   type SummaryDraftCard,
 } from '../vendor/medicoach-cricket-summary';
 import {
+  LIVE_UNFINISHED_TEXT,
   UNDATED,
   explainCorrectionError,
   liveInProgressText,
@@ -194,9 +195,15 @@ export function CorrectResultDialog({
   // A submit refused with LIVE_BOOK_IN_PROGRESS (the prefill may have said otherwise): hold
   // Review and Confirm until a fresh prefill says scoring has stopped.
   const [liveHold, setLiveHold] = useState<{ lastBallAt: string | null } | null>(null);
+  // A submit refused with LIVE_BOOK_UNFINISHED: the book was never finished, whatever the
+  // prefill said. Kept across "Check again" (cleared only by a reload that discards edits).
+  const [unfinishedHold, setUnfinishedHold] = useState(false);
+  // The admin's consent to replace an unfinished live book (required while it is one).
+  const [replaceLive, setReplaceLive] = useState(false);
   // Closing while the outcome is unknown: ask first (medicoach may already have saved it).
   const [askUnknownClose, setAskUnknownClose] = useState(false);
   const liveBannerRef = useRef<HTMLDivElement>(null);
+  const unfinishedBannerRef = useRef<HTMLDivElement>(null);
   const warnedSha = useRef(false);
   // The draft as of the last edit, so an edit computes its next draft NOW (not inside a later
   // state updater, when its event is long gone) and two edits in one handler compose.
@@ -204,7 +211,9 @@ export function CorrectResultDialog({
   draftRef.current = draft;
   // Where focus goes after the next render: the review heading, the current step's heading, or
   // the error a submit just came back with.
-  const [focusTo, setFocusTo] = useState<'review' | 'step' | 'error' | 'live' | null>(null);
+  const [focusTo, setFocusTo] = useState<
+    'review' | 'step' | 'error' | 'live' | 'unfinished' | null
+  >(null);
   const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
@@ -216,7 +225,9 @@ export function CorrectResultDialog({
         ? errorRef
         : focusTo === 'live'
           ? liveBannerRef
-          : stepHeadingRef
+          : focusTo === 'unfinished'
+            ? unfinishedBannerRef
+            : stepHeadingRef
     ).current?.focus();
     setFocusTo(null);
   }, [focusTo]);
@@ -225,6 +236,7 @@ export function CorrectResultDialog({
     setLoading(true);
     setLoadErr(null);
     if (discardStash && stash) stash.current = null;
+    if (discardStash) setUnfinishedHold(false);
     try {
       const p = await load(seriesId, fixtureId);
       const d = normalizeSummaryDraft(p.draft as SummaryDraftCard);
@@ -239,6 +251,7 @@ export function CorrectResultDialog({
       setEditErr(false);
       setAskReload(false);
       setOverwrite(false);
+      setReplaceLive(false);
       setLiveHold(null);
     } catch (e) {
       setLoadErr(explainCorrectionError(e));
@@ -336,7 +349,11 @@ export function CorrectResultDialog({
   // A scorer is still scoring the live book (medicoach's server clock): no correction yet.
   const live =
     liveHold ?? (prefill?.liveInProgress ? { lastBallAt: prefill.lastBallAt ?? null } : null);
-  const canReview = windowOpen && confirmable && !needsOverwrite && !live;
+  // The live book was never finished (and nobody is scoring it now): replacing it needs the
+  // admin's tick. A book still being scored is the stronger hold and wins.
+  const liveUnfinished = !live && (!!prefill?.liveUnfinished || unfinishedHold);
+  const needsLiveReplace = liveUnfinished && !replaceLive;
+  const canReview = windowOpen && confirmable && !needsOverwrite && !needsLiveReplace && !live;
   const actorNameNormal = normalizeDisplayName(actorName);
   // The API refuses the same names (400): an email, markup or a link is not a name.
   const actorNameProblem = actorNameNormal ? displayNameProblem(actorNameNormal) : null;
@@ -385,6 +402,17 @@ export function CorrectResultDialog({
         setLiveHold(view.liveHold);
         setReviewing(false);
         setFocusTo('live');
+      } else if (view.liveUnfinished) {
+        // The book was never finished: the banner and its checkbox ask for consent, on a fresh
+        // prefill (the admin's edits are kept, as "Check again" keeps them).
+        setErr(null);
+        setReviewing(false);
+        setBusy(false);
+        busyRef.current = false;
+        await fetchPrefill();
+        setUnfinishedHold(true);
+        setFocusTo('unfinished');
+        return;
       } else {
         setErr(view);
         setFocusTo('error');
@@ -403,6 +431,7 @@ export function CorrectResultDialog({
       liveRev: prefill.liveRev ?? null,
       idempotencyKey,
       ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
+      ...(liveUnfinished ? { replaceUnfinishedLiveBook: replaceLive } : {}),
       actorName: actorNameClean,
     });
   }
@@ -414,9 +443,10 @@ export function CorrectResultDialog({
   }
 
   /**
-   * Close with the outcome still unknown, on the admin's say-so. If medicoach did apply it,
-   * smart club has no audit entry for it (medicoach's own audit has it): Sentry is told, with
-   * the fixture's ids and the key only (no personal data).
+   * Close with the outcome still unknown, on the admin's say-so. If medicoach did apply it, the
+   * sync's reconcile sweep finds it within 15 minutes (the intent snapshot's open-index row) and
+   * records it as the retry would have. Sentry is told, with the fixture's ids and the key only
+   * (no personal data).
    */
   function closeAnyway() {
     Sentry.captureMessage('result-correction: closed with the outcome unknown', {
@@ -696,6 +726,10 @@ export function CorrectResultDialog({
             <span className="rc-warn-text">
               Tick “overwrite it” above to replace the scorer’s draft.
             </span>
+          ) : needsLiveReplace ? (
+            <span className="rc-warn-text" data-testid="rc-live-unfinished-hint">
+              Tick “Replace the unfinished live book” above to continue.
+            </span>
           ) : k > 0 ? (
             <button
               type="button"
@@ -759,8 +793,8 @@ export function CorrectResultDialog({
             Medicoach may already have saved this correction
           </strong>
           <p id="rc-unknown-close-body">
-            If you close now and it was saved, Smart Club won&rsquo;t record it in Activity. Try
-            again first — it&rsquo;s safe and won&rsquo;t apply it twice.
+            If Medicoach saved it, Smart Club will find it within 15 minutes and record it in
+            Activity. Try again now to find out straight away.
           </p>
           <div className="fm-actions">
             <Btn tone="ink" type="button" autoFocus onClick={retrySame} disabled={busy}>
@@ -823,6 +857,27 @@ export function CorrectResultDialog({
             >
               {loading ? 'Checking…' : 'Check again'}
             </Btn>
+          </div>
+        )}
+        {liveUnfinished && (
+          <div
+            className="insights-callout warn"
+            role="note"
+            data-testid="rc-live-unfinished"
+            ref={unfinishedBannerRef}
+            tabIndex={-1}
+          >
+            <p>{LIVE_UNFINISHED_TEXT}</p>
+            <label className="fm-radio">
+              <input
+                type="checkbox"
+                required
+                checked={replaceLive}
+                disabled={!windowOpen || locked || busy}
+                onChange={(e) => setReplaceLive(e.currentTarget.checked)}
+              />
+              Replace the unfinished live book
+            </label>
           </div>
         )}
         {editErr && (

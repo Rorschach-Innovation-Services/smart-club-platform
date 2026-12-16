@@ -1118,7 +1118,7 @@ export const confirmResult = (
   recordedAt: string,
   note?: string,
 ) =>
-  request<{ confirmedAt: string; confirmedBy: string }>(
+  request<{ confirmedAt: string; confirmedBy: string; confirmedByLabel: string }>(
     `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/confirm`,
     { method: 'POST', body: { recordedAt, ...(note ? { note } : {}) } },
   );

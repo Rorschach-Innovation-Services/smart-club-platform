@@ -35,6 +35,12 @@ export interface CorrectionErrorView {
    * `lastBallAt` (ISO) is medicoach's last save of the book, or null.
    */
   liveHold?: { lastBallAt: string | null };
+  /**
+   * Medicoach refused because the live book was never finished (409 LIVE_BOOK_UNFINISHED) and
+   * the admin did not consent to replacing it: show the unfinished-book banner and its required
+   * checkbox (after a fresh prefill) instead of an error.
+   */
+  liveUnfinished?: { lastBallAt: string | null };
 }
 
 /** A submit that may or may not have been applied. */
@@ -82,6 +88,13 @@ export function liveInProgressText(lastBallAt: string | null | undefined): strin
     return 'Being scored live in Medicoach. You can correct it once scoring has been idle for 2 hours.';
   return `Being scored live in Medicoach — last update ${unionTime(at)}. You can correct it once scoring has been idle for 2 hours, from ${unionTime(at + LIVE_IDLE_MS)}.`;
 }
+
+/**
+ * A live book nobody finished (§9 `liveUnfinished`): what replacing it means. Shown with the
+ * required "Replace the unfinished live book" checkbox.
+ */
+export const LIVE_UNFINISHED_TEXT =
+  'This match was being scored ball by ball and the scorer never finished it. They may still have unsynced balls on their phone. If they sync later, Medicoach keeps their balls for review, but this correction stays the result.';
 
 /** Which §9 fence moved since the prefill (REV_CONFLICT `reason`), in the office's words. */
 const REV_CONFLICT_TEXT: Record<string, string> = {
@@ -189,6 +202,10 @@ export function explainCorrectionError(
     case 'LIVE_BOOK_IN_PROGRESS': {
       const lastBallAt = typeof d.lastBallAt === 'string' ? d.lastBallAt : null;
       return { text: liveInProgressText(lastBallAt), liveHold: { lastBallAt } };
+    }
+    case 'LIVE_BOOK_UNFINISHED': {
+      const lastBallAt = typeof d.lastBallAt === 'string' ? d.lastBallAt : null;
+      return { text: LIVE_UNFINISHED_TEXT, liveUnfinished: { lastBallAt } };
     }
     case 'PLAYOFF_NO_SUPER_OVER':
       return {

@@ -113,6 +113,9 @@ export function auditActorDisplay(actor: AuditActor | undefined): ActorDisplay {
     ...(name && actor.email ? { nameGiven: `Name given: “${name}”` } : {}),
     operator: !!actor.operator,
     ...(actor.via === 'platform' ? { detail: 'Operator portal' } : {}),
+    // A result correction whose answer never reached the dialog: the sync found it in
+    // Medicoach later and recorded it in the name of the admin who sent it.
+    ...(actor.via === 'reconcile' ? { detail: 'Recorded later by the Medicoach sync' } : {}),
   };
 }
 

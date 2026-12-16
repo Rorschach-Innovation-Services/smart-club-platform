@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   addDays,
   buildFixtureIndex,
+  confirmerShort,
   filterRows,
   groundUsage,
   inWeek,
@@ -380,5 +381,22 @@ describe('ground usage', () => {
     );
     expect(u).toMatchObject({ played: 1, withPlay: 1, legalBalls: 240, lastPlayed: '2026-10-04' });
     expect(u.load).not.toBe('unused');
+  });
+});
+
+describe('confirmerShort (who confirmed, never the stored id)', () => {
+  it('shows the resolved label: a name as is, an email before its @', () => {
+    expect(confirmerShort({ confirmedBy: 'sub-1', confirmedByLabel: 'Thandi Mokoena' })).toBe(
+      'Thandi Mokoena',
+    );
+    expect(confirmerShort({ confirmedBy: 'sub-1', confirmedByLabel: 'office@union.test' })).toBe(
+      'office',
+    );
+    expect(confirmerShort({ confirmedBy: 'sub-1', confirmedByLabel: 'Former staff member' })).toBe(
+      'Former staff member',
+    );
+  });
+  it('an older API without a label: the legacy email, as the row always showed it', () => {
+    expect(confirmerShort({ confirmedBy: 'office@union.test' })).toBe('office');
   });
 });

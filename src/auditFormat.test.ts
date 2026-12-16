@@ -130,6 +130,16 @@ describe('auditActorDisplay', () => {
     );
   });
 
+  it('a correction the sync recorded later is still the admin, with a note saying so', () => {
+    expect(
+      auditActorDisplay({ kind: 'user', key: 's1', email: 'ann@x.org', via: 'reconcile' }),
+    ).toEqual({
+      label: 'ann@x.org',
+      operator: false,
+      detail: 'Recorded later by the Medicoach sync',
+    });
+  });
+
   it('describes a link actor by who the link was for', () => {
     expect(
       auditActorDisplay({
