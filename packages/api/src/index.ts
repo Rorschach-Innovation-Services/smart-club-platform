@@ -9020,6 +9020,13 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   if (body.actorName !== undefined && typeof body.actorName !== 'string')
     throw new HttpError(400, 'actorName must be text');
   const actorName = typeof body.actorName === 'string' ? normalizeDisplayName(body.actorName) : '';
+  // Medicoach records who corrected it, and the confirmation names them: never 'unknown'.
+  const email = ra.email?.trim() ?? '';
+  if (!email)
+    throw new HttpError(
+      400,
+      'your sign-in has no email address, so the correction cannot be recorded',
+    );
   const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
   const window = correctionWindow(fixture.date, new Date(), fixture.dateTbc === true);
   if (!window.open)
@@ -9066,7 +9073,6 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         : null,
     at: now(),
   });
-  const email = ra.email || 'unknown';
   let outcome: ResultCorrectionOutcome;
   try {
     const res = await submitCorrection(
@@ -9147,7 +9153,8 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   // The route is a `skip` in the registry, so this is the ONLY entry the request writes: one
   // per applied correction; a replay, a retry or a refusal records nothing and writes nothing.
   if (audit) {
-    auditSet({ action: 'fixture-result.correct' });
+    // The Activity view shows "Name (email)": the name given in the dialog, if any.
+    auditSet({ action: 'fixture-result.correct', ...(actorName ? { actorName } : {}) });
     auditResultCorrection(series, fixtureId, intent.before, outcome);
   }
   if (ours) {

@@ -1824,6 +1824,8 @@ export interface AuditActor {
   sub?: string;
   /** Snapshot at the time of the change. */
   email?: string;
+  /** The name the person gave for this change (a result correction's "Your name"), if any. */
+  name?: string;
   role?: string;
   /** Held the platform operator membership. */
   operator?: boolean;

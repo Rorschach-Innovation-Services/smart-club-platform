@@ -84,6 +84,21 @@ describe('auditActionSentence', () => {
 });
 
 describe('auditActorDisplay', () => {
+  it('a name given for the change (a result correction) leads: "Name (email)"', () => {
+    expect(
+      auditActorDisplay({
+        kind: 'user',
+        key: 's1',
+        email: 'office@union.test',
+        name: 'Thandi Mokoena',
+        via: 'console',
+      }).label,
+    ).toBe('Thandi Mokoena (office@union.test)');
+    expect(
+      auditActorDisplay({ kind: 'user', key: 's1', name: 'Thandi Mokoena', via: 'console' }).label,
+    ).toBe('Thandi Mokoena');
+  });
+
   it('shows a signed-in person by email, flagging operators', () => {
     expect(
       auditActorDisplay({ kind: 'user', key: 's1', email: 'ann@x.org', via: 'console' }),

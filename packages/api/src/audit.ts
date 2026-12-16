@@ -103,6 +103,11 @@ export interface AuditScope {
   at: string;
   tenant?: string;
   actor?: AuditActor;
+  /**
+   * The name the signed-in person gave for this change (the result-correction dialog's "Your
+   * name"): stored on a `user` actor as `name`, beside the email snapshot.
+   */
+  actorName?: string;
   action?: string;
   visibility: AuditVisibility;
   counts?: Record<string, number>;
@@ -226,6 +231,8 @@ export function auditSet(patch: {
   action?: string;
   tenant?: string;
   actor?: AuditActor;
+  /** The name the person gave for this change; shown as "Name (email)". */
+  actorName?: string;
   visibility?: AuditVisibility;
   counts?: Record<string, number>;
 }): void {
@@ -234,6 +241,7 @@ export function auditSet(patch: {
     if (!s) return;
     if (patch.tenant && !s.pinned) s.tenant = patch.tenant;
     if (patch.actor && !s.pinned) s.actor = patch.actor;
+    if (patch.actorName?.trim()) s.actorName = patch.actorName.trim();
     if (patch.visibility) s.visibility = patch.visibility;
     if (patch.action) {
       s.action = patch.action;
@@ -580,6 +588,7 @@ export function buildEntry(scope: AuditScope, req: AuditRequestInfo): AuditRowSe
   const actor: AuditActor = scope.actor
     ? sanitiseActor(scope.actor)
     : { kind: 'system', key: 'unattributed', via: 'unknown' };
+  if (scope.actorName && actor.kind === 'user') actor.name = scope.actorName.slice(0, 80);
 
   // Pointer budget: headline + detail (reserved) + actor pointer.
   let budget = AUDIT_CAPS.rows - 2 - (scope.actor ? 1 : 0);
@@ -795,6 +804,7 @@ function sanitiseActor(a: AuditActor): AuditActor {
   const out: AuditActor = { kind: a.kind, key: a.key, via: a.via };
   if (a.sub) out.sub = a.sub;
   if (a.email && a.email.trim()) out.email = a.email.trim();
+  if (a.name && a.name.trim()) out.name = a.name.trim();
   if (a.role) out.role = a.role;
   if (a.operator) out.operator = true;
   if (a.recipientKind) out.recipientKind = a.recipientKind;

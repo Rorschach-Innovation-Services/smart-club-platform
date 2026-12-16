@@ -851,6 +851,17 @@ describe("the actor: the admin's name, not their email", () => {
     );
     assert.deepEqual(actorSent(), { name: 'Thandi Mokoena', email: 'office@union.test' });
     assert.equal((await repo.getUser('sub-admin'))?.displayName, 'Thandi Mokoena');
+    // The audit entry's actor carries the name beside the email (the Activity view's
+    // "Name (email)").
+    const page = await json<{ items: AuditEntry[] }>(
+      call(
+        'GET',
+        `/admin/audit/entity/fixture-result/${encodeURIComponent('s-actor#f1')}?limit=50`,
+      ),
+    );
+    const entry = page.items.find((e) => e.action === 'fixture-result.correct');
+    assert.equal(entry?.actor.name, 'Thandi Mokoena');
+    assert.equal(entry?.actor.email, 'office@union.test');
     const me = await json<{ displayName?: string }>(call('GET', '/me'));
     assert.equal(me.displayName, 'Thandi Mokoena');
   });
@@ -985,6 +996,18 @@ describe("the actor: the admin's name, not their email", () => {
     // Without `createAs` a missing profile stays missing.
     assert.equal(await repo.setUserDisplayName('sub-none', 'Nobody'), false);
     assert.equal(await repo.getUser('sub-none'), null);
+  });
+
+  test('a token with no email is a 400: nothing is snapshotted and medicoach is never asked', async () => {
+    seen = [];
+    const NO_EMAIL = devAuth('sub-no-email', '', [{ tenantId: T, role: 'admin', clubIds: [] }]);
+    const refused = await json<{ error: string }>(
+      call('POST', correctionPath('f1', 's-actor'), draftBody('key-noemail-01'), NO_EMAIL),
+      400,
+    );
+    assert.match(refused.error, /no email address/);
+    assert.equal(seen.length, 0);
+    assert.equal(await repo.getCorrectionIntent(T, 's-actor', 'f1', 'key-noemail-01'), null);
   });
 
   test('a non-text actorName is a 400 and medicoach is never asked', async () => {

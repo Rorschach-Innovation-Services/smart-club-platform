@@ -98,8 +98,14 @@ export function auditActorDisplay(actor: AuditActor | undefined): ActorDisplay {
       : (SHARED_LINK_LABELS[actor.via] ?? 'Someone');
     return { label: `${who} via ${via}`, operator: false };
   }
+  // A name given for the change (a result correction's "Your name") leads: "Name (email)".
+  const name = actor.name?.trim();
   return {
-    label: actor.email || 'Unknown person',
+    label: name
+      ? actor.email
+        ? `${name} (${actor.email})`
+        : name
+      : actor.email || 'Unknown person',
     operator: !!actor.operator,
     ...(actor.via === 'platform' ? { detail: 'Operator portal' } : {}),
   };
