@@ -397,6 +397,8 @@ interface AdminFixturesProps {
   onLoadCorrection?: HubManage['onLoadCorrection'];
   onSubmitCorrection?: HubManage['onSubmitCorrection'];
   myDisplayName?: HubManage['myDisplayName'];
+  correctionsAwaitingSync?: HubManage['correctionsAwaitingSync'];
+  onSyncNow?: HubManage['onSyncNow'];
 }
 
 // Export row shape shared by the per-series and whole-season exports — the same
@@ -583,6 +585,8 @@ export function AdminFixtures({
   onLoadCorrection,
   onSubmitCorrection,
   myDisplayName,
+  correctionsAwaitingSync,
+  onSyncNow,
   loadNotifyStatus = api.getOfficialsNotifyStatus,
 }: AdminFixturesProps) {
   const vt = useVertical().terms;
@@ -662,6 +666,8 @@ export function AdminFixtures({
       onLoadCorrection,
       onSubmitCorrection,
       myDisplayName,
+      correctionsAwaitingSync,
+      onSyncNow,
       toast,
       loadNotifyStatus: onSaveOfficials || onSaveScorers ? loadNotifyStatus : undefined,
     },

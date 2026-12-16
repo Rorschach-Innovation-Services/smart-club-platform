@@ -282,6 +282,17 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   await expect(summary).toContainText('1 thing to fix before confirming');
   const review = dialog.getByRole('button', { name: 'Review correction' });
   await expect(review).toBeDisabled();
+  // The header claims no result while the card doesn't add up.
+  await expect(dialog.getByTestId('rc-hero-result')).toHaveText('Provisional — 1 thing to fix');
+
+  // Every select edits the card without taking the page down (a crash once lost all input).
+  const steps = dialog.getByRole('navigation', { name: 'Scorecard steps' });
+  await steps.getByRole('button', { name: /^Result/ }).click();
+  const method = dialog.getByLabel('How it was decided');
+  for (const v of ['dls', 'run-rate', 'tie', 'no-result', 'abandoned', 'normal']) {
+    await method.selectOption(v);
+    await expect(method).toHaveValue(v);
+  }
 
   // The 1st innings total is 9 runs more than the card: bring it back to 31.
   await dialog
@@ -290,11 +301,18 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
     .click();
   const runs = dialog.getByTestId('rc-block-total-0').getByLabel('Runs');
   await runs.fill('31');
+  const total = dialog.getByTestId('rc-block-total-0');
+  await total.getByLabel('How it ended').selectOption('all-out');
+  await total.getByLabel('How it ended').selectOption('overs-complete');
+  await expect(total.getByLabel('How it ended')).toHaveValue('overs-complete');
+  await total.getByLabel(/Wicketkeeper/).selectOption({ label: 'Ben Zulu' });
+  await expect(total.getByLabel(/Wicketkeeper/)).toHaveValue('opponent-t2');
   await expect(summary).toHaveText('Balanced — ready to review');
   await expect(dialog.getByTestId('rc-hero-result')).toHaveText('Phoenix CC won by 11 runs');
 
   await review.click();
   const reviewBar = dialog.getByTestId('rc-review');
+  await expect(reviewBar.getByRole('heading', { name: 'Review your correction' })).toBeFocused();
   await expect(reviewBar).toContainText('Was: Phoenix CC won by 20 runs');
   await expect(reviewBar).toContainText('Now: Phoenix CC won by 11 runs');
   // The admin's name is required: medicoach records it as who corrected the result.
@@ -302,7 +320,7 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   const confirmBtn = reviewBar.getByRole('button', { name: 'Confirm correction' });
   await yourName.fill('');
   await expect(confirmBtn).toBeDisabled();
-  await yourName.fill('  E2E   Office Admin ');
+  await yourName.fill(`  E2E   Office Admin ${RUN} `);
   await expect(confirmBtn).toBeEnabled();
   await confirmBtn.click();
 
@@ -329,7 +347,7 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   expect(body.draft.innings[0].total.runs).toBe(31);
   expect(body.draft.innings[1].total.runs).toBe(20);
   expect(body.actor.email).toMatch(/@/);
-  expect(body.actor.name).toBe('E2E Office Admin');
+  expect(body.actor.name).toBe(`E2E Office Admin ${RUN}`);
   expect(body.overwriteScorerDraft).toBeUndefined();
 
   // The corrected result comes back through the sync (the local stack has no sync Lambda to
@@ -348,6 +366,65 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   expect(fx.result?.summary).toBe('Phoenix CC won by 11 runs');
   // The admin's own correction counts as confirmed by them.
   expect(fx.result?.confirmation?.confirmedBy).toMatch(/@/);
+
+  // The name is remembered: the next correction prefills it (saved on the profile, read by /me).
+  await confirmed.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+  await page.getByRole('menuitem', { name: 'Correct result' }).click();
+  await expect(dialog.getByTestId('rc-blocker-summary')).toContainText('1 thing to fix');
+  await dialog
+    .getByRole('navigation', { name: 'Scorecard steps' })
+    .getByRole('button', { name: /^1st innings/ })
+    .click();
+  await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+  await dialog.getByRole('button', { name: 'Review correction' }).click();
+  await expect(
+    dialog.getByTestId('rc-review').getByLabel('Your name (shown in Medicoach’s records)'),
+  ).toHaveValue(`E2E Office Admin ${RUN}`);
+  // Leaving with edits asks first, from Cancel as from Escape.
+  await dialog.getByRole('button', { name: 'Back to the scorecard' }).click();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog.getByText('Discard your changes?')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Discard' }).click();
+  await expect(dialog).toHaveCount(0);
+});
+
+test('a correction that has not synced back when the Results tab stops polling says so, and Sync now brings it', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(150_000);
+  const name = `E2E Correction slow ${RUN}`;
+  await seedPlayed(request, name, sastDay(-1));
+
+  await page.goto('/admin/fixtures?tab=results');
+  await page.getByPlaceholder('Search a team, ground or series').fill(name);
+  const toConfirm = page.getByRole('region', { name: 'Results to confirm' });
+  await expect(toConfirm.getByText('Phoenix CC won by 20 runs')).toBeVisible();
+  await toConfirm.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+  await page.getByRole('menuitem', { name: 'Correct result' }).click();
+  const dialog = page.getByRole('dialog', { name: /Correct result · Phoenix CC v Verulam CC/ });
+  await dialog
+    .getByRole('navigation', { name: 'Scorecard steps' })
+    .getByRole('button', { name: /^1st innings/ })
+    .click();
+  await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+  await dialog.getByRole('button', { name: 'Review correction' }).click();
+  await dialog.getByLabel('Your name (shown in Medicoach’s records)').fill('E2E Office Admin');
+  await dialog.getByRole('button', { name: 'Confirm correction' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  // Nothing pulls the corrected result (the local stack has no sync Lambda): after the 45 s
+  // poll the card says it is saved in medicoach, with Sync now.
+  const notice = toConfirm.getByTestId('rc-awaiting-sync');
+  await expect(notice).toContainText(
+    'Saved in Medicoach — Smart Club will show it within a few minutes.',
+    { timeout: 70_000 },
+  );
+  await notice.getByRole('button', { name: 'Sync now' }).click();
+  await expect(page.getByTestId('rc-awaiting-sync')).toHaveCount(0, { timeout: 20_000 });
+  const confirmed = page.getByRole('region', { name: 'Confirmed results' });
+  await confirmed.getByRole('button', { name: 'Show' }).click();
+  await expect(confirmed.getByText('Phoenix CC won by 11 runs')).toBeVisible();
 });
 
 test('an 8-day-old fixture offers no correction, and the API refuses one', async ({

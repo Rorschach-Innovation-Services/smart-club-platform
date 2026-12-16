@@ -119,7 +119,10 @@ export interface FixtureRow {
   released: boolean;
   fixtureId: string;
   round?: number;
+  /** The fixture day; undefined when there is none or it is a placeholder (`dateTbc`). */
   date?: string;
+  /** The series holds a placeholder date: the real day is still to be confirmed. */
+  dateTbc?: boolean;
   time?: string;
   homeId?: string;
   awayId?: string;
@@ -231,6 +234,7 @@ export function buildFixtureIndex(
         fixtureId: raw.id,
         round: raw.round,
         date,
+        ...(raw.dateTbc ? { dateTbc: true } : {}),
         time: raw.time,
         homeId: raw.home,
         awayId: raw.away,

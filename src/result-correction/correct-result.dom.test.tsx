@@ -92,9 +92,10 @@ describe('the prefill, per origin', () => {
     await screen.findByText('Summary scorecard · Premier T20 · 2 overs a side');
     expect(screen.getByText('40/1 (2.0)')).toBeTruthy();
     expect(screen.getByText('20/2 (2.0)')).toBeTruthy();
-    expect(screen.getByTestId('rc-hero-result').textContent).toBe('Alpha CC won by 20 runs');
+    // The card is 9 runs out: the header won't claim a result until it adds up.
+    expect(screen.getByTestId('rc-hero-result').textContent).toBe('Provisional — 1 thing to fix');
     expect(screen.queryByText(/Scored ball by ball/)).toBeNull();
-    expect(screen.queryByText('This result was set by the union office.')).toBeNull();
+    expect(screen.queryByTestId('rc-override')).toBeNull();
   });
 
   it('live: says confirming replaces the live book', async () => {
@@ -106,7 +107,9 @@ describe('the prefill, per origin', () => {
 
   it('manual + overridden: the union-office banner', async () => {
     open(testPrefill({ origin: 'manual', overridden: true }));
-    expect(await screen.findByText('This result was set by the union office.')).toBeTruthy();
+    expect((await screen.findByTestId('rc-override')).textContent).toBe(
+      'This result was set by the union office. Confirming replaces that ruling with this scorecard.',
+    );
   });
 
   it('none: an empty card opens on Setup with who batted first as the one thing to fix', async () => {
@@ -211,7 +214,7 @@ describe('blockers', () => {
     expect(summary().textContent).toMatch(/overwrite it/);
     await user.click(
       screen.getByRole('checkbox', {
-        name: 'A scorer has an unsaved draft in Medicoach — overwrite it',
+        name: 'A scorer has a draft in progress in Medicoach — overwrite it',
       }),
     );
     expect(reviewBtn()).toBeEnabled();

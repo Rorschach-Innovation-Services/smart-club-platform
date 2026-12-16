@@ -1582,11 +1582,22 @@ function Shell({
   // replaced) on unmount, sign-out (the user changes) or a tenant switch, so no poll keeps
   // refetching for a session that has gone.
   const correctionPollAbort = useRef(new AbortController());
+  // Corrections whose result had not synced back when their poll gave up (card notice).
+  const [correctionsAwaitingSync, setCorrectionsAwaitingSync] = useStateApp<Record<string, string>>(
+    {},
+  );
   useEffect(() => {
     const ctrl = new AbortController();
     correctionPollAbort.current = ctrl;
+    setCorrectionsAwaitingSync({});
     return () => ctrl.abort();
-  }, [hostTenantId, userEmail]);
+  }, [hostTenantId, userEmail, setCorrectionsAwaitingSync]);
+  // "Sync now" from a Results card: the medicoach page's pull, then the series refetched.
+  async function syncNowForResults() {
+    const r = await api.medicoachSyncNow();
+    await invalidate(qk.series());
+    return r;
+  }
   // Result correction (contract §9): the dialog shows refusals itself. On success the API has
   // queued a sync run; refetch the series every 3 s (up to 45 s) until the fixture carries the
   // exact result medicoach stamped, so the Results tab shows the correction without a reload.
@@ -1600,6 +1611,13 @@ function Shell({
     // The API keeps the name given as the admin's displayName: prefill it next time.
     invalidate(qk.me());
     const expected = res.corrected.result?.recordedAt;
+    const key = `${seriesId}:${fixtureId}`;
+    setCorrectionsAwaitingSync((m) => {
+      if (!(key in m)) return m;
+      const next = { ...m };
+      delete next[key];
+      return next;
+    });
     // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
     const signal = correctionPollAbort.current.signal;
     void (async () => {
@@ -1614,7 +1632,7 @@ function Shell({
           | undefined;
         return sameInstant(fx?.result?.recordedAt, expected);
       };
-      await pollUntil(
+      const arrived = await pollUntil(
         async () => {
           if (landed()) return true;
           await invalidate(qk.series());
@@ -1622,6 +1640,10 @@ function Shell({
         },
         { intervalMs: 3_000, timeoutMs: 45_000, signal },
       );
+      // Not back yet: say so on the card (with "Sync now") rather than leave the old result
+      // looking current.
+      if (!arrived && !signal.aborted)
+        setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
     })();
     return res;
   }
@@ -3192,6 +3214,8 @@ function Shell({
             onLoadCorrection={role === 'admin' ? api.getResultCorrection : undefined}
             onSubmitCorrection={role === 'admin' ? submitResultCorrection : undefined}
             myDisplayName={meQuery.data?.displayName}
+            correctionsAwaitingSync={role === 'admin' ? correctionsAwaitingSync : undefined}
+            onSyncNow={role === 'admin' ? syncNowForResults : undefined}
           />
         );
       if (view === 'umpires' && vertical.sport === 'cricket')

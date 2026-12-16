@@ -2,7 +2,7 @@
  * The result-correction window as the UI pre-checks it (contract §9; medicoach is the authority):
  * from 00:00 SAST on the fixture day until 00:00 SAST eight days later. The API runs the same
  * rule (`correctionWindow`, packages/api), so a hidden button and a 409 agree. An undated
- * fixture (date TBC) is outside it.
+ * fixture, or one whose date is still TBC, is outside it.
  */
 
 /** South Africa: UTC+2 all year (no daylight saving). */
@@ -20,8 +20,16 @@ export function correctionWindowBounds(
   return { opensAt, closesAt: opensAt + 8 * DAY_MS };
 }
 
-/** True while a fixture played on `date` (YYYY-MM-DD, SAST) may have its result corrected. */
-export function correctionWindowOpen(date: string | null | undefined, now: number = Date.now()) {
+/**
+ * True while a fixture played on `date` (YYYY-MM-DD, SAST) may have its result corrected. A
+ * `dateTbc` fixture is closed whatever its (placeholder) date says.
+ */
+export function correctionWindowOpen(
+  date: string | null | undefined,
+  now: number = Date.now(),
+  dateTbc = false,
+) {
+  if (dateTbc) return false;
   const w = correctionWindowBounds(date);
   return !!w && now >= w.opensAt && now < w.closesAt;
 }

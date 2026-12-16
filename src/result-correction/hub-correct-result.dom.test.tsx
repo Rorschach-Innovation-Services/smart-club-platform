@@ -75,10 +75,21 @@ const series = (): Series =>
       },
       // Synced, played, no result yet: "Result missing" offers it.
       { id: 'f4', round: 2, date: '2026-12-13', home: 'tongaat', away: 'ilembe', syncMapped: true },
+      // Synced with a result, but its date is a placeholder (TBC): no match day, no window.
+      {
+        id: 'f5',
+        round: 3,
+        date: '2026-12-13',
+        dateTbc: true,
+        home: 'spartan',
+        away: 'ilembe',
+        syncMapped: true,
+        result: result('Spartan Sporting CC won by 2 runs'),
+      },
     ],
   }) as unknown as Series;
 
-function renderHub(admin = true) {
+function renderHub(admin = true, extra: Record<string, unknown> = {}) {
   const correction = {
     onLoadCorrection: vi.fn().mockResolvedValue(testPrefill({ draft: balancedTestDraft(0) })),
     onSubmitCorrection: vi.fn().mockResolvedValue({
@@ -95,6 +106,7 @@ function renderHub(admin = true) {
     } satisfies ResultCorrectionResponse),
     // The signed-in admin's saved name (from /me), threaded down to the dialog.
     myDisplayName: 'Office Admin',
+    ...extra,
   };
   const toast = vi.fn();
   renderWithProviders(
@@ -183,6 +195,65 @@ describe('"Correct result" in the Results tab', () => {
     );
     await screen.findByText(/Summary scorecard/);
     expect(h.onLoadCorrection).toHaveBeenCalledWith('s1', 'f4');
+  });
+
+  it('is not offered on a fixture whose date is still TBC', async () => {
+    const user = userEvent.setup();
+    renderHub();
+    const menu = await menuOf(user, 'Spartan Sporting CC v Ilembe CC');
+    expect(within(menu).queryByRole('menuitem', { name: 'Correct result' })).toBeNull();
+  });
+
+  it('labels a result scored in medicoach "Scored in Medicoach", not "Live scored"', () => {
+    renderHub();
+    expect(screen.getAllByText('Scored in Medicoach').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Live scored')).toBeNull();
+  });
+
+  it('a crash inside the editor shows an error in a dialog; the Results view stays up', async () => {
+    const user = userEvent.setup();
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    // A prefill with no fixture block: rendering it throws inside the dialog.
+    renderHub(true, {
+      onLoadCorrection: vi.fn().mockResolvedValue({ ...testPrefill(), fixture: null }),
+    });
+    const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+    expect((await screen.findByTestId('rc-crashed')).textContent).toMatch(
+      /^Something went wrong in the correction editor\. Nothing was sent to Medicoach/,
+    );
+    // The view behind it is intact.
+    expect(
+      screen.getByRole('button', { name: 'More for Spartan Sporting CC v Tongaat CC' }),
+    ).toBeTruthy();
+    const crashed = screen.getByRole('dialog');
+    await user.click(within(crashed).getAllByRole('button', { name: 'Close' }).at(-1)!);
+    await waitFor(() => expect(screen.queryByTestId('rc-crashed')).toBeNull());
+    quiet.mockRestore();
+  });
+
+  it('a correction not yet synced back when the poll ended: "Saved in Medicoach" with Sync now', async () => {
+    const user = userEvent.setup();
+    const onSyncNow = vi.fn().mockResolvedValue({ status: 'ok' });
+    renderHub(true, {
+      // The stamp medicoach put on the correction; the card still holds the older result.
+      correctionsAwaitingSync: { 's1:f1': '2026-12-15T07:59:00Z' },
+      onSyncNow,
+    });
+    const notice = screen.getByTestId('rc-awaiting-sync');
+    expect(notice.textContent).toContain(
+      'Saved in Medicoach — Smart Club will show it within a few minutes.',
+    );
+    await user.click(within(notice).getByRole('button', { name: 'Sync now' }));
+    expect(onSyncNow).toHaveBeenCalledTimes(1);
+  });
+
+  it('no notice once the card holds the corrected result (same instant, any spelling)', () => {
+    renderHub(true, {
+      correctionsAwaitingSync: { 's1:f1': '2026-12-12T15:30:00Z' },
+      onSyncNow: vi.fn(),
+    });
+    expect(screen.queryByTestId('rc-awaiting-sync')).toBeNull();
   });
 
   it('is never offered to a non-admin (no correction handlers)', async () => {

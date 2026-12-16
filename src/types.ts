@@ -86,6 +86,7 @@ export type {
 export type {
   CorrectedResult,
   CorrectionOrigin,
+  CorrectionOverride,
   CorrectionWindow,
   MedicoachCorrectionErrorCode,
   ResultCorrectionErrorBody,

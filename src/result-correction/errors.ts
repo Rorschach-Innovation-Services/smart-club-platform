@@ -18,6 +18,8 @@ export interface CorrectionErrorView {
 
 const WINDOW_CLOSED =
   'Results can be corrected from the match day until 7 days after it. This fixture is outside that window.';
+/** An undated fixture (date TBC): there is no match day to count the window from. */
+export const UNDATED = "This fixture has no confirmed date, so its result can't be corrected here.";
 
 /** The failing checks of medicoach's `reconcile`, labelled with their innings. */
 export function reconcileFailures(reconcile: unknown): string[] {
@@ -64,9 +66,17 @@ export function explainCorrectionError(
       return {
         text: "Medicoach couldn't be reached. Nothing was changed — try again in a minute.",
       };
+    case 'medicoach_auth_failed':
+      return {
+        text: "Smart Club's connection to Medicoach isn't set up correctly. Nothing was changed — please contact support.",
+      };
+    // Smart club's pre-check and medicoach's own refusal say the same thing in the same words.
     case 'correction_window_closed':
-    case 'CORRECTION_WINDOW_CLOSED':
-      return { text: WINDOW_CLOSED };
+    case 'CORRECTION_WINDOW_CLOSED': {
+      const w = d.window as { opensAt?: unknown; closesAt?: unknown } | undefined;
+      const undated = !!w && typeof w === 'object' && w.opensAt === null && w.closesAt === null;
+      return { text: undated ? UNDATED : WINDOW_CLOSED };
+    }
     case 'NO_MC_TEAM':
       return {
         text: "Neither side plays on Medicoach, so there's no scorecard to correct for this fixture.",
@@ -77,7 +87,7 @@ export function explainCorrectionError(
       };
     case 'SCORER_DRAFT_OPEN':
       return {
-        text: 'A scorer has an unsaved draft of this scorecard in Medicoach. Tick “overwrite it” above to replace their draft, or ask them to finish first.',
+        text: 'A scorer has a draft in progress of this scorecard in Medicoach. Tick “overwrite it” above to replace their draft, or ask them to finish first.',
       };
     case 'CRICKET_SUMMARY_REV_CONFLICT': {
       const ballsScored =

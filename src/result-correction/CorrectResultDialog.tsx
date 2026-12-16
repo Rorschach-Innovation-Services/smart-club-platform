@@ -16,9 +16,16 @@
  * The review step asks for the admin's name (required, prefilled from their profile's
  * `displayName`): medicoach records it as who made the correction, and the API keeps it on the
  * profile for next time.
+ *
+ * Robustness: every edit runs its updater at once (with the event still alive) on the current
+ * draft; an updater that throws leaves the draft as it was and says so in the dialog. A step that
+ * fails to render is caught by its own boundary, so the draft (held here) survives; anything
+ * worse is caught around the whole dialog by the Results view (`CorrectionCrashed`), with the
+ * draft kept in `stash` so "Try again" reopens it with the admin's figures.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Btn, Modal } from '../atoms';
+import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
+import { ErrorBoundary } from 'react-error-boundary';
+import { Btn, Modal, ModalCancelBtn } from '../atoms';
 import { ErrorBox } from '../FixtureManage';
 import { Sentry } from '../sentry';
 import { DISPLAY_NAME_MAX, normalizeDisplayName } from '../../packages/api/src/display-name';
@@ -38,7 +45,7 @@ import {
   type SummaryConfirmBlockerStep,
   type SummaryDraftCard,
 } from '../vendor/medicoach-cricket-summary';
-import { explainCorrectionError, type CorrectionErrorView } from './errors';
+import { UNDATED, explainCorrectionError, type CorrectionErrorView } from './errors';
 import { InningsStep } from './InningsStep';
 import { ResultStep } from './ResultStep';
 import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversShortOfFormat } from './SetupStep';
@@ -61,6 +68,11 @@ export interface CorrectResultDialogProps {
   onCorrected: (res: ResultCorrectionResponse) => void;
   /** The admin's saved `displayName` (from /me): prefills "Your name". */
   defaultActorName?: string;
+  /**
+   * Survives a crash of the dialog: the draft as last edited. Reopened, the dialog starts from it
+   * (on top of a fresh prefill) instead of medicoach's card. Cleared by "Reload latest".
+   */
+  stash?: MutableRefObject<SummaryDraftCard | null>;
 }
 
 type Step = SummaryConfirmBlockerStep;
@@ -81,6 +93,20 @@ const sastDay = (iso: string | null) =>
         timeZone: 'Africa/Johannesburg',
       })
     : null;
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? `1 ${one}` : `${n} ${many}`);
+
+/** "a", "a and b", "a, b and c". */
+const andList = (xs: string[]) =>
+  xs.length <= 1 ? (xs[0] ?? '') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`;
+
+/** A check that does not stop the confirm (medicoach warns about it too), for the footer list. */
+interface ReviewCheck {
+  id: string;
+  step: Step;
+  title: string;
+  detail: string;
+}
 
 function scoreLine(draft: SummaryDraftCard, i: number): string {
   const t = draft.innings[i]?.total;
@@ -103,6 +129,7 @@ export function CorrectResultDialog({
   onClose,
   onCorrected,
   defaultActorName,
+  stash,
 }: CorrectResultDialogProps) {
   const [idempotencyKey] = useState(newIdempotencyKey);
   const [actorName, setActorName] = useState(defaultActorName ?? '');
@@ -122,20 +149,38 @@ export function CorrectResultDialog({
   const [overwrite, setOverwrite] = useState(false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<CorrectionErrorView | null>(null);
+  const [editErr, setEditErr] = useState(false);
   const warnedSha = useRef(false);
+  // The draft as of the last edit, so an edit computes its next draft NOW (not inside a later
+  // state updater, when its event is long gone) and two edits in one handler compose.
+  const draftRef = useRef<SummaryDraftCard | null>(null);
+  draftRef.current = draft;
+  // Where focus goes after the next render: the review heading, or the current step's heading.
+  const [focusTo, setFocusTo] = useState<'review' | 'step' | null>(null);
+  const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (!focusTo) return;
+    (focusTo === 'review' ? reviewHeadingRef : stepHeadingRef).current?.focus();
+    setFocusTo(null);
+  }, [focusTo]);
 
-  async function fetchPrefill() {
+  async function fetchPrefill(discardStash = false) {
     setLoading(true);
     setLoadErr(null);
+    if (discardStash && stash) stash.current = null;
     try {
       const p = await load(seriesId, fixtureId);
       const d = normalizeSummaryDraft(p.draft as SummaryDraftCard);
+      const resumed = stash?.current ?? null;
       setPrefill(p);
       setInitial(d);
-      setDraft(d);
-      setStep(d.battedFirst ? 'innings-0' : 'setup');
+      setDraft(resumed ?? d);
+      draftRef.current = resumed ?? d;
+      setStep((resumed ?? d).battedFirst ? 'innings-0' : 'setup');
       setReviewing(false);
       setErr(null);
+      setEditErr(false);
       setOverwrite(false);
     } catch (e) {
       setLoadErr(explainCorrectionError(e));
@@ -181,6 +226,32 @@ export function CorrectResultDialog({
     [draft, names, oversReasonMissing],
   );
   const counts = summaryBlockerCounts(blockers);
+  // Checks medicoach warns about but accepts (e.g. the bowling figures vs the total): listed in
+  // the footer, never a blocker.
+  const checks: ReviewCheck[] = useMemo(() => {
+    if (!draft || !status) return [];
+    const out: ReviewCheck[] = [];
+    status.innings.slice(0, 2).forEach((inn, i) => {
+      const side = draft.innings[i] ? names[draft.innings[i].battingSide] : '';
+      for (const c of inn.checks)
+        if (c.status === 'warn')
+          out.push({
+            id: `innings-${i}:${c.id}`,
+            step: `innings-${i}` as Step,
+            title: `${i === 0 ? '1st' : '2nd'} innings${side ? ` (${side})` : ''}: worth a check`,
+            detail: c.message ?? '',
+          });
+    });
+    for (const c of status.match)
+      if (c.status === 'warn')
+        out.push({
+          id: `match:${c.id}`,
+          step: c.id === 'toss' ? 'setup' : 'result',
+          title: c.id === 'toss' ? 'Setup: worth a check' : 'Result: worth a check',
+          detail: c.message ?? '',
+        });
+    return out;
+  }, [draft, status, names]);
 
   const windowOpen = prefill?.window.open ?? false;
   const needsOverwrite = !!prefill?.openScorerDraft && !overwrite;
@@ -190,8 +261,23 @@ export function CorrectResultDialog({
   const dirty = draft !== initial;
 
   const edit = (fn: (d: SummaryDraftCard) => SummaryDraftCard) => {
+    const cur = draftRef.current;
+    if (!cur) return;
+    let next: SummaryDraftCard;
+    try {
+      next = fn(cur);
+    } catch (e) {
+      // Never take the dialog down over one edit: keep the draft as it was and say so.
+      console.error('result correction: an edit failed', e);
+      Sentry.captureException(e, { tags: { feature: 'result-correction' } });
+      setEditErr(true);
+      return;
+    }
+    draftRef.current = next;
+    if (stash) stash.current = next;
     setErr(null);
-    setDraft((d) => (d ? fn(d) : d));
+    setEditErr(false);
+    setDraft(next);
   };
 
   async function confirm() {
@@ -225,7 +311,7 @@ export function CorrectResultDialog({
               tone="ink"
               size="sm"
               type="button"
-              onClick={() => void fetchPrefill()}
+              onClick={() => void fetchPrefill(true)}
               disabled={loading}
             >
               {loading ? 'Reloading…' : 'Reload latest'}
@@ -270,11 +356,39 @@ export function CorrectResultDialog({
     { value: 'result', label: 'Result', disabled: draft.innings.length === 0 },
   ];
   const n = blockers.length;
+  const k = checks.length;
   const was = prefill.currentResult?.summary || 'No result yet';
   const now = status.resultText ?? '—';
+  // Older medicoach leaves these out: no ruling details, no stale lock.
+  const override = prefill.override ?? null;
+  const staleLock = prefill.staleLock === true;
+  const overridden = !!override || prefill.overridden;
+  const unchanged =
+    reviewing &&
+    !!initial &&
+    JSON.stringify(draftForSave(draft)) === JSON.stringify(draftForSave(initial));
+  const alsoDoes = [
+    ...(staleLock ? ['unlock it'] : []),
+    ...(overridden ? ['replace the union office’s ruling'] : []),
+    ...(prefill.openScorerDraft ? ['discard the scorer’s draft'] : []),
+  ];
+  const openList = () => setListOpen((o) => !o);
+  const goTo = (s: Step) => {
+    setStep(s);
+    setReviewing(false);
+  };
 
   const footer = reviewing ? (
     <div className="rc-foot" data-testid="rc-review">
+      <h3 className="rc-review-h" tabIndex={-1} ref={reviewHeadingRef}>
+        Review your correction
+      </h3>
+      {unchanged && (
+        <p className="rc-muted rc-small rc-nochange" role="note" data-testid="rc-no-change">
+          No figures changed — confirming will just re-confirm this scorecard
+          {alsoDoes.length ? ` and ${andList(alsoDoes)}` : ''}.
+        </p>
+      )}
       <div className="rc-foot-hint">
         <span className="rc-was">
           Was: <strong>{was}</strong>
@@ -303,7 +417,15 @@ export function CorrectResultDialog({
       </label>
       {errorBox(err)}
       <div className="rc-foot-actions">
-        <Btn tone="outline" type="button" onClick={() => setReviewing(false)} disabled={busy}>
+        <Btn
+          tone="outline"
+          type="button"
+          onClick={() => {
+            setReviewing(false);
+            setFocusTo('step');
+          }}
+          disabled={busy}
+        >
           Back to the scorecard
         </Btn>
         <Btn
@@ -326,15 +448,33 @@ export function CorrectResultDialog({
         >
           {blockers.map((b) => (
             <li key={b.id}>
-              <button
-                type="button"
-                onClick={() => {
-                  setStep(b.step);
-                  setReviewing(false);
-                }}
-              >
+              <button type="button" onClick={() => goTo(b.step)}>
                 <span className="rc-blocker-t">{b.title}</span>
                 <span className="rc-blocker-d">{b.detail}</span>
+              </button>
+            </li>
+          ))}
+          {checks.map((c) => (
+            <li key={c.id}>
+              <button type="button" onClick={() => goTo(c.step)}>
+                <span className="rc-blocker-t">{c.title}</span>
+                <span className="rc-blocker-d">{c.detail}</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {n === 0 && k > 0 && listOpen && (
+        <ul
+          className="rc-blockers rc-checks"
+          aria-label="Checks to review (they don't stop you confirming)"
+          data-testid="rc-checks"
+        >
+          {checks.map((c) => (
+            <li key={c.id}>
+              <button type="button" onClick={() => goTo(c.step)}>
+                <span className="rc-blocker-t">{c.title}</span>
+                <span className="rc-blocker-d">{c.detail}</span>
               </button>
             </li>
           ))}
@@ -349,26 +489,42 @@ export function CorrectResultDialog({
               type="button"
               className="rc-hint-btn"
               aria-expanded={listOpen}
-              onClick={() => setListOpen((o) => !o)}
+              onClick={openList}
             >
-              {n === 1
-                ? '1 thing to fix before confirming'
-                : `${n} things to fix before confirming`}
+              {plural(n, 'thing', 'things')} to fix before confirming
               <span className="rc-muted"> · {listOpen ? 'Hide' : "Show what's left"}</span>
             </button>
           ) : needsOverwrite ? (
             <span className="rc-warn-text">
               Tick “overwrite it” above to replace the scorer’s draft.
             </span>
+          ) : k > 0 ? (
+            <button
+              type="button"
+              className="rc-hint-btn rc-hint-ok"
+              aria-expanded={listOpen}
+              onClick={openList}
+            >
+              Balanced — {plural(k, 'check', 'checks')} to review
+              <span className="rc-muted"> · {listOpen ? 'Hide' : 'Show'}</span>
+            </button>
           ) : (
             <span className="rc-ok-text">Balanced — ready to review</span>
           )}
         </div>
         <div className="rc-foot-actions">
-          <Btn tone="outline" type="button" onClick={onClose}>
+          <ModalCancelBtn tone="outline" type="button" onClickOutsideModal={onClose}>
             Cancel
-          </Btn>
-          <Btn tone="ink" type="button" disabled={!canReview} onClick={() => setReviewing(true)}>
+          </ModalCancelBtn>
+          <Btn
+            tone="ink"
+            type="button"
+            disabled={!canReview}
+            onClick={() => {
+              setReviewing(true);
+              setFocusTo('review');
+            }}
+          >
             Review correction
           </Btn>
         </div>
@@ -387,7 +543,8 @@ export function CorrectResultDialog({
       title={title}
       onClose={onClose}
       dismissable={false}
-      confirmClose={dirty && !busy}
+      confirmClose={dirty}
+      closeDisabled={busy}
       footer={footer}
     >
       <div className="rc-dialog">
@@ -404,8 +561,14 @@ export function CorrectResultDialog({
                 <div className="rc-hero-score">{scoreLine(draft, i)}</div>
               </div>
             ))}
-            <div className="rc-hero-result" data-testid="rc-hero-result">
-              {status.resultText ?? ''}
+            <div
+              className={`rc-hero-result${n > 0 ? ' provisional' : ''}`}
+              data-testid="rc-hero-result"
+            >
+              {/* Never claim a result the card can't confirm yet. */}
+              {n > 0
+                ? `Provisional — ${plural(n, 'thing', 'things')} to fix`
+                : (status.resultText ?? '')}
             </div>
           </div>
         </div>
@@ -416,7 +579,13 @@ export function CorrectResultDialog({
             after it.
             {prefill.window.closesAt
               ? ` This fixture's window closed on ${sastDay(prefill.window.closesAt)}.`
-              : ' This fixture has no date, so its result can’t be corrected here.'}
+              : ` ${UNDATED}`}
+          </div>
+        )}
+        {editErr && (
+          <div className="insights-callout alert" role="alert" data-testid="rc-edit-error">
+            That change couldn&rsquo;t be applied, so the scorecard is as it was before it. Try
+            again, or change it another way. If it keeps happening, contact support.
           </div>
         )}
         {prefill.origin === 'live' && (
@@ -424,10 +593,26 @@ export function CorrectResultDialog({
             Scored ball by ball — confirming replaces the live book.
           </div>
         )}
-        {prefill.overridden && (
-          <div className="insights-callout warn" role="note">
-            This result was set by the union office.
+        {staleLock && (
+          <div className="insights-callout warn" role="note" data-testid="rc-stale-lock">
+            This result was locked in Medicoach without a ruling. Confirming unlocks it.
           </div>
+        )}
+        {override ? (
+          <div className="insights-callout warn" role="note" data-testid="rc-override">
+            The union office set this result on {sastDay(override.at) ?? 'an earlier day'}
+            {override.by ? ` by ${override.by}` : ''}
+            {override.summary ? `: ${override.summary}` : ''}
+            {override.note ? ` — ${override.note}` : ''}. Confirming replaces that ruling with this
+            scorecard.
+          </div>
+        ) : (
+          prefill.overridden && (
+            <div className="insights-callout warn" role="note" data-testid="rc-override">
+              This result was set by the union office. Confirming replaces that ruling with this
+              scorecard.
+            </div>
+          )
         )}
         {prefill.openScorerDraft && (
           <div className="insights-callout warn">
@@ -438,7 +623,7 @@ export function CorrectResultDialog({
                 disabled={!windowOpen}
                 onChange={(e) => setOverwrite(e.currentTarget.checked)}
               />
-              A scorer has an unsaved draft in Medicoach — overwrite it
+              A scorer has a draft in progress in Medicoach — overwrite it
             </label>
           </div>
         )}
@@ -474,39 +659,69 @@ export function CorrectResultDialog({
           })}
         </nav>
 
-        <fieldset className="rc-fieldset" disabled={!windowOpen || busy}>
-          <legend className="sr-only">{steps[stepIdx]?.label ?? 'Setup'}</legend>
-          {step === 'setup' && (
-            <SetupStep
-              draft={draft}
-              edit={edit}
-              names={names}
-              roster={prefill.roster}
-              formatOvers={prefill.competitionOversPerSide}
-              onContinue={() => setStep('innings-0')}
-            />
-          )}
-          {(step === 'innings-0' || step === 'innings-1') && (
-            <InningsStep
-              draft={draft}
-              index={step === 'innings-0' ? 0 : 1}
-              status={status.innings[step === 'innings-0' ? 0 : 1]}
-              edit={edit}
-            />
-          )}
-          {step === 'result' && (
-            <ResultStep
-              draft={draft}
-              edit={edit}
-              names={names}
-              resultText={status.resultText}
-              matchChecks={status.match}
-            />
-          )}
+        <fieldset
+          className="rc-fieldset"
+          disabled={!windowOpen || busy}
+          aria-labelledby="rc-step-heading"
+        >
+          <h3 className="sr-only" id="rc-step-heading" tabIndex={-1} ref={stepHeadingRef}>
+            {steps[stepIdx]?.label ?? 'Setup'}
+            {steps[stepIdx]?.detail ? ` · ${steps[stepIdx]?.detail}` : ''}
+          </h3>
+          <ErrorBoundary
+            resetKeys={[step]}
+            onError={(e) =>
+              Sentry.captureException(e, { tags: { feature: 'result-correction', step } })
+            }
+            fallbackRender={({ resetErrorBoundary }) => (
+              <div className="insights-callout alert" role="alert" data-testid="rc-step-error">
+                This step couldn&rsquo;t be shown. Your figures are kept — try again, or pick
+                another step above.{' '}
+                <Btn tone="outline" size="sm" type="button" onClick={resetErrorBoundary}>
+                  Try again
+                </Btn>
+              </div>
+            )}
+          >
+            {step === 'setup' && (
+              <SetupStep
+                draft={draft}
+                edit={edit}
+                names={names}
+                roster={prefill.roster}
+                formatOvers={prefill.competitionOversPerSide}
+                onContinue={() => setStep('innings-0')}
+              />
+            )}
+            {(step === 'innings-0' || step === 'innings-1') && (
+              <InningsStep
+                draft={draft}
+                index={step === 'innings-0' ? 0 : 1}
+                status={status.innings[step === 'innings-0' ? 0 : 1]}
+                edit={edit}
+              />
+            )}
+            {step === 'result' && (
+              <ResultStep
+                draft={draft}
+                edit={edit}
+                names={names}
+                resultText={status.resultText}
+                matchChecks={status.match}
+              />
+            )}
+          </ErrorBoundary>
           {step !== 'setup' && (
             <div className="rc-step-nav">
               {prev ? (
-                <Btn tone="outline" type="button" onClick={() => setStep(prev.value)}>
+                <Btn
+                  tone="outline"
+                  type="button"
+                  onClick={() => {
+                    setStep(prev.value);
+                    setFocusTo('step');
+                  }}
+                >
                   Back
                 </Btn>
               ) : (

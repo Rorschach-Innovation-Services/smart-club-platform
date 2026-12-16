@@ -34,3 +34,11 @@ describe('correction window (fixture day 00:00 SAST → day + 8 00:00 SAST)', ()
     });
   });
 });
+
+describe('a date still to be confirmed (dateTbc)', () => {
+  it('is closed whatever the placeholder date says', () => {
+    const now = at('2026-12-13T10:00:00Z');
+    expect(correctionWindowOpen('2026-12-12', now)).toBe(true);
+    expect(correctionWindowOpen('2026-12-12', now, true)).toBe(false);
+  });
+});
