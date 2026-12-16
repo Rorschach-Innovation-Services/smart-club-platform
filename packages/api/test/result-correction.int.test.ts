@@ -997,6 +997,76 @@ describe("the actor: the admin's name, not their email", () => {
   });
 });
 
+describe('the narrow result read the Results tab polls', () => {
+  before(async () => {
+    await repo.putSeries(T, series('s-poll'));
+  });
+
+  test('null until a result is stored, then { recordedAt, summary } only; a cleared result is null again', async () => {
+    const path = '/series/s-poll/fixtures/f1/result';
+    assert.equal(await json(call('GET', path)), null);
+    await repo.putFixtureResultIfNewer(T, stored('s-poll', 'f1', R1));
+    assert.deepEqual(await json(call('GET', path)), {
+      recordedAt: R1,
+      summary: 'Alpha CC won by 6 wickets',
+    });
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-poll', 'f1', '2026-12-14T10:00:00.000Z'),
+      cleared: true,
+    } as StoredFixtureResult);
+    assert.equal(await json(call('GET', path)), null);
+  });
+
+  test('admins only: a club rep is refused (403)', async () => {
+    await json(call('GET', '/series/s-poll/fixtures/f1/result', undefined, REP), 403);
+  });
+});
+
+describe("another tenant's series and fixtures", () => {
+  const OTHER = 'sharksunion';
+  const at = (tenant: string, method: string, path: string, body?: unknown) =>
+    app.request(path, {
+      method,
+      headers: { 'x-tenant': tenant, 'x-dev-auth': ADMIN, 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  before(async () => {
+    await repo.putTenantConfig({
+      tenant: OTHER,
+      branding: { name: 'Sharks', title: 'Sharks', logoUrl: '', colors: {}, copy: {} },
+      submissionDeadline: '2026-12-01',
+      knownClubs: [],
+      features: { medicoachSync: true },
+    } as unknown as TenantConfig);
+    await repo.putSeries(OTHER, series('s-sharks'));
+    await repo.putFixtureResultIfNewer(OTHER, {
+      ...stored('s-sharks', 'f1', R1),
+      summary: 'Sharks secret result',
+    });
+  });
+
+  test('an admin of this union naming the other union (x-tenant) is refused: 403, medicoach never asked', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    for (const [m, p, b] of [
+      ['GET', correctionPath('f1', 's-sharks'), undefined],
+      ['POST', correctionPath('f1', 's-sharks'), draftBody('key-xt-0001')],
+      ['GET', '/series/s-sharks/fixtures/f1/result', undefined],
+    ] as const)
+      await json(at(OTHER, m, p, b), 403);
+    assert.equal(seen.length, 0);
+    assert.equal(await repo.getPendingCorrection(OTHER, 's-sharks', 'f1'), null);
+  });
+
+  test("the other union's ids under this union: 404 on the correction routes, no result on the read", async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    await json(at(T, 'GET', correctionPath('f1', 's-sharks')), 404);
+    await json(at(T, 'POST', correctionPath('f1', 's-sharks'), draftBody('key-xt-0002')), 404);
+    // Scoped to this union's partition: the other union's stored result is never read.
+    assert.equal(await json(at(T, 'GET', '/series/s-sharks/fixtures/f1/result')), null);
+    assert.equal(seen.length, 0);
+  });
+});
+
 /* ───────────────────────────── Pending confirmation rules ───────────────────────────── */
 
 describe('partial failures and delayed retries', () => {
@@ -1236,6 +1306,67 @@ describe('partial failures and delayed retries', () => {
     // A second retry of the same key changes nothing and writes nothing.
     await json(call('POST', correctionPath('f1', 's-lost'), draftBody('key-lost-0001')));
     assert.equal((await corrections('s-lost#f1')).length, 1);
+  });
+
+  test('a submit that TIMES OUT, then the identical retry answered as a replay: the audit entry and the pending row are written then', async () => {
+    await repo.putSeries(T, series('s-timeout'));
+    await repo.putFixtureResultIfNewer(T, stored('s-timeout', 'f1', R0));
+    // Medicoach commits but answers after smart club has given up on it.
+    process.env.MEDICOACH_CORRECTION_TIMEOUT_MS = '150';
+    reply = async () => {
+      await new Promise((r) => setTimeout(r, 600));
+      return { status: 200, body: outcome() };
+    };
+    try {
+      const lost = await json<{ code: string }>(
+        call('POST', correctionPath('f1', 's-timeout'), draftBody('key-timeout-01')),
+        502,
+      );
+      assert.equal(lost.code, 'medicoach_unreachable');
+    } finally {
+      delete process.env.MEDICOACH_CORRECTION_TIMEOUT_MS;
+    }
+    // Unknown outcome: the snapshot is kept, and nothing is claimed or recorded yet.
+    const snap = await repo.getCorrectionIntent(T, 's-timeout', 'f1', 'key-timeout-01');
+    assert.equal(snap?.before?.recordedAt, R0);
+    assert.equal(await repo.getPendingCorrection(T, 's-timeout', 'f1'), null);
+    assert.equal((await corrections('s-timeout#f1')).length, 0);
+    assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+
+    // The dialog's "Try again" resends the IDENTICAL body; medicoach replays its stored answer.
+    reply = () => ({ status: 200, body: outcome({ replay: true }) });
+    const again = await json<{ corrected: { replay: boolean } }>(
+      call('POST', correctionPath('f1', 's-timeout'), draftBody('key-timeout-01')),
+    );
+    assert.equal(again.corrected.replay, true);
+    const pending = await repo.getPendingCorrection(T, 's-timeout', 'f1');
+    assert.equal(pending?.idempotencyKey, 'key-timeout-01');
+    assert.equal(pending?.expectedRecordedAt, R1);
+    assert.ok(pending?.auditedAt, 'the replay claimed the audit the lost attempt never did');
+    const entries = await corrections('s-timeout#f1');
+    assert.equal(entries.length, 1);
+    assert.deepEqual(
+      entries[0].find((c) => c.field === 'winner'),
+      { field: 'winner', from: 'home', to: 'away' },
+    );
+    assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 1, 'the sync run is queued now');
+    // The corrected result lands: confirmed in the admin's name.
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-timeout', 'f1', R1),
+      summary: 'Beta CC won by 2 runs',
+    });
+    await confirmMod.applyPendingCorrectionConfirmation(
+      repo,
+      T,
+      (await repo.getFixtureResult(T, 's-timeout', 'f1'))!,
+    );
+    assert.equal(
+      (await repo.getResultConfirmation(T, 's-timeout', 'f1'))?.confirmedBy,
+      'office@union.test',
+    );
+    // A further retry writes nothing more.
+    await json(call('POST', correctionPath('f1', 's-timeout'), draftBody('key-timeout-01')));
+    assert.equal((await corrections('s-timeout#f1')).length, 1);
   });
 
   test('a refusal drops the snapshot, so the same key re-sent after an edit snapshots afresh', async () => {

@@ -173,6 +173,7 @@ import {
   medicoachSyncDryRun,
   medicoachSyncSecret,
   medicoachSyncUrl,
+  medicoachCorrectionTimeoutMs,
 } from './env.js';
 import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
@@ -8908,13 +8909,34 @@ async function correctionTarget(tenant: string, seriesId: string, fixtureId: str
     throw new HttpError(409, "medicoach doesn't keep this fixture's result", {
       code: 'fixture_not_synced',
     });
-  const deps = { url: medicoachSyncUrl(), secret: medicoachSyncSecret() };
+  const timeoutMs = medicoachCorrectionTimeoutMs();
+  const deps = {
+    url: medicoachSyncUrl(),
+    secret: medicoachSyncSecret(),
+    ...(timeoutMs ? { timeoutMs } : {}),
+  };
   if (!deps.url || !deps.secret)
     throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
       code: 'medicoach_not_configured',
     });
   return { series, fixture, ref: fixtureSyncRef(tenant, seriesId, fixture), deps };
 }
+
+/**
+ * The fixture's stored result, narrowly: `{ recordedAt, summary }`, or null when there is none
+ * (or it was cleared). What the Results tab polls after a correction, instead of refetching
+ * every series: one GetItem on this tenant's FIXRESULT# row. Admins only, like the correction.
+ */
+app.get('/series/:id/fixtures/:fixtureId/result', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const stored = await repo.getFixtureResult(
+    ra.tenant,
+    c.req.param('id'),
+    c.req.param('fixtureId'),
+  );
+  const view = stored ? toResultView(stored) : null;
+  return c.json(view ? { recordedAt: view.recordedAt, summary: view.summary } : null);
+});
 
 /** Medicoach's refusal → the same status and code; anything else → 502. */
 function correctionHttpError(err: unknown): never {
