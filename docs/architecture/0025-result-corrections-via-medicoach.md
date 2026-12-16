@@ -277,10 +277,11 @@ when an override was cleared, recording the actor.
   clears the error and the lock.
 - **Closing a locked card asks first.** While the outcome is unknown, every close request (the
   ×, Escape, the backdrop, a Cancel) is intercepted, and "Discard your changes?" is not used. The
-  dialog asks instead: "If Medicoach saved it, Smart Club will find it within 15 minutes and
-  record it in Activity. Try again now to find out straight away." **Try again** is the default
-  (it has focus) and resends the identical body; **Close anyway** closes and sends Sentry a
-  warning ("closed with the outcome unknown") carrying the series and fixture ids and the
+  dialog asks instead: "If Medicoach saved it, Smart Club will find it within about 20 minutes
+  and record it in Activity. Try again now to find out straight away." (The cron runs every 15
+  minutes and asks about intents over 5 minutes old.) **Try again** is the default (it has focus)
+  and resends the identical body; **Close anyway** closes and sends Sentry an info event
+  ("closed with the outcome unknown"; the sweep warns if it stays unknown) carrying the series and fixture ids and the
   idempotency key, no personal data. There is no background re-POST: the reconcile sweep below
   finds the outcome instead.
 - **Closed: an unknown outcome is reconciled (the "Close anyway" gap).** Before this, a
@@ -294,35 +295,44 @@ when an override was cleared, recording the actor.
     once the correction is claimed (recorded) or definitively refused.
   - **The sweep** (`medicoach-sync/correction-sweep.ts`) runs in the sync Lambda's per-tenant
     run, cron and API-queued alike (`reconcileCorrections`; "Sync now" inside the API leaves it
-    to them), after the outboxes and before the pull. ONE Query of the index (intents older than
-    5 minutes, oldest first, 25 a run), a GetItem of each intent and its series, never a scan.
-    For each it calls §9 `POST …/summary-correction/reconcile` `{ tenant, idempotencyKey }`,
+    to them), after the outboxes and before the pull. Queries of the index (intents older than
+    5 minutes, oldest first, 25 rows a page, paged with `ExclusiveStartKey` past rows kept for
+    later, until 25 asks or the end), a GetItem of each intent and its series, never a scan.
+    It has its own 30 s budget per tenant inside the run's deadline, and each ask times out
+    after 5 s. For each it calls §9 `POST …/summary-correction/reconcile` `{ tenant, idempotencyKey }`,
     which never applies anything:
     - `applied: true` (with the POST's 200 data, `replay: true`) → exactly the route's
       bookkeeping, through ONE shared function (`correction-record.ts`,
       `recordAppliedCorrection`): the pending `RESULTCORR#` row, the once-only
       `fixture-result.correct` entry and the open row cleared. The entry's actor is the admin who
       submitted (the intent stores their `sub`, email, name, role and operator flag), with
-      `via: 'reconcile'` (Activity: "Recorded later by the Medicoach sync"), and "before" is the
-      snapshot. It is written standalone (`writeReconciledCorrectionAudit`, the same entry
-      builder as the middleware), since the sweep runs outside any request;
+      `via: 'reconcile'` (Activity: "Recorded later by the Medicoach sync"), "before" is the
+      snapshot, and the pending row's `correctedAt` is the intent's `at` (when it was sent). It
+      is written standalone (`writeReconciledCorrectionAudit`, the same entry builder as the
+      middleware), since the sweep runs outside any request. If that write throws after the
+      claim, the claim is released (`auditedAt` removed only while it is this run's stamp, or
+      the open row put back) so the next run records it;
     - `applied: false` → the open row and the intent are deleted. Medicoach writes its record
       and its outcome in one transaction, so it never answers `inFlight`; the sweep still keeps
       such a row for the next run, defensively;
     - 409 `IDEMPOTENCY_KEY_REUSED` → the key is bound to another fixture or tenant, so the
       answer says nothing about this intent: cleaned up as "not applied", with a Sentry warning;
-    - any other error (medicoach unreachable, a fixture no longer in its series) → the row
-      stays and the next run asks again. It expires with the snapshot (30 days); once it is
-      over 24 hours old the sweep sends ONE Sentry warning (ids and key only), stamping
-      `warnedAt` on the row;
-    - an intent over 29 days old is never asked about. Medicoach's key binding also lasts 30
-      days, after which `applied: false` proves nothing. The row is left to expire, with the
-      one warning if it was not already sent.
+    - medicoach unreachable, or our signature refused (401/403) → the tenant's sweep stops at
+      once (every other ask would fail the same way); the row stays for the next run;
+    - any other refusal → the row stays and the next run asks again. Once it is over 24 hours
+      old the sweep sends ONE Sentry warning (ids and key only), stamping `warnedAt` on the row;
+    - rows that can never be answered are deleted so they cannot block the ones behind them: a
+      fixture no longer in its series (no ref to ask by; one warning), and an intent over 29
+      days old, which is never asked about (medicoach's key binding also lasts 30 days, after
+      which `applied: false` proves nothing) and is deleted after its one warning. The
+      snapshot itself expires with its TTL.
   - **Once only, whoever learns of it.** The claim is the pending row's `auditedAt` when the
-    row is ours; with no row of ours to track (`result: null`, or a newer correction holds the
+    row is ours. That row is never rewritten by the same key (a concurrent caller's claims would
+    be wiped): a refused write re-reads it to learn whether it is ours; with no row of ours to track (`result: null`, or a newer correction holds the
     row) it is the conditional delete of the open row, or medicoach's first, non-replay answer
     (which reaches exactly one request). Two overlapping sweeps, or a sweep racing the admin's
-    **Try again**, record one entry (tested both ways, with and without a result).
+    **Try again**, record one entry (tested with a forced interleaving: one caller's claim
+    lands between the other's read and write, with and without a result).
   - A snapshot written before the sweep existed has no actor and no open row: it is never
     reconciled. The narrow loss in the audit section (the claim written, the process dead before
     the entry is flushed) remains.
@@ -373,15 +383,22 @@ when an override was cleared, recording the actor.
 - **No emails in confirmations or corrections (owner's decision, erasure).**
   `RESULTCONF#.confirmedBy` and `RESULTCORR#.correctedBy` hold the admin's opaque id (the Cognito
   `sub`), never an email, so offboarding or erasing a person leaves nothing to scrub there. The
-  confirm route refuses a token with no `sub`. On read, GET /series names each confirmer from
+  confirm route refuses a token with no `sub`. On read, GET /series labels each confirmer from
   the profiles, one BatchGet of the `USER#` rows (never a scan): `confirmation.confirmedByLabel`
-  is the profile's `displayName`, else its email; with no profile left, "Former staff member".
-  The Results card shows the label (an email before its `@`, as before) and the CSV the full
-  label. Rows written before the change still hold an email (detected by `@`) and display as
-  they did; `packages/api/src/backfill-result-confirmers.ts` rewrites them (dry run by default,
-  `--confirm`, `--stage`, `--tenant`; the series list, then two Queries per series; emails mapped
-  through the tenant's user markers, then the operators' markers; an email with no account, or
-  more than one, becomes `former-staff`; each write conditional on the email it read).
+  is the profile's sign-in email, as ADR 0023 labels an audit actor, never its self-reported
+  `displayName`; with no profile left, "Former staff member". If the profiles cannot be read,
+  the page still loads and an id reads the neutral "Admin" (not "Former staff member"); the
+  confirm route, whose row is already stored, then labels it with the token's email. The
+  Results card shows the label (an email before its `@`, as before) and the CSV the full label;
+  the id itself is never shown. Rows written before the change still hold an email (detected
+  by `@`) and display as they did; `packages/api/src/backfill-result-confirmers.ts` rewrites
+  them (dry run by default, `--confirm`, `--stage`, `--tenant`; the series list, then two
+  Queries per series; emails mapped through the tenant's user markers, then the operators'
+  markers; an email with no account, or more than one, becomes `former-staff`; each write
+  conditional on the email it read). Someone who has left the union but still has a profile
+  (a member of another union, say) is NOT in this tenant's markers, so their old confirmations
+  become `former-staff` too. That is deliberate: the backfill only names people who are still
+  staff of this union, and never reaches into another tenant's membership to do it.
 - **The intent snapshot keeps an email, for 30 days.** The sweep needs the submitting admin's
   email for the audit actor, so `RESULTCORRINTENT#.actor` holds it. It expires with the
   snapshot (DynamoDB TTL, `expiresAt`, 30 days: medicoach's idempotency binding), and goes with
