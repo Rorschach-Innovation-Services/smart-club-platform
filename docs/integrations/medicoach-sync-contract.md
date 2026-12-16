@@ -103,6 +103,11 @@ Consumer rules (smart club):
   copy of a fixture over the live one.
 - Schedule: apply only if `schedule.changedAt` > smart club's `schedule.changedAt` for that fixture.
 - Unknown refs are logged as "unmapped" (log count, never ref values for players).
+- A chase against a REVISED target: a live book or a summary card reports `dls` only when the target
+  was revised by DLS (a manual / ARR / other revision is `normal`, or `tie`). An Administrator's
+  manual result entered from the admin-override prefill (`result-prefill.ts`) still records ANY
+  revised target as `dls`: the manual result model has no other method that keeps the batting-first
+  side's NRR credit.
 - Scorecard: when a result carries `medicoachMatchId` + `medicoachTournamentId`, the full scorecard can be
   fetched from §3. Both are opaque medicoach ids: store them as given, never log them alongside refs.
 
@@ -722,7 +727,9 @@ Lambda (`ApiIntegrationsSmartclub`), which needs `AUDIT_TABLE_NAME`, `REWARDS_QU
 (`infra/api.ts`, pinned by `infra/policies/smartclub-sync-lambda.test.ts`). It is an infra change:
 `sst diff` shows the three env vars and the one IAM statement on that function, nothing else.
 Deploy the API (with infra) BEFORE smart club enables corrections; without it a correction's
-Rewards job is silently skipped and its audit rows land in the master table.
+Rewards job is silently skipped and its audit rows land in the master table. Smart Club must also
+re-bundle its vendored summary validator (`npm run vendor:mc-summary`) before enabling corrections,
+so its `validatorSha` matches medicoach's.
 
 ### GET /integrations/smartclub/fixtures/:externalRef/summary-correction?tenant=<t>
 
@@ -761,7 +768,8 @@ Rewards job is silently skipped and its audit rows land in the master table.
   flagged by `openScorerDraft`.
   A revised target carries `result.revisedTarget.method` (additive, optional: `manual` | `dls` | `arr` |
   `other`, absent = `dls`; `result.method` stays `dls`): any method but `dls` reaches `/changes` as a
-  live revision does, method `normal` (or `tie`) with no "(DLS)".
+  live revision does, method `normal` (or `tie`) with no "(DLS)". A `manual`-origin prefill (from
+  an Administrator's typed result) carries any revised target as DLS (see §1: an NRR constraint).
 - `rev`: send it back in the POST. 0 when the fixture has no summary yet.
 - `liveRev`: the ball-by-ball book's revision when the POST would SUPERSEDE a live book (the scoring
   match exists and is not a summary match; `origin` is then normally `live`), else `null`. Send it

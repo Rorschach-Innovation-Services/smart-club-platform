@@ -26,6 +26,18 @@ cd packages/api && npm install && cd ../..
 > `MC_DIR=../medicoach npm run vendor:mc-summary` and commit the result. The test runs only
 > when MC_DIR is set (a plain `npx vitest run` skips it), and with MC_DIR set it also fails when
 > that checkout has no §9 module, so a pass always means the hashes were compared.
+>
+> **Enabling corrections for the first time (contract deploy note).** Order matters:
+>
+> 1. Medicoach deploys first, API with infra: `sst diff` on its Smart Club Lambda
+>    (`ApiIntegrationsSmartclub`) shows only `AUDIT_TABLE_NAME`, `REWARDS_QUEUE_URL`,
+>    `NEWS_ARTICLE_QUEUE_URL` and one `sqs:SendMessage` statement. Without it a correction's
+>    Rewards job is silently skipped and its audit rows land in the master table.
+> 2. Smart Club re-bundles the validator from the commit medicoach deployed
+>    (`MC_DIR=../medicoach npm run vendor:mc-summary`), runs the drift test above, and commits.
+>    The prefill's `validatorSha` must equal the vendored `VALIDATOR_SHA` (a mismatch shows as a
+>    Sentry message from the dialog).
+> 3. Only then deploy Smart Club.
 
 ```bash
 npm run deploy:dev

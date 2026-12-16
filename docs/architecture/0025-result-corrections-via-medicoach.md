@@ -81,7 +81,10 @@ The same 409 on submit raises the same banner.
 A revised chase target records how it was revised (`result.revisedTarget.method`: DLS, Manual,
 ARR or Other; DLS is stored as no method). The Result step offers it as **Revision method** under
 the DLS fields, as medicoach's result panel does; only a DLS revision reads "(DLS)", and the
-vendored `summaryWireResult` keeps the derived line in step.
+vendored `summaryWireResult` keeps the derived line in step. One exception, by design in medicoach
+(§1, an NRR constraint): an Administrator's typed result keeps any revised target as `dls`, so a
+`manual`-origin prefill shows a revised target as DLS (no method), whatever it was revised by.
+The admin can pick the right method before confirming; nothing in smart club infers it.
 
 ### Administrator overrides are cleared, fenced on what was read
 
@@ -290,6 +293,10 @@ when an override was cleared, recording the actor.
   automatic) and **Close**; opening the editor again later imports it afresh. Sentry tags a
   failed load `crash: chunk-load`, apart from code crashes, and the dialog's shell says
   "Loading…" while it loads.
+- **Re-bundle before enabling.** Smart club must re-vendor medicoach's summary module from the
+  commit medicoach deployed (`npm run vendor:mc-summary`) before corrections are enabled, so the
+  prefill's `validatorSha` matches (the contract's deploy note; the steps are in
+  `docs/guides/deploy-and-spike.md`).
 - **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
   endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
   unused until smart club calls them.
