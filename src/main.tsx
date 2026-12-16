@@ -5,7 +5,6 @@ import { useState as useStateApp, useMemo as useMemoApp, useEffect, useRef } fro
 import type { ReactNode } from 'react';
 import type { ResultCorrectionSubmitBody, Scorer, Umpire } from './types';
 import { CORRECTION_POLL_DELAYS_MS, pollUntil, resultReached } from './result-correction/poll';
-import { installChunkReloadHandler } from './lazy-retry';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -4277,7 +4276,5 @@ function ComingSoon({ title, phase, unlocked, eta }) {
 // before we render, so sessions/links stay single-host. When it redirects, skip the
 // render entirely to avoid a flash of the app on the wrong origin.
 if (!redirectToCanonicalOrigin()) {
-  // A lazy chunk gone after a deploy: reload once for the new index (see lazy-retry.ts).
-  installChunkReloadHandler();
   createRoot(document.getElementById('root')).render(<App />);
 }

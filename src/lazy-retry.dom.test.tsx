@@ -1,20 +1,15 @@
 /**
- * lazy-retry.ts: a lazy chunk that failed to load is imported afresh by the error boundary's
- * "Try again" (React.lazy alone would rethrow the cached failure forever), and a failed chunk
- * after a deploy reloads the page once, never in a loop.
+ * lazy-retry.ts: a chunk that fails to load is retried once at once; a module without its
+ * component is a chunk error (never a TypeError); and after a failure `retry()` makes the next
+ * render import afresh (React.lazy alone would rethrow the cached failure forever). Nothing
+ * reloads the page by itself.
  */
 import { Suspense } from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ErrorBoundary } from 'react-error-boundary';
-import {
-  CHUNK_RELOAD_KEY,
-  RELOAD_GUARD_MS,
-  installChunkReloadHandler,
-  isChunkLoadError,
-  lazyWithRetry,
-} from './lazy-retry';
+import { isChunkLoadError, lazyWithRetry } from './lazy-retry';
 
 const chunkError = () =>
   new TypeError('Failed to fetch dynamically imported module: /assets/CorrectResultDialog-x.js');
@@ -113,35 +108,57 @@ describe('isChunkLoadError', () => {
   });
 });
 
-describe('installChunkReloadHandler', () => {
-  beforeEach(() => sessionStorage.clear());
+/** Render a lazy component under a boundary that names what it caught. */
+function renderLazy(Lazy: ReturnType<typeof lazyWithRetry<{ name: string }>>) {
+  render(
+    <ErrorBoundary
+      fallbackRender={({ error }) => (
+        <span>
+          {isChunkLoadError(error) ? 'chunk failed' : `crashed: ${(error as Error).message}`}
+        </span>
+      )}
+    >
+      <Suspense fallback={<span>Loading…</span>}>
+        <Lazy name="Thandi" />
+      </Suspense>
+    </ErrorBoundary>,
+  );
+}
 
-  const fire = () => {
-    const event = new Event('vite:preloadError', { cancelable: true });
-    window.dispatchEvent(event);
-    return event;
-  };
+describe('lazyWithRetry: one retry at once, and a missing module is a chunk error', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
 
-  it('reloads once for a failed chunk, and stops Vite rethrowing', () => {
-    const reload = vi.fn();
-    let t = 1_000_000;
-    const off = installChunkReloadHandler(window, reload, () => t);
-    const event = fire();
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(event.defaultPrevented).toBe(true);
-    expect(sessionStorage.getItem(CHUNK_RELOAD_KEY)).toBe(String(t));
-    // The reloaded page fails again straight away: no second reload (no loop); the error
-    // reaches the boundary instead.
-    t += 5_000;
-    const again = fire();
-    expect(reload).toHaveBeenCalledTimes(1);
-    expect(again.defaultPrevented).toBe(false);
-    // Much later (another deploy), it may reload again.
-    t += RELOAD_GUARD_MS;
-    fire();
-    expect(reload).toHaveBeenCalledTimes(2);
-    off();
-    fire();
-    expect(reload).toHaveBeenCalledTimes(2);
+  it('a chunk that fails once loads on the immediate retry', async () => {
+    const load = vi.fn().mockRejectedValueOnce(chunkError()).mockResolvedValue({ default: Hello });
+    renderLazy(lazyWithRetry<{ name: string }>(load));
+    expect(await screen.findByText('Hello Thandi')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('a chunk that fails twice reaches the boundary as a chunk error (no third try)', async () => {
+    const load = vi.fn().mockRejectedValue(chunkError());
+    renderLazy(lazyWithRetry<{ name: string }>(load));
+    expect(await screen.findByText('chunk failed')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['an undefined module', undefined],
+    ['a module without its component', { default: undefined }],
+  ])('%s is a chunk error, never a TypeError', async (_label, mod) => {
+    const load = vi.fn().mockResolvedValue(mod);
+    renderLazy(lazyWithRetry<{ name: string }>(load));
+    expect(await screen.findByText('chunk failed')).toBeTruthy();
+    // Treated like a failed chunk: retried once.
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failure that is not a chunk error is not retried', async () => {
+    const load = vi.fn().mockRejectedValue(new Error('boom in module init'));
+    renderLazy(lazyWithRetry<{ name: string }>(load));
+    expect(await screen.findByText('crashed: boom in module init')).toBeTruthy();
+    expect(load).toHaveBeenCalledTimes(1);
   });
 });

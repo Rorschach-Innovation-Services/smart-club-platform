@@ -1,15 +1,16 @@
 /**
- * Lazy chunks that survive a failed load.
+ * Lazy chunks that survive a failed load, for the screens that opt in (the result-correction
+ * editor). Nothing here is global: other dynamic imports (exceljs, xlsx, docx-preview) and the
+ * rest of the app are untouched, and the page is never reloaded automatically.
  *
- * `React.lazy` caches its factory's promise, so a chunk that failed to load once (a dropped
- * connection, or a deploy that removed the old hashed file) fails forever: an error boundary's
- * "Try again" just rethrows. `lazyWithRetry` adds `retry()`: after a failure, the next render
- * starts a NEW import, so "Try again" really asks the network again.
- *
- * A deploy is handled by a reload: Vite fires `vite:preloadError` when a dynamic import (or a
- * chunk it needs) fails to load. `installChunkReloadHandler` reloads the page once for it, so
- * the new index.html names the new chunks. A sessionStorage stamp stops a loop: a second
- * failure within `RELOAD_GUARD_MS` is left to the error boundary instead.
+ * - A chunk that fails to load is imported once more straight away (a network blip).
+ * - A module that arrives without its component (undefined) counts as a chunk error, so the
+ *   caller's boundary shows the chunk path, never a TypeError.
+ * - `React.lazy` caches its factory's promise, so a failure would otherwise stick: `retry()`
+ *   makes the next render import afresh.
+ * - If it still fails (typically a deploy removed the old hashed file), the boundary tells the
+ *   user Smart Club was updated and offers a **Reload page** button (`reloadPage`): a user
+ *   action, never automatic.
  */
 import { createElement, lazy, type ComponentType } from 'react';
 
@@ -40,16 +41,34 @@ export type RetryableLazy<P> = ComponentType<P> & {
   retry: () => void;
 };
 
+/** A module that loaded without the component it should export: treated as a chunk error. */
+export function missingModuleError(): Error {
+  const err = new Error('Loading chunk failed: the module has no component (a stale build?)');
+  err.name = 'ChunkLoadError';
+  return err;
+}
+
 export function lazyWithRetry<P extends object>(
-  load: () => Promise<{ default: ComponentType<P> }>,
+  load: () => Promise<{ default?: ComponentType<P> | null } | undefined | null>,
 ): RetryableLazy<P> {
   let failed = false;
+  const once = async (): Promise<{ default: ComponentType<P> }> => {
+    const mod = await load();
+    if (!mod || mod.default == null) throw missingModuleError();
+    return { default: mod.default };
+  };
   const make = () =>
     lazy<ComponentType<P>>(() =>
-      load().catch((err: unknown): never => {
-        failed = true;
-        throw err;
-      }),
+      // A chunk error is retried once at once; any other failure is not.
+      once()
+        .catch((err: unknown) => {
+          if (!isChunkLoadError(err)) throw err;
+          return once();
+        })
+        .catch((err: unknown): never => {
+          failed = true;
+          throw err;
+        }),
     );
   let Current = make();
   function LazyWithRetry(props: P) {
@@ -65,35 +84,8 @@ export function lazyWithRetry<P extends object>(
   });
 }
 
-export const CHUNK_RELOAD_KEY = 'chunk-reload-at';
-export const RELOAD_GUARD_MS = 60_000;
-
 /**
- * Reload once when a lazy chunk fails to load (a deploy replaced it). Returns the uninstaller.
- * `reload` and `now` are injectable for tests.
+ * Reload the page: only ever from a user's click on "Reload page" after a chunk failed twice.
+ * An object so tests can replace `reload`.
  */
-export function installChunkReloadHandler(
-  win: Window = window,
-  reload: () => void = () => win.location.reload(),
-  now: () => number = Date.now,
-): () => void {
-  const onPreloadError = (event: Event) => {
-    let last = 0;
-    try {
-      last = Number(win.sessionStorage.getItem(CHUNK_RELOAD_KEY)) || 0;
-    } catch {
-      return; // no sessionStorage (private mode): never risk a reload loop
-    }
-    if (now() - last < RELOAD_GUARD_MS) return; // reloaded just now: let the boundary show it
-    try {
-      win.sessionStorage.setItem(CHUNK_RELOAD_KEY, String(now()));
-    } catch {
-      return;
-    }
-    // Vite rethrows unless the event is cancelled; the page is going away anyway.
-    event.preventDefault();
-    reload();
-  };
-  win.addEventListener('vite:preloadError', onPreloadError);
-  return () => win.removeEventListener('vite:preloadError', onPreloadError);
-}
+export const pageReload = { reload: (): void => window.location.reload() };

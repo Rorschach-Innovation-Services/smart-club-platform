@@ -21,7 +21,7 @@ import type {
 import { ErrorBoundary } from 'react-error-boundary';
 import { correctionWindowOpen } from './result-correction/window';
 import { resultReached } from './result-correction/poll';
-import { isChunkLoadError, lazyWithRetry } from './lazy-retry';
+import { isChunkLoadError, lazyWithRetry, pageReload } from './lazy-retry';
 // Types only: the dialog's code stays in its lazy chunk.
 import type { CorrectResultDialogProps } from './result-correction/CorrectResultDialog';
 import type { SummaryDraftCard } from './vendor/medicoach-cricket-summary';
@@ -56,11 +56,14 @@ import {
 } from './fixture-index';
 
 // The correction editor carries medicoach's vendored validator: loaded only when opened. A
-// failed load is imported afresh by the crash dialog's "Try again" (lazyWithRetry).
+// failed load is retried once (lazyWithRetry); a module without the component (`m` or its
+// export undefined) is a chunk error too, never a TypeError.
 const CorrectResultDialog = lazyWithRetry<CorrectResultDialogProps>(() =>
-  import('./result-correction/CorrectResultDialog').then((m) => ({
-    default: m.CorrectResultDialog,
-  })),
+  import('./result-correction/CorrectResultDialog').then(
+    (m: Partial<typeof import('./result-correction/CorrectResultDialog')> | undefined) => ({
+      default: m?.CorrectResultDialog,
+    }),
+  ),
 );
 
 const fmtDay = (d: string, opts: Intl.DateTimeFormatOptions) =>
@@ -224,8 +227,9 @@ type Dialog =
 
 /**
  * Shown in place of the correction dialog when it crashed, or when its code could not be loaded
- * (`chunk`): the Results view stays up, nothing was sent, and "Try again" reopens the dialog
- * (loading it afresh) with the figures the admin had entered.
+ * even after a retry (`chunk`): the Results view stays up and nothing was sent. A crash offers
+ * "Try again" (reopens the dialog with the figures entered). A chunk that still won't load means
+ * Smart Club was updated under the open page: "Reload page" (the user's choice, never automatic).
  */
 function CorrectionCrashed({
   title,
@@ -246,17 +250,24 @@ function CorrectionCrashed({
     <Modal eyebrow={eyebrow ?? 'Results'} title={title} maxWidth={560} onClose={onClose}>
       <div className="insights-callout alert" role="alert" data-testid="rc-crashed">
         {chunk
-          ? 'The correction editor couldn’t be loaded — check your connection. Nothing was sent to Medicoach'
-          : 'Something went wrong in the correction editor. Nothing was sent to Medicoach'}
-        {kept ? ', and the figures you entered are kept — Try again reopens them' : ''}.
+          ? 'Smart Club was updated — reload the page to continue. Nothing was sent to Medicoach.'
+          : `Something went wrong in the correction editor. Nothing was sent to Medicoach${
+              kept ? ', and the figures you entered are kept — Try again reopens them' : ''
+            }.`}
       </div>
       <div className="fm-actions">
         <Btn tone="outline" type="button" onClick={onClose}>
           Close
         </Btn>
-        <Btn tone="ink" type="button" onClick={onRetry}>
-          Try again
-        </Btn>
+        {chunk ? (
+          <Btn tone="ink" type="button" onClick={() => pageReload.reload()}>
+            Reload page
+          </Btn>
+        ) : (
+          <Btn tone="ink" type="button" onClick={onRetry}>
+            Try again
+          </Btn>
+        )}
       </div>
     </Modal>
   );
@@ -346,7 +357,11 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
               eyebrow={open.row.seriesName}
               kept={!!correctionStash.current}
               chunk={isChunkLoadError(error)}
-              onClose={close}
+              onClose={() => {
+                // Opening it again later imports the editor afresh.
+                CorrectResultDialog.retry();
+                close();
+              }}
               onRetry={() => {
                 // A chunk that failed to load is imported afresh by the remount.
                 CorrectResultDialog.retry();
