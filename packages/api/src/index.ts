@@ -9140,15 +9140,25 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
 /**
  * Keep the name an admin gave in the correction dialog on their profile (`displayName`), so the
  * next correction prefills it (GET /me). Best effort, after medicoach accepted the correction: a
- * failure only means the name is asked for again. Written only when it differs. A caller with
- * no profile yet (one the token alone admits, e.g. the offline stack's dev-auth admins) gets a
- * membership-less profile holding the name — see `repo.setUserDisplayName`.
+ * failure only means the name is asked for again. Written only when it differs.
+ *
+ * A missing profile is created (membership-less, holding the name) ONLY on the offline stack
+ * (`LOCAL_AUTH=1`), whose dev-auth identities no invite ever wrote. Anywhere else a missing
+ * profile means the user was offboarded while their token was still valid: nothing is created,
+ * and only a breadcrumb (no name, no email) records the skip. Exported for its tests.
  */
-async function rememberDisplayName(sub: string, email: string, displayName: string) {
+export async function rememberDisplayName(sub: string, email: string, displayName: string) {
   try {
     const user = await repo.getUser(sub);
     if (user?.displayName === displayName) return;
-    await repo.setUserDisplayName(sub, displayName, { email });
+    const createAs = process.env.LOCAL_AUTH === '1' ? { email } : undefined;
+    const saved = await repo.setUserDisplayName(sub, displayName, createAs);
+    if (!saved)
+      Sentry.addBreadcrumb({
+        category: 'result-correction',
+        message: 'display name not saved: no profile (offboarded)',
+        level: 'info',
+      });
   } catch (err) {
     Sentry.captureException(err);
   }

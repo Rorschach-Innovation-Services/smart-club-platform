@@ -9638,7 +9638,8 @@ export async function putUser(user: UserProfile): Promise<void> {
  * memberships: access is granted by invites and the token, never by this write (a profile
  * deleted by an offboard while the token was still valid must not come back with its access).
  * A profile can be missing for a caller the token alone admits — the offline stack's dev-auth
- * identities, which no invite ever wrote. If the create loses a race, the update is retried once.
+ * identities, which no invite ever wrote — so only the offline stack passes `createAs` (the
+ * route's `rememberDisplayName`). If the create loses a race, the update is retried once.
  */
 export async function setUserDisplayName(
   sub: string,

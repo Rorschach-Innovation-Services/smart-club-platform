@@ -896,7 +896,30 @@ describe("the actor: the admin's name, not their email", () => {
     assert.equal(await repo.getUser('sub-admin-2'), null);
   });
 
-  test('an admin with no profile yet (the token alone admits them) gets one holding the name, with no memberships; /me prefills it next time', async () => {
+  test('outside the offline stack a missing profile (offboarded) is never created: the name is skipped', async () => {
+    const { rememberDisplayName } = await import('../src/index.js');
+    const was = process.env.LOCAL_AUTH;
+    // The route needs LOCAL_AUTH for its dev-auth token, so the save is driven directly, as a
+    // deployed stage (no LOCAL_AUTH) runs it.
+    delete process.env.LOCAL_AUTH;
+    try {
+      await rememberDisplayName('sub-offboarded', 'gone@union.test', 'Gone Admin');
+    } finally {
+      process.env.LOCAL_AUTH = was;
+    }
+    assert.equal(await repo.getUser('sub-offboarded'), null);
+    // An existing profile is still updated there.
+    delete process.env.LOCAL_AUTH;
+    try {
+      await rememberDisplayName('sub-admin', 'office@union.test', 'Prod Mode Name');
+    } finally {
+      process.env.LOCAL_AUTH = was;
+    }
+    assert.equal((await repo.getUser('sub-admin'))?.displayName, 'Prod Mode Name');
+  });
+
+  test('on the offline stack (LOCAL_AUTH=1) an admin with no profile yet (a dev-auth identity) gets one holding the name, with no memberships; /me prefills it next time', async () => {
+    assert.equal(process.env.LOCAL_AUTH, '1');
     reply = () => ({ status: 200, body: outcome() });
     assert.equal(await repo.getUser('sub-admin-2'), null);
     await json(

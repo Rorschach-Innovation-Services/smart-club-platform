@@ -183,7 +183,12 @@ when an override was cleared, recording the actor.
   as `actorName`. The API normalises it (control characters removed, whitespace collapsed,
   trimmed, at most 80 characters) and sends `actor: { name: actorName || email, email }`. After
   medicoach accepts the correction, the API saves the name as the profile's `displayName` (a
-  targeted update, best effort, only when it differs, never creating a profile). Medicoach
+  targeted update, best effort, only when it differs). A missing profile is created to hold the
+  name only on the offline stack (`LOCAL_AUTH=1`, whose dev-auth admins no invite wrote). On a
+  deployed stage a missing profile means the admin was offboarded while their token was still
+  valid, so the save is skipped, leaving only a Sentry breadcrumb with no name or email. Every
+  whole-profile write (invites, grants, signup) spreads the stored profile, so the name survives
+  them. Medicoach
   stores the name in the card's `confirmedBy` and its audit rows. Both the name and the email are
   personal data, never logged or sent to Sentry. A caller that sends no name (an older SPA)
   still gets the email.
