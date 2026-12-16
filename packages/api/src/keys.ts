@@ -582,6 +582,31 @@ export const correctionIntentKey = (
   sk: `RESULTCORRINTENT#${seriesId}#${fixtureId}#${idempotencyKey}`,
 });
 
+/**
+ * The open index of correction intents whose outcome smart club has not learned yet (contract
+ * §9 reconcile): one row per intent snapshot, written with it and deleted once the correction
+ * is claimed (audited) or definitively refused. Sorted by the snapshot's instant first, so the
+ * sync's sweep reads only the intents older than its cutoff with ONE Query. Same partition as
+ * the results (tenant erasure, cohort clear and a series delete take it); the
+ * `RESULTCORROPEN#` prefix never matches a `RESULTCORR#` query.
+ */
+export const correctionOpenKey = (
+  tenant: string,
+  at: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORROPEN#${at}#${seriesId}#${fixtureId}#${idempotencyKey}`,
+});
+
+/** pk + sk-prefix of a tenant's open correction intents. */
+export const correctionOpenListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  skPrefix: 'RESULTCORROPEN#',
+});
+
 export const resultConfirmationsListKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#FIXRESULT`,
   skPrefix: 'RESULTCONF#',

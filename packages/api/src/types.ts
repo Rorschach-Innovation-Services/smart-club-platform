@@ -1488,6 +1488,12 @@ export interface ResultConfirmation {
   /** The `recordedAt` of the result that was checked. */
   recordedAt: string;
   confirmedAt: string;
+  /**
+   * Who confirmed it: the user's opaque id (their Cognito `sub`), never an email (ADR 0025,
+   * erasure). Shown through `confirmedByLabel`, resolved on read from the user's profile.
+   * Rows written before that hold an email (detected by `@`); `former-staff` marks one the
+   * backfill could not map to an account.
+   */
   confirmedBy: string;
   note?: string;
 }
@@ -1504,7 +1510,10 @@ export interface PendingCorrectionConfirmation {
   idempotencyKey: string;
   /** When medicoach accepted the correction (smart club's clock). */
   correctedAt: string;
-  /** The admin who corrected it (their email), the confirmation's `confirmedBy`. */
+  /**
+   * The admin who corrected it: their opaque id (Cognito `sub`), the confirmation's
+   * `confirmedBy`. Rows written before ADR 0025's erasure decision hold an email.
+   */
   correctedBy: string;
   /**
    * The `recordedAt` medicoach stamped on the corrected result (its §9 answer's
@@ -1555,6 +1564,23 @@ export interface CorrectionIntent {
   } | null;
   /** When the snapshot was taken (ISO). */
   at: string;
+  /**
+   * The admin who sent it, for the reconcile sweep (`correction-sweep.ts`): when the answer
+   * was lost and nobody retried, the sweep records the correction in THEIR name. Holds an
+   * email (personal data): it expires with the snapshot (30 days, DynamoDB TTL). Absent on
+   * snapshots written before the sweep existed; those are never reconciled.
+   */
+  actor?: CorrectionIntentActor;
+}
+
+/** Who sent a correction, as its intent snapshot keeps it (see `CorrectionIntent.actor`). */
+export interface CorrectionIntentActor {
+  sub: string;
+  email: string;
+  /** The name they gave in the dialog (self-reported), if any. */
+  name?: string;
+  role?: string;
+  operator?: boolean;
 }
 
 /**
@@ -1608,7 +1634,17 @@ export interface FixtureResultView {
   medicoachMatchUrl: string | null;
   play: ResultPlay | null;
   /** The office's confirmation of THIS result, or null (none, or it confirmed an older one). */
-  confirmation: { confirmedAt: string; confirmedBy: string; note?: string } | null;
+  confirmation: {
+    confirmedAt: string;
+    /** The confirmer's opaque id (an email on rows written before ADR 0025's decision). */
+    confirmedBy: string;
+    /**
+     * Who confirmed it, for display: their profile's `displayName`, else their email;
+     * "Former staff member" when no profile is left. Resolved on read (GET /series).
+     */
+    confirmedByLabel: string;
+    note?: string;
+  } | null;
   /** True when the office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed: boolean;
 }

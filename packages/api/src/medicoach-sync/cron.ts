@@ -1,7 +1,8 @@
 /**
  * Cron entry point for the medicoach sync (ADR 0016): one `sst.aws.Cron` at
  * `cron(0/15 * * * ? *)` (on the quarter hour, so a run lands at 20:00 SAST), all day. For every tenant with `features.medicoachSync`, one after
- * another: flush the schedule outbox, pull, retry pending captain's reports (`runTenantSync`).
+ * another: flush the schedule outbox, reconcile result corrections whose outcome is unknown
+ * (§9), pull, retry pending captain's reports (`runTenantSync`).
  * A failing tenant never stops the others.
  *
  * With the `MedicoachSyncUrl`/`MedicoachSyncSecret` secrets empty every run is a dry run
@@ -34,7 +35,13 @@ export async function runAllTenants(): Promise<SyncRunSummary[]> {
   const failures: string[] = [];
   for (const t of tenants) {
     try {
-      const summary = await runTenantSync(t.tenant, 'cron', { repo, url, secret, deadlineMs });
+      const summary = await runTenantSync(t.tenant, 'cron', {
+        repo,
+        url,
+        secret,
+        deadlineMs,
+        reconcileCorrections: true,
+      });
       out.push(summary);
       console.log(
         `[medicoach-sync] ${t.tenant}: ${summary.status} pages=${summary.pages} fixtures=${summary.fixtures} ${JSON.stringify(summary.counts)}`,
@@ -66,6 +73,7 @@ export async function runOneTenant(event: TenantSyncEvent): Promise<SyncRunSumma
     url: medicoachSyncUrl(),
     secret: medicoachSyncSecret(),
     deadlineMs: Date.now() + CRON_REPORT_BUDGET_MS,
+    reconcileCorrections: true,
   });
   console.log(
     `[medicoach-sync] ${event.tenant} (${event.reason}): ${summary.status} pages=${summary.pages} fixtures=${summary.fixtures} ${JSON.stringify(summary.counts)}`,

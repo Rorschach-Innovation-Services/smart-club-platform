@@ -83,6 +83,13 @@ export interface ResultCorrectionPrefill {
   liveInProgress: boolean;
   /** When medicoach last saved the live book (server time, ISO); null when none. Additive. */
   lastBallAt: string | null;
+  /**
+   * The live book this correction would replace was never finished and nobody is scoring it
+   * now (`liveInProgress` is false). The scorer may still hold unsynced balls on a phone: the
+   * admin must consent (`replaceUnfinishedLiveBook: true`), else 409 `LIVE_BOOK_UNFINISHED`.
+   * Additive (§9): absent ⇒ false.
+   */
+  liveUnfinished: boolean;
   currentResult: {
     summary: string;
     winner: 'home' | 'away' | 'tie' | 'none';
@@ -107,6 +114,8 @@ export interface ResultCorrectionSubmitBody {
   idempotencyKey: string;
   /** Replace an open scorer draft in medicoach (otherwise 409 SCORER_DRAFT_OPEN). */
   overwriteScorerDraft?: boolean;
+  /** Replace an unfinished live book (otherwise 409 LIVE_BOOK_UNFINISHED). */
+  replaceUnfinishedLiveBook?: boolean;
   /**
    * The admin's name as medicoach should record it (the dialog requires it). Trimmed, control
    * characters removed, capped at 80; blank ⇒ the admin's email. Saved as their `displayName`.
@@ -169,6 +178,8 @@ export type MedicoachCorrectionErrorCode =
   | 'CRICKET_SUMMARY_INVALID'
   | 'CRICKET_SUMMARY_UNBALANCED'
   | 'LIVE_BOOK_IN_PROGRESS'
+  /** 409: the live book was never finished; resend with `replaceUnfinishedLiveBook: true`. */
+  | 'LIVE_BOOK_UNFINISHED'
   | 'PLAYOFF_NO_SUPER_OVER'
   | 'FIXTURE_RESULT_OVERRIDDEN'
   | 'FIXTURE_SCORED_BY_OTHER_TEAM'
@@ -210,7 +221,7 @@ export interface ResultCorrectionErrorBody {
   liveRev?: number | null;
   /** REV_CONFLICT: which fence moved. */
   reason?: 'result-overridden' | 'balls-scored' | 'card-changed';
-  /** LIVE_BOOK_IN_PROGRESS: when medicoach last saved the live book (ISO), or null. */
+  /** LIVE_BOOK_IN_PROGRESS / LIVE_BOOK_UNFINISHED: medicoach's last save of the book, or null. */
   lastBallAt?: string | null;
   window?: CorrectionWindow;
   [extra: string]: unknown;

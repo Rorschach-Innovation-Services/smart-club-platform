@@ -811,6 +811,14 @@ export function summaryCorrectionPath(externalRef: string): string {
   return `${SUMMARY_CORRECTION_PATH_PREFIX}/${encodeURIComponent(externalRef)}/summary-correction`;
 }
 
+/**
+ * The exact path of the §9 reconcile POST for one fixture ref: asks whether a correction sent
+ * with an idempotency key was applied. It never applies anything.
+ */
+export function summaryCorrectionReconcilePath(externalRef: string): string {
+  return `${summaryCorrectionPath(externalRef)}/reconcile`;
+}
+
 /** The exact path + query of a §9 GET (signed as sent). */
 export function summaryCorrectionPathAndQuery(externalRef: string, tenant: string): string {
   return `${summaryCorrectionPath(externalRef)}?${new URLSearchParams({ tenant }).toString()}`;
@@ -871,6 +879,11 @@ export const CorrectionPrefillSchema = z.object({
   liveInProgress: z.boolean().default(false),
   /** When medicoach last saved the live book (ISO). Additive (§9): absent ⇒ null. */
   lastBallAt: z.string().nullable().default(null),
+  /**
+   * The live book was never finished and is idle (not `liveInProgress`): replacing it needs
+   * `replaceUnfinishedLiveBook`. Additive (§9): absent ⇒ false.
+   */
+  liveUnfinished: z.boolean().default(false),
   currentResult: z
     .object({
       summary: z.string(),
@@ -889,8 +902,16 @@ export interface CorrectionSubmitRequest {
   liveRev?: number | null;
   idempotencyKey: string;
   overwriteScorerDraft?: boolean;
+  /** The admin consented to replacing an unfinished live book (else 409 LIVE_BOOK_UNFINISHED). */
+  replaceUnfinishedLiveBook?: boolean;
   draft: unknown;
   actor: { name: string; email: string };
+}
+
+/** §9 reconcile POST body. */
+export interface CorrectionReconcileRequest {
+  tenant: string;
+  idempotencyKey: string;
 }
 
 /** §9 POST `data`. */
@@ -914,9 +935,20 @@ export const CorrectionOutcomeSchema = z.object({
   currentRev: z.number().int().nonnegative().nullable().default(null),
 });
 
+/**
+ * §9 reconcile `data`: `applied: false` (nothing was applied with this key; `inFlight` while
+ * medicoach is still applying it), or `applied: true` with exactly the POST's 200 data (a
+ * replay: `replay: true`).
+ */
+export const CorrectionReconcileSchema = z.union([
+  CorrectionOutcomeSchema.extend({ applied: z.literal(true) }),
+  z.object({ applied: z.literal(false), inFlight: z.boolean().default(false) }),
+]);
+
 /** Every §9 success is wrapped in `{ data }`. */
 export const CorrectionPrefillResponseSchema = z.object({ data: CorrectionPrefillSchema });
 export const CorrectionOutcomeResponseSchema = z.object({ data: CorrectionOutcomeSchema });
+export const CorrectionReconcileResponseSchema = z.object({ data: CorrectionReconcileSchema });
 
 /** A §9 error body: `{ error, code, ...extra }` (extras kept as sent). */
 export const CorrectionErrorSchema = z

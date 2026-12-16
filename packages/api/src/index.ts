@@ -107,6 +107,9 @@ import {
 } from './audit-records.js';
 import { PLATFORM_TENANT } from './types.js';
 import {
+  FORMER_STAFF_LABEL,
+  confirmerIds,
+  confirmerLabel,
   joinFixtureResults,
   seriesIsSyncMapped,
   stripResponseOnlyFixtureFields,
@@ -121,7 +124,8 @@ import {
   MedicoachCorrectionUnavailableError,
   submitCorrection,
 } from './medicoach-sync/summary-correction.js';
-import { applyPendingCorrectionConfirmation } from './medicoach-sync/correction-confirm.js';
+import { CORRECTION_AUDIT_ACTION } from './medicoach-sync/correction-audit.js';
+import { recordAppliedCorrection } from './medicoach-sync/correction-record.js';
 import { queueTenantSync } from './medicoach-sync/sync-trigger.js';
 import type {
   ResultCorrectionOutcome,
@@ -382,7 +386,6 @@ import type {
   Umpire,
   Scorer,
   FixtureResultView,
-  CorrectionIntent,
 } from './types.js';
 import { displayNameProblem, normalizeDisplayName } from './display-name.js';
 import { teamIdsForClub, resolveTeam } from './teams.js';
@@ -5196,6 +5199,9 @@ app.get('/series', async (c) => {
         results,
         (s) => mapped.has(s.id),
         confirmations,
+        // Confirmers are stored by opaque id (ADR 0025): name them from their profiles, one
+        // BatchGet of the USER# rows (never a scan).
+        await repo.getUserDisplays(confirmerIds(confirmations)),
       ),
     );
   }
@@ -8823,6 +8829,10 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     throw new HttpError(400, 'recordedAt (the result you checked) is required');
   if (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 500))
     throw new HttpError(400, 'note must be text of at most 500 characters');
+  // Who confirmed it is stored by opaque id: a token without one cannot be recorded.
+  const confirmer = ra.sub?.trim() ?? '';
+  if (!confirmer)
+    throw new HttpError(400, 'your sign-in has no user id, so the confirmation cannot be recorded');
   const config = await repo.getTenantConfig(ra.tenant);
   if (!hasFeature(config, 'medicoachSync'))
     throw new HttpError(409, 'results come from the medicoach sync, which is off for this union');
@@ -8845,14 +8855,21 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     fixtureId,
     recordedAt: view.recordedAt,
     confirmedAt: now(),
-    confirmedBy: ra.email ?? 'unknown',
+    // The confirmer's opaque id, never their email (ADR 0025): named on read from the profile.
+    confirmedBy: confirmer,
     ...(typeof body.note === 'string' && body.note.trim() ? { note: body.note.trim() } : {}),
   });
+  const label = confirmerLabel(confirmer, await repo.getUserDisplays([confirmer]));
+  const confirmation = {
+    ...conf,
+    // A profile-less dev identity still has its token's email.
+    confirmedByLabel: label === FORMER_STAFF_LABEL && ra.email ? ra.email : label,
+  };
   auditResultConfirmation(series, fixtureId, view.confirmation ? view : null, {
     ...view,
-    confirmation: conf,
+    confirmation,
   });
-  return c.json(conf);
+  return c.json(confirmation);
 });
 
 /** Withdraw a confirmation (confirmed by mistake). Idempotent. */
@@ -9012,6 +9029,11 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   if (body.overwriteScorerDraft !== undefined && typeof body.overwriteScorerDraft !== 'boolean')
     throw new HttpError(400, 'overwriteScorerDraft must be true or false');
   if (
+    body.replaceUnfinishedLiveBook !== undefined &&
+    typeof body.replaceUnfinishedLiveBook !== 'boolean'
+  )
+    throw new HttpError(400, 'replaceUnfinishedLiveBook must be true or false');
+  if (
     body.liveRev !== undefined &&
     body.liveRev !== null &&
     !(typeof body.liveRev === 'number' && Number.isInteger(body.liveRev) && body.liveRev >= 0)
@@ -9024,13 +9046,16 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   // medicoach's records, smart club's Activity view or the saved profile.
   const nameProblem = actorName ? displayNameProblem(actorName) : null;
   if (nameProblem) throw new HttpError(400, nameProblem, { code: 'invalid_actor_name' });
-  // Medicoach records who corrected it, and the confirmation names them: never 'unknown'.
+  // Medicoach records who corrected it (by email), and the confirmation names them (by their
+  // opaque id): never 'unknown'.
   const email = ra.email?.trim() ?? '';
   if (!email)
     throw new HttpError(
       400,
       'your sign-in has no email address, so the correction cannot be recorded',
     );
+  if (!ra.sub?.trim())
+    throw new HttpError(400, 'your sign-in has no user id, so the correction cannot be recorded');
   const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
   const window = correctionWindow(fixture.date, new Date(), fixture.dateTbc === true);
   if (!window.open)
@@ -9076,6 +9101,19 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
           }
         : null,
     at: now(),
+    // Who sent it: if the answer is lost and nobody retries, the sync's reconcile sweep records
+    // the correction in their name. The email expires with the snapshot (30 days).
+    actor: {
+      sub: ra.sub,
+      email,
+      ...(actorName ? { name: actorName } : {}),
+      role: ra.membership.role,
+      ...((c.get('auth')?.memberships ?? []).some(
+        (m) => m.tenantId === PLATFORM_TENANT && m.role === 'operator',
+      )
+        ? { operator: true }
+        : {}),
+    },
   });
   let outcome: ResultCorrectionOutcome;
   try {
@@ -9089,6 +9127,9 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         idempotencyKey: body.idempotencyKey,
         ...(body.overwriteScorerDraft !== undefined
           ? { overwriteScorerDraft: body.overwriteScorerDraft }
+          : {}),
+        ...(body.replaceUnfinishedLiveBook !== undefined
+          ? { replaceUnfinishedLiveBook: body.replaceUnfinishedLiveBook }
           : {}),
         draft: body.draft,
         // The name the admin gave in the dialog; the email when they gave none.
@@ -9113,60 +9154,23 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
     return correctionHttpError(err);
   }
   if (actorName) await rememberDisplayName(ra.sub, ra.email, actorName);
-  // The pending "confirmed for the admin" names the EXACT result medicoach stamped
-  // (`result.recordedAt`): only that result is ever confirmed in the admin's name. No result
-  // (§1 would report none) ⇒ nothing to confirm. The row is also the audit's once-only marker:
-  //  - this key's row exists (a retry): arm nothing new, but finish what the first attempt may
-  //    not have (its audit, if `auditedAt` is unset; its confirmation, if not yet applied);
-  //  - otherwise write it, conditionally: a newer correction's row (a later stamp) is kept, so a
-  //    delayed retry of an older key never replaces it.
-  // With no row of ours to track (no result, or a newer correction holds the row), audit with
-  // the diff unless medicoach says this was a replay of a correction it already applied.
-  let ours = false;
-  let audit = !outcome.replay;
-  if (outcome.result) {
-    const pendingNow = await repo.getPendingCorrection(ra.tenant, seriesId, fixtureId);
-    ours =
-      pendingNow?.idempotencyKey === body.idempotencyKey ||
-      (await repo.putPendingCorrection(ra.tenant, {
-        seriesId,
-        fixtureId,
-        idempotencyKey: body.idempotencyKey,
-        correctedAt: now(),
-        correctedBy: email,
-        expectedRecordedAt: isoInstant(outcome.result.recordedAt),
-        resultText: outcome.resultText,
-        result: {
-          homeScore: outcome.result.homeScore,
-          awayScore: outcome.result.awayScore,
-          winner: outcome.result.winner,
-          method: outcome.result.method,
-          summary: outcome.result.summary,
-        },
-      }));
-    if (ours)
-      audit = await repo.markPendingCorrectionAudited(
-        ra.tenant,
-        seriesId,
-        fixtureId,
-        body.idempotencyKey,
-        now(),
-      );
-  }
-  // Audit before confirming: an entry recorded here is flushed even if the confirmation throws.
-  // The route is a `skip` in the registry, so this is the ONLY entry the request writes: one
-  // per applied correction; a replay, a retry or a refusal records nothing and writes nothing.
-  if (audit) {
-    // The name given in the dialog rides along as self-reported: Activity labels the entry by
-    // the signed-in email and shows the name only as a secondary "Name given" line.
-    auditSet({ action: 'fixture-result.correct', ...(actorName ? { actorName } : {}) });
-    auditResultCorrection(series, fixtureId, intent.before, outcome);
-  }
-  if (ours) {
-    // The cron may already have stored the corrected result while medicoach answered.
-    const current = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
-    if (current) await applyPendingCorrectionConfirmation(repo, ra.tenant, current);
-  }
+  // The same bookkeeping the sync's reconcile sweep runs for an answer that never arrived
+  // (`recordAppliedCorrection`): the pending "confirmed for the admin" naming the EXACT result
+  // medicoach stamped (`result.recordedAt`), the once-only audit entry, the intent's open-index
+  // row cleared, and the confirmation applied at once if the cron already stored the result.
+  // A retry arms nothing new but finishes what the first attempt may not have; a replay, a
+  // retry or a refusal never records a second entry. The route is a `skip` in the registry, so
+  // the entry recorded here is the ONLY one the request writes.
+  await recordAppliedCorrection(
+    repo,
+    { tenant: ra.tenant, series, fixtureId, intent, outcome, correctedBy: ra.sub },
+    (record) => {
+      // The name given in the dialog rides along as self-reported: Activity labels the entry
+      // by the signed-in email and shows the name only as a secondary "Name given" line.
+      auditSet({ action: CORRECTION_AUDIT_ACTION, ...(actorName ? { actorName } : {}) });
+      record();
+    },
+  );
   const syncQueued = await queueTenantSync(ra.tenant, 'result-correction');
   return c.json({ ok: true, corrected: outcome, syncQueued } satisfies ResultCorrectionResponse);
 });
@@ -9196,57 +9200,6 @@ export async function rememberDisplayName(sub: string, email: string, displayNam
   } catch (err) {
     Sentry.captureException(err);
   }
-}
-
-/**
- * Audit a result correction (target `fixture-result`, op `correct`): scores, winner, method
- * and result line before → after. "Before" is what smart club held (the line: medicoach's
- * `previousResultText`, i.e. §1's summary before); "after" is medicoach's `result`, exactly what
- * the sync will store. Recorded once per correction (the route decides when).
- */
-function auditResultCorrection(
-  series: Series,
-  fixtureId: string,
-  before: CorrectionIntent['before'],
-  outcome: ResultCorrectionOutcome,
-): void {
-  safeAudit(() => {
-    const fixture = ((series.fixtures ?? []) as Array<Record<string, unknown>>).find(
-      (f) => f?.id === fixtureId,
-    );
-    const team = seriesTeamName(series);
-    const club = seriesTeamClub(series);
-    const match = fixture
-      ? matchLabel([
-          [team(fixture.home), club(fixture.home)],
-          [team(fixture.away), club(fixture.away)],
-        ])
-      : { label: '' };
-    auditTarget({
-      type: 'fixture-result',
-      id: `${series.id}#${fixtureId}`,
-      ...(match.label ? match : {}),
-      op: 'correct',
-      changes: diffFields(
-        {
-          summary: outcome.previousResultText ?? before?.summary ?? null,
-          homeScore: before?.homeScore ?? null,
-          awayScore: before?.awayScore ?? null,
-          winner: before?.winner ?? null,
-          method: before?.method ?? null,
-        },
-        {
-          summary: outcome.result?.summary ?? null,
-          homeScore: outcome.result?.homeScore ?? null,
-          awayScore: outcome.result?.awayScore ?? null,
-          winner: outcome.result?.winner ?? null,
-          method: outcome.result?.method ?? null,
-        },
-        { fields: ['summary', 'homeScore', 'awayScore', 'winner', 'method'] },
-      ),
-      mentions: [{ type: 'series', id: String(series.id), label: series.name }],
-    });
-  });
 }
 
 /**

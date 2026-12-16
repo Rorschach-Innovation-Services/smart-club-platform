@@ -3,6 +3,7 @@
  *
  *   GET  /integrations/smartclub/fixtures/<ref>/summary-correction?tenant=<t>  → the prefill
  *   POST /integrations/smartclub/fixtures/<ref>/summary-correction             → the correction
+ *   POST /integrations/smartclub/fixtures/<ref>/summary-correction/reconcile   → was it applied?
  *
  * Signed like every other medicoach call (`signRequest`). Like the other clients, an empty
  * sync URL or secret is a dry run: nothing is sent and `{ status: 'dry-run' }` comes back.
@@ -22,11 +23,15 @@ import {
   CorrectionErrorSchema,
   CorrectionOutcomeResponseSchema,
   CorrectionPrefillResponseSchema,
+  CorrectionReconcileResponseSchema,
+  CorrectionReconcileSchema,
   type CorrectionOutcomeSchema,
   type CorrectionPrefillSchema,
   signRequest,
   summaryCorrectionPath,
   summaryCorrectionPathAndQuery,
+  summaryCorrectionReconcilePath,
+  type CorrectionReconcileRequest,
   type CorrectionSubmitRequest,
 } from '../medicoach-sync-contract.js';
 import type {
@@ -144,6 +149,54 @@ export async function submitCorrection(
   if (!parsed.success)
     throw new MedicoachCorrectionUnavailableError('medicoach correction failed the §9 contract');
   return { status: 'ok', data: parsed.data.data as OutcomeWire };
+}
+
+/** What medicoach knows about one idempotency key (§9 reconcile). */
+export type CorrectionReconcileResult =
+  | { applied: false; inFlight: boolean }
+  | { applied: true; outcome: ResultCorrectionOutcome };
+
+/** The reconcile is a read: medicoach answers fast or not at all. */
+const RECONCILE_TIMEOUT_MS = 10_000;
+
+/**
+ * Ask medicoach whether the correction sent with `idempotencyKey` was applied. It never applies
+ * anything. Same outcomes as the other calls: a §9 error body throws
+ * `MedicoachCorrectionError` (e.g. 409 `IDEMPOTENCY_KEY_REUSED`: the key belongs to another
+ * fixture or tenant), and an unreachable or off-contract medicoach throws
+ * `MedicoachCorrectionUnavailableError`.
+ *
+ * The answer is read as `{ data: … }` like every §9 success; a bare body is accepted too.
+ */
+export async function reconcileCorrection(
+  externalRef: string,
+  request: CorrectionReconcileRequest,
+  deps: CorrectionClientDeps,
+): Promise<CorrectionCallResult<CorrectionReconcileResult>> {
+  if (!deps.url || !deps.secret) return { status: 'dry-run' };
+  const path = summaryCorrectionReconcilePath(externalRef);
+  const json = JSON.stringify(request);
+  const res = await send(deps, path, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      ...signRequest({ secret: deps.secret, method: 'POST', pathAndQuery: path, body: json }),
+    },
+    body: json,
+    signal: AbortSignal.timeout(deps.timeoutMs ?? RECONCILE_TIMEOUT_MS),
+  });
+  const body = await readBody(res);
+  const wrapped = CorrectionReconcileResponseSchema.safeParse(body);
+  const parsed = wrapped.success
+    ? { success: true as const, data: wrapped.data.data }
+    : CorrectionReconcileSchema.safeParse(body);
+  if (!parsed.success)
+    throw new MedicoachCorrectionUnavailableError('medicoach reconcile failed the §9 contract');
+  const data = parsed.data;
+  if (!data.applied) return { status: 'ok', data: { applied: false, inFlight: data.inFlight } };
+  const { applied: _applied, ...outcome } = data;
+  return { status: 'ok', data: { applied: true, outcome: outcome as OutcomeWire } };
 }
 
 async function send(deps: CorrectionClientDeps, pq: string, init: RequestInit): Promise<Response> {

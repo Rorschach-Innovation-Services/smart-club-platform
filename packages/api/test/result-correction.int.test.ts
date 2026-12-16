@@ -62,6 +62,8 @@ let contract: typeof import('../src/medicoach-sync-contract.js');
 let correction: typeof import('../src/medicoach-sync/summary-correction.js');
 let confirmMod: typeof import('../src/medicoach-sync/correction-confirm.js');
 let cron: typeof import('../src/medicoach-sync/cron.js');
+let sweepMod: typeof import('../src/medicoach-sync/correction-sweep.js');
+let runMod: typeof import('../src/medicoach-sync/run.js');
 
 /* ── stub medicoach ── */
 interface Seen {
@@ -249,7 +251,7 @@ const resultOf = async (fixtureId: string) => {
   return all.find((s) => s.id === 's-cor')!.fixtures.find((f) => f.id === fixtureId)!.result as
     | {
         summary: string;
-        confirmation: { confirmedBy: string; note?: string } | null;
+        confirmation: { confirmedBy: string; confirmedByLabel: string; note?: string } | null;
         changedSinceConfirmed: boolean;
       }
     | undefined;
@@ -301,6 +303,8 @@ before(async () => {
   correction = await import('../src/medicoach-sync/summary-correction.js');
   confirmMod = await import('../src/medicoach-sync/correction-confirm.js');
   cron = await import('../src/medicoach-sync/cron.js');
+  sweepMod = await import('../src/medicoach-sync/correction-sweep.js');
+  runMod = await import('../src/medicoach-sync/run.js');
   await repo.putTenantConfig({
     tenant: T,
     branding: { name: 'Dolphins', title: 'Dolphins', logoUrl: '', colors: {}, copy: {} },
@@ -478,6 +482,7 @@ describe('the prefill', () => {
       staleLock: false,
       liveInProgress: false,
       lastBallAt: null,
+      liveUnfinished: false,
     });
     assert.equal(seen.length, 1);
     assert.equal(seen[0].method, 'GET');
@@ -520,6 +525,21 @@ describe('the prefill', () => {
     );
     assert.equal(body.liveInProgress, true);
     assert.equal(body.lastBallAt, '2026-12-14T09:30:00.000Z');
+  });
+
+  test('an unfinished live book passes through (liveUnfinished)', async () => {
+    const ref = `smartclub:${T}:fixture:s-cor:f1`;
+    reply = () => ({
+      status: 200,
+      body: {
+        data: { ...prefill(ref), liveUnfinished: true, lastBallAt: '2026-12-13T15:30:00.000Z' },
+      },
+    });
+    const body = await json<{ liveUnfinished: boolean; liveInProgress: boolean }>(
+      call('GET', correctionPath('f1')),
+    );
+    assert.equal(body.liveUnfinished, true);
+    assert.equal(body.liveInProgress, false);
   });
 
   test("medicoach's 409 passes through with its code; an off-contract answer is 502", async () => {
@@ -642,7 +662,8 @@ describe('submitting a correction', () => {
     await pull('f1', R1, 'Beta CC won by 2 runs');
     let r = (await resultOf('f1'))!;
     assert.equal(r.summary, 'Beta CC won by 2 runs');
-    assert.equal(r.confirmation?.confirmedBy, 'office@union.test');
+    // Confirmed by the admin's opaque id, never their email (ADR 0025).
+    assert.equal(r.confirmation?.confirmedBy, 'sub-admin');
     assert.equal(r.confirmation?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
     assert.equal(r.changedSinceConfirmed, false);
     // A later result from medicoach (somebody else's change) reads as changed again.
@@ -697,7 +718,7 @@ describe('submitting a correction', () => {
     await json(call('POST', correctionPath('f1'), draftBody('key-race-0001')));
     const r = (await resultOf('f1'))!;
     assert.equal(r.summary, 'Alpha CC won by 1 wicket');
-    assert.equal(r.confirmation?.confirmedBy, 'office@union.test');
+    assert.equal(r.confirmation?.confirmedBy, 'sub-admin');
     assert.equal(r.changedSinceConfirmed, false);
   });
 
@@ -762,6 +783,7 @@ describe('medicoach refusals pass through', () => {
     ['SCORER_DRAFT_OPEN', 409, {}],
     ['CRICKET_SUMMARY_REV_CONFLICT', 409, { reason: 'balls-scored', rev: 5, liveRev: 21 }],
     ['LIVE_BOOK_IN_PROGRESS', 409, { lastBallAt: '2026-12-14T09:30:00.000Z' }],
+    ['LIVE_BOOK_UNFINISHED', 409, { lastBallAt: '2026-12-13T15:30:00.000Z' }],
     ['PLAYOFF_NO_SUPER_OVER', 409, {}],
     ['FIXTURE_RESULT_OVERRIDDEN', 409, {}],
     ['FIXTURE_SCORED_BY_OTHER_TEAM', 409, {}],
@@ -808,6 +830,37 @@ describe('medicoach refusals pass through', () => {
     reply = () => ({ status: 409, body: { error: 'x', code: 'SCORER_DRAFT_OPEN' } });
     await json(call('POST', correctionPath('f1'), draftBody('key-liverev-none')), 409);
     assert.equal('liveRev' in JSON.parse(seen[0].body), false);
+  });
+
+  test('replaceUnfinishedLiveBook (the admin ticked "Replace the unfinished live book") is forwarded as sent', async () => {
+    reply = () => ({ status: 409, body: { error: 'x', code: 'SCORER_DRAFT_OPEN' } });
+    for (const flag of [true, false]) {
+      seen.length = 0;
+      await json(
+        call(
+          'POST',
+          correctionPath('f1'),
+          draftBody(`key-unfinished-${flag}`, { replaceUnfinishedLiveBook: flag }),
+        ),
+        409,
+      );
+      assert.equal(JSON.parse(seen[0].body).replaceUnfinishedLiveBook, flag);
+    }
+    // Left out by the client: left out on the wire.
+    seen.length = 0;
+    await json(call('POST', correctionPath('f1'), draftBody('key-unfinished-none')), 409);
+    assert.equal('replaceUnfinishedLiveBook' in JSON.parse(seen[0].body), false);
+    // Not a boolean: a 400, medicoach never asked.
+    seen.length = 0;
+    await json(
+      call(
+        'POST',
+        correctionPath('f1'),
+        draftBody('key-unfinished-bad', { replaceUnfinishedLiveBook: 'yes' }),
+      ),
+      400,
+    );
+    assert.equal(seen.length, 0);
   });
 
   test('a medicoach 5xx WITHOUT a code, or an unreachable medicoach, is 502 medicoach_unreachable', async () => {
@@ -1223,7 +1276,7 @@ describe('partial failures and delayed retries', () => {
     reply = () => ({ status: 200, body: outcome({ replay: true }) });
     await json(call('POST', correctionPath('f1', 's-pf'), draftBody('key-pf-0001')));
     const conf = await repo.getResultConfirmation(T, 's-pf', 'f1');
-    assert.equal(conf?.confirmedBy, 'office@union.test');
+    assert.equal(conf?.confirmedBy, 'sub-admin');
     assert.equal(conf?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
     pending = await repo.getPendingCorrection(T, 's-pf', 'f1');
     assert.ok(pending?.appliedAt);
@@ -1440,7 +1493,7 @@ describe('partial failures and delayed retries', () => {
     );
     assert.equal(
       (await repo.getResultConfirmation(T, 's-timeout', 'f1'))?.confirmedBy,
-      'office@union.test',
+      'sub-admin',
     );
     // A further retry writes nothing more.
     await json(call('POST', correctionPath('f1', 's-timeout'), draftBody('key-timeout-01')));
@@ -1513,7 +1566,7 @@ describe('the pending "confirm for the admin"', () => {
     fixtureId: 'f-unit',
     idempotencyKey: 'key-unit-0001',
     correctedAt: '2026-12-14T10:00:00.000Z',
-    correctedBy: 'office@union.test',
+    correctedBy: 'sub-admin',
     expectedRecordedAt: EXPECTED,
     resultText: 'Beta CC won by 2 runs',
     ...over,
@@ -1540,7 +1593,7 @@ describe('the pending "confirm for the admin"', () => {
     assert.equal(await apply(EXPECTED), 'already');
     const conf = (await repo.getResultConfirmation(T, 's-cor', 'f-unit'))!;
     assert.equal(conf.recordedAt, '2026-12-14T10:00:30Z');
-    assert.equal(conf.confirmedBy, 'office@union.test');
+    assert.equal(conf.confirmedBy, 'sub-admin');
   });
 
   test('the TTL only garbage-collects: a stale unapplied row is deleted when another result lands', async () => {
@@ -1564,9 +1617,17 @@ describe('the pending "confirm for the admin"', () => {
       before: null,
       at: '2026-12-14T10:00:00.000Z',
     });
+    assert.ok(
+      (await repo.listCorrectionOpensBefore(T, '9999')).some((r) => r.seriesId === 's-gone'),
+    );
     assert.equal((await call('DELETE', '/series/s-gone')).status, 200);
     assert.equal(await repo.getPendingCorrection(T, 's-gone', 'f1'), null);
     assert.equal(await repo.getCorrectionIntent(T, 's-gone', 'f1', 'key-gone-0001'), null);
+    // …and the intent's open-index row (the reconcile sweep has nothing left to ask about).
+    assert.equal(
+      (await repo.listCorrectionOpensBefore(T, '9999')).some((r) => r.seriesId === 's-gone'),
+      false,
+    );
   });
 });
 
@@ -1588,5 +1649,328 @@ describe('the sync Lambda runs one tenant when the API queues it', () => {
     } finally {
       await setFeatures({ medicoachSync: true });
     }
+  });
+});
+
+/* ───────────────────────────── Reconcile sweep ───────────────────────────── */
+
+describe('the reconcile sweep: corrections whose answer never reached smart club', () => {
+  const RECONCILE = /\/summary-correction\/reconcile$/;
+  /** Every open-index row of the tenant (the test table only). */
+  const openRows = (seriesId: string) =>
+    repo
+      .listCorrectionOpensBefore(T, '9999', 1000)
+      .then((rows) => rows.filter((r) => r.seriesId === seriesId));
+  const later = (ms: number) => () => new Date(Date.now() + ms);
+  const warnings: Array<Record<string, string>> = [];
+  const sweep = (now = later(6 * 60_000)) =>
+    sweepMod.sweepOpenCorrections(T, {
+      repo,
+      url: stubUrl,
+      secret: SECRET,
+      now,
+      warn: (_m, extra) => {
+        warnings.push(extra);
+      },
+      log: () => {},
+    });
+  const reconcileSeen = () => seen.filter((x) => RECONCILE.test(x.url));
+  const applied = (over: Record<string, unknown> = {}) => ({
+    status: 200,
+    body: { data: { applied: true, ...outcome({ replay: true, ...over }).data } },
+  });
+  const entryOf = async (id: string) => {
+    const page = await json<{ items: AuditEntry[] }>(
+      call('GET', `/admin/audit/entity/fixture-result/${encodeURIComponent(id)}?limit=50`),
+    );
+    return page.items.filter((e) => e.action === 'fixture-result.correct');
+  };
+
+  /** A submit whose outcome is unknown (medicoach 5xx, no code): the intent and its row stay. */
+  async function submitUnknown(seriesId: string, key: string, actorName?: string) {
+    await repo.putSeries(T, series(seriesId));
+    await repo.putFixtureResultIfNewer(T, stored(seriesId, 'f1', R0));
+    reply = () => ({ status: 500, body: {} });
+    await json(
+      call('POST', correctionPath('f1', seriesId), draftBody(key, actorName ? { actorName } : {})),
+      502,
+    );
+    assert.equal((await openRows(seriesId)).length, 1, 'the unknown outcome keeps its open row');
+  }
+
+  beforeEach(async () => {
+    warnings.length = 0;
+    // Each test starts from an empty index (earlier suites leave unknown outcomes behind).
+    for (const r of await repo.listCorrectionOpensBefore(T, '9999', 1000))
+      await repo.deleteCorrectionOpen(T, r);
+  });
+
+  test('the intent stores who sent it (sub, email, name, role); its email expires with it (30 days)', async () => {
+    await submitUnknown('s-rc-who', 'key-rc-who-01', 'Thandi Mokoena');
+    const intent = (await repo.getCorrectionIntent(T, 's-rc-who', 'f1', 'key-rc-who-01'))!;
+    assert.deepEqual(intent.actor, {
+      sub: 'sub-admin',
+      email: 'office@union.test',
+      name: 'Thandi Mokoena',
+      role: 'admin',
+    });
+    const [row] = await openRows('s-rc-who');
+    assert.equal(row.at, intent.at);
+    assert.equal(
+      row.expiresAt,
+      Math.floor(Date.parse(intent.at) / 1000) + repo.CORRECTION_INTENT_TTL_SECONDS,
+    );
+    assert.equal(repo.CORRECTION_INTENT_TTL_SECONDS, 30 * 24 * 60 * 60);
+  });
+
+  test('a correction answered at once leaves no open row; a definite refusal drops it too', async () => {
+    await repo.putSeries(T, series('s-rc-known'));
+    reply = () => ({ status: 200, body: outcome() });
+    await json(call('POST', correctionPath('f1', 's-rc-known'), draftBody('key-rc-known1')));
+    assert.equal((await openRows('s-rc-known')).length, 0);
+    reply = () => ({ status: 422, body: { error: 'bad', code: 'CRICKET_SUMMARY_INVALID' } });
+    await json(call('POST', correctionPath('f1', 's-rc-known'), draftBody('key-rc-known2')), 422);
+    assert.equal((await openRows('s-rc-known')).length, 0);
+  });
+
+  test('applied: the pending confirmation and ONE audit entry in the admin’s name (via reconcile); a second sweep records nothing', async () => {
+    await submitUnknown('s-rc-app', 'key-rc-app-01', 'Thandi Mokoena');
+    seen = [];
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const first = await sweep();
+    assert.deepEqual(
+      { checked: first.checked, applied: first.applied, recorded: first.recorded },
+      { checked: 1, applied: 1, recorded: 1 },
+    );
+    // Asked with a signed POST naming the tenant and the key, and nothing else.
+    const asked = reconcileSeen();
+    assert.equal(asked.length, 1);
+    assert.equal(asked[0].method, 'POST');
+    assert.equal(asked[0].signed, true);
+    assert.equal(
+      asked[0].url,
+      `/integrations/smartclub/fixtures/${encodeURIComponent(`smartclub:${T}:fixture:s-rc-app:f1`)}/summary-correction/reconcile`,
+    );
+    assert.deepEqual(JSON.parse(asked[0].body), { tenant: T, idempotencyKey: 'key-rc-app-01' });
+
+    const pending = (await repo.getPendingCorrection(T, 's-rc-app', 'f1'))!;
+    assert.equal(pending.idempotencyKey, 'key-rc-app-01');
+    assert.equal(pending.correctedBy, 'sub-admin');
+    assert.equal(pending.expectedRecordedAt, R1);
+    assert.ok(pending.auditedAt);
+    const entries = await entryOf('s-rc-app#f1');
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].actor.key, 'sub-admin');
+    assert.equal(entries[0].actor.email, 'office@union.test');
+    assert.equal(entries[0].actor.name, 'Thandi Mokoena');
+    assert.equal(entries[0].actor.via, 'reconcile');
+    assert.equal(entries[0].tenant, T);
+    const { detail } = await json<{ detail: AuditDetail | null }>(
+      call('GET', `/admin/audit/entry/${encodeURIComponent(entries[0].at)}/${entries[0].id}`),
+    );
+    const changes = detail?.targets.find((t) => t.id === 's-rc-app#f1')?.changes ?? [];
+    // "Before" is the snapshot taken when the admin submitted.
+    assert.deepEqual(
+      changes.find((c) => c.field === 'homeScore'),
+      { field: 'homeScore', from: '150/4 (20)', to: '148/8 (20)' },
+    );
+    assert.equal((await openRows('s-rc-app')).length, 0);
+
+    // The sweep runs again (the next quarter hour): nothing left to ask, nothing written.
+    seen = [];
+    const second = await sweep();
+    assert.equal(second.checked, 0);
+    assert.equal(reconcileSeen().length, 0);
+    assert.equal((await entryOf('s-rc-app#f1')).length, 1);
+
+    // The corrected result lands with the next pull: confirmed in the admin's name.
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-rc-app', 'f1', R1),
+      summary: 'Beta CC won by 2 runs',
+    });
+    await confirmMod.applyPendingCorrectionConfirmation(
+      repo,
+      T,
+      (await repo.getFixtureResult(T, 's-rc-app', 'f1'))!,
+    );
+    assert.equal((await repo.getResultConfirmation(T, 's-rc-app', 'f1'))?.confirmedBy, 'sub-admin');
+  });
+
+  test('two sweeps at once (overlapping runs) record it once', async () => {
+    await submitUnknown('s-rc-twice', 'key-rc-twice1');
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const [a, b] = await Promise.all([sweep(), sweep()]);
+    assert.equal(a.recorded + b.recorded, 1);
+    assert.equal((await entryOf('s-rc-twice#f1')).length, 1);
+  });
+
+  test('racing a live replay (the admin pressed Try again): ONE entry, with or without a result', async () => {
+    for (const [sid, over] of [
+      ['s-rc-race1', {}],
+      ['s-rc-race2', { result: null }],
+    ] as const) {
+      await submitUnknown(sid, `key-${sid}`);
+      reply = (req) =>
+        RECONCILE.test(req.url)
+          ? applied(over)
+          : { status: 200, body: outcome({ replay: true, ...over }) };
+      const [, replay] = await Promise.all([
+        sweep(),
+        call('POST', correctionPath('f1', sid), draftBody(`key-${sid}`)),
+      ]);
+      assert.equal(replay.status, 200, await replay.text());
+      assert.equal((await entryOf(`${sid}#f1`)).length, 1, sid);
+      assert.equal((await openRows(sid)).length, 0, sid);
+      // And in the other order: the replay after the sweep records nothing more.
+      await json(call('POST', correctionPath('f1', sid), draftBody(`key-${sid}`)));
+      assert.equal((await entryOf(`${sid}#f1`)).length, 1, sid);
+    }
+  });
+
+  test('not applied: the open row and the intent snapshot are deleted; nothing is recorded', async () => {
+    await submitUnknown('s-rc-no', 'key-rc-no-001');
+    reply = (req) =>
+      RECONCILE.test(req.url)
+        ? { status: 200, body: { data: { applied: false } } }
+        : { status: 404, body: {} };
+    const out = await sweep();
+    assert.equal(out.notApplied, 1);
+    assert.equal((await openRows('s-rc-no')).length, 0);
+    assert.equal(await repo.getCorrectionIntent(T, 's-rc-no', 'f1', 'key-rc-no-001'), null);
+    assert.equal(await repo.getPendingCorrection(T, 's-rc-no', 'f1'), null);
+    assert.equal((await entryOf('s-rc-no#f1')).length, 0);
+  });
+
+  test('in flight (medicoach is still applying it): kept for the next run', async () => {
+    await submitUnknown('s-rc-fly', 'key-rc-fly-01');
+    reply = (req) =>
+      RECONCILE.test(req.url)
+        ? { status: 200, body: { data: { applied: false, inFlight: true } } }
+        : { status: 404, body: {} };
+    const out = await sweep();
+    assert.equal(out.inFlight, 1);
+    assert.equal((await openRows('s-rc-fly')).length, 1);
+    assert.ok(await repo.getCorrectionIntent(T, 's-rc-fly', 'f1', 'key-rc-fly-01'));
+  });
+
+  test('medicoach unreachable (or a refusal such as IDEMPOTENCY_KEY_REUSED): kept and retried; one Sentry warning past 24 hours', async () => {
+    await submitUnknown('s-rc-down', 'key-rc-down-1');
+    for (const r of [
+      { status: 500, body: {} },
+      { status: 409, body: { error: 'scope', code: 'IDEMPOTENCY_KEY_REUSED' } },
+    ]) {
+      reply = () => r;
+      const out = await sweep();
+      assert.equal(out.failed, 1);
+      assert.equal((await openRows('s-rc-down')).length, 1);
+      assert.ok(await repo.getCorrectionIntent(T, 's-rc-down', 'f1', 'key-rc-down-1'));
+    }
+    assert.equal(warnings.length, 0, 'no warning while it is under 24 hours old');
+    reply = () => ({ status: 500, body: {} });
+    await sweep(later(25 * 60 * 60_000));
+    assert.equal(warnings.length, 1);
+    assert.deepEqual(
+      { s: warnings[0].seriesId, f: warnings[0].fixtureId, k: warnings[0].idempotencyKey },
+      { s: 's-rc-down', f: 'f1', k: 'key-rc-down-1' },
+    );
+    // No personal data in the warning.
+    assert.equal(JSON.stringify(warnings[0]).includes('@'), false);
+    await sweep(later(26 * 60 * 60_000));
+    assert.equal(warnings.length, 1, 'warned once');
+    // Medicoach comes back: the next run records it.
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    assert.equal((await sweep(later(27 * 60 * 60_000))).recorded, 1);
+    assert.equal((await entryOf('s-rc-down#f1')).length, 1);
+  });
+
+  test('an intent younger than 5 minutes is left to its own request: not asked about', async () => {
+    await submitUnknown('s-rc-young', 'key-rc-young1');
+    seen = [];
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const out = await sweep(later(4 * 60_000));
+    assert.equal(out.checked, 0);
+    assert.equal(reconcileSeen().length, 0);
+    assert.equal((await openRows('s-rc-young')).length, 1);
+    // Past 5 minutes it is.
+    assert.equal((await sweep(later(6 * 60_000))).recorded, 1);
+  });
+
+  test('an expired row is dropped without asking; a snapshot with no actor (older code) is dropped', async () => {
+    await repo.putSeries(T, series('s-rc-old'));
+    const at = new Date(Date.now() - 31 * 86_400_000).toISOString();
+    await repo.putCorrectionIntent(T, {
+      seriesId: 's-rc-old',
+      fixtureId: 'f1',
+      idempotencyKey: 'key-rc-old-01',
+      before: null,
+      at,
+    });
+    await repo.putCorrectionIntent(T, {
+      seriesId: 's-rc-old',
+      fixtureId: 'f1',
+      idempotencyKey: 'key-rc-old-02',
+      before: null,
+      at: new Date(Date.now() - 60 * 60_000).toISOString(),
+    });
+    seen = [];
+    reply = () => applied();
+    const out = await sweep();
+    assert.equal(out.dropped, 2);
+    assert.equal(reconcileSeen().length, 0);
+    assert.equal((await openRows('s-rc-old')).length, 0);
+  });
+
+  test('the sweep reads the index with Query and GetItem only: never a Scan', async () => {
+    await submitUnknown('s-rc-query', 'key-rc-query1');
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const { DynamoDBDocumentClient } = await import('@aws-sdk/lib-dynamodb');
+    const original = DynamoDBDocumentClient.prototype.send;
+    const sent: string[] = [];
+    DynamoDBDocumentClient.prototype.send = function (this: unknown, command: unknown, ...rest) {
+      sent.push((command as { constructor: { name: string } }).constructor.name);
+      return (original as (...a: unknown[]) => unknown).call(this, command, ...rest);
+    } as typeof original;
+    try {
+      assert.equal((await sweep()).recorded, 1);
+    } finally {
+      DynamoDBDocumentClient.prototype.send = original;
+    }
+    assert.ok(sent.includes('QueryCommand'), sent.join(', '));
+    assert.equal(sent.filter((n) => /Scan/.test(n)).length, 0, `no scan: ${sent.join(', ')}`);
+  });
+
+  test('the sync Lambda\'s tenant run sweeps (reconcileCorrections); "Sync now" leaves it to the Lambda', async () => {
+    await repo.putSeries(T, series('s-rc-run'));
+    const at = new Date(Date.now() - 10 * 60_000).toISOString();
+    const intent = {
+      seriesId: 's-rc-run',
+      fixtureId: 'f1',
+      idempotencyKey: 'key-rc-run-01',
+      before: null,
+      at,
+      actor: { sub: 'sub-admin', email: 'office@union.test', role: 'admin' },
+    };
+    await repo.putCorrectionIntent(T, intent);
+    const page = {
+      version: 1,
+      tenant: T,
+      nextCursor: new Date().toISOString(),
+      hasMore: false,
+      fixtures: [],
+    };
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 200, body: page });
+    const deps = { repo, url: stubUrl, secret: SECRET, log: () => {} };
+    // "Sync now" (no flag): not asked.
+    seen = [];
+    await runMod.runTenantSync(T, 'manual', deps);
+    assert.equal(reconcileSeen().length, 0);
+    // The Lambda's run (cron or queued): asked and recorded.
+    const summary = await runMod.runTenantSync(T, 'manual', {
+      ...deps,
+      reconcileCorrections: true,
+    });
+    assert.equal(reconcileSeen().length, 1);
+    assert.equal(summary.corrections?.recorded, 1);
+    assert.equal((await entryOf('s-rc-run#f1')).length, 1);
   });
 });

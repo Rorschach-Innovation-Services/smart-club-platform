@@ -90,6 +90,8 @@ import {
   resultConfirmationsListKey,
   pendingCorrectionKey,
   correctionIntentKey,
+  correctionOpenKey,
+  correctionOpenListKey,
   scorerKey,
   scorerGsi1,
   scorersListGsi1pk,
@@ -1707,6 +1709,84 @@ export async function deleteResultConfirmation(
   );
 }
 
+/**
+ * One series' confirmations (RESULTCONF#) and pending corrections (RESULTCORR#): two Queries
+ * of the results partition, by the series' sort-key prefix. For the confirmer backfill.
+ */
+export async function listSeriesResultConfirmers(
+  tenant: string,
+  seriesId: string,
+): Promise<{
+  confirmations: ResultConfirmation[];
+  pending: PendingCorrectionConfirmation[];
+}> {
+  const { pk } = resultConfirmationsListKey(tenant);
+  const q = (prefix: string) =>
+    queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': pk, ':s': `${prefix}${seriesId}#` },
+    });
+  const [confs, pending] = await Promise.all([q('RESULTCONF#'), q('RESULTCORR#')]);
+  return {
+    confirmations: confs.map((i) => stripKeys<ResultConfirmation>(i)!),
+    pending: pending.map((i) => stripKeys<PendingCorrectionConfirmation>(i)!),
+  };
+}
+
+/**
+ * Replace a confirmation's `confirmedBy` (the confirmer backfill), only while it still holds
+ * `from`. Returns whether it was rewritten.
+ */
+export async function rewriteResultConfirmer(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  from: string,
+  to: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultConfirmationKey(tenant, seriesId, fixtureId),
+        UpdateExpression: 'SET confirmedBy = :to',
+        ConditionExpression: 'confirmedBy = :from',
+        ExpressionAttributeValues: { ':from': from, ':to': to },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** The same for a pending correction's `correctedBy`. */
+export async function rewritePendingCorrector(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  from: string,
+  to: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
+        UpdateExpression: 'SET correctedBy = :to',
+        ConditionExpression: 'correctedBy = :from',
+        ExpressionAttributeValues: { ':from': from, ':to': to },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
 // ── Result corrections (contract §9): the pending "confirm for the admin" ──
 
 export async function getPendingCorrection(
@@ -1842,28 +1922,61 @@ export const CORRECTION_INTENT_TTL_SECONDS = 30 * 24 * 60 * 60;
  * Store a correction's intent snapshot (the "before"), once per idempotency key: a retry with
  * the same key keeps the first snapshot. Returns the snapshot that is stored, this one or the
  * first. Self-expires (DynamoDB TTL on `expiresAt`).
+ *
+ * In the same transaction, an open-index row (`correctionOpenKey`, same TTL) records that the
+ * correction's outcome is not known yet: the sync's reconcile sweep reads that index, so a
+ * correction medicoach applied but whose answer never reached smart club is still recorded.
  */
 export async function putCorrectionIntent(
   tenant: string,
   intent: CorrectionIntent,
 ): Promise<CorrectionIntent> {
   const key = correctionIntentKey(tenant, intent.seriesId, intent.fixtureId, intent.idempotencyKey);
-  try {
-    await ddb.send(
-      new PutCommand({
-        TableName: TABLE,
-        Item: {
-          ...key,
-          ...intent,
-          expiresAt: Math.floor(Date.parse(intent.at) / 1000) + CORRECTION_INTENT_TTL_SECONDS,
-        },
-        ConditionExpression: 'attribute_not_exists(sk)',
-      }),
-    );
-    return intent;
-  } catch (err) {
-    if (!isCcf(err)) throw err;
+  const expiresAt = Math.floor(Date.parse(intent.at) / 1000) + CORRECTION_INTENT_TTL_SECONDS;
+  const snapshot = {
+    TableName: TABLE,
+    Item: { ...key, ...intent, expiresAt },
+    ConditionExpression: 'attribute_not_exists(sk)',
+  };
+  const open = {
+    TableName: TABLE,
+    Item: {
+      ...correctionOpenKey(
+        tenant,
+        intent.at,
+        intent.seriesId,
+        intent.fixtureId,
+        intent.idempotencyKey,
+      ),
+      seriesId: intent.seriesId,
+      fixtureId: intent.fixtureId,
+      idempotencyKey: intent.idempotencyKey,
+      at: intent.at,
+      expiresAt,
+    },
+  };
+  let taken = false;
+  if (localEndpoint) {
+    // dynalite has no TransactWriteItems: the snapshot (conditional), then its open row.
+    try {
+      await ddb.send(new PutCommand(snapshot));
+      await ddb.send(new PutCommand(open));
+      return intent;
+    } catch (err) {
+      if (!isCcf(err)) throw err;
+      taken = true;
+    }
   }
+  if (!taken)
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Put: snapshot }, { Put: open }] }),
+      );
+      return intent;
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes || codes[0] !== 'ConditionalCheckFailed') throw err;
+    }
   const existing = await getCorrectionIntent(
     tenant,
     intent.seriesId,
@@ -1912,6 +2025,100 @@ export async function deleteCorrectionIntent(
         ConditionExpression: '#at = :at',
         ExpressionAttributeNames: { '#at': 'at' },
         ExpressionAttributeValues: { ':at': at },
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+  // The open-index row of the snapshot taken at `at`: the outcome is now known.
+  await deleteCorrectionOpen(tenant, { seriesId, fixtureId, idempotencyKey, at });
+}
+
+/** One row of the open index of correction intents (see `correctionOpenKey`). */
+export interface CorrectionOpenRow {
+  seriesId: string;
+  fixtureId: string;
+  idempotencyKey: string;
+  /** The intent snapshot's `at`. */
+  at: string;
+  /** TTL (epoch seconds): the snapshot's. */
+  expiresAt: number;
+  /** Set once the sweep has warned that this row is over 24 hours old. */
+  warnedAt?: string;
+}
+
+/**
+ * The open correction intents snapshotted before `before` (ISO), oldest first, at most
+ * `limit`. ONE Query on the sort key's instant prefix (no scan, no filter).
+ */
+export async function listCorrectionOpensBefore(
+  tenant: string,
+  before: string,
+  limit = 50,
+): Promise<CorrectionOpenRow[]> {
+  const { pk, skPrefix } = correctionOpenListKey(tenant);
+  const res = await ddb.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND sk BETWEEN :lo AND :hi',
+      ExpressionAttributeValues: { ':p': pk, ':lo': skPrefix, ':hi': `${skPrefix}${before}` },
+      Limit: limit,
+    }),
+  );
+  return (res.Items ?? []).map((i) => stripKeys<CorrectionOpenRow>(i)!);
+}
+
+/**
+ * Claim an open correction intent: delete its row only if it is still there. Returns whether
+ * this call deleted it, so exactly one caller (a route's retry or the sweep) records a
+ * correction that has no pending row to claim.
+ */
+export async function claimCorrectionOpen(
+  tenant: string,
+  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at'>,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: correctionOpenKey(tenant, row.at, row.seriesId, row.fixtureId, row.idempotencyKey),
+        ConditionExpression: 'attribute_exists(sk)',
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** Drop an open correction intent's row (idempotent). */
+export async function deleteCorrectionOpen(
+  tenant: string,
+  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at'>,
+): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({
+      TableName: TABLE,
+      Key: correctionOpenKey(tenant, row.at, row.seriesId, row.fixtureId, row.idempotencyKey),
+    }),
+  );
+}
+
+/** Note that the sweep warned about this row (so it warns once), if the row is still there. */
+export async function markCorrectionOpenWarned(
+  tenant: string,
+  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at'>,
+  warnedAt: string,
+): Promise<void> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: correctionOpenKey(tenant, row.at, row.seriesId, row.fixtureId, row.idempotencyKey),
+        UpdateExpression: 'SET warnedAt = :w',
+        ConditionExpression: 'attribute_exists(sk)',
+        ExpressionAttributeValues: { ':w': warnedAt },
       }),
     );
   } catch (err) {
@@ -4841,6 +5048,15 @@ export async function deleteSeriesSyncState(
       ProjectionExpression: 'pk, sk',
     }))
       keys.push({ pk: i.pk as string, sk: i.sk as string });
+  // The open index is sorted by instant, not series: one Query of the (small) index, kept to
+  // this series' rows.
+  for (const i of await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': results.pk, ':s': correctionOpenListKey(tenant).skPrefix },
+    ProjectionExpression: 'pk, sk, seriesId',
+  }))
+    if (i.seriesId === seriesId) keys.push({ pk: i.pk as string, sk: i.sk as string });
   const scorecards = fixtureScorecardsListKey(tenant);
   for (const i of await queryAll({
     TableName: TABLE,
@@ -9511,6 +9727,50 @@ export async function updateOfficialSignupLink(
 export async function getUser(sub: string): Promise<UserProfile | null> {
   const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: userKey(sub) }));
   return stripKeys<UserProfile>(res.Item);
+}
+
+/**
+ * The display facts (`email`, `displayName`) of these users' profiles, by sub: BatchGet of the
+ * USER# META rows, 100 keys a call, unprocessed keys retried a few times. A sub with no
+ * profile (an erased or offboarded user) is absent from the map. Never a scan.
+ */
+export async function getUserDisplays(
+  subs: string[],
+): Promise<Map<string, { email: string; displayName?: string }>> {
+  const out = new Map<string, { email: string; displayName?: string }>();
+  const unique = [...new Set(subs.filter(Boolean))];
+  const chunks: string[][] = [];
+  for (let i = 0; i < unique.length; i += 100) chunks.push(unique.slice(i, i + 100));
+  await Promise.all(
+    chunks.map(async (chunk) => {
+      let keys: Array<Record<string, unknown>> = chunk.map((sub) => userKey(sub));
+      for (let attempt = 0; attempt < 4 && keys.length; attempt++) {
+        const res = await ddb.send(
+          new BatchGetCommand({
+            RequestItems: {
+              [TABLE]: {
+                Keys: keys,
+                ProjectionExpression: '#sub, email, displayName',
+                ExpressionAttributeNames: { '#sub': 'sub' },
+              },
+            },
+          }),
+        );
+        for (const item of res.Responses?.[TABLE] ?? [])
+          if (typeof item.sub === 'string')
+            out.set(item.sub, {
+              email: typeof item.email === 'string' ? item.email : '',
+              ...(typeof item.displayName === 'string' && item.displayName
+                ? { displayName: item.displayName }
+                : {}),
+            });
+        keys = (res.UnprocessedKeys?.[TABLE]?.Keys ?? []) as typeof keys;
+        if (keys.length) await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
+      }
+      if (keys.length) throw new Error(`getUserDisplays: ${keys.length} keys left unprocessed`);
+    }),
+  );
+  return out;
 }
 
 /**

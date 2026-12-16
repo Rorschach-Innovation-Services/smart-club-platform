@@ -16,6 +16,11 @@
  *      window only; never fails the run; counted apart from the result tally (`matchDay`);
  *   4. send the one reminder for pending reports whose link expires within 2 days.
  *
+ * Result corrections (§9 reconcile, `reconcileCorrections`: the sync Lambda's runs, cron and
+ * API-queued, never "Sync now"): after the outboxes and before the pull, `sweepOpenCorrections`
+ * asks medicoach about corrections whose answer never reached smart club and records the
+ * applied ones exactly as the correction route would. Never fails the run.
+ *
  * Captain squad links (`preMatchSquadLinks`, default off — and only ever here, inside the
  * `medicoachSync`-gated run): right after the schedule outbox, schedule-changed squad requests
  * are voided (`voidChangedSquadRequests`) and the §8 squad outbox is flushed
@@ -62,6 +67,7 @@ import {
   type PullerDeps,
   type SyncRunSummary,
 } from './puller.js';
+import { sweepOpenCorrections, type CorrectionSweepSummary } from './correction-sweep.js';
 import { flushPlayerOutbox, playerFlushCap, type PlayerFlushSummary } from './players.js';
 import { playerSyncEnabled } from './player-placement.js';
 import { reconcileIfDue } from './reconcile.js';
@@ -86,6 +92,8 @@ export interface TenantSyncSummary extends SyncRunSummary {
   /** The match-day opener's counts — never part of `reportNotices`. */
   matchDay?: MatchDayOpenSummary;
   scorecards?: ScorecardSweepSummary;
+  /** The §9 reconcile sweep's counts (sync Lambda runs only). */
+  corrections?: CorrectionSweepSummary;
   /** This run's captain's-report notice tally (pull + retry). */
   reportNotices?: { deferred: number; opened: number; notified: number; failed: number };
   /** Plain-language note for "Sync now" when reports were queued for 20:00. */
@@ -110,6 +118,13 @@ export interface TenantSyncDeps extends PullerDeps {
   sendOpsDigest?: (input: CaptainsReportOpsDigestWhatsAppInput) => Promise<unknown>;
   /** Overrides for the squad-link steps (tests): sender, template status, link secret/base. */
   squadLinks?: Omit<SquadRequestDeps, 'repo'>;
+  /**
+   * Reconcile result corrections whose outcome is unknown (§9). Set by the sync Lambda (cron
+   * and queued runs); "Sync now" runs inside the API's 30 s and leaves it to them.
+   */
+  reconcileCorrections?: boolean;
+  /** Overrides the sweep's Sentry warning (tests). */
+  warnCorrection?: (message: string, extra: Record<string, string>) => void | Promise<void>;
 }
 
 interface DigestCounts {
@@ -287,6 +302,30 @@ export async function runTenantSync(
     console.error(
       `[medicoach-sync] ${tenant}: squad outbox failed — ${err instanceof Error ? err.message : 'error'}`,
     );
+  }
+  let corrections: CorrectionSweepSummary | undefined;
+  if (deps.reconcileCorrections) {
+    try {
+      corrections = await sweepOpenCorrections(tenant, {
+        repo,
+        url: deps.url,
+        secret: deps.secret,
+        ...(deps.fetch ? { fetch: deps.fetch } : {}),
+        ...(deps.now ? { now: deps.now } : {}),
+        ...(deps.deadlineMs !== undefined ? { deadlineMs: deps.deadlineMs } : {}),
+        ...(deps.warnCorrection ? { warn: deps.warnCorrection } : {}),
+      });
+    } catch (err) {
+      // Reading the open index failed: never fails the run; the next run sweeps again.
+      console.warn(
+        `[medicoach-sync] ${tenant}: correction reconcile failed — ${err instanceof Error ? err.message : 'error'}`,
+      );
+      await import('../instrument.js')
+        .then(({ Sentry }) =>
+          Sentry.captureException(err, { tags: { job: 'correction-reconcile', tenant } }),
+        )
+        .catch(() => {});
+    }
   }
   // Report activity across the pull's report openings and the retries, for the ops digest.
   // Keyed by report id: a notice that fails in the pull and is retried in the same run counts
@@ -481,6 +520,7 @@ export async function runTenantSync(
     ...(reminders ? { reminders } : {}),
     ...(matchDay ? { matchDay } : {}),
     ...(scorecards ? { scorecards } : {}),
+    ...(corrections ? { corrections } : {}),
     // Only when the feature is on or the outbox/void sweep did something: summaries of
     // tenants without squad links keep their shape.
     ...(squadLinksEnabled(config) ||
