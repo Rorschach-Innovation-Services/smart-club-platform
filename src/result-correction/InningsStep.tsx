@@ -227,13 +227,11 @@ export function InningsStep({
             How it ended
             <select
               value={inn.total.endReason ?? ''}
-              onChange={(ev) =>
-                edit((d) =>
-                  updateInningsTotal(d, i, {
-                    endReason: (ev.currentTarget.value || undefined) as SummaryEndReason,
-                  }),
-                )
-              }
+              onChange={(ev) => {
+                // Read the value now: `edit` runs its updater later, when the event is gone.
+                const endReason = (ev.currentTarget.value || undefined) as SummaryEndReason;
+                edit((d) => updateInningsTotal(d, i, { endReason }));
+              }}
             >
               <option value="">Choose</option>
               {END_REASONS.map((r) => (
@@ -248,9 +246,10 @@ export function InningsStep({
           Wicketkeeper (optional)
           <select
             value={inn.wicketKeeperId ?? ''}
-            onChange={(ev) =>
-              edit((d) => setWicketKeeper(d, i, ev.currentTarget.value || undefined))
-            }
+            onChange={(ev) => {
+              const keeperId = ev.currentTarget.value || undefined;
+              edit((d) => setWicketKeeper(d, i, keeperId));
+            }}
           >
             <option value="">Not recorded</option>
             {fieldingSheet.map((p) => (

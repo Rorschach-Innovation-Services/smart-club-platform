@@ -85,9 +85,11 @@ export function ResultStep({
         How it was decided
         <select
           value={r.method}
-          onChange={(e) =>
-            edit((d) => updateResult(d, { method: e.currentTarget.value as SummaryResultMethod }))
-          }
+          onChange={(e) => {
+            // Read the value now: `edit` runs its updater later, when the event is gone.
+            const method = e.currentTarget.value as SummaryResultMethod;
+            edit((d) => updateResult(d, { method }));
+          }}
         >
           {METHODS.map((m) => (
             <option key={m.value} value={m.value}>
