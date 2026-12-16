@@ -31,11 +31,12 @@ async function main(): Promise<void> {
   const memberships = (existing?.memberships ?? []).filter((m) => m.tenantId !== PLATFORM_TENANT);
   memberships.push({ tenantId: PLATFORM_TENANT, role: 'operator', clubIds: [] });
   await repo.putUser({
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   });
 
   console.log(`bootstrapped platform operator ${email} (sub ${sub})`);

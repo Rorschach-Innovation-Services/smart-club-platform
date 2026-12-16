@@ -1935,11 +1935,12 @@ async function ensureSignupMembership(
         invitedBy: 'self-signup',
       };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email: existing?.email ?? email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   };
   await writeUserGuarded(tenant, next, 0);
 }
@@ -15128,11 +15129,12 @@ app.post('/platform/tenants/:slug/reps', async (c) => {
     invitedBy: prior?.invitedBy ?? auth.email,
   };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   };
   // adminCount delta is always 0 — a rep invite never touches the admin tier (the
   // admin-membership 409 above is what stops a silent demote, not a delta of -1 here).
@@ -15809,11 +15811,12 @@ app.post('/admin/users', async (c) => {
     invitedBy: prior?.invitedBy ?? ra.email,
   };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   };
 
   // adminCount delta = the admin-tier transition for this tenant: +1 when becoming an

@@ -36,12 +36,13 @@ export async function addAdminMembership(
   const memberships = (existing?.memberships ?? []).filter((m) => m.tenantId !== tenant);
   memberships.push({ tenantId: tenant, role: 'admin', clubIds: [] });
   await repo.putUser({
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     // Prefer the stored email — it is what Cognito and the markers already agree on.
     email: existing?.email ?? email,
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   });
   // Keep the transactional last-admin counter on CONFIG consistent. Recount (rather
   // than +1) so re-running is idempotent and repairs a drifted/absent count.
@@ -107,11 +108,12 @@ export async function grantClubRep(
   };
   memberships.push(membership);
   await repo.putUser({
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   });
   await repo.recountAdmins(tenant);
   return { sub, clubIds };
