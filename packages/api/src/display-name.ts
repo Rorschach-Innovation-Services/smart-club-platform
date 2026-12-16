@@ -27,10 +27,12 @@ export const DISPLAY_NAME_REFUSED =
 /**
  * Characters and shapes a name never needs, refused so a self-typed name cannot pose as an
  * identity next to the real one ("ceo@club.org", "x (ceo@club.org)", "<b>", a link): `@ < > ( )`,
- * a scheme (`://`, `http:`), `www.` or a host with a common top-level domain.
+ * a scheme (`://`, `http:`), `www.` or a host with a common top-level domain. A host label needs at
+ * least two letters before the dot, so an initial is not a host: "T.Me Khumalo" and "A.Co Pillay"
+ * pass, "evil.com" and "x.co.za" (its "co.za") do not.
  */
 const NOT_A_NAME =
-  /[@<>()]|:\/\/|\bhttps?:|\bwww\.|\b[\w-]+\.(?:com|org|net|io|co|za|gov|edu|info|biz|app|dev|me|uk|us|africa)\b/i;
+  /[@<>()]|:\/\/|\bhttps?:|\bwww\.|\b(?=[\w-]*[a-z][\w-]*[a-z])[\w-]+\.(?:com|org|net|io|co|za|gov|edu|info|biz|app|dev|me|uk|us|africa)\b/i;
 
 /**
  * {@link DISPLAY_NAME_REFUSED} when a (normalised) name contains anything {@link NOT_A_NAME}

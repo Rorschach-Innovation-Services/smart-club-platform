@@ -20,6 +20,10 @@ describe('displayNameProblem', () => {
       'Jean-Luc',
       'J. Smith',
       'Zoë Ndlovu',
+      // An initial before a dot is not a host.
+      'T.Me Khumalo',
+      'A.Co Pillay',
+      'S.Za Naidoo',
     ])
       assert.equal(displayNameProblem(n), null, n);
   });
@@ -35,6 +39,8 @@ describe('displayNameProblem', () => {
       'see ftp://x',
       'www.evil',
       'evil.com',
+      'x.co.za',
+      'EVIL.ORG',
       'Club.co.za admin',
     ])
       assert.equal(displayNameProblem(n), DISPLAY_NAME_REFUSED, n);

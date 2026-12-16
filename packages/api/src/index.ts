@@ -9157,7 +9157,8 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   // The route is a `skip` in the registry, so this is the ONLY entry the request writes: one
   // per applied correction; a replay, a retry or a refusal records nothing and writes nothing.
   if (audit) {
-    // The Activity view shows "Name (email)": the name given in the dialog, if any.
+    // The name given in the dialog rides along as self-reported: Activity labels the entry by
+    // the signed-in email and shows the name only as a secondary "Name given" line.
     auditSet({ action: 'fixture-result.correct', ...(actorName ? { actorName } : {}) });
     auditResultCorrection(series, fixtureId, intent.before, outcome);
   }
@@ -17743,7 +17744,9 @@ app.onError((err, c) => {
   // Unexpected (non-HttpError) → report. Tenant/user/role were tagged in authenticate.
   // No-op when Sentry was not initialised (no DSN). 4xx HttpErrors are intentionally
   // excluded above so expected validation/auth failures don't create noise.
-  Sentry.captureException(err);
+  // A 500 is our failure: always error level (the web app's unexplained-code reports are the
+  // warnings).
+  Sentry.captureException(err, { level: 'error' });
   console.error('unhandled error', err);
   return c.json({ error: 'internal error' }, 500);
 });

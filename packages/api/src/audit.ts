@@ -231,7 +231,10 @@ export function auditSet(patch: {
   action?: string;
   tenant?: string;
   actor?: AuditActor;
-  /** The name the person gave for this change; shown as "Name (email)". */
+  /**
+   * The name the person gave for this change (self-reported): Activity shows it only as a
+   * secondary "Name given" line under the signed-in email, never as the label.
+   */
   actorName?: string;
   visibility?: AuditVisibility;
   counts?: Record<string, number>;

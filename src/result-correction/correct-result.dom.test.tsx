@@ -366,6 +366,20 @@ describe('your name (the actor medicoach records)', () => {
     expect(submit.mock.calls[0][2].actorName).toBe('Thandi Mokoena');
   });
 
+  it('an initial before a dot is a name ("T.Me Khumalo"); a host ("x.co.za") is refused', async () => {
+    const { user, submit, name, confirm } = await toReview(null);
+    await user.type(name, 'Sipho x.co.za');
+    expect(name).toHaveAttribute('aria-invalid', 'true');
+    expect(confirm).toBeDisabled();
+    await user.clear(name);
+    await user.type(name, 'T.Me Khumalo');
+    expect(name).not.toHaveAttribute('aria-invalid');
+    expect(screen.queryByText(/can't contain @/)).toBeNull();
+    await user.click(confirm);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    expect(submit.mock.calls[0][2].actorName).toBe('T.Me Khumalo');
+  });
+
   it('accepts at most 80 characters', async () => {
     const { name } = await toReview(null);
     expect(name).toHaveAttribute('maxLength', '80');
