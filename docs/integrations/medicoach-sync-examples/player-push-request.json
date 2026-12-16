@@ -7,13 +7,13 @@
       "op": "upsert",
       "changedAt": "2026-10-07T08:15:00.000Z",
       "institutionRef": "smartclub:dolphins:club:crusaders",
-      "firstName": "Sipho",
-      "lastName": "Dlamini",
+      "firstName": "Sorin",
+      "lastName": "Unrealo",
       "dob": "2008-03-14",
       "gender": "male",
       "cell": "+27821234567",
       "isMinor": true,
-      "guardianName": "Thandi Dlamini",
+      "guardianName": "Tamsin Unrealo",
       "teamRefs": [
         "smartclub:dolphins:team:premier-men-t20:crusaders"
       ]
