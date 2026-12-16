@@ -338,7 +338,10 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
               load={manage.onLoadCorrection}
               submit={manage.onSubmitCorrection}
               onClose={close}
-              onCorrected={(res) => saved(`Result corrected — ${res.corrected.resultText}`)}
+              // The line medicoach stores (the dialog's summaryWireResult); its own answer if none.
+              onCorrected={(res, summary) =>
+                saved(`Result corrected — ${summary ?? res.corrected.resultText}`)
+              }
               defaultActorName={manage.myDisplayName}
               stash={correctionStash}
             />

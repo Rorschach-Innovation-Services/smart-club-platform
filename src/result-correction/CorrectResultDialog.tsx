@@ -36,11 +36,13 @@ import type {
 } from '../types';
 import {
   VALIDATOR_SHA,
+  draftForReconcile,
   draftForSave,
   normalizeSummaryDraft,
   summaryBlockerCounts,
   summaryConfirmBlockers,
   summaryEditorStatus,
+  summaryWireResult,
   type SummaryConfirmBlocker,
   type SummaryConfirmBlockerStep,
   type SummaryDraftCard,
@@ -64,8 +66,11 @@ export interface CorrectResultDialogProps {
     body: ResultCorrectionSubmitBody,
   ) => Promise<ResultCorrectionResponse>;
   onClose: () => void;
-  /** Medicoach confirmed the correction (the dialog closes itself). */
-  onCorrected: (res: ResultCorrectionResponse) => void;
+  /**
+   * Medicoach confirmed the correction (the dialog closes itself). `summary` is the card's
+   * result line exactly as medicoach stores it (`summaryWireResult`), null if undecided.
+   */
+  onCorrected: (res: ResultCorrectionResponse, summary: string | null) => void;
   /** The admin's saved `displayName` (from /me): prefills "Your name". */
   defaultActorName?: string;
   /**
@@ -214,6 +219,18 @@ export function CorrectResultDialog({
   const sides = prefill?.sides;
   const names = useMemo(() => sides ?? { us: 'Us', them: 'Opposition' }, [sides]);
   const status = useMemo(() => (draft ? summaryEditorStatus(draft, names) : null), [draft, names]);
+  // The result line exactly as medicoach will store it and send back on /changes (its shared
+  // `summaryWireResult`: "Abandoned", "… (DLS)", "… (5 balls remaining)"). Null while the card
+  // can't decide yet: the same gate as the editor's own result (both innings' totals in).
+  const scoringSide = prefill?.scoringSide;
+  const wireSummary = useMemo(() => {
+    if (!draft || !scoringSide || status?.resultText == null) return null;
+    try {
+      return summaryWireResult(draftForReconcile(draft), { ...names, scoringSide }).summary;
+    } catch {
+      return null;
+    }
+  }, [draft, names, scoringSide, status]);
   // Only a shortening made here needs a reason: overs medicoach already recorded were decided
   // at the match (see summaryOversReasonNeeded).
   const oversReasonNeeded =
@@ -303,7 +320,7 @@ export function CorrectResultDialog({
         ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
         actorName: actorNameClean,
       });
-      onCorrected(res);
+      onCorrected(res, wireSummary);
       onClose();
     } catch (e) {
       setErr(explainCorrectionError(e, prefill.liveRev ?? null));
@@ -390,7 +407,7 @@ export function CorrectResultDialog({
   const n = blockers.length;
   const k = checks.length;
   const was = prefill.currentResult?.summary || 'No result yet';
-  const now = status.resultText ?? '—';
+  const now = wireSummary ?? '—';
   // Older medicoach leaves these out: no ruling details, no stale lock.
   const override = prefill.override ?? null;
   const staleLock = prefill.staleLock === true;
@@ -608,9 +625,7 @@ export function CorrectResultDialog({
               data-testid="rc-hero-result"
             >
               {/* Never claim a result the card can't confirm yet. */}
-              {n > 0
-                ? `Provisional — ${plural(n, 'thing', 'things')} to fix`
-                : (status.resultText ?? '')}
+              {n > 0 ? `Provisional — ${plural(n, 'thing', 'things')} to fix` : (wireSummary ?? '')}
             </div>
           </div>
         </div>
@@ -749,7 +764,7 @@ export function CorrectResultDialog({
                 draft={draft}
                 edit={edit}
                 names={names}
-                resultText={status.resultText}
+                resultText={wireSummary}
                 matchChecks={status.match}
               />
             )}

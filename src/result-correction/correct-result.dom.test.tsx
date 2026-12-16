@@ -295,7 +295,10 @@ describe('blockers', () => {
     expect(review.textContent).toContain('Was: Alpha CC won by 20 runs');
     expect(review.textContent).toContain('Now: Alpha CC won by 11 runs');
     await user.click(within(review).getByRole('button', { name: 'Confirm correction' }));
-    await waitFor(() => expect(h.onCorrected).toHaveBeenCalledWith(okResponse));
+    // With the line medicoach stores for this card (summaryWireResult), for the toast.
+    await waitFor(() =>
+      expect(h.onCorrected).toHaveBeenCalledWith(okResponse, 'Alpha CC won by 11 runs'),
+    );
     expect(h.onClose).toHaveBeenCalled();
     const [sid, fid, body] = submit.mock.calls[0];
     expect([sid, fid]).toEqual(['s1', 'f1']);
@@ -350,6 +353,56 @@ describe('your name (the actor medicoach records)', () => {
   it('accepts at most 80 characters', async () => {
     const { name } = await toReview(null);
     expect(name).toHaveAttribute('maxLength', '80');
+  });
+});
+
+describe('the result line is the one medicoach stores (summaryWireResult)', () => {
+  const derived = () => screen.getByTestId('rc-derived-result').textContent;
+  async function onResultStep(prefill: ResultCorrectionPrefill) {
+    const user = userEvent.setup();
+    open(prefill);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^Result/));
+    return user;
+  }
+
+  it('a normal win: the header, the Result step and the review all read it', async () => {
+    const user = await onResultStep(testPrefill({ draft: balancedTestDraft(0) }));
+    expect(derived()).toBe('Alpha CC won by 11 runs');
+    expect(screen.getByTestId('rc-hero-result').textContent).toBe('Alpha CC won by 11 runs');
+    await user.click(reviewBtn());
+    expect(screen.getByTestId('rc-review').textContent).toContain('Now: Alpha CC won by 11 runs');
+  });
+
+  it('abandoned reads "Abandoned" (not "No result")', async () => {
+    const user = await onResultStep(testPrefill({ draft: balancedTestDraft(0) }));
+    await user.selectOptions(screen.getByLabelText('How it was decided'), 'abandoned');
+    expect(derived()).toBe('Abandoned');
+  });
+
+  it('DLS carries "(DLS)"', async () => {
+    const user = await onResultStep(testPrefill({ draft: balancedTestDraft(0) }));
+    await user.selectOptions(screen.getByLabelText('How it was decided'), 'dls');
+    expect(derived()).toMatch(/^Alpha CC won by \d+ runs? \(DLS\)$/);
+  });
+
+  it('names the sides in the fixture frame when the scoring side is away', async () => {
+    await onResultStep(
+      testPrefill({
+        draft: balancedTestDraft(0),
+        scoringSide: 'away',
+        sides: { us: 'Beta CC', them: 'Alpha CC' },
+      }),
+    );
+    expect(derived()).toBe('Beta CC won by 11 runs');
+  });
+
+  it('an undecided card keeps the provisional header', async () => {
+    open(
+      testPrefill({ origin: 'none', draft: newSummaryDraft({ oversPerSide: 20, teamSheet: [] }) }),
+    );
+    await screen.findByText(/Summary scorecard/);
+    expect(screen.getByTestId('rc-hero-result').textContent).toMatch(/^Provisional — /);
   });
 });
 
