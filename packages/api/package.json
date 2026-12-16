@@ -61,6 +61,7 @@
     "backfill-branding": "tsx src/backfill-branding.ts",
     "backfill-clearance-certificates": "tsx src/backfill-clearance-certificates.ts",
     "backfill-official-notify": "tsx src/backfill-official-notify.ts",
+    "backfill-result-confirmers": "tsx src/backfill-result-confirmers.ts",
     "enable-passwordless": "tsx src/enable-passwordless.ts",
     "erase-tenant": "tsx src/erase-tenant.ts",
     "clear-cohort": "tsx src/clear-cohort.ts",
