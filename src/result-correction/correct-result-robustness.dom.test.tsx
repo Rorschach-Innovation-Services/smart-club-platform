@@ -142,11 +142,13 @@ describe('the header and the footer', () => {
 });
 
 describe('banners from the prefill', () => {
-  it('a stale lock says confirming unlocks it', async () => {
-    open(testPrefill({ staleLock: true }));
+  it('a stale lock says confirming unlocks it, and nothing about a ruling', async () => {
+    // Medicoach's shape for a stale lock: overridden, but no ruling.
+    open(testPrefill({ overridden: true, override: null, staleLock: true }));
     expect((await screen.findByTestId('rc-stale-lock')).textContent).toBe(
       'This result was locked in Medicoach without a ruling. Confirming unlocks it.',
     );
+    expect(screen.queryByTestId('rc-override')).toBeNull();
   });
 
   it("the union office's ruling: when, by whom, what and why", async () => {
@@ -217,6 +219,8 @@ describe('confirming an unchanged card', () => {
 
   it.each([
     [{ staleLock: true }, ' and unlock it'],
+    // Medicoach's shape for a stale lock: no ruling to replace.
+    [{ overridden: true, override: null, staleLock: true }, ' and unlock it'],
     [{ overridden: true }, ' and replace the union office’s ruling'],
   ] as const)('names what confirming still does (%o)', async (over, tail) => {
     const user = await reviewUnchanged(testPrefill({ draft: balancedTestDraft(0), ...over }));

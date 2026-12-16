@@ -40,6 +40,21 @@ export function summaryOversShortOfFormat(
 }
 
 /**
+ * The card must say why it is shorter than the competition — only when the shortening is made
+ * here. Overs medicoach already recorded (a live book, a confirmed summary) were decided at the
+ * match, so keeping them asks nothing. A card started from empty (origin `none`) has no recorded
+ * decision: fewer overs than the format always need a reason.
+ */
+export function summaryOversReasonNeeded(
+  draft: SummaryDraftCard,
+  formatOvers: number | null | undefined,
+  prefill: { origin: string; oversPerSide: number | null },
+): boolean {
+  if (!summaryOversShortOfFormat(draft, formatOvers)) return false;
+  return prefill.origin === 'none' || draft.format.oversPerSide !== prefill.oversPerSide;
+}
+
+/**
  * The Confirm blocker while a short card has no reason — medicoach's web-only
  * SUMMARY_OVERS_REASON_BLOCKER, word for word (it sits beside the shared blockers).
  */
@@ -146,6 +161,7 @@ export function SetupStep({
   names,
   roster,
   formatOvers,
+  reasonRequired,
   onContinue,
 }: {
   draft: SummaryDraftCard;
@@ -154,6 +170,8 @@ export function SetupStep({
   roster: Array<{ id: string; name: string }>;
   /** The competition's overs per side; fewer on the card must say why. */
   formatOvers: number | null;
+  /** The overs were shortened here (summaryOversReasonNeeded): the reason is required. */
+  reasonRequired: boolean;
   onContinue: () => void;
 }) {
   const overs = draft.format.oversPerSide;
@@ -213,7 +231,9 @@ export function SetupStep({
     });
   const tossImplied = battedFirstFromToss(draft.tossWonBy, draft.tossDecision);
   const tossContradicts = !!tossImplied && !!draft.battedFirst && tossImplied !== draft.battedFirst;
-  const short = summaryOversShortOfFormat(draft, formatOvers);
+  // Asked when required; a reason already on a short card (medicoach's) stays shown and editable.
+  const askReason =
+    summaryOversShortOfFormat(draft, formatOvers) && (reasonRequired || !!draft.format.oversReason);
 
   return (
     <div className="rc-stack" data-testid="rc-setup">
@@ -322,10 +342,11 @@ export function SetupStep({
           )}
         </div>
         <p className="rc-muted rc-small">A side is all out at {draft.format.maxWickets} wickets.</p>
-        {short && (
+        {askReason && (
           <fieldset className="rc-reason" data-testid="rc-overs-reason">
             <legend>
-              {SHORTER_GAME_QUESTION} <span aria-hidden="true">*</span>
+              {SHORTER_GAME_QUESTION}
+              {reasonRequired && <span aria-hidden="true"> *</span>}
             </legend>
             {OVERS_REASONS.map(([value, label]) => (
               <label key={value} className="fm-radio">

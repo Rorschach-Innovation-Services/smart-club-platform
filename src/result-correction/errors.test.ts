@@ -34,9 +34,18 @@ describe('explainCorrectionError', () => {
     );
   });
 
-  it('medicoach_auth_failed: nothing changed, contact support', () => {
-    expect(explainCorrectionError(new ApiError(502, 'x', 'medicoach_auth_failed')).text).toBe(
+  it('medicoach_auth_failed: nothing changed, contact support, and no retry (fatal)', () => {
+    const v = explainCorrectionError(new ApiError(502, 'x', 'medicoach_auth_failed'));
+    expect(v.text).toBe(
       "Smart Club's connection to Medicoach isn't set up correctly. Nothing was changed — please contact support.",
+    );
+    expect(v.fatal).toBe(true);
+    expect(v.reload).toBeUndefined();
+  });
+
+  it('medicoach_unreachable can be retried (not fatal)', () => {
+    expect(explainCorrectionError(new ApiError(502, 'x', 'medicoach_unreachable')).fatal).toBe(
+      undefined,
     );
   });
 });

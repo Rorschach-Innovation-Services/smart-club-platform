@@ -48,7 +48,7 @@ import {
 import { UNDATED, explainCorrectionError, type CorrectionErrorView } from './errors';
 import { InningsStep } from './InningsStep';
 import { ResultStep } from './ResultStep';
-import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversShortOfFormat } from './SetupStep';
+import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversReasonNeeded } from './SetupStep';
 
 export interface CorrectResultDialogProps {
   seriesId: string;
@@ -150,6 +150,8 @@ export function CorrectResultDialog({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<CorrectionErrorView | null>(null);
   const [editErr, setEditErr] = useState(false);
+  // "Reload latest" with edits on the card: asking before they are discarded.
+  const [askReload, setAskReload] = useState(false);
   const warnedSha = useRef(false);
   // The draft as of the last edit, so an edit computes its next draft NOW (not inside a later
   // state updater, when its event is long gone) and two edits in one handler compose.
@@ -181,6 +183,7 @@ export function CorrectResultDialog({
       setReviewing(false);
       setErr(null);
       setEditErr(false);
+      setAskReload(false);
       setOverwrite(false);
     } catch (e) {
       setLoadErr(explainCorrectionError(e));
@@ -211,10 +214,17 @@ export function CorrectResultDialog({
   const sides = prefill?.sides;
   const names = useMemo(() => sides ?? { us: 'Us', them: 'Opposition' }, [sides]);
   const status = useMemo(() => (draft ? summaryEditorStatus(draft, names) : null), [draft, names]);
-  const oversReasonMissing =
+  // Only a shortening made here needs a reason: overs medicoach already recorded were decided
+  // at the match (see summaryOversReasonNeeded).
+  const oversReasonNeeded =
     !!draft &&
-    summaryOversShortOfFormat(draft, prefill?.competitionOversPerSide) &&
-    !draft.format.oversReason;
+    !!prefill &&
+    !!initial &&
+    summaryOversReasonNeeded(draft, prefill.competitionOversPerSide, {
+      origin: prefill.origin,
+      oversPerSide: initial.format.oversPerSide,
+    });
+  const oversReasonMissing = oversReasonNeeded && !draft?.format.oversReason;
   const blockers: SummaryConfirmBlocker[] = useMemo(
     () =>
       draft
@@ -305,19 +315,39 @@ export function CorrectResultDialog({
     e && (
       <div data-testid="rc-error">
         <ErrorBox err={{ text: e.text, clashes: e.list }} />
-        {e.reload && (
-          <div className="fm-actions">
-            <Btn
-              tone="ink"
-              size="sm"
-              type="button"
-              onClick={() => void fetchPrefill(true)}
-              disabled={loading}
-            >
-              {loading ? 'Reloading…' : 'Reload latest'}
-            </Btn>
-          </div>
-        )}
+        {e.reload &&
+          (askReload ? (
+            <div className="fm-actions" role="group" aria-label="Discard your changes?">
+              <span className="rc-warn-text" data-testid="rc-reload-ask">
+                Discard your changes and load Medicoach&rsquo;s latest card?
+              </span>
+              <Btn tone="outline" size="sm" type="button" onClick={() => setAskReload(false)}>
+                Keep my changes
+              </Btn>
+              <Btn
+                tone="ink"
+                size="sm"
+                type="button"
+                onClick={() => void fetchPrefill(true)}
+                disabled={loading}
+              >
+                {loading ? 'Reloading…' : 'Discard and reload'}
+              </Btn>
+            </div>
+          ) : (
+            <div className="fm-actions">
+              <Btn
+                tone="ink"
+                size="sm"
+                type="button"
+                // Edits on the card would be lost: ask first.
+                onClick={() => (dirty ? setAskReload(true) : void fetchPrefill(true))}
+                disabled={loading}
+              >
+                {loading ? 'Reloading…' : 'Reload latest'}
+              </Btn>
+            </div>
+          ))}
       </div>
     );
 
@@ -336,9 +366,11 @@ export function CorrectResultDialog({
               <Btn tone="outline" type="button" onClick={onClose}>
                 Close
               </Btn>
-              <Btn tone="ink" type="button" onClick={() => void fetchPrefill()}>
-                Try again
-              </Btn>
+              {!loadErr?.fatal && (
+                <Btn tone="ink" type="button" onClick={() => void fetchPrefill()}>
+                  Try again
+                </Btn>
+              )}
             </div>
           </>
         )}
@@ -362,7 +394,8 @@ export function CorrectResultDialog({
   // Older medicoach leaves these out: no ruling details, no stale lock.
   const override = prefill.override ?? null;
   const staleLock = prefill.staleLock === true;
-  const overridden = !!override || prefill.overridden;
+  // A stale lock comes as `overridden` with no ruling: it is the lock, not an office ruling.
+  const overridden = !!override || (prefill.overridden && !staleLock);
   const unchanged =
     reviewing &&
     !!initial &&
@@ -416,27 +449,36 @@ export function CorrectResultDialog({
         />
       </label>
       {errorBox(err)}
-      <div className="rc-foot-actions">
-        <Btn
-          tone="outline"
-          type="button"
-          onClick={() => {
-            setReviewing(false);
-            setFocusTo('step');
-          }}
-          disabled={busy}
-        >
-          Back to the scorecard
-        </Btn>
-        <Btn
-          tone="ink"
-          type="button"
-          onClick={() => void confirm()}
-          disabled={busy || !canReview || !actorNameClean}
-        >
-          {busy ? 'Confirming…' : 'Confirm correction'}
-        </Btn>
-      </div>
+      {err?.fatal ? (
+        // Trying again cannot help: nothing to retry, only Close.
+        <div className="rc-foot-actions">
+          <Btn tone="ink" type="button" onClick={onClose}>
+            Close
+          </Btn>
+        </div>
+      ) : (
+        <div className="rc-foot-actions">
+          <Btn
+            tone="outline"
+            type="button"
+            onClick={() => {
+              setReviewing(false);
+              setFocusTo('step');
+            }}
+            disabled={busy}
+          >
+            Back to the scorecard
+          </Btn>
+          <Btn
+            tone="ink"
+            type="button"
+            onClick={() => void confirm()}
+            disabled={busy || !canReview || !actorNameClean}
+          >
+            {busy ? 'Confirming…' : 'Confirm correction'}
+          </Btn>
+        </div>
+      )}
     </div>
   ) : (
     <div className="rc-foot">
@@ -607,7 +649,7 @@ export function CorrectResultDialog({
             scorecard.
           </div>
         ) : (
-          prefill.overridden && (
+          overridden && (
             <div className="insights-callout warn" role="note" data-testid="rc-override">
               This result was set by the union office. Confirming replaces that ruling with this
               scorecard.
@@ -690,6 +732,7 @@ export function CorrectResultDialog({
                 names={names}
                 roster={prefill.roster}
                 formatOvers={prefill.competitionOversPerSide}
+                reasonRequired={oversReasonNeeded}
                 onContinue={() => setStep('innings-0')}
               />
             )}

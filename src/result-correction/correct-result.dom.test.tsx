@@ -190,16 +190,88 @@ describe('blockers', () => {
     expect(screen.getByTestId('rc-hero-result').textContent).toBe('Alpha CC won by 11 runs');
   });
 
-  it('a card shorter than the competition asks why (medicoach’s web-only blocker)', async () => {
-    const user = userEvent.setup();
-    open(testPrefill({ competitionOversPerSide: 20, draft: balancedTestDraft(0) }));
+  /** The prefilled card with its overs per side set (the figures are a 2-over game either way). */
+  const withOvers = (oversPerSide: number) => {
+    const d = balancedTestDraft(0);
+    return { ...d, format: { ...d.format, oversPerSide } };
+  };
+  const oversBlocker = () => screen.queryByText('Setup: overs below the competition format');
+  async function showList(user: ReturnType<typeof userEvent.setup>) {
+    const btn = within(summary()).queryByRole('button');
+    if (btn?.getAttribute('aria-expanded') === 'false') await user.click(btn);
+  }
+
+  it('overs medicoach recorded below the format were decided at the match: nothing to ask', async () => {
+    open(testPrefill({ origin: 'live', competitionOversPerSide: 20, draft: balancedTestDraft(0) }));
     await screen.findByText(/Summary scorecard/);
-    expect(summary().textContent).toMatch(/^1 thing to fix/);
-    await user.click(within(summary()).getByRole('button'));
-    expect(screen.getByText('Setup: overs below the competition format')).toBeTruthy();
-    await user.click(pill(/^Setup/));
-    await user.click(screen.getByLabelText('Captains agreed a shorter game'));
     expect(summary().textContent).toBe('Balanced — ready to review');
+    expect(reviewBtn()).toBeEnabled();
+    await userEvent.setup().click(pill(/^Setup/));
+    expect(screen.queryByTestId('rc-overs-reason')).toBeNull();
+  });
+
+  it('shortening the overs here below the competition asks why (medicoach’s web-only blocker)', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ origin: 'summary', competitionOversPerSide: 20, draft: withOvers(20) }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^Setup/));
+    expect(screen.queryByTestId('rc-overs-reason')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'T10' }));
+    expect(screen.getByTestId('rc-overs-reason')).toBeTruthy();
+    await showList(user);
+    expect(oversBlocker()).toBeTruthy();
+    expect(pill(/^Setup/).textContent).toMatch(/1$/);
+    await user.click(screen.getByLabelText('Captains agreed a shorter game'));
+    expect(oversBlocker()).toBeNull();
+    expect(screen.queryByTestId('rc-badge-setup')).toBeNull();
+  });
+
+  it('putting the overs back to what medicoach recorded drops the question', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ origin: 'live', competitionOversPerSide: 20, draft: withOvers(10) }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^Setup/));
+    expect(screen.queryByTestId('rc-badge-setup')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'T20' }));
+    await user.click(screen.getByRole('button', { name: 'T10' }));
+    // Back to the recorded 10: no reason needed, none asked.
+    expect(screen.queryByTestId('rc-overs-reason')).toBeNull();
+    expect(screen.queryByTestId('rc-badge-setup')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'T20' }));
+    await user.click(screen.getByRole('button', { name: 'T30' }));
+    expect(screen.queryByTestId('rc-overs-reason')).toBeNull(); // above the format: never asked
+  });
+
+  it('a card started from empty asks why when fewer overs than the format are picked', async () => {
+    const user = userEvent.setup();
+    open(
+      testPrefill({
+        origin: 'none',
+        competitionOversPerSide: 20,
+        draft: newSummaryDraft({ oversPerSide: 20, teamSheet: [] }),
+      }),
+    );
+    await screen.findByText(/Summary scorecard/);
+    expect(screen.queryByTestId('rc-overs-reason')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'T10' }));
+    expect(screen.getByTestId('rc-overs-reason')).toBeTruthy();
+    await showList(user);
+    expect(oversBlocker()).toBeTruthy();
+  });
+
+  it('a card started from empty that medicoach set shorter than the format still asks why', async () => {
+    const user = userEvent.setup();
+    open(
+      testPrefill({
+        origin: 'none',
+        competitionOversPerSide: 20,
+        draft: newSummaryDraft({ oversPerSide: 10, teamSheet: [] }),
+      }),
+    );
+    await screen.findByText(/Summary scorecard/);
+    expect(screen.getByTestId('rc-overs-reason')).toBeTruthy();
+    await showList(user);
+    expect(oversBlocker()).toBeTruthy();
   });
 
   it('confirm stays shut until 0 blockers, and while a scorer’s draft is not overwritten', async () => {
@@ -342,9 +414,19 @@ describe("medicoach's refusals", () => {
       testPrefill({ liveRev: 42, origin: 'live' }),
     );
     expect(screen.getByTestId('rc-error').textContent).toContain(
-      'Balls were scored in Medicoach since you opened this — reload to see the latest.',
+      "Balls were scored in Medicoach since you opened this. Reloading loads Medicoach's latest card and discards your changes.",
     );
+    // The card was edited: reloading asks before it discards the edits.
     await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    expect(screen.getByTestId('rc-reload-ask').textContent).toBe(
+      'Discard your changes and load Medicoach’s latest card?',
+    );
+    expect(h.load).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Keep my changes' }));
+    expect(screen.queryByTestId('rc-reload-ask')).toBeNull();
+    expect(h.load).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and reload' }));
     await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
     // The latest card is back in the editor, balanced, and the error is gone.
     await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
@@ -354,8 +436,57 @@ describe("medicoach's refusals", () => {
   it('a plain REV_CONFLICT says the scorecard changed', async () => {
     await submitAndFail(new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 9 }));
     expect(screen.getByTestId('rc-error').textContent).toContain(
-      'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+      "This scorecard changed in Medicoach since you opened it. Reloading loads Medicoach's latest card and discards your changes.",
     );
+  });
+
+  it('a REV_CONFLICT on an unedited card reloads at once (nothing to discard)', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValue(new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 9 }));
+    const h = open([testPrefill({ draft: balancedTestDraft(0) }), testPrefill({ rev: 9 })], submit);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await screen.findByTestId('rc-error');
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    expect(screen.queryByTestId('rc-reload-ask')).toBeNull();
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+  });
+
+  it('a wrong shared secret (medicoach_auth_failed) on confirm offers only Close', async () => {
+    const { user, h } = await submitAndFail(new ApiError(502, 'x', 'medicoach_auth_failed'));
+    expect(screen.getByTestId('rc-error').textContent).toContain(
+      "Smart Club's connection to Medicoach isn't set up correctly.",
+    );
+    expect(screen.queryByRole('button', { name: 'Confirm correction' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Back to the scorecard' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Try again|Reload latest/ })).toBeNull();
+    const footer = screen.getByTestId('rc-review');
+    await user.click(within(footer).getByRole('button', { name: 'Close' }));
+    expect(h.onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('a wrong shared secret on load offers only Close', async () => {
+    const onClose = vi.fn();
+    render(
+      <CorrectResultDialog
+        seriesId="s1"
+        fixtureId="f1"
+        matchLabel="Alpha CC v Beta CC"
+        load={vi.fn().mockRejectedValue(new ApiError(502, 'x', 'medicoach_auth_failed'))}
+        submit={vi.fn()}
+        onClose={onClose}
+        onCorrected={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/isn't set up correctly/)).toBeTruthy();
+    expect(within(dialog()).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const closes = within(dialog()).getAllByRole('button', { name: 'Close' });
+    await userEvent.setup().click(closes.at(-1)!);
+    expect(onClose).toHaveBeenCalled();
   });
 
   it('a REV_CONFLICT whose liveRev did not move (a locked match, an override) gets the plain copy', async () => {
@@ -365,7 +496,7 @@ describe("medicoach's refusals", () => {
     );
     const text = screen.getByTestId('rc-error').textContent;
     expect(text).toContain(
-      'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+      "This scorecard changed in Medicoach since you opened it. Reloading loads Medicoach's latest card and discards your changes.",
     );
     expect(text).not.toContain('Balls were scored');
     expect(screen.getByRole('button', { name: 'Reload latest' })).toBeTruthy();

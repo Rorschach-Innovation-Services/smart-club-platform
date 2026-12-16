@@ -14,10 +14,14 @@ export interface CorrectionErrorView {
   list?: string[];
   /** The prefill is stale: offer "Reload latest". */
   reload?: boolean;
+  /** Trying again cannot help (smart club's own setup is wrong): offer only Close. */
+  fatal?: boolean;
 }
 
 const WINDOW_CLOSED =
   'Results can be corrected from the match day until 7 days after it. This fixture is outside that window.';
+/** A stale prefill: what "Reload latest" does to the admin's edits. */
+export const RELOAD_DISCARDS = "Reloading loads Medicoach's latest card and discards your changes.";
 /** An undated fixture (date TBC): there is no match day to count the window from. */
 export const UNDATED = "This fixture has no confirmed date, so its result can't be corrected here.";
 
@@ -69,6 +73,7 @@ export function explainCorrectionError(
     case 'medicoach_auth_failed':
       return {
         text: "Smart Club's connection to Medicoach isn't set up correctly. Nothing was changed — please contact support.",
+        fatal: true,
       };
     // Smart club's pre-check and medicoach's own refusal say the same thing in the same words.
     case 'correction_window_closed':
@@ -94,8 +99,8 @@ export function explainCorrectionError(
         d.liveRev !== undefined && d.liveRev !== null && d.liveRev !== (sentLiveRev ?? null);
       return {
         text: ballsScored
-          ? 'Balls were scored in Medicoach since you opened this — reload to see the latest.'
-          : 'This scorecard changed in Medicoach since you opened it — reload to see the latest.',
+          ? `Balls were scored in Medicoach since you opened this. ${RELOAD_DISCARDS}`
+          : `This scorecard changed in Medicoach since you opened it. ${RELOAD_DISCARDS}`,
         reload: true,
       };
     }
