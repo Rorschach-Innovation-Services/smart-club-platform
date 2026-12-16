@@ -25,7 +25,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { ErrorBoundary } from 'react-error-boundary';
-import { Btn, Modal, ModalCancelBtn } from '../atoms';
+import { Btn, Modal, ModalCancelBtn, useModalCloseGuard } from '../atoms';
 import { ErrorBox } from '../FixtureManage';
 import { Sentry } from '../sentry';
 import {
@@ -60,6 +60,19 @@ import {
 import { InningsStep } from './InningsStep';
 import { ResultStep } from './ResultStep';
 import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversReasonNeeded } from './SetupStep';
+
+/**
+ * Inside the Modal (its close-guard context): while `active`, every close request (×, Escape,
+ * the backdrop, a Cancel) is intercepted and handed to `onIntercept` instead of closing.
+ */
+function CloseGuard({ active, onIntercept }: { active: boolean; onIntercept: () => void }) {
+  useModalCloseGuard(() => {
+    if (!active) return false;
+    onIntercept();
+    return true;
+  });
+  return null;
+}
 
 export interface CorrectResultDialogProps {
   seriesId: string;
@@ -181,6 +194,8 @@ export function CorrectResultDialog({
   // A submit refused with LIVE_BOOK_IN_PROGRESS (the prefill may have said otherwise): hold
   // Review and Confirm until a fresh prefill says scoring has stopped.
   const [liveHold, setLiveHold] = useState<{ lastBallAt: string | null } | null>(null);
+  // Closing while the outcome is unknown: ask first (medicoach may already have saved it).
+  const [askUnknownClose, setAskUnknownClose] = useState(false);
   const liveBannerRef = useRef<HTMLDivElement>(null);
   const warnedSha = useRef(false);
   // The draft as of the last edit, so an edit computes its next draft NOW (not inside a later
@@ -364,7 +379,9 @@ export function CorrectResultDialog({
     } catch (e) {
       const view = explainCorrectionError(e, body.liveRev ?? null, 'submit');
       if (view.liveHold) {
-        // The banner says it (and holds Review/Confirm); no second copy in the error box.
+        // The banner says it (and holds Review/Confirm); no second copy in the error box, and a
+        // retry's unknown-outcome error (and its lock) is over: medicoach answered.
+        setErr(null);
         setLiveHold(view.liveHold);
         setReviewing(false);
         setFocusTo('live');
@@ -392,7 +409,26 @@ export function CorrectResultDialog({
 
   /** After an unknown outcome: the identical body, the same key (medicoach replays it). */
   function retrySame() {
+    setAskUnknownClose(false);
     if (lastSent.current) void send(lastSent.current, true);
+  }
+
+  /**
+   * Close with the outcome still unknown, on the admin's say-so. If medicoach did apply it,
+   * smart club has no audit entry for it (medicoach's own audit has it): Sentry is told, with
+   * the fixture's ids and the key only (no personal data).
+   */
+  function closeAnyway() {
+    Sentry.captureMessage('result-correction: closed with the outcome unknown', {
+      level: 'warning',
+      tags: { feature: 'result-correction' },
+      extra: {
+        seriesId,
+        fixtureId,
+        idempotencyKey: lastSent.current?.idempotencyKey ?? idempotencyKey,
+      },
+    });
+    onClose();
   }
 
   /** After IDEMPOTENCY_KEY_REUSED: medicoach's card as it now stands, and a new key. */
@@ -705,10 +741,37 @@ export function CorrectResultDialog({
       title={title}
       onClose={onClose}
       dismissable={false}
-      confirmClose={dirty}
+      // While the outcome is unknown, the CloseGuard's own question replaces "Discard?".
+      confirmClose={dirty && !locked}
       closeDisabled={busy}
       footer={footer}
     >
+      <CloseGuard active={locked} onIntercept={() => setAskUnknownClose(true)} />
+      {askUnknownClose && locked && (
+        <div
+          className="insights-callout alert"
+          role="alertdialog"
+          aria-labelledby="rc-unknown-close-title"
+          aria-describedby="rc-unknown-close-body"
+          data-testid="rc-unknown-close"
+        >
+          <strong id="rc-unknown-close-title">
+            Medicoach may already have saved this correction
+          </strong>
+          <p id="rc-unknown-close-body">
+            If you close now and it was saved, Smart Club won&rsquo;t record it in Activity. Try
+            again first — it&rsquo;s safe and won&rsquo;t apply it twice.
+          </p>
+          <div className="fm-actions">
+            <Btn tone="ink" type="button" autoFocus onClick={retrySame} disabled={busy}>
+              Try again
+            </Btn>
+            <Btn tone="outline" type="button" onClick={closeAnyway}>
+              Close anyway
+            </Btn>
+          </div>
+        </div>
+      )}
       <div className="rc-dialog">
         <div className="rc-hero">
           <div className="rc-hero-k">

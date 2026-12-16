@@ -423,6 +423,104 @@ describe('a submit whose outcome is unknown, or already applied', () => {
     expect(screen.getByRole('button', { name: 'Back to the scorecard' })).toBeTruthy();
   });
 
+  describe('closing while the outcome is unknown', () => {
+    const lockedBy = () =>
+      vi
+        .fn()
+        .mockRejectedValueOnce(new ApiError(502, 'x', 'medicoach_unreachable'))
+        .mockResolvedValueOnce(okResponse);
+    const xButton = () => document.querySelector<HTMLButtonElement>('.task-modal-close')!;
+
+    it.each([
+      ['the ×', async (user: ReturnType<typeof userEvent.setup>) => user.click(xButton())],
+      ['Escape', async (user: ReturnType<typeof userEvent.setup>) => user.keyboard('{Escape}')],
+    ])('%s asks its own question (not "Discard?") and does not close', async (_, closeVia) => {
+      const submit = lockedBy();
+      const { user, onClose } = await confirmWith(submit);
+      await screen.findByTestId('rc-error');
+      await closeVia(user);
+      const ask = await screen.findByRole('alertdialog', {
+        name: 'Medicoach may already have saved this correction',
+      });
+      expect(ask.textContent).toContain(
+        'If you close now and it was saved, Smart Club won’t record it in Activity. Try again first — it’s safe and won’t apply it twice.',
+      );
+      expect(screen.queryByText('Discard your changes?')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      // Try again is the default: it has focus.
+      expect(within(ask).getByRole('button', { name: 'Try again' })).toHaveFocus();
+      // Asking again (Escape) keeps the question up; it never closes by itself.
+      await user.keyboard('{Escape}');
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByTestId('rc-unknown-close')).toBeTruthy();
+    });
+
+    it('"Try again" resends the identical body with the same key', async () => {
+      const submit = lockedBy();
+      const { user, onClose } = await confirmWith(submit);
+      await screen.findByTestId('rc-error');
+      await user.click(xButton());
+      const ask = await screen.findByTestId('rc-unknown-close');
+      await user.click(within(ask).getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+      expect(bodyOf(submit, 1)).toEqual(bodyOf(submit, 0));
+      // Applied (a replay or a first apply): the dialog closes as after any success.
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(Sentry.captureMessage).not.toHaveBeenCalledWith(
+        'result-correction: closed with the outcome unknown',
+        expect.anything(),
+      );
+    });
+
+    it('"Close anyway" closes and tells Sentry (fixture ids and key only, no personal data)', async () => {
+      vi.mocked(Sentry.captureMessage).mockClear();
+      const submit = lockedBy();
+      const { user, onClose } = await confirmWith(submit);
+      await screen.findByTestId('rc-error');
+      await user.click(xButton());
+      await user.click(
+        within(await screen.findByTestId('rc-unknown-close')).getByRole('button', {
+          name: 'Close anyway',
+        }),
+      );
+      expect(onClose).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(Sentry.captureMessage).toHaveBeenCalledWith(
+        'result-correction: closed with the outcome unknown',
+        {
+          level: 'warning',
+          tags: { feature: 'result-correction' },
+          extra: {
+            seriesId: 's1',
+            fixtureId: 'f1',
+            idempotencyKey: bodyOf(submit, 0).idempotencyKey,
+          },
+        },
+      );
+      const sent = JSON.stringify(vi.mocked(Sentry.captureMessage).mock.calls);
+      expect(sent).not.toContain('Thandi');
+    });
+  });
+
+  it('a retry answered LIVE_BOOK_IN_PROGRESS clears the unknown-outcome error and its lock', async () => {
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(502, 'x', 'medicoach_unreachable'))
+      .mockRejectedValueOnce(
+        new ApiError(409, 'live', 'LIVE_BOOK_IN_PROGRESS', {
+          lastBallAt: '2026-12-14T09:30:00.000Z',
+        }),
+      );
+    const { user } = await confirmWith(submit);
+    await screen.findByTestId('rc-error');
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByTestId('rc-live-in-progress')).toBeTruthy();
+    expect(screen.queryByTestId('rc-error')).toBeNull();
+    // Medicoach answered (it applied nothing): the card is no longer locked.
+    expect(screen.queryByTestId('rc-retry-same')).toBeNull();
+    expect(document.querySelector('fieldset.rc-fieldset')).not.toBeDisabled();
+  });
+
   it('IDEMPOTENCY_KEY_REUSED: an earlier version was saved; "Load the latest" refetches and starts a new key', async () => {
     const submit = vi
       .fn()

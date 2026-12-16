@@ -194,7 +194,8 @@ actor carries the name the admin gave (`actor.name`) beside the email snapshot. 
 view always leads with the signed-in email and shows the name only as a separate, self-reported
 line (`Name given: "Thandi"`), never on its own. A typed name is self-reported, so it must not
 pose as an identity: `displayNameProblem` (`display-name.ts`, shared by API and dialog) refuses
-`@ < > ( )`, a URL scheme, `www.` or a host-like word. The API answers 400
+`@ < > ( )`, a URL scheme, `www.` or a host-like word (two or more letters before a common
+top-level domain, so an initial such as "T.Me Khumalo" is still a name). The API answers 400
 `invalid_actor_name` before anything is snapshotted, sent to medicoach (whose audit also keeps
 the email) or saved to the profile, and the dialog refuses the same names inline. The route
 is a `skip` in the audit registry, so the middleware writes only what the handler records. The
@@ -248,13 +249,26 @@ when an override was cleared, recording the actor.
   Medicoach answers a replay if it had applied it, or its real verdict if not, which unlocks the
   card. On the server, the unknown attempt keeps its intent snapshot and claims nothing, so the
   replayed retry writes the audit entry and the pending confirmation then (tested through a real
-  timeout).
+  timeout). A retry that medicoach answers with any verdict (a refusal, `LIVE_BOOK_IN_PROGRESS`)
+  clears the error and the lock.
+- **Closing a locked card asks first.** While the outcome is unknown, every close request (the
+  ×, Escape, the backdrop, a Cancel) is intercepted, and "Discard your changes?" is not used. The
+  dialog asks instead: "Medicoach may already have saved this correction. If you close now and it
+  was saved, Smart Club won't record it in Activity. Try again first — it's safe and won't apply
+  it twice." **Try again** is the default (it has focus) and resends the identical body; **Close
+  anyway** closes and sends Sentry a warning ("closed with the outcome unknown") carrying the
+  series and fixture ids and the idempotency key, no personal data. There is no background
+  re-POST. The remaining gap: if the admin closes anyway and medicoach HAD applied the
+  correction, smart club has no audit entry and no pending confirmation for it (the next sync
+  still brings the result). Medicoach's audit has it, and the Sentry warning names the key to
+  look it up by.
 - **Medicoach binds the key to the body, actor included.** Because the locked card cannot be
   edited, a retry is never a different body. If `IDEMPOTENCY_KEY_REUSED` still comes back (an
   earlier version of this correction was saved, e.g. from another tab), the dialog says so and
   offers **Load the latest**, which refetches the prefill and starts a new key.
 - **Errors in plain words.** `BAD_REQUEST`, and any code the dialog has no words for, show a
-  generic message. The detail goes to Sentry, never to the admin.
+  generic message. The detail goes to Sentry (warning level), never to the admin. A 500 from smart
+  club's API is reported by its error handler at error level.
 - **A token with no email is refused** (400) before anything is snapshotted or sent, rather
   than recording `unknown` as the corrector.
 - **A medicoach audit row can be lost.** Medicoach writes its audit row after the transaction
@@ -267,11 +281,15 @@ when an override was cleared, recording the actor.
   still records it.
 - **Bundle size.** 138 kB raw / 38.5 kB gzip, lazy chunk (`CorrectResultDialog-*.js`, the
   dialog plus the vendored validator; 139 kB / 38.9 kB after this review's fixes). Only an admin
-  who opens it pays for it. It is loaded with `lazyWithRetry` (`src/lazy-retry.ts`): the crash
-  dialog's **Try again** imports it afresh rather than rethrowing `React.lazy`'s cached
-  failure, a `vite:preloadError` (a deploy removed the chunk) reloads the page once (a
-  sessionStorage stamp stops a loop), Sentry tags a failed load `crash: chunk-load` apart from
-  code crashes, and the dialog's shell says "Loading…" while it loads.
+  who opens it pays for it. It is loaded with `lazyWithRetry` (`src/lazy-retry.ts`), scoped to
+  this editor only (nothing global; other dynamic imports such as exceljs, xlsx and docx-preview
+  are untouched, and nothing listens for `vite:preloadError`). A failed load is retried once at
+  once. A module that arrives without its component (undefined) counts as a failed chunk, never
+  a TypeError. If it still fails (a deploy removed the old chunk), the dialog says "Smart Club
+  was updated — reload the page to continue" with **Reload page** (the admin's click, never
+  automatic) and **Close**; opening the editor again later imports it afresh. Sentry tags a
+  failed load `crash: chunk-load`, apart from code crashes, and the dialog's shell says
+  "Loading…" while it loads.
 - **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
   endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
   unused until smart club calls them.
