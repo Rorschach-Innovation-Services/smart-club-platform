@@ -65,21 +65,22 @@ const schemaFor = (file: string) =>
     : file.startsWith('fixture-squad-') && file.endsWith('-request.json')
       ? FixtureSquadPushMirror
       : file.startsWith('changes-')
-    ? ChangesResponseSchema
-    : file === 'schedule-push-request.json' || file === 'schedule-push-create-delete-request.json'
-      ? SchedulePushRequestSchema
-      : file === 'schedule-push-response.json' ||
-          file === 'schedule-push-create-delete-response.json'
-        ? SchedulePushResponseSchema
-        : file === 'player-push-request.json'
-          ? PlayerPushRequestSchema
-          : file === 'player-push-response.json'
-            ? PlayerPushResponseSchema
-            : file.startsWith('scorecard-')
-              ? ScorecardResponseSchema
-              : file.startsWith('live-')
-                ? LiveResponseSchema
-                : null;
+        ? ChangesResponseSchema
+        : file === 'schedule-push-request.json' ||
+            file === 'schedule-push-create-delete-request.json'
+          ? SchedulePushRequestSchema
+          : file === 'schedule-push-response.json' ||
+              file === 'schedule-push-create-delete-response.json'
+            ? SchedulePushResponseSchema
+            : file === 'player-push-request.json'
+              ? PlayerPushRequestSchema
+              : file === 'player-push-response.json'
+                ? PlayerPushResponseSchema
+                : file.startsWith('scorecard-')
+                  ? ScorecardResponseSchema
+                  : file.startsWith('live-')
+                    ? LiveResponseSchema
+                    : null;
 
 describe('contract examples', () => {
   const files = readdirSync(EXAMPLES).filter((f) => f.endsWith('.json'));
