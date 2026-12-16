@@ -5,10 +5,13 @@
 import { describe, it, expect } from 'vitest';
 import { planCompetition, type CompetitionSpec } from '../packages/engine/src/competition';
 import {
+  competitionPoints,
   groupCompetitions,
   homeAwayBalance,
   resultsMatrix,
+  seriesPoints,
   seriesStandings,
+  shouldSendPoints,
   teamNames,
   type CmpSeries,
 } from './competitions';
@@ -153,6 +156,23 @@ describe('one series’ views', () => {
     expect(rows[0].nrr).toBeCloseTo(2, 3); // 8 rpo for, 6 against
   });
 
+  it('charges an all-out side its full overs when maxOvers is stored as a string ("20")', () => {
+    const str = plain({
+      ...s,
+      maxOvers: '20' as unknown as number,
+      fixtures: [
+        {
+          id: 'f1',
+          home: 'a',
+          away: 'b',
+          result: { homeScore: '160/5 (20)', awayScore: '90 all out', winner: 'home' },
+        },
+      ],
+    });
+    // 160/20 − 90/20 = 8 − 4.5.
+    expect(seriesStandings(str, names)[0].nrr).toBeCloseTo(3.5, 3);
+  });
+
   it('uses the competition’s own points when it has them', () => {
     const custom = {
       ...s,
@@ -162,6 +182,69 @@ describe('one series’ views', () => {
       },
     };
     expect(seriesStandings(custom, names)[0].points).toBe(2);
+  });
+
+  const BONUS = {
+    win: 4,
+    tie: 2,
+    noResult: 2,
+    loss: 0,
+    bonus: { minRunRateRatio: 1.25, points: 1 },
+  };
+
+  it("uses the league's points — by leagueKey, or the season run's — with bonus points", () => {
+    const leagues = [{ key: 'premier', points: BONUS }];
+    const own = { ...s, leagueKey: 'premier' };
+    expect(seriesPoints(own, leagues)).toEqual(BONUS);
+    const fromRun = { ...s, seasonRunId: 'run-1' };
+    expect(seriesPoints(fromRun, leagues, [{ id: 'run-1', leagueKey: 'premier' }])).toEqual(BONUS);
+    expect(seriesPoints(fromRun, leagues, [])).toEqual({ win: 4, tie: 2, noResult: 2, loss: 0 });
+    // 160 in 20 v 120 in 20 = 1.33× ⇒ Alpha's win earns the bonus.
+    const rows = seriesStandings(own, names, seriesPoints(own, leagues));
+    expect(rows[0]).toMatchObject({ name: 'Alpha', points: 5, bonusPoints: 1 });
+  });
+
+  it('a default-stamped competition defers to the league; a chosen one overrides it', () => {
+    const leagues = [{ key: 'premier', points: BONUS }];
+    const stamped = { ...s, leagueKey: 'premier', competition: plan()[0].competition! };
+    expect(seriesPoints(stamped, leagues)).toEqual(BONUS);
+    const chosen = {
+      ...stamped,
+      competition: { ...stamped.competition, pointsExplicit: true as const },
+    };
+    expect(seriesPoints(chosen, leagues)).toEqual({ win: 4, tie: 2, noResult: 2, loss: 0 });
+  });
+
+  it('competitionPoints: the points in force and where they come from', () => {
+    const leagues = [{ key: 'premier', points: BONUS }];
+    const series = plan({ leagueKey: 'premier' } as Partial<CompetitionSpec>);
+    const group = { meta: series[0].competition, series };
+    // The default stamp in meta.points isn't what the tables use: the league's rule is.
+    expect(competitionPoints(group, leagues)).toEqual({ points: BONUS, source: 'league' });
+    expect(competitionPoints(group, [])).toEqual({
+      points: { win: 4, tie: 2, noResult: 2, loss: 0 },
+      source: 'default',
+    });
+    const own = { win: 2, tie: 1, noResult: 1, loss: 0 };
+    const chosen = series.map((x) => ({
+      ...x,
+      competition: { ...x.competition!, points: own, pointsExplicit: true as const },
+    }));
+    expect(competitionPoints({ meta: chosen[0].competition, series: chosen }, leagues)).toEqual({
+      points: own,
+      source: 'competition',
+    });
+  });
+
+  it('sends points only when chosen (changed, or the competition already had its own)', () => {
+    const D = { win: 4, tie: 2, noResult: 2, loss: 0 };
+    expect(shouldSendPoints(undefined, D, D)).toBe(false);
+    expect(shouldSendPoints(undefined, { ...D, win: 2 }, D)).toBe(true);
+    expect(shouldSendPoints({ points: D }, D, D)).toBe(false);
+    expect(shouldSendPoints({ points: D, pointsExplicit: true }, D, D)).toBe(true);
+    // A competition stored before the marker with its own points keeps them on regenerate.
+    const own = { win: 2, tie: 1, noResult: 1, loss: 0 };
+    expect(shouldSendPoints({ points: own }, own, own)).toBe(true);
   });
 
   it('fills the results matrix home-row by away-column, with when it is scheduled otherwise', () => {

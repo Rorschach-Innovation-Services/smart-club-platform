@@ -284,6 +284,7 @@ export const TENANT_CONFIG_OPERATOR_FIELDS = [
   'orgContact',
   'clearanceCertTemplate',
   'integrations',
+  'resultPosts',
 ] as const;
 
 /** Config fields recorded without values (a list of people's email addresses). */

@@ -36,6 +36,8 @@ async function main(): Promise<void> {
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   });
 
   console.log(`bootstrapped platform operator ${email} (sub ${sub})`);

@@ -10,9 +10,10 @@ import type { Server } from 'node:http';
 import { mkdtempSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo — it reads TABLE_NAME at module load.
-const DDB_PORT = 4641;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubTitansFixturesTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -70,7 +71,7 @@ const series = (id: string, released = false): Series =>
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');
   const admin = new DynamoDBClient({

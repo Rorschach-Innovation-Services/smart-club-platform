@@ -12,6 +12,8 @@ import {
   operatorAuth,
   signInAsAdmin,
   setReportNoticeWindow,
+  DDB_ENDPOINT,
+  STUB_PORT,
 } from './helpers';
 import { clipboardContext, copyFrom } from './clipboard';
 
@@ -24,7 +26,6 @@ import { clipboardContext, copyFrom } from './clipboard';
  * captains-report.e2e.ts; tenant settings are restored in afterAll.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const HOME = 'ukzn';
 const AWAY = 'crusaders';
@@ -157,7 +158,7 @@ const dynamo = async () => {
     '@aws-sdk/client-dynamodb',
   ) as typeof import('@aws-sdk/client-dynamodb');
   const ddb = new sdk.DynamoDBClient({
-    endpoint: 'http://localhost:4567',
+    endpoint: DDB_ENDPOINT,
     region: 'localhost',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   });

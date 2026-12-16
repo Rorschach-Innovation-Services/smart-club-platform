@@ -13,9 +13,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AuditEntry, CaptainsReport, Series, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4853; // unique
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubAuditLinksTest';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';

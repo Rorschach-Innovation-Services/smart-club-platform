@@ -16,6 +16,8 @@ import {
   signInAsRep,
   dismissOnboarding,
   setReportNoticeWindow,
+  DDB_ENDPOINT,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -36,7 +38,6 @@ import {
  * residue in the in-memory DB.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const LINK_SECRET = 'local-dev-captains-report-link-secret'; // env.ts LOCAL_AUTH fallback
 const HOME = 'ukzn';
@@ -172,7 +173,7 @@ async function mintLink(clubId: string): Promise<string> {
     path.resolve('packages/api/package.json'),
   )('@aws-sdk/client-dynamodb') as typeof import('@aws-sdk/client-dynamodb');
   const ddb = new DynamoDBClient({
-    endpoint: 'http://localhost:4567',
+    endpoint: DDB_ENDPOINT,
     region: 'localhost',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   });

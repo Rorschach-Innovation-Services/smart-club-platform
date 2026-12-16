@@ -1,12 +1,11 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { API_BASE, adminAuthHeader, apiHeaders } from './helpers';
+import { API_BASE, WEB_BASE, adminAuthHeader, apiHeaders } from './helpers';
 
 /** This checkout's root — the stack under test must have been started from it. */
 const REPO_ROOT = realpathSync.native(fileURLToPath(new URL('..', import.meta.url)));
 
-const WEB_BASE = 'http://localhost:3201';
 // Matches playwright.config.ts webServer.timeout — the API (dynalite + demo seed) is the slow part.
 const API_BOOT_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 500;
@@ -40,7 +39,7 @@ export default async function globalSetup(): Promise<void> {
   if (status !== 200) {
     throw new Error(
       `A web stack is running on ${WEB_BASE} but the API probe failed (GET ${probeUrl} → ${status}). ` +
-        'Either no API came up on :3333, or the stack was not started with ' +
+        `Either no API came up on ${API_BASE}, or the stack was not started with ` +
         '`npm run dev:local:demo` (demo clubs missing). Stop it and re-run so the suite boots ' +
         'its own demo stack, or start it with `npm run dev:local:demo`.',
     );
@@ -125,7 +124,7 @@ async function assertOwnStack(): Promise<void> {
   }
   if (root && path.resolve(root) === REPO_ROOT) return; // both sides are realpath'd
   throw new Error(
-    `The stack on :3201/:3333 was not started from this checkout (${REPO_ROOT}); it reports ` +
+    `The stack on ${WEB_BASE} / ${API_BASE} was not started from this checkout (${REPO_ROOT}); it reports ` +
       `${root ? `"${root}"` : 'no /__local/stack marker (an older or foreign build)'}. ` +
       'Stop it (or wait for the other run to finish) and re-run, so the suite boots its own stack.',
   );

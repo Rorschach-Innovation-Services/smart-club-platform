@@ -10,6 +10,7 @@ import {
   apiHeaders,
   signInAsAdmin,
   uniqueIdNumber,
+  DDB_ENDPOINT,
 } from './helpers';
 import { clipboardContext, copyFrom } from './clipboard';
 
@@ -50,7 +51,7 @@ const ddbModule = () =>
 const ddbClient = () => {
   const { DynamoDBClient } = ddbModule();
   return new DynamoDBClient({
-    endpoint: 'http://localhost:4567',
+    endpoint: DDB_ENDPOINT,
     region: 'localhost',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   });

@@ -68,7 +68,16 @@ export interface CompetitionMeta {
   name: string;
   format: CompetitionFormat;
   schedule: CompetitionSchedule;
+  /** Always filled: the spec's points, or DEFAULT_CRICKET_POINTS when none were given. */
   points: PointsRules;
+  /**
+   * True when the admin chose `points` (the spec carried them), so `resolvePoints` treats
+   * them as an override of the league's points. Absent ⇒ `points` is the default stamp —
+   * except on competitions stored before this marker, where a value differing from
+   * DEFAULT_CRICKET_POINTS still counts as chosen. Anything that edits `points` later
+   * (PATCH /competitions/:id) should set it.
+   */
+  pointsExplicit?: true;
   seed?: number;
   /** What this series is within the competition. */
   role: 'league' | 'group' | 'knockout';
@@ -175,6 +184,18 @@ export function competitionProblems(spec: CompetitionSpec): string[] {
     )
   )
     p.push('Points must be whole numbers from 0 to 20.');
+  if (
+    pts?.bonus &&
+    (!(
+      Number.isFinite(pts.bonus.minRunRateRatio) &&
+      pts.bonus.minRunRateRatio >= 1 &&
+      pts.bonus.minRunRateRatio <= 5
+    ) ||
+      !Number.isInteger(pts.bonus.points) ||
+      pts.bonus.points < 0 ||
+      pts.bonus.points > 20)
+  )
+    p.push('A bonus needs a run-rate ratio from 1 to 5 and whole points from 0 to 20.');
   if (spec.seed !== undefined && !Number.isInteger(spec.seed))
     p.push('The draw seed must be a whole number.');
   return p;
@@ -228,6 +249,7 @@ export function planCompetition(spec: CompetitionSpec): CompetitionPlan | Compet
     format: spec.format,
     schedule: spec.schedule,
     points,
+    ...(spec.points !== undefined ? { pointsExplicit: true as const } : {}),
     ...(spec.seed !== undefined ? { seed: spec.seed } : {}),
     role,
     ...(groupLabel ? { groupLabel } : {}),

@@ -214,6 +214,9 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'squad-request.forward': 'Passed on a squad request',
   'squad-request.resend': 'Resent a squad request',
   'squad-request.void': 'Cancelled a squad request',
+  'result-posts.download': 'Downloaded results posts',
+  'result-posts.mark-handled': 'Marked results-post changes as handled',
+  'result-posts.edit': 'Edited a results post',
   'doc-request.send': 'Sent a document request',
   'doc-request.complete': 'Uploaded a requested document',
   'message.send-fixtures': 'Sent fixtures to a club',
@@ -236,6 +239,8 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'user.update': "Changed a team member's access",
   'user.delete': "Removed a team member's access",
   'user.email-change': "Corrected a team member's email",
+  'user.cell.update': 'Changed their own WhatsApp number',
+  'user.name.update': 'Changed their display name',
 };
 
 /** Verbs for the generic fallback, keyed on the last segment of the action. */
@@ -468,6 +473,7 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   support: 'Support contact',
   branding: 'Branding',
   features: 'Features',
+  resultPosts: 'Results posts template',
   // Team & access
   note: 'Note',
   // Tenant settings

@@ -47,8 +47,9 @@
  * channel as template-pending until it is "registered"), `clearancePendingV2` (the
  * ClearanceReminders cron's WhatsApp gate), `playerDocRequest` (its sender throws until
  * "registered"; the admin route reports cell-only players as unavailable), the three `dolphins*` welcome-broadcast entries and
- * the two `emcu*` scorer-broadcast entries (their senders throw until "registered") — see those
- * entries.
+ * the two `emcu*` scorer-broadcast entries (their senders throw until "registered") and
+ * `resultPostsChanged` (the results-posts change check skips WhatsApp as template-pending until
+ * "registered") — see those entries.
  *
  * RETIRED: `club_clearance_pending` (the 4-param, link-less v1 clearance template) has NO entry
  * here since 7 Oct 2026. `club_clearance_pending_v2` is the only clearance template; a clearance
@@ -559,6 +560,32 @@ export const WHATSAPP_TEMPLATES = {
     // Approved in Meta as MARKETING on 10 Oct 2026 (id 1785078815861322); body edited 10 Oct 2026.
     status: 'registered',
     header: { format: 'VIDEO' },
+  },
+
+  /**
+   * Results posts changed (plan "Weekend Results Posts", Task 11): tells an admin who
+   * downloaded a weekend's results posts that the data behind them has changed since, with a
+   * link to the admin page ({{5}}, `/admin/result_posts?from=…` on the tenant's canonical
+   * origin). Body-only Utility template, English, no buttons. Copy and Meta submission steps:
+   * docs/runbooks/whatsapp-templates.md, "result_posts_changed_v1".
+   *
+   * PENDING: not yet created or approved in Meta. This status IS read at runtime: the change
+   * check offers the WhatsApp leg only when it is "registered" (logging `template-pending`
+   * otherwise), and the sender throws `WhatsAppTemplatePendingError` until then. Email covers
+   * every notice meanwhile. A notice with no link skips WhatsApp (`no-link`).
+   */
+  resultPostsChanged: {
+    name: 'result_posts_changed_v1',
+    lang: 'en',
+    paramCount: 5,
+    params: ['recipient name', 'union name', 'weekend', 'change count', 'admin page link'],
+    bodyText:
+      'Hi {{1}},\n\n' +
+      'Update on your {{2}} results posts for {{3}}: the results behind them have changed since you downloaded them.\n\n' +
+      'Number of changes: {{4}}\n\n' +
+      'Review the changes and download the updated slides here: {{5}}\n\n' +
+      'This is an automated service message.',
+    status: 'pending',
   },
 } as const satisfies Record<string, WhatsAppTemplateDefinition>;
 

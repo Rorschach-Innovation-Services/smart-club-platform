@@ -18,9 +18,10 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { CompetitionStructure, SeasonCalendar, SeasonRun, Series } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
-const DDB_PORT = 4641; // next free odd port after the 4639 suite
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubSeriesRunSnapshotTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -97,7 +98,7 @@ let repo: typeof import('../src/repo.js');
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

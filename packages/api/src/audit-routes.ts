@@ -107,6 +107,8 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /club-signup': { action: 'club.signup', tenant: 'handler' },
   'POST /integrations/whatsapp/status': { skip: 'machine webhook (delivery statuses)' },
   'PATCH /me': { skip: "the caller's own onboarding flags" },
+  'PUT /me/cell': { action: 'user.cell.update' },
+  'PUT /me/name': { action: 'user.name.update' },
 
   // ── Clubs, players, rosters ──
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
@@ -349,6 +351,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'link.copy',
     entity: { type: 'squad-request', param: 'id' },
   },
+  // Results posts: a download stores a fingerprint (no player names) to watch for changes.
+  'POST /admin/result-posts/downloads': { action: 'result-posts.download' },
+  'POST /admin/result-posts/handled': { action: 'result-posts.mark-handled' },
+  // Shared slide edits (headline / highlight / hidden): the same edits for every admin.
+  'PUT /admin/result-posts/edits': { action: 'result-posts.edit' },
 
   // ── Public links (the token is the capability; the resolver names tenant + actor) ──
   'POST /captains-report-link/:token/forward': { action: 'captains-report.forward', ...token },

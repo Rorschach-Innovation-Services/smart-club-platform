@@ -11,6 +11,7 @@ import {
   listPlayers,
   mintRegLink,
   signInAsRep,
+  DDB_ENDPOINT,
 } from './helpers';
 
 /**
@@ -69,7 +70,7 @@ async function putLegacyRow(clubId: string, p: { first: string; last: string; id
     path.resolve('packages/api/package.json'),
   )('@aws-sdk/client-dynamodb') as typeof import('@aws-sdk/client-dynamodb');
   const ddb = new DynamoDBClient({
-    endpoint: 'http://localhost:4567',
+    endpoint: DDB_ENDPOINT,
     region: 'localhost',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   });

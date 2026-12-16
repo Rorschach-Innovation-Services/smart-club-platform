@@ -205,7 +205,7 @@ export async function runOfficialNotices(
         return seriesCache.get(id)!;
       };
 
-      async function drainRow(row: OfficialsNotifyRow): Promise<void> {
+      const drainRow = async (row: OfficialsNotifyRow): Promise<void> => {
         const current = await repo.getFixtureOfficials(tenant, row.seriesId, row.fixtureId);
         // Inline rather than import-umpire-appointments' officialPairs: that module pulls
         // ExcelJS into this bundle.
@@ -306,7 +306,7 @@ export async function runOfficialNotices(
             },
           );
         }
-      }
+      };
 
       for (const row of queued) {
         try {

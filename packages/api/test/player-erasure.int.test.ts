@@ -36,9 +36,10 @@ import type {
   PlayerErasureCounts,
   StoredFixtureScorecard,
 } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
-const DDB_PORT = 4697;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubPlayerErasureTest';
 const TENANT = 'erasure';
 process.env.TABLE_NAME = TABLE;
@@ -175,7 +176,7 @@ before(async () => {
   process.env.LOCAL_UPLOADS_DIR = uploadsDir;
 
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

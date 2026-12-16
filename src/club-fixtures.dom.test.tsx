@@ -201,7 +201,8 @@ describe('ClubFixturesView — the fixture matchup', () => {
             home: 'away-club',
             away: 'home-club',
             round: 1,
-            date: '2026-12-15',
+            // Always a week ahead: a fixed date here expired once the calendar passed it.
+            date: new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10),
             time: '09:00',
             venueName: 'Kingsmead Stadium',
             venueLat: -29.83,

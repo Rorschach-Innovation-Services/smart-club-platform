@@ -11,9 +11,9 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Series, SquadRequest, TenantConfig } from '../src/types.js';
 import type { SyncResult } from '../src/medicoach-sync-contract.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4797; // unique
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubReportCaptainLadder';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';

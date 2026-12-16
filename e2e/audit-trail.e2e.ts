@@ -6,6 +6,7 @@ import {
   encodeDevAuth,
   operatorIdentity,
   type DevIdentity,
+  WEB_BASE,
 } from './helpers';
 
 /**
@@ -81,7 +82,7 @@ async function expectNameChange(scope: Page | Locator, before: string, after: st
 }
 
 async function operatorPage(browser: Browser) {
-  const context = await browser.newContext({ baseURL: 'http://localhost:3201' });
+  const context = await browser.newContext({ baseURL: WEB_BASE });
   const page = await context.newPage();
   await signInAs(page, operatorIdentity([TENANT]));
   return page;

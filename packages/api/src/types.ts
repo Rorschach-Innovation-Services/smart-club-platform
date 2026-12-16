@@ -75,6 +75,7 @@ export type {
 } from '../../engine/src/umpires.js';
 export type { ReportUmpireEntry, AppointedUmpire } from '../../engine/src/captainsReport.js';
 import type { ReportUmpireEntry, AppointedUmpire } from '../../engine/src/captainsReport.js';
+import type { PostsFingerprint } from '../../engine/src/resultPostsDiff.js';
 import type { InningsScorecardWire } from './medicoach-sync-contract.js';
 
 export type Role = 'admin' | 'rep' | 'operator';
@@ -110,6 +111,21 @@ export interface UserProfile {
    * (status 'pending'). Drives the Team & Access "Active / Not signed in" pill.
    */
   lastLoginAt?: string;
+  /**
+   * The user's own South African cell number (`+27821234567`), set and cleared only by the
+   * user themself through `PUT /me/cell` and returned only on their own `GET /me`. Personal
+   * data: used ONLY for the results-posts change alerts' WhatsApp leg (result-posts-watch.ts);
+   * absent ⇒ that leg is skipped `no-cell` and the email carries the notice. Audited masked
+   * (`user.cell.update`); removed with the profile when the user is fully deleted.
+   */
+  cell?: string;
+  /**
+   * The user's own display name (`"Alex Example"`), set and cleared only by the user themself
+   * through `PUT /me/name` (trimmed, 1–60 characters, no control characters) and returned on
+   * their own `GET /me`. Used to greet them in results-posts change notices and to name them on
+   * the Results posts page (who downloaded, who edited). Audited unmasked (`user.name.update`).
+   */
+  name?: string;
 }
 
 /**
@@ -365,9 +381,18 @@ export interface TenantConfig {
    * no opens, notices or reminders; issued links still work, portal filing untouched; see
    * `captainsReportsExcludedSeriesPrefixes` for the per-series exclusion),
    * 'preMatchSquadLinks' (default false — the evening-before captain squad-selection links,
-   * pushed to medicoach as contract §8; runs inside the medicoachSync run only).
+   * pushed to medicoach as contract §8; runs inside the medicoachSync run only),
+   * 'resultPosts' (default false — the admin "Results posts" page and GET /admin/result-posts;
+   * needs `resultPosts.template` to draw anything).
    */
   features?: Record<string, boolean>;
+  /**
+   * Weekend results posts: which client template the SPA draws them with (a key of the
+   * template registry, `src/result-posts/templates`, e.g. 'dolphins-pipeline'). Operator-only
+   * (ADR 0006): PUT /tenant/config strips it, only PUT /platform/tenants/:slug writes it
+   * (`null` clears). Served on GET /tenant. Absent ⇒ the page shows "No template configured".
+   */
+  resultPosts?: { template: string };
   /**
    * Per-series exclusion from AUTOMATIC captain's reports AND pre-match squad links (the name
    * is historical): a series whose name starts with any of these prefixes (trimmed,
@@ -1524,6 +1549,100 @@ export interface StoredFixtureScorecard {
    */
   sourceUrl?: string;
 }
+
+/**
+ * A results-posts download watch (RESULTPOSTS#<from>, docs/api/result-posts.md): the latest
+ * download's fingerprint for one weekend and who to tell when it changes. Holds user ids and
+ * the downloader's email and name, never player names: the fingerprint hashes the BAT/BOWL
+ * lines and `pendingChanges.lines` are the diff's name-free `stored` lines. DynamoDB's TTL
+ * deletes it 30 days after `watchUntil` (`expiresAt`).
+ */
+export interface ResultPostsWatch {
+  from: string;
+  to: string;
+  /** The SERVER-computed fingerprint of the latest download (engine `fingerprintPosts`). */
+  fingerprint: PostsFingerprint;
+  downloadedAt: string;
+  downloadedBy: { sub: string; email?: string; name?: string };
+  /** Everyone who downloaded this weekend (user subs, oldest first, de-duplicated, ≤ 20). */
+  downloaders: string[];
+  /** ISO instant: `to` + 7 days at 23:59 SAST. After it the weekend is final (not watched). */
+  watchUntil: string;
+  /**
+   * The changes found by the latest check since the download (Task 11 writes it). `lines` are
+   * the diff's `stored` lines ("Delta v Chatsworth United: top batter changed"), which never
+   * name a player; the notice and the page take the full lines from the live diff.
+   */
+  pendingChanges?: { count: number; lines: string[]; signature: string; checkedAt: string };
+  /** The `pendingChanges.signature` an admin marked as handled (clears the in-app dot). */
+  handledSignature?: string;
+  /**
+   * Task 11's notice throttle: the signature every downloader has been notified of (set once
+   * no recipient is still held by the 12-hour throttle) and, per recipient sub, when that
+   * recipient was last notified about this weekend.
+   */
+  lastNotifiedSignature?: string;
+  lastNotifiedAt?: Record<string, string>;
+  /** Per recipient sub, the signature they were last notified of (no repeat of the same changes). */
+  notifiedSignatures?: Record<string, string>;
+  /**
+   * ISO instant a change check was asked for but not yet done (a "Sync now" or a confirmation
+   * out of time, a failed check, a CSA import): the next cron run re-checks this weekend even
+   * when it pulled nothing new. Cleared once a check and its notice step have both finished.
+   */
+  checkDue?: string;
+  /** The notices' comm log: one row per recipient and channel, newest last, capped. No addresses. */
+  notices?: ResultPostsNoticeDelivery[];
+  /** DynamoDB TTL (epoch seconds): 30 days after `watchUntil` the item is deleted. */
+  expiresAt?: number;
+  /** Optimistic-concurrency counter for the read-modify-write download. */
+  rev: number;
+}
+
+/** One slide's hand edits on the Results posts page (absent field ⇒ automatic). */
+export interface ResultPostsSlideOverride {
+  hidden?: boolean;
+  /** Replaces the slide's headline (≤ 80 characters). */
+  title?: string;
+  /** Replaces the slide's highlight line (≤ 240 characters). */
+  highlight?: string;
+}
+
+/**
+ * The shared slide edits for one tenant and weekend (`RESULTPOSTEDITS#<from>`), keyed by stable
+ * slide id. Every admin of the tenant sees the same edits. Slide ids that no longer exist
+ * (orphans) are kept; clients ignore them.
+ */
+export interface ResultPostsEdits {
+  from: string;
+  overrides: Record<string, ResultPostsSlideOverride>;
+  updatedAt: string;
+  updatedBy: { sub: string; name?: string; email?: string };
+  /** Optimistic-concurrency counter: every write bumps it. */
+  rev: number;
+}
+
+/** One channel of one results-posts change notice (the watch's comm log). Never an address. */
+export interface ResultPostsNoticeDelivery {
+  /** The recipient's user sub. */
+  sub: string;
+  channel: 'email' | 'whatsapp';
+  status: 'sent' | 'skipped' | 'failed';
+  reason?: ResultPostsNoticeReason;
+  /** The change signature the notice was about. */
+  signature: string;
+  at: string;
+  /** The provider's message id (`dry-run-…` when nothing was really sent). */
+  messageId?: string;
+}
+
+export type ResultPostsNoticeReason =
+  | 'no-email'
+  | 'no-cell'
+  | 'no-link'
+  | 'not-admin'
+  | 'template-pending'
+  | 'send-failed';
 
 /** The read-only result joined onto a fixture in GET /series (no captain/player data). */
 export interface FixtureResultView {

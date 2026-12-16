@@ -238,7 +238,9 @@ before → after (`packages/api/src/audit-records.ts`, `membershipChanges`). Fie
 (on an invite of a new account, and the correction), `role`, and `clubIds` — **one change per
 club** added (`to`) or removed (`from`), the club's name as the value and a `ref` to the club.
 The `ref` puts the change in that club's history (`GET …/audit/entity/club/:id`) and gives the
-entry a club pointer, so deleting the club strips the name. Nothing is masked here.
+entry a club pointer, so deleting the club strips the name. Nothing is masked here except a
+user's own cell (`user.cell.update`), which is always masked. A user's own display name
+(`user.name.update`) is recorded as is.
 
 | Action                                    | Target (`op`)       | Changes                                                                                                              |
 | ----------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -249,6 +251,8 @@ entry a club pointer, so deleting the club strips the name. Nothing is masked he
 | `user.invite-resend`                      | `invite-resend`     | none; `counts: { sent, failed, skipped }`                                                                            |
 | `user.invite-rep` (operator portal)       | `create`            | as `user.invite` (`role: rep`); operator-only                                                                        |
 | `user.invite-admin` (operator portal)     | `create`            | `email` (new account only), `role` → `admin`, any rep clubs removed; operator-only                                   |
+| `user.cell.update` (`PUT /me/cell`)       | `update` (self)     | `cell`, **masked** (set, changed or removed; never the number). In the request's union, else the platform log        |
+| `user.name.update` (`PUT /me/name`)       | `update` (self)     | `name` before → after, not masked (a display name). In the request's union, else the platform log                    |
 
 Staff emails stay a documented residual (see "Retention and erasure").
 
@@ -569,6 +573,14 @@ player (the 40-changes-per-target cap applies; the rest are counted in `truncate
 | `squad-request.resend` (admin)                                   | `resend`          | `recipientKind` when the ladder now picks someone else; `counts: { sent, failed, skipped }`                                          |
 | `squad-request.void` (admin)                                     | `void`            | `status` → void, `voidReason`                                                                                                        |
 | `club.team-captain.set` (`PUT /clubs/:id/teams/:teamId/captain`) | `set` (the club)  | `captain.<teamId>.<scope>` old → new: the names, `ref` the new captain and `fromRef` the old (natural keys); a clear has `from` only |
+
+## Results posts (live)
+
+| Action                                                           | Target | Changes                                                                                        |
+| ---------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------- |
+| `result-posts.download` (`POST /admin/result-posts/downloads`)   | none   | none: the headline records who downloaded; the weekend lives on the RESULTPOSTS# item itself   |
+| `result-posts.mark-handled` (`POST /admin/result-posts/handled`) | none   | none                                                                                           |
+| `result-posts.edit` (`PUT /admin/result-posts/edits`)            | none   | none; `counts: { slides }` (edited slides after the write). The edits live on RESULTPOSTEDITS# |
 
 ## Document requests (live)
 

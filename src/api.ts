@@ -13,6 +13,8 @@
 import { Sentry } from './sentry';
 import { devAuthHeader } from './devAuth';
 import type { CompetitionSpec } from '../packages/engine/src/competition';
+import type { WeekendPosts } from '../packages/engine/src/resultPosts';
+import type { PostChange, PostsFingerprint } from '../packages/engine/src/resultPostsDiff';
 import type {
   TenantConfig,
   TenantBranding,
@@ -186,11 +188,29 @@ interface RequestOptions {
   body?: unknown;
   auth?: boolean;
   query?: Record<string, string | number | null | undefined>;
+  /**
+   * Opt-in: give up after this long (ms) with ApiError code 'timeout'. No timeout by default —
+   * an abandoned mutation may still complete server-side, so a "try again" could send it twice.
+   */
+  timeoutMs?: number;
+  /** Let the request outlive the page (fetch keepalive) — for a last save on pagehide. */
+  keepalive?: boolean;
 }
+
+/** The result-posts reads' timeout (the API gateway itself stops at 30 s). */
+export const REQUEST_TIMEOUT_MS = 20_000;
+/** "Sync now" pulls from Medicoach first: just past the sync Lambda's own 30 s limit. */
+export const SYNC_NOW_TIMEOUT_MS = 32_000;
+/** The plain message of an ApiError with code 'timeout' from a read (GET). */
+export const REQUEST_TIMEOUT_MESSAGE =
+  'Smart Club took too long to answer. Check your connection and try again.';
+/** The timeout message for a write: the server may still have done it. */
+export const WRITE_TIMEOUT_MESSAGE =
+  'Smart Club took too long to answer. It may still have gone through — refresh before trying again.';
 
 async function request<T = unknown>(
   path: string,
-  { method = 'GET', body, auth = true, query }: RequestOptions = {},
+  { method = 'GET', body, auth = true, query, timeoutMs, keepalive }: RequestOptions = {},
 ): Promise<T> {
   const url = new URL(BASE + path, BASE || window.location.origin);
   if (query) {
@@ -217,10 +237,45 @@ async function request<T = unknown>(
       headers.authorization = `Bearer ${token}`;
     }
   }
+  if (timeoutMs == null) {
+    return send<T>(url, method, headers, body, auth, path, undefined, keepalive);
+  }
+  // The timer covers the response body too, so a stalled body can't hang the caller either.
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await send<T>(url, method, headers, body, auth, path, controller.signal, keepalive);
+  } catch (err) {
+    if (timedOut) {
+      const message = method === 'GET' ? REQUEST_TIMEOUT_MESSAGE : WRITE_TIMEOUT_MESSAGE;
+      throw new ApiError(0, message, 'timeout');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function send<T>(
+  url: URL,
+  method: string,
+  headers: Record<string, string>,
+  body: unknown,
+  auth: boolean,
+  path: string,
+  signal?: AbortSignal,
+  keepalive?: boolean,
+): Promise<T> {
   const res = await fetch(url.toString(), {
     method,
     headers,
     body: body == null ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+    ...(keepalive ? { keepalive } : {}),
   });
   if (!res.ok) {
     let message = res.statusText;
@@ -299,6 +354,12 @@ export const putSupportContact = ({ name, email }: { name: string; email: string
 export const getMe = () => request<UserProfile>('/me');
 export const patchMe = (patch: Partial<UserProfile>) =>
   request<UserProfile>('/me', { method: 'PATCH', body: patch });
+/** Set (`"082 123 4567"`) or clear (`null`) the caller's own WhatsApp cell (400: not an SA cell). */
+export const putMyCell = (cell: string | null) =>
+  request<UserProfile>('/me/cell', { method: 'PUT', body: { cell } });
+/** Set (`"Alex Example"`, 1–60 characters) or clear (`null`) the caller's own display name. */
+export const putMyName = (name: string | null) =>
+  request<UserProfile>('/me/name', { method: 'PUT', body: { name } });
 
 // ── Clubs ──
 export const getClubs = () => request<Club[]>('/clubs');
@@ -1146,7 +1207,8 @@ export const regenerateCompetition = (id: string, body: CompetitionSpecBody) =>
   });
 export const patchCompetition = (
   id: string,
-  body: { name?: string; points?: CompetitionSpec['points'] },
+  /** `points: null` drops the competition's own points: its tables follow the league's again. */
+  body: { name?: string; points?: CompetitionSpec['points'] | null },
 ) =>
   request<{ id: string; series: Series[] }>(`/competitions/${encodeURIComponent(id)}`, {
     method: 'PATCH',
@@ -1456,7 +1518,11 @@ export interface MatchMonitorResponse {
 }
 export const getMatchMonitor = (date: string) =>
   request<MatchMonitorResponse>(`/integrations/medicoach/live?date=${encodeURIComponent(date)}`);
-export const medicoachSyncNow = () =>
+/**
+ * Run the Medicoach sync now. `window` (the Results posts page's weekend) makes the scorecard
+ * sweep fetch that weekend's cards first; without it the body is empty, as before.
+ */
+export const medicoachSyncNow = (weekend?: { from: string; to: string }) =>
   request<{
     status: string;
     counts?: Record<string, number>;
@@ -1466,6 +1532,8 @@ export const medicoachSyncNow = () =>
     reportsMessage?: string;
   }>('/integrations/medicoach/sync-now', {
     method: 'POST',
+    ...(weekend ? { body: { from: weekend.from, to: weekend.to } } : {}),
+    timeoutMs: SYNC_NOW_TIMEOUT_MS,
   });
 export const applyMedicoachConflict = (ref: string) =>
   request<{ status: string }>('/integrations/medicoach/conflicts/apply', {
@@ -1671,6 +1739,98 @@ export const putTeamCaptain = (
   request<TeamCaptainPutResponse>(
     `/clubs/${encodeURIComponent(clubId)}/teams/${encodeURIComponent(teamId)}/captain`,
     { method: 'PUT', body: { scope, candidateId } },
+  );
+/**
+ * Union office: one weekend's results posts (docs/api/result-posts.md) — built from the latest
+ * synced data on every call, never cached. `from`/`to` are YYYY-MM-DD, at most 14 days apart.
+ */
+export const getResultPosts = (query: { from: string; to: string }) =>
+  request<ResultPostsResponse>('/admin/result-posts', { query, timeoutMs: REQUEST_TIMEOUT_MS });
+/** What changed since this weekend's latest download (docs/api/result-posts.md). */
+export interface ResultPostsSinceDownload {
+  downloadedAt: string;
+  /** The latest downloader: their current display name when set, else their email. */
+  by: { email?: string; name?: string };
+  changes: PostChange[];
+  affectedSlides: string[];
+  signature: string;
+  watchUntil: string;
+  /** No longer watched (7 days after the weekend); still diffed. */
+  final: boolean;
+  /** An admin marked exactly these changes as handled. */
+  handled: boolean;
+}
+/** One slide's shared edit. Absent fields are automatic (the engine's text, slide shown). */
+export interface ResultPostsSlideEdit {
+  hidden?: true;
+  title?: string;
+  highlight?: string;
+}
+/** The weekend's shared slide edits (docs/api/result-posts.md, "Shared slide edits"). */
+export interface ResultPostsEdits {
+  /** By stable slide id. Ids the current posts no longer have are kept; the page ignores them. */
+  overrides: Record<string, ResultPostsSlideEdit>;
+  updatedAt: string;
+  /** The latest editor: their display name when set, else their email. */
+  updatedBy: { name?: string; email?: string };
+  /** Bumps on every write; send it back so a write over someone else's edit is refused. */
+  rev: number;
+}
+export type ResultPostsResponse = WeekendPosts & {
+  /** Null (or absent from an older API): this weekend was never downloaded. */
+  sinceDownload?: ResultPostsSinceDownload | null;
+  /** Null (or absent from an older API): nobody has edited this weekend's slides. */
+  edits?: ResultPostsEdits | null;
+};
+/**
+ * Change one slide's shared edit. `title`/`highlight` null or empty ⇒ back to automatic;
+ * `hidden: false` ⇒ shown. 409 `rp-edit-conflict` (details.edits: the current edits) when `rev`
+ * is not the stored one; 400 `rp-validation` for text that is too long.
+ */
+export const putResultPostsEdit = (
+  body: {
+    from: string;
+    slideId: string;
+    patch: { hidden?: boolean; title?: string | null; highlight?: string | null };
+    rev?: number;
+  },
+  opts: { keepalive?: boolean } = {},
+) =>
+  request<ResultPostsEdits>('/admin/result-posts/edits', {
+    method: 'PUT',
+    body,
+    keepalive: opts.keepalive,
+  });
+/** Record a download so later changes can be flagged. The server stores its own fingerprint. */
+export const recordResultPostsDownload = (body: {
+  from: string;
+  to: string;
+  fingerprint: PostsFingerprint;
+}) =>
+  request<{
+    from: string;
+    to: string;
+    downloadedAt: string;
+    watchUntil: string;
+    final: boolean;
+    fingerprintMatched: boolean;
+  }>('/admin/result-posts/downloads', { method: 'POST', body });
+/** One watched weekend with changes nobody has handled yet. */
+export interface ResultPostsAlert {
+  from: string;
+  to: string;
+  count: number;
+  lines: string[];
+  watchUntil: string;
+}
+/** Watched weekends with unhandled changes (reads stored items only; drives the nav dot). */
+export const getResultPostsAlerts = () =>
+  request<ResultPostsAlert[]>('/admin/result-posts/alerts', { timeoutMs: REQUEST_TIMEOUT_MS });
+/** Mark the weekend's current changes as handled (clears the dot until something else changes). */
+export const markResultPostsHandled = (from: string) =>
+  request<{ from: string; handledSignature: string; count: number }>(
+    '/admin/result-posts/handled',
+    { method: 'POST', body: { from } },
   );
 /** Union office: every squad request (names only, never keys or contacts). */
 export const getSquadRequests = (query: { status?: string; from?: string; to?: string } = {}) =>

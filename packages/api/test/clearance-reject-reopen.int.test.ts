@@ -10,9 +10,10 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/keys — repo reads TABLE_NAME at module load.
-const DDB_PORT = 4633; // distinct from the dev stack (4567) and api.int.test (4599)
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubReject';
 const TENANT = 'reji';
 process.env.TABLE_NAME = TABLE;
@@ -118,7 +119,7 @@ const named = (e: unknown): string => (e as { name?: string }).name ?? '';
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

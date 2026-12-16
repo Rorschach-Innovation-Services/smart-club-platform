@@ -14,10 +14,13 @@ import { useFeature, useVertical } from './branding';
 import { SeriesOriginPill } from './season-run';
 import type { Series } from './types';
 import {
+  competitionPoints,
   groupCompetitions,
   homeAwayBalance,
   resultsMatrix,
+  seriesPoints,
   seriesStandings,
+  shouldSendPoints,
   sideName,
   teamNames,
   type CmpFixture,
@@ -56,6 +59,8 @@ interface ClubLike {
 interface LeagueLike {
   key: string;
   label: string;
+  /** The league's points rule (the tables use it unless the competition chose its own). */
+  points?: PointsRules;
 }
 
 export interface CompetitionsPanelProps {
@@ -207,6 +212,7 @@ export function CompetitionsPanel(p: CompetitionsPanelProps) {
           group={dialog.mode === 'regenerate' ? dialog.group : undefined}
           clubs={p.clubs}
           leagues={p.leagues}
+          runs={p.runs}
           onClose={() => setDialog(null)}
           onDone={(id, firstSeriesId, message) => {
             setDialog(null);
@@ -324,6 +330,8 @@ function CompetitionDetail({
   onSelectSeries,
   renderFixtures,
   clubs,
+  leagues,
+  runs,
   onBack,
   onRegenerate,
   onDeleted,
@@ -432,14 +440,19 @@ function CompetitionDetail({
             toast={toast}
           />
         ) : (
-          <StandingsView series={active} clubName={clubName} />
+          <StandingsView series={active} clubName={clubName} leagues={leagues} runs={runs} />
         ))}
       {tab === 'matrix' && <ResultsMatrixView series={active} clubName={clubName} />}
       {tab === 'homeaway' && <HomeAwayView series={active} clubName={clubName} />}
       {tab === 'settings' && group.meta && (
         <CompetitionSettings
+          // A fresh form per competition. The points fields reset themselves when the points
+          // in force change (see CompetitionSettings); a typed name survives that.
+          key={group.meta.id}
           group={group}
           meta={group.meta}
+          leagues={leagues}
+          runs={runs}
           onRegenerate={onRegenerate}
           onDeleted={onDeleted}
           onChanged={onChanged}
@@ -453,13 +466,19 @@ function CompetitionDetail({
 function StandingsView({
   series,
   clubName,
+  leagues,
+  runs,
 }: {
   series: CmpSeries;
   clubName: (id: string) => string | undefined;
+  leagues: LeagueLike[];
+  runs: CmpRun[];
 }) {
   const names = teamNames(series, clubName);
-  const rows = seriesStandings(series, names);
-  const pts = series.competition?.points ?? DEFAULT_CRICKET_POINTS;
+  // One points rule for every table (resolvePoints): competition override, league, default.
+  const pts = seriesPoints(series, leagues, runs);
+  const rows = seriesStandings(series, names, pts);
+  const bonus = pts.bonus;
   const q =
     series.competition?.format.kind === 'groups-knockout'
       ? series.competition.format.qualifiers
@@ -488,6 +507,7 @@ function StandingsView({
               <th title="Lost">L</th>
               <th title="Tied">T</th>
               <th title="No result">NR</th>
+              {bonus && <th title="Bonus points">BP</th>}
               <th title="Points">Pts</th>
               <th title="Net run rate">NRR</th>
               <th>Form</th>
@@ -503,6 +523,7 @@ function StandingsView({
                 <td>{r.lost}</td>
                 <td>{r.tied}</td>
                 <td>{r.noResult}</td>
+                {bonus && <td>{r.bonusPoints ?? 0}</td>}
                 <td className="cmp-pts">{r.points}</td>
                 <td>{r.nrr === null ? '—' : (r.nrr > 0 ? '+' : '') + r.nrr.toFixed(3)}</td>
                 <td>
@@ -527,8 +548,11 @@ function StandingsView({
         {played
           ? `${played} results in.`
           : 'No results yet — the table fills as results arrive from medicoach.'}{' '}
-        Win {pts.win} · Tie {pts.tie} · No result {pts.noResult} · Loss {pts.loss}. Ranked on
-        points, then net run rate (a side bowled out counts its full overs), then wins.
+        Win {pts.win} · Tie {pts.tie} · No result {pts.noResult} · Loss {pts.loss}
+        {bonus
+          ? ` · Bonus ${bonus.points} when the winner's run rate is at least ${bonus.minRunRateRatio}× the loser's (included in Pts)`
+          : ''}
+        . Ranked on points, then net run rate (a side bowled out counts its full overs), then wins.
         {q ? ` The top ${q} go through to the knockout (highlighted).` : ''}
       </p>
     </div>
@@ -714,9 +738,22 @@ function KnockoutView({
   );
 }
 
+/** Identifies the points in force and where they come from (resets the points fields). */
+function pointsKey(inForce: { points: PointsRules; source: string }): string {
+  return `${inForce.source}:${JSON.stringify(inForce.points)}`;
+}
+
+const POINTS_SOURCE_LABEL = {
+  competition: 'This competition',
+  league: 'League rule',
+  default: 'Default points',
+} as const;
+
 function CompetitionSettings({
   group,
   meta,
+  leagues,
+  runs,
   onRegenerate,
   onDeleted,
   onChanged,
@@ -724,14 +761,28 @@ function CompetitionSettings({
 }: {
   group: CompetitionGroup;
   meta: CompetitionMeta;
+  leagues: LeagueLike[];
+  runs: CmpRun[];
   onRegenerate: () => void;
   onDeleted: () => void;
   onChanged: () => void;
   toast: (m: string, tone?: string) => void;
 }) {
+  // The form opens with the points in force (the league's rule unless the competition chose
+  // its own), so an edit keeps the league's bonus and an unchanged save sends no points.
+  const inForce = competitionPoints(group, leagues, runs);
   const [name, setName] = useState(meta.name);
-  const [pts, setPts] = useState<PointsRules>(meta.points);
-  const [busy, setBusy] = useState<null | 'save' | 'delete'>(null);
+  const [pts, setPts] = useState<PointsRules>(inForce.points);
+  // When the points in force change (e.g. after "Use the league's points"), reset the points
+  // fields so they never hold, and re-send as an override, the old points. Only the points:
+  // an unsaved name is kept.
+  const inForceKey = pointsKey(inForce);
+  const [ptsFor, setPtsFor] = useState(inForceKey);
+  if (ptsFor !== inForceKey) {
+    setPtsFor(inForceKey);
+    setPts(inForce.points);
+  }
+  const [busy, setBusy] = useState<null | 'save' | 'delete' | 'league'>(null);
   const [err, setErr] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const released = group.series.some((s) => s.released);
@@ -740,8 +791,26 @@ function CompetitionSettings({
     setBusy('save');
     setErr(null);
     try {
-      await api.patchCompetition(meta.id, { name: name.trim(), points: pts });
+      await api.patchCompetition(meta.id, {
+        name: name.trim(),
+        // Only a real choice is sent: sent points override the league's (shouldSendPoints).
+        ...(shouldSendPoints(meta, pts, inForce.points) ? { points: pts } : {}),
+      });
       toast('Saved');
+      onChanged();
+    } catch (e) {
+      setErr(errText(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  // Drops the competition's own points, so its tables follow the league's rule again.
+  const useLeague = async () => {
+    setBusy('league');
+    setErr(null);
+    try {
+      await api.patchCompetition(meta.id, { points: null });
+      toast('Now using the league’s points');
       onChanged();
     } catch (e) {
       setErr(errText(e));
@@ -767,6 +836,14 @@ function CompetitionSettings({
     <div className="cmp-settings">
       <section>
         <h3 className="fh-h2">Name and points</h3>
+        <p className="fh-note" data-testid="cmp-points-source">
+          Points: <b>{POINTS_SOURCE_LABEL[inForce.source]}</b>
+          {inForce.source === 'competition'
+            ? ' — these override the league’s points.'
+            : inForce.source === 'league'
+              ? ' — changing them here makes them this competition’s own.'
+              : ' — no league points are set, so the cricket default applies.'}
+        </p>
         <div className="fm-grid">
           <label className="fm-field fm-wide">
             Name
@@ -784,8 +861,28 @@ function CompetitionSettings({
               />
             </label>
           ))}
+          {inForce.points.bonus && (
+            <label className="fm-radio fm-wide">
+              <input
+                type="checkbox"
+                checked={!!pts.bonus}
+                onChange={(e) => {
+                  const next = { ...pts, bonus: inForce.points.bonus };
+                  if (!e.target.checked) delete next.bonus;
+                  setPts(next);
+                }}
+              />
+              Bonus point: +{inForce.points.bonus.points} when the winner’s run rate is at least{' '}
+              {inForce.points.bonus.minRunRateRatio}× the loser’s
+            </label>
+          )}
         </div>
         <div className="fm-actions">
+          {inForce.source === 'competition' && (
+            <Btn tone="outline" disabled={busy !== null} onClick={useLeague}>
+              {busy === 'league' ? 'Switching…' : 'Use the league’s points'}
+            </Btn>
+          )}
           <Btn tone="ink" disabled={busy !== null || !name.trim()} onClick={save}>
             {busy === 'save' ? 'Saving…' : 'Save'}
           </Btn>
@@ -852,6 +949,7 @@ export function CompetitionDialog({
   group,
   clubs,
   leagues,
+  runs = [],
   onClose,
   onDone,
 }: {
@@ -860,6 +958,8 @@ export function CompetitionDialog({
   group?: CompetitionGroup;
   clubs: ClubLike[];
   leagues: LeagueLike[];
+  /** Season runs, for a series whose league comes from its run (competitionPoints). */
+  runs?: CmpRun[];
   onClose: () => void;
   /** Saved: the competition id, its first series (groups come first) and a toast. */
   onDone: (id: string, firstSeriesId: string, message: string) => void;
@@ -884,7 +984,12 @@ export function CompetitionDialog({
   const [everyDays, setEveryDays] = useState(meta?.schedule.everyDays ?? 7);
   const [times, setTimes] = useState<string[]>(meta?.schedule.times ?? ['10:00']);
   const [exclude, setExclude] = useState<string[]>(meta?.schedule.excludeDates ?? []);
-  const [pts, setPts] = useState<PointsRules>(meta?.points ?? DEFAULT_CRICKET_POINTS);
+  // A regenerate opens with the points in force (the league's rule, bonus included, unless the
+  // competition chose its own), so leaving them alone sends none and the league's keep applying.
+  const [initialPts] = useState<PointsRules>(() =>
+    group ? competitionPoints(group, leagues, runs).points : DEFAULT_CRICKET_POINTS,
+  );
+  const [pts, setPts] = useState<PointsRules>(initialPts);
   const [seed, setSeed] = useState<number | undefined>(meta?.seed);
 
   // Every team the union has: a club's teams for the chosen league, else the club itself.
@@ -943,7 +1048,8 @@ export function CompetitionDialog({
       times: times.filter(Boolean),
       excludeDates: exclude.filter(Boolean),
     },
-    points: pts,
+    // Omitted unless chosen, so the league's points (and bonus) apply (shouldSendPoints).
+    ...(shouldSendPoints(meta, pts, initialPts) ? { points: pts } : {}),
     ...(s !== undefined ? { seed: s } : {}),
   });
   const runPreview = async (s = seed) => {
@@ -1230,6 +1336,7 @@ export function CompetitionDialog({
         <details className="cmp-points">
           <summary>
             Points: win {pts.win} · tie {pts.tie} · no result {pts.noResult} · loss {pts.loss}
+            {pts.bonus ? ` · bonus +${pts.bonus.points}` : ''}
           </summary>
           <div className="fm-grid">
             {(['win', 'tie', 'noResult', 'loss'] as const).map((k) => (

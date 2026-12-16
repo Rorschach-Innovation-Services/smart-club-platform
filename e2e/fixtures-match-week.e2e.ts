@@ -10,6 +10,7 @@ import {
   operatorAuth,
   setReportNoticeWindow,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 import { approveAndRelease, createSeries, fixture, getSeries, ground } from './fixtures-helpers';
 
@@ -28,7 +29,6 @@ import { approveAndRelease, createSeries, fixture, getSeries, ground } from './f
  * "Sync now" with a dry run, and the result tests skip. Edge cases live in the int tests.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 
 let stub: Server;

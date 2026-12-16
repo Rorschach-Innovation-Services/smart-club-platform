@@ -36,6 +36,7 @@ import { RequiredDocsCard } from './platform-required-docs';
 import { FixtureRemindersCard } from './platform-fixture-reminders';
 import { NoticesCard } from './platform-notices';
 import { PlayerSyncCard } from './platform-player-sync';
+import { ResultPostsCard } from './platform-result-posts';
 import { MedicoachConnectionCard } from './platform-medicoach';
 import { MedicoachConsolePage } from './platform-medicoach-console';
 import { CaptainsReportScorecardsPage } from './platform-captains-report-scorecards';
@@ -989,6 +990,13 @@ function TenantEditPage({ toast }: { toast: Toast }) {
           toast={toast}
         />
         <MedicoachConnectionCard key={`mc-${config.tenant}`} slug={slug} />
+        <ResultPostsCard
+          key={`rp-${config.tenant}`}
+          slug={slug}
+          config={config}
+          save={save}
+          toast={toast}
+        />
         <CopyCard
           key={`cp-${config.tenant}`}
           config={config}

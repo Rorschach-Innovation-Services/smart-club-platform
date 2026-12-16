@@ -6,6 +6,8 @@
  * add or change a competition/season shape HERE, never in either of those files.
  */
 
+import type { PointsRules } from './standings.js';
+
 /**
  * An admin-defined competition a club can register for during affiliation. Lives
  * inside TenantConfig (low-cardinality, admin-managed setup data — not cohort data).
@@ -59,7 +61,21 @@ export interface League {
    * the next in-window run retries them.
    */
   captainsReport?: { deferMatchDayNotices?: boolean; noticeFromHour?: number };
+  /**
+   * The league's points rule (win/tie/no-result/loss and an optional run-rate bonus), used by
+   * every table of its series unless a competition chose its own (`resolvePoints`). Absent ⇒
+   * DEFAULT_CRICKET_POINTS.
+   */
+  points?: PointsRules;
+  /**
+   * Who plays in this league, for the results posts' men / women top-performance lists.
+   * Absent ⇒ inferred from the label ("Women", "Ladies", "Girls" ⇒ women; else men).
+   */
+  category?: LeaguePlayingCategory;
 }
+
+/** A league's playing category (results posts). */
+export type LeaguePlayingCategory = 'men' | 'women' | 'mixed';
 
 /* ─── SEASON CALENDAR (ADR 0008) ───
    The union's real playing calendar: blocks of play either side of a mid-season break.

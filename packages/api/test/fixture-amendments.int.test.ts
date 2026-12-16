@@ -16,10 +16,10 @@ import type { Server } from 'node:http';
 import ExcelJS from 'exceljs';
 import { mockClient } from 'aws-sdk-client-mock';
 import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 import type { Club, Series, TenantConfig, Venue } from '../src/types.js';
 
-const DDB_PORT = 4699; // next free odd port after 4697
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubFixtureAmendmentsTest';
 dynaliteEnv(DDB_PORT, TABLE);
 

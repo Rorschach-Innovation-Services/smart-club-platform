@@ -25,6 +25,7 @@ import {
 import { filterClearances, readClearanceLinkId, clearanceLinkMissing } from './clearanceFilters';
 import { GUIDE_URL } from './help/HelpDrawer';
 import { AllFixturesView, GroundsWeek, ResultsView, WeekView, type HubManage } from './FixturesHub';
+import { FIXTURE_PARAM } from './fixtureLink';
 import { buildFixtureIndex } from './fixture-index';
 import { CompetitionsPanel } from './CompetitionsPanel';
 import {
@@ -598,13 +599,24 @@ export function AdminFixtures({
     const q = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
     const named = q?.get('tab') as FixturesTab | null;
     if (named && FIXTURES_TABS.some(([k]) => k === named)) return named;
+    // `?fixture=` (a "Review result" link) lands on that fixture in This week.
+    if (q?.get(FIXTURE_PARAM)) return 'week';
     return q?.get('series') ? 'series' : defaultTab;
   });
+  // The fixture a deep link names, read once: This week opens on it.
+  const [focusFixture, setFocusFixture] = useStateA(() =>
+    typeof window !== 'undefined'
+      ? (new URLSearchParams(window.location.search).get(FIXTURE_PARAM) ?? undefined)
+      : undefined,
+  );
   const setTab = (next: FixturesTab) => {
     setTabState(next);
+    // Spent once the user moves on: coming back to This week opens on the default week.
+    setFocusFixture(undefined);
     if (typeof window !== 'undefined') {
       const url = new URL(window.location.href);
       url.searchParams.set('tab', next);
+      url.searchParams.delete(FIXTURE_PARAM);
       if (next !== 'series') {
         url.searchParams.delete('series');
         url.searchParams.delete('run');
@@ -876,7 +888,7 @@ export function AdminFixtures({
           ))}
         </div>
       )}
-      {tabbed && tab === 'week' && <WeekView {...hub} />}
+      {tabbed && tab === 'week' && <WeekView {...hub} focus={focusFixture} />}
       {tabbed && tab === 'fixtures' && <AllFixturesView {...hub} />}
       {tabbed && tab === 'results' && <ResultsView {...hub} />}
 

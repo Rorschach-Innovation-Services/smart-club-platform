@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import type { AuditEntry } from '../src/types.js';
-import { minimalTenantConfig } from './dynalite-harness.js';
+import { freePort, minimalTenantConfig, noIdleTimeout } from './dynalite-harness.js';
 
-const DDB_PORT = 4851; // unique
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubAuditMiddlewareTest';
 const TENANT = 'dolphins';
 process.env.TABLE_NAME = TABLE;
@@ -54,7 +54,7 @@ let keys: typeof import('../src/keys.js');
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');
   const admin = new DynamoDBClient({
