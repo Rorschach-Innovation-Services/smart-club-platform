@@ -187,6 +187,9 @@ falls back to the headlines, kept when the entry's actor email snapshot matches
 
 - Scheduled jobs (crons), the Match Centre sync, command-line scripts and direct table edits.
   `POST /integrations/medicoach/sync-now` records who triggered a sync, not what it changed.
+  One exception (ADR 0025): the sync's reconcile sweep writes the `fixture-result.correct`
+  entry of a result correction whose answer never reached the admin's request, in that admin's
+  name with `via: 'reconcile'`. It is a person's change found late, not the job's own.
   The actor model leaves room for a `system:` / `cli:` actor later.
 - Exports, document views and sign-ins.
 - Anything before deploy: the 2 November change cannot be attributed.

@@ -78,6 +78,20 @@ You can correct it once scoring has been idle for 2 hours, from {time + 2h}." (S
 Review and Confirm, and offers **Check again** (a fresh prefill that keeps the admin's edits).
 The same 409 on submit raises the same banner.
 
+A book that was never finished and is not being scored now (no live save for 2 hours, not
+completed) is an **unfinished** book: the scorer may still hold unsynced balls on a phone. The
+prefill says `liveUnfinished: true` (absent from an older medicoach ⇒ false), and medicoach
+refuses the POST with 409 `LIVE_BOOK_UNFINISHED` `{ lastBallAt }` unless it carries
+`replaceUnfinishedLiveBook: true` (`LIVE_BOOK_IN_PROGRESS` still wins inside the 2 hours). The
+dialog shows "This match was being scored ball by ball and the scorer never finished it. They
+may still have unsynced balls on their phone. If they sync later, Medicoach keeps their balls
+for review, but this correction stays the result." with a required **Replace the unfinished live
+book** checkbox: Review and Confirm are held until it is ticked (the footer says so), and the
+POST then sends the consent. The same 409 on submit refetches the prefill (the edits are kept,
+as **Check again** keeps them) and raises the same banner and checkbox, even if the fresh
+prefill does not say so. Balls a scorer syncs after the supersede are not lost: medicoach saves
+them for review, and the 409 code those late writes get is unchanged.
+
 A revised chase target records how it was revised (`result.revisedTarget.method`: DLS, Manual,
 ARR or Other; DLS is stored as no method). The Result step offers it as **Revision method** under
 the DLS fields, as medicoach's result panel does; only a DLS revision reads "(DLS)", and the
@@ -203,14 +217,17 @@ top-level domain, so an initial such as "T.Me Khumalo" is still a name). The API
 the email) or saved to the profile, and the dialog refuses the same names inline. The route
 is a `skip` in the audit registry, so the middleware writes only what the handler records. The
 handler records (`auditSet` + `auditTarget`) only when this request claims the pending row's
-`auditedAt`, or, when there is no row to track, when medicoach did not answer `replay`. Nothing
-else writes an entry: a retry or a replay, a medicoach refusal (4xx: nothing changed), or
-medicoach unreachable (5xx: unknown; the retry with the same key records it).
+`auditedAt`, or, when there is no row to track, when it deletes the intent's open-index row or
+medicoach did not answer `replay`. Nothing else writes an entry: a retry or a replay of a
+recorded correction, a medicoach refusal (4xx: nothing changed), or medicoach unreachable (5xx:
+unknown; the retry with the same key, or the reconcile sweep, records it). The route and the
+sweep share the bookkeeping (`recordAppliedCorrection`).
 
 There is no "started" row (that is only for `bulk` routes). One would close as `failed` on
 every refusal, which is the noise this removes. A correction that commits in medicoach but whose
 request dies before the claim is recorded by the retry, which the dialog sends with the same key
-and medicoach answers as a replay. The remaining hole is narrow: the claim is written but the
+and medicoach answers as a replay, or, if nobody retries, by the reconcile sweep (see
+Consequences). The remaining hole is narrow: the claim is written but the
 process dies before the middleware flushes. That correction then has no smart club entry, and
 medicoach's audit still records it.
 
@@ -218,10 +235,11 @@ medicoach's audit still records it.
 came back. Before calling medicoach the route writes an intent snapshot,
 `RESULTCORRINTENT#<series>#<fixture>#<key>` in the `FIXRESULT` partition:
 `{ idempotencyKey, before: { homeScore, awayScore, winner, method, summary, recordedAt } | null,
-at }`, written `attribute_not_exists`. A retry with the same key reads the first snapshot, so a
+at, actor: { sub, email, name?, role, operator? } }`, written `attribute_not_exists`, in one
+transaction with its open-index row (the reconcile sweep's). A retry with the same key reads the first snapshot, so a
 lost answer followed by the cron storing the corrected result cannot turn "before" into "after".
 A definite medicoach refusal (any §9 error except `IDEMPOTENCY_KEY_REUSED`) deletes the snapshot
-taken at that `at`. The dialog keeps one key per opening and resends it with the edited card,
+taken at that `at`, and its open-index row. The dialog keeps one key per opening and resends it with the edited card,
 and that attempt must snapshot afresh. The snapshot expires through the table's DynamoDB TTL
 (`expiresAt`, 30 days, medicoach's idempotency binding), and deleting the series deletes it.
 Medicoach audits `CRICKET_SUMMARY_SC_CORRECTION`, plus `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`
@@ -256,15 +274,49 @@ when an override was cleared, recording the actor.
   clears the error and the lock.
 - **Closing a locked card asks first.** While the outcome is unknown, every close request (the
   ×, Escape, the backdrop, a Cancel) is intercepted, and "Discard your changes?" is not used. The
-  dialog asks instead: "Medicoach may already have saved this correction. If you close now and it
-  was saved, Smart Club won't record it in Activity. Try again first — it's safe and won't apply
-  it twice." **Try again** is the default (it has focus) and resends the identical body; **Close
-  anyway** closes and sends Sentry a warning ("closed with the outcome unknown") carrying the
-  series and fixture ids and the idempotency key, no personal data. There is no background
-  re-POST. The remaining gap: if the admin closes anyway and medicoach HAD applied the
-  correction, smart club has no audit entry and no pending confirmation for it (the next sync
-  still brings the result). Medicoach's audit has it, and the Sentry warning names the key to
-  look it up by.
+  dialog asks instead: "If Medicoach saved it, Smart Club will find it within 15 minutes and
+  record it in Activity. Try again now to find out straight away." **Try again** is the default
+  (it has focus) and resends the identical body; **Close anyway** closes and sends Sentry a
+  warning ("closed with the outcome unknown") carrying the series and fixture ids and the
+  idempotency key, no personal data. There is no background re-POST: the reconcile sweep below
+  finds the outcome instead.
+- **Closed: an unknown outcome is reconciled (the "Close anyway" gap).** Before this, a
+  correction medicoach applied whose answer never reached smart club, closed without a retry,
+  had no smart club audit entry and no pending confirmation. Now:
+  - **The open index.** The intent snapshot is written in the same transaction as an
+    open-index row, `RESULTCORROPEN#<at>#<series>#<fixture>#<key>` in the tenant's `FIXRESULT`
+    partition, with the snapshot's TTL (sorted by the snapshot's instant, so the sweep reads only
+    what is old enough). It sits in that partition, not a partition of its own, so tenant
+    erasure, a cohort clear and a series delete take it with everything else. The row is deleted
+    once the correction is claimed (recorded) or definitively refused.
+  - **The sweep** (`medicoach-sync/correction-sweep.ts`) runs in the sync Lambda's per-tenant
+    run, cron and API-queued alike (`reconcileCorrections`; "Sync now" inside the API leaves it
+    to them), after the outboxes and before the pull. ONE Query of the index (intents older than
+    5 minutes, oldest first, 25 a run), a GetItem of each intent and its series, never a scan.
+    For each it calls §9 `POST …/summary-correction/reconcile` `{ tenant, idempotencyKey }`,
+    which never applies anything:
+    - `applied: true` (with the POST's 200 data, `replay: true`) → exactly the route's
+      bookkeeping, through ONE shared function (`correction-record.ts`,
+      `recordAppliedCorrection`): the pending `RESULTCORR#` row, the once-only
+      `fixture-result.correct` entry and the open row cleared. The entry's actor is the admin who
+      submitted (the intent stores their `sub`, email, name, role and operator flag), with
+      `via: 'reconcile'` (Activity: "Recorded later by the Medicoach sync"), and "before" is the
+      snapshot. It is written standalone (`writeReconciledCorrectionAudit`, the same entry
+      builder as the middleware), since the sweep runs outside any request;
+    - `applied: false` → the open row and the intent are deleted (`inFlight: true`: kept for the
+      next run);
+    - an error (medicoach unreachable, `IDEMPOTENCY_KEY_REUSED` on a scope mismatch, a fixture
+      no longer in its series) → the row stays and the next run asks again. It expires with the
+      snapshot (30 days); once it is over 24 hours old the sweep sends ONE Sentry warning (ids
+      and key only), stamping `warnedAt` on the row.
+  - **Once only, whoever learns of it.** The claim is the pending row's `auditedAt` when the
+    row is ours; with no row of ours to track (`result: null`, or a newer correction holds the
+    row) it is the conditional delete of the open row, or medicoach's first, non-replay answer
+    (which reaches exactly one request). Two overlapping sweeps, or a sweep racing the admin's
+    **Try again**, record one entry (tested both ways, with and without a result).
+  - A snapshot written before the sweep existed has no actor and no open row: it is never
+    reconciled. The narrow loss in the audit section (the claim written, the process dead before
+    the entry is flushed) remains.
 - **Medicoach binds the key to the body, actor included.** Because the locked card cannot be
   edited, a retry is never a different body. If `IDEMPOTENCY_KEY_REUSED` still comes back (an
   earlier version of this correction was saved, e.g. from another tab), the dialog says so and
@@ -272,8 +324,9 @@ when an override was cleared, recording the actor.
 - **Errors in plain words.** `BAD_REQUEST`, and any code the dialog has no words for, show a
   generic message. The detail goes to Sentry (warning level), never to the admin. A 500 from smart
   club's API is reported by its error handler at error level.
-- **A token with no email is refused** (400) before anything is snapshotted or sent, rather
-  than recording `unknown` as the corrector.
+- **A token with no email, or no user id (`sub`), is refused** (400) before anything is
+  snapshotted or sent, rather than recording `unknown` as the corrector. Confirming a result
+  without a `sub` is refused the same way.
 - **A medicoach audit row can be lost.** Medicoach writes its audit row after the transaction
   commits and before the tail. If the process dies between the commit and the audit, the
   correction stands without it, and a replay finishes the tail but does not write the audit again.
@@ -308,10 +361,26 @@ when an override was cleared, recording the actor.
 - A correction in the last minutes of the window can pass smart club's pre-check and still be
   refused by medicoach (fixture timezone versus union time, clock skew). Medicoach's 409 is shown as
   the same "outside the window" message.
-- **Personal data on the pending row.** `RESULTCORR#.correctedBy` holds the admin's email,
-  like `RESULTCONF#.confirmedBy`. Both are deleted with their series. No staff offboarding or
-  erasure path scrubs `confirmedBy` today, so none scrubs `correctedBy` either. An unapplied
-  pending row older than 7 days is deleted when a different result lands.
+- **No emails in confirmations or corrections (owner's decision, erasure).**
+  `RESULTCONF#.confirmedBy` and `RESULTCORR#.correctedBy` hold the admin's opaque id (the Cognito
+  `sub`), never an email, so offboarding or erasing a person leaves nothing to scrub there. The
+  confirm route refuses a token with no `sub`. On read, GET /series names each confirmer from
+  the profiles, one BatchGet of the `USER#` rows (never a scan): `confirmation.confirmedByLabel`
+  is the profile's `displayName`, else its email; with no profile left, "Former staff member".
+  The Results card shows the label (an email before its `@`, as before) and the CSV the full
+  label. Rows written before the change still hold an email (detected by `@`) and display as
+  they did; `packages/api/src/backfill-result-confirmers.ts` rewrites them (dry run by default,
+  `--confirm`, `--stage`, `--tenant`; the series list, then two Queries per series; emails mapped
+  through the tenant's user markers, then the operators' markers; an email with no account, or
+  more than one, becomes `former-staff`; each write conditional on the email it read).
+- **The intent snapshot keeps an email, for 30 days.** The sweep needs the submitting admin's
+  email for the audit actor, so `RESULTCORRINTENT#.actor` holds it. It expires with the
+  snapshot (DynamoDB TTL, `expiresAt`, 30 days: medicoach's idempotency binding), and goes with
+  the series or the tenant. ADR 0023's audit rows keep their actor email snapshot and 2-year
+  retention, unchanged.
+- An unapplied pending row older than 7 days is deleted when a different result lands (garbage
+  collection only).
 - **Closed:** a retried request no longer writes an extra, diff-less audit entry. A lost answer
   followed by the cron storing the corrected result no longer makes the audit's "before" equal
-  its "after" (the intent snapshot).
+  its "after" (the intent snapshot). A correction closed with its outcome unknown is no longer
+  left unrecorded (the reconcile sweep).
