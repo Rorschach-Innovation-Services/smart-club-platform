@@ -443,7 +443,7 @@ describe('a submit whose outcome is unknown, or already applied', () => {
         name: 'Medicoach may already have saved this correction',
       });
       expect(ask.textContent).toContain(
-        'If Medicoach saved it, Smart Club will find it within 15 minutes and record it in Activity. Try again now to find out straight away.',
+        'If Medicoach saved it, Smart Club will find it within about 20 minutes and record it in Activity. Try again now to find out straight away.',
       );
       expect(screen.queryByText('Discard your changes?')).toBeNull();
       expect(onClose).not.toHaveBeenCalled();
@@ -488,7 +488,8 @@ describe('a submit whose outcome is unknown, or already applied', () => {
       expect(Sentry.captureMessage).toHaveBeenCalledWith(
         'result-correction: closed with the outcome unknown',
         {
-          level: 'warning',
+          // An expected path: info, not a warning (the sweep warns if it stays unknown).
+          level: 'info',
           tags: { feature: 'result-correction' },
           extra: {
             seriesId: 's1',

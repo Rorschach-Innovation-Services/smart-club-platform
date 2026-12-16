@@ -370,7 +370,9 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
     overwriteScorerDraft?: boolean;
   };
   expect(body).toMatchObject({ tenant: TENANT, rev: 3, liveRev: LIVE_REV });
-  expect(body.idempotencyKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+  expect(body.idempotencyKey).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
   expect(body.draft.innings[0].total.runs).toBe(31);
   expect(body.draft.innings[1].total.runs).toBe(20);
   expect(body.actor.email).toMatch(/@/);
@@ -394,8 +396,9 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
     };
   };
   expect(fx.result?.summary).toBe('Phoenix CC won by 11 runs');
-  // The admin's own correction counts as confirmed by them: stored by their opaque id, never
-  // their email (ADR 0025), and named for display from their profile.
+  // The admin's own correction counts as confirmed by them. This checks only what GET /series
+  // returns: `confirmedBy` is an id, not an email, and a display label comes with it. How the
+  // row is stored, and what the label resolves to, are covered by the API's tests.
   expect(fx.result?.confirmation?.confirmedBy).toBeTruthy();
   expect(fx.result?.confirmation?.confirmedBy).not.toMatch(/@/);
   expect(fx.result?.confirmation?.confirmedByLabel).toBeTruthy();
@@ -458,14 +461,15 @@ test('a live book still being scored holds the correction until scoring stops', 
   }
 });
 
-test('an unfinished live book: the 409 brings up the banner and its required checkbox; ticked, the resend replaces it', async ({
+test('an unfinished live book: the 409 brings up the banner and its checkbox; ticked, the resend carries the consent', async ({
   page,
   request,
 }) => {
   const name = `E2E Correction unfinished ${RUN}`;
   await seedPlayed(request, name, sastDay(-1));
-  // The prefill does not say so (an older medicoach, or the book went idle after it was read):
-  // medicoach's 409 on the submit is what brings the consent up.
+  // The prefill does not say so (as if the book went unfinished after it was read): the stub's
+  // 409 on the submit is what brings the consent up. The stub only checks that the resend
+  // carries `replaceUnfinishedLiveBook: true`; replacing the live book is medicoach's part.
   unfinishedBook = true;
   advertiseUnfinished = false;
   const before = posts.length;
@@ -572,7 +576,12 @@ test('an 8-day-old fixture offers no correction, and the API refuses one', async
   const before = posts.length;
   const res = await request.post(`${API_BASE}/series/${s.id}/fixtures/f1/result/correction`, {
     headers: admin(),
-    data: { draft: balancedTestDraft(0), rev: 3, liveRev: LIVE_REV, idempotencyKey: `old-${RUN}` },
+    data: {
+      draft: balancedTestDraft(0),
+      rev: 3,
+      liveRev: LIVE_REV,
+      idempotencyKey: crypto.randomUUID(),
+    },
   });
   expect(res.status()).toBe(409);
   expect(((await res.json()) as { code: string }).code).toBe('correction_window_closed');

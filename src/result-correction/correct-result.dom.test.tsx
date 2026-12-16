@@ -309,8 +309,33 @@ describe('blockers', () => {
       overwriteScorerDraft: true,
       actorName: 'Thandi Mokoena',
     });
-    expect(body.idempotencyKey).toMatch(/^[A-Za-z0-9_-]{8,128}$/);
+    // A v4 UUID, as the API and medicoach require.
+    expect(body.idempotencyKey).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     expect(body.draft.innings[0].total.runs).toBe(31);
+  });
+
+  it('without crypto.randomUUID (not a secure context) the key is still a v4 UUID', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    const real = globalThis.crypto.randomUUID;
+    Object.defineProperty(globalThis.crypto, 'randomUUID', {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      open(testPrefill({ draft: balancedTestDraft(0) }), submit);
+      await screen.findByText(/Summary scorecard/);
+      await user.click(reviewBtn());
+      await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+      await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    } finally {
+      Object.defineProperty(globalThis.crypto, 'randomUUID', { value: real, configurable: true });
+    }
+    expect(submit.mock.calls[0][2].idempotencyKey).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
   });
 });
 
@@ -772,15 +797,19 @@ describe('an unfinished live book (§9 liveUnfinished / LIVE_BOOK_UNFINISHED)', 
     const banner = await screen.findByTestId('rc-live-unfinished');
     expect(banner.textContent).toContain(UNFINISHED_TEXT);
     expect(replaceBox()).not.toBeChecked();
-    expect(replaceBox()).toBeRequired();
-    // The card itself is fine; the consent is what's missing.
-    expect(summary().textContent).toBe(
-      'Tick “Replace the unfinished live book” above to continue.',
-    );
+    // The card itself is fine; the consent is what's missing. The hint is announced (a polite
+    // status) and describes the disabled Review button.
+    const HINT = 'Tick “Replace the unfinished live book” above to continue.';
+    expect(summary().textContent).toBe(HINT);
+    const hint = screen.getByRole('status');
+    expect(hint).toHaveTextContent(HINT);
+    expect(hint).toHaveAttribute('aria-live', 'polite');
     expect(reviewBtn()).toBeDisabled();
+    expect(reviewBtn()).toHaveAccessibleDescription(HINT);
     await user.click(replaceBox());
     expect(summary().textContent).toBe('Balanced — ready to review');
     expect(reviewBtn()).toBeEnabled();
+    expect(reviewBtn()).not.toHaveAttribute('aria-describedby');
     await user.click(reviewBtn());
     await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));

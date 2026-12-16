@@ -420,11 +420,17 @@ export function resultLines(
 }
 
 /**
- * Who confirmed a result, short: the profile's name, or an email's part before the `@` (as the
- * row always showed it). The id itself is never shown.
+ * Who confirmed a result, in full: the API's label (the profile's sign-in email, "Former staff
+ * member", or "Admin" when it could not be resolved). Without a label (an older API) a legacy
+ * email shows as stored; an id is never shown.
  */
+export function confirmerLabelOf(conf: { confirmedBy: string; confirmedByLabel?: string }): string {
+  return conf.confirmedByLabel ?? (conf.confirmedBy.includes('@') ? conf.confirmedBy : 'Admin');
+}
+
+/** {@link confirmerLabelOf}, short: an email's part before the `@`, as the row always showed it. */
 export function confirmerShort(conf: { confirmedBy: string; confirmedByLabel?: string }): string {
-  const label = conf.confirmedByLabel ?? conf.confirmedBy;
+  const label = confirmerLabelOf(conf);
   return label.includes('@') ? label.split('@')[0] : label;
 }
 
@@ -465,9 +471,7 @@ export function toCsv(rows: FixtureRow[]): string {
       r.result?.homeScore ?? '',
       r.result?.awayScore ?? '',
       r.result?.summary ?? '',
-      r.result?.confirmation
-        ? (r.result.confirmation.confirmedByLabel ?? r.result.confirmation.confirmedBy)
-        : '',
+      r.result?.confirmation ? confirmerLabelOf(r.result.confirmation) : '',
     ]
       .map(esc)
       .join(','),

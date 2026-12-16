@@ -110,11 +110,18 @@ export interface CorrectResultDialogProps {
 
 type Step = SummaryConfirmBlockerStep;
 
-/** A key per opening: 8–128 of [A-Za-z0-9_-] (the API's rule). */
+/** A key per opening: a UUID (the API's and medicoach's rule). */
 function newIdempotencyKey(): string {
   const c = globalThis.crypto;
   if (c && typeof c.randomUUID === 'function') return c.randomUUID();
-  return `rc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  // randomUUID needs a secure context: build a v4 UUID from random bytes instead.
+  const b = new Uint8Array(16);
+  if (c && typeof c.getRandomValues === 'function') c.getRandomValues(b);
+  else for (let i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 const sastDay = (iso: string | null) =>
@@ -444,13 +451,14 @@ export function CorrectResultDialog({
 
   /**
    * Close with the outcome still unknown, on the admin's say-so. If medicoach did apply it, the
-   * sync's reconcile sweep finds it within 15 minutes (the intent snapshot's open-index row) and
-   * records it as the retry would have. Sentry is told, with the fixture's ids and the key only
-   * (no personal data).
+   * sync's reconcile sweep finds it within about 20 minutes (the intent snapshot's open-index
+   * row) and records it as the retry would have. An expected path, so Sentry gets an info event
+   * (the sweep warns if it stays unknown), with the fixture's ids and the key only (no personal
+   * data).
    */
   function closeAnyway() {
     Sentry.captureMessage('result-correction: closed with the outcome unknown', {
-      level: 'warning',
+      level: 'info',
       tags: { feature: 'result-correction' },
       extra: {
         seriesId,
@@ -727,7 +735,13 @@ export function CorrectResultDialog({
               Tick “overwrite it” above to replace the scorer’s draft.
             </span>
           ) : needsLiveReplace ? (
-            <span className="rc-warn-text" data-testid="rc-live-unfinished-hint">
+            <span
+              className="rc-warn-text"
+              id="rc-live-unfinished-hint"
+              role="status"
+              aria-live="polite"
+              data-testid="rc-live-unfinished-hint"
+            >
               Tick “Replace the unfinished live book” above to continue.
             </span>
           ) : k > 0 ? (
@@ -752,6 +766,7 @@ export function CorrectResultDialog({
             tone="ink"
             type="button"
             disabled={!canReview}
+            aria-describedby={needsLiveReplace && n === 0 ? 'rc-live-unfinished-hint' : undefined}
             onClick={() => {
               setReviewing(true);
               setFocusTo('review');
@@ -793,7 +808,7 @@ export function CorrectResultDialog({
             Medicoach may already have saved this correction
           </strong>
           <p id="rc-unknown-close-body">
-            If Medicoach saved it, Smart Club will find it within 15 minutes and record it in
+            If Medicoach saved it, Smart Club will find it within about 20 minutes and record it in
             Activity. Try again now to find out straight away.
           </p>
           <div className="fm-actions">
@@ -871,7 +886,6 @@ export function CorrectResultDialog({
             <label className="fm-radio">
               <input
                 type="checkbox"
-                required
                 checked={replaceLive}
                 disabled={!windowOpen || locked || busy}
                 onChange={(e) => setReplaceLive(e.currentTarget.checked)}
