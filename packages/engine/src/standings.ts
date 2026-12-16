@@ -13,8 +13,11 @@
  *                                   fixture nor medicoach's result carries a per-game quota, so
  *                                   a rain-shortened game is charged the series' overs too.
  *                                   With no series overs, a bowled-out side is charged the overs
- *                                   it actually faced. Games with no overs on the scorecard,
- *                                   no-results and forfeits don't count towards it.
+ *                                   it actually faced. A side's score with no overs on it still
+ *                                   counts when the side was bowled out and the series has
+ *                                   overs ("178 all out" is charged the quota); otherwise a game
+ *                                   missing either side's overs doesn't count. No-results and
+ *                                   forfeits never count towards it.
  * Fixtures with an unresolved side (a knockout slot such as `win:f3`) are ignored.
  */
 import { isSlotRef } from './formats.js';
