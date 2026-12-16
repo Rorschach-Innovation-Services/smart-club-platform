@@ -729,6 +729,8 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   "origin": "summary" | "live" | "manual" | "none",
   "openScorerDraft": false,
   "overridden": false,
+  "override": { "summary": "string" | null, "note": "string" | null, "at": "ISO", "by": "string" | null } | null,
+  "staleLock": false,
   "currentResult": { "summary": "string", "winner": "home"|"away"|"tie"|"none", "method": "string" } | null,
   "validatorSha": "string"
 } }
@@ -750,6 +752,12 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
 - `overridden`: a medicoach administrator set this fixture's result, or the scoring match's book is
   still locked by one with no override standing (a stale lock). Show it as set by the union office
   either way. A correction CLEARS that override, or that stale lock.
+- `override` (additive): the administrator's override standing on the fixture, else `null` (a stale
+  lock alone is `null`). `summary`: the override's result as §1 sends it (`null` when §1 has none);
+  `note`: the note the administrator typed with it, if any; `at`: when it was set; `by`: the
+  setter's display name, `null` when medicoach can't resolve one. PERSONAL DATA (`by`).
+- `staleLock` (additive): `true` when the scoring match's book is locked with NO override on the
+  fixture. `overridden` is `true` then too (kept for older clients).
 - `currentResult`: the result §1 reports for the fixture right now (`summary` and `method` as §1 sends
   them), or null when it reports none.
 - `window`: opens at 00:00 on the fixture's day and closes at 00:00 on the fixture's day + 8, in the

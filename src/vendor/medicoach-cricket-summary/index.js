@@ -2,8 +2,8 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ 779aa169d784c9224f4258c90cf7c6907640eae3
- * Vendored: 2026-12-15
+ * Source: medicoach packages/types/src/cricket-summary @ e20a3d557fd9f2a09f380abaf84616029a8185e6
+ * Vendored: 2026-12-16
  */
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
@@ -947,7 +947,6 @@ function resultCheck(summary) {
   if (inns.length === 1 && !noResult) problems.push("Only an abandoned or no-result match can have one innings");
   if (inns[0] && inns[0].battingSide !== summary.battedFirst) problems.push("The first innings must be the side that batted first");
   if (inns[0] && inns[1] && inns[1].battingSide === inns[0].battingSide) problems.push("The second innings must be the other side");
-  if (method === "dls" && !revisedTarget) problems.push("A DLS result needs the revised target");
   if (method === "normal" && revisedTarget) problems.push("A revised target means a DLS or revised result: set the method to DLS");
   if (method === "run-rate" && inns.length < 2) problems.push("A run-rate result needs both innings");
   if (method === "tie" && inns.length === 2) {
@@ -987,7 +986,11 @@ function resultCheck(summary) {
       ...superOverWinner ? { superOverWinner: toHomeAway(superOverWinner) } : {}
     }
   };
-  for (const issue of cricketResultConflicts(body)) problems.push(issue.message);
+  const conflicts = cricketResultConflicts(body);
+  for (const issue of conflicts) problems.push(issue.message);
+  if (method === "dls" && !revisedTarget && !conflicts.some((i) => i.path[1] === "revisedTarget")) {
+    problems.push("A DLS result needs the revised target the chasing side was set");
+  }
   const unique = [...new Set(problems)];
   return unique.length ? { id: "result", status: "fail", message: unique.join(". ") } : { id: "result", status: "pass" };
 }
@@ -6354,4 +6357,4 @@ export {
  * sha256 (hex) of this bundle's `summaryValidatorProbe()`, computed when it was vendored —
  * compare with the §9 prefill's `validatorSha`.
  */
-export const VALIDATOR_SHA = "32261ce1a3953b08a7ccd3c9c32f8a69d0b970097d4c4e8552374475e2ae2585";
+export const VALIDATOR_SHA = "3152f33702a57712f69423d934771bcaa87395920430f70209141923dfb40e7c";
