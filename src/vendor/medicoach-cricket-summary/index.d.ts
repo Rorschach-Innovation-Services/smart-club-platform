@@ -2,7 +2,7 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ e20a3d557fd9f2a09f380abaf84616029a8185e6
+ * Source: medicoach packages/types/src/cricket-summary @ c6e524bc8b3679c96a70838b6b211ef235630b73
  * Vendored: 2026-12-16
  */
 
@@ -865,6 +865,48 @@ export interface SummarySideNames {
 }
 /** Evaluate the result a summary's totals and recorded method imply. */
 export declare function evaluateSummaryResult(summary: CricketSummaryScorecard, names?: SummarySideNames): SummaryResultEvaluation;
+/** A fixture side as the sync names it. */
+export type SummaryWireFixtureSide = "home" | "away";
+/**
+ * The card's two sides in the fixture's frame: the names `us` / `them` (the §9 prefill's `sides`)
+ * and which fixture side `us` is (the prefill's `scoringSide`).
+ */
+export interface SummaryWireSides {
+	/** The scoring side's display name (`us`). Blank ⇒ "Home side" / "Away side". */
+	us: string;
+	/** The other side's display name (`them`). Blank ⇒ "Home side" / "Away side". */
+	them: string;
+	/** Which fixture side `us` is. */
+	scoringSide: SummaryWireFixtureSide;
+}
+export interface SummaryWireResult {
+	/** The fixture-frame winner; null only when the card can't decide yet (an incomplete card). */
+	winner: SummaryWireFixtureSide | "tie" | "none" | null;
+	/** The contract method: the card's own, except a Super Over win, which is "normal" (as live). */
+	method: SummaryResultMethod;
+	/** No result or abandoned. */
+	noResult: boolean;
+	/** The one-line summary; null only when the card can't decide yet. */
+	summary: string | null;
+	/** A tie settled by a Super Over (the winner is the Super Over side). */
+	superOver: boolean;
+}
+/**
+ * The card's result on the wire.
+ *
+ * @example
+ * // Smart Club's correction dialog, straight off the §9 prefill:
+ * const wire = summaryWireResult(card, {
+ *   us: prefill.sides.us,
+ *   them: prefill.sides.them,
+ *   scoringSide: prefill.scoringSide,
+ * });
+ * wire.summary; // "Warriors won by 10 wickets (DLS)" — what /changes will carry
+ * wire.winner;  // "away"
+ *
+ * // A blank name falls back to the fixture side ("Home side" / "Away side"), as /changes does.
+ */
+export declare function summaryWireResult(card: CricketSummaryScorecard, sides: SummaryWireSides): SummaryWireResult;
 export interface CricketInningsLimitLine {
 	runs: number;
 	/** True-over decimal faced (48.5 = 48 overs 3 balls at six an over). */

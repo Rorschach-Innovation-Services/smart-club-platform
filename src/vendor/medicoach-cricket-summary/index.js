@@ -2,7 +2,7 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ e20a3d557fd9f2a09f380abaf84616029a8185e6
+ * Source: medicoach packages/types/src/cricket-summary @ c6e524bc8b3679c96a70838b6b211ef235630b73
  * Vendored: 2026-12-16
  */
 var __defProp = Object.defineProperty;
@@ -252,6 +252,207 @@ function evaluateSummaryResult(summary, names = {}) {
   if (second.total.runs >= target) return won(2, decidedBy, maxWickets - second.total.wickets, "wickets");
   if (second.total.runs === target - 1) return tied();
   return won(1, decidedBy, target - 1 - second.total.runs, "runs");
+}
+
+// ../medicoach-wt-sc-correction/packages/types/src/match-result-summary.ts
+var plural2 = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+function neutralResultSummary(input) {
+  const cricket = input.sport.trim().toLowerCase() === "cricket";
+  const { winner, method } = input;
+  if (method === "abandoned") return "Abandoned";
+  if (method === "no-result" || winner === "none") return "No result";
+  if (winner === "tie" || method === "tie" && winner !== "home" && winner !== "away") {
+    return cricket ? "Match tied" : "Draw";
+  }
+  if (winner !== "home" && winner !== "away") return null;
+  const fallback = winner === "home" ? "Home side" : "Away side";
+  const raw = winner === "home" ? input.homeName : input.awayName;
+  const oneLine2 = (raw ?? "").replace(/\s+/g, " ").trim();
+  const name = oneLine2 || fallback;
+  if (method === "forfeit") return `${name} won on forfeit`;
+  if (method === "dls") return `${name} won (DLS)`;
+  if (method === "run-rate") return `${name} won on run rate`;
+  if (input.superOver) return `${name} won (Super Over)`;
+  if (input.shootout) {
+    const sc = input.shootoutScore;
+    const pens = sc ? winner === "home" ? ` (${sc.home}\u2013${sc.away})` : ` (${sc.away}\u2013${sc.home})` : "";
+    return `${name} won on penalties${pens}`;
+  }
+  if (input.advanced) return `Match drawn \xB7 ${name} advance`;
+  if (cricket) {
+    const m = input.cricketMargin;
+    if (m && typeof m.runs === "number" && m.runs > 0) {
+      return `${name} won by ${plural2(m.runs, "run")}`;
+    }
+    if (m && typeof m.wickets === "number" && m.wickets > 0) {
+      const balls = typeof m.ballsRemaining === "number" && m.ballsRemaining > 0 ? ` (${plural2(m.ballsRemaining, "ball")} remaining)` : "";
+      return `${name} won by ${plural2(m.wickets, "wicket")}${balls}`;
+    }
+    return `${name} won`;
+  }
+  const w = winner === "home" ? input.homeScore : input.awayScore;
+  const l = winner === "home" ? input.awayScore : input.homeScore;
+  const ot = input.overtime ? " in overtime" : "";
+  return typeof w === "number" && typeof l === "number" ? `${name} won ${w}-${l}${ot}` : `${name} won${ot}`;
+}
+
+// ../medicoach-wt-sc-correction/packages/types/src/limited-overs/terminal-outcome.ts
+var DLS_PAR_RESULT_SUFFIX = "(DLS)";
+var RUN_RATE_RESULT_SUFFIX = "(run rate)";
+var isRunRateParBasis = (b) => b === "run-rate";
+function dlsParResultText(r, basis) {
+  const suffix = isRunRateParBasis(basis) ? RUN_RATE_RESULT_SUFFIX : DLS_PAR_RESULT_SUFFIX;
+  if (r?.tied === true) return `Match tied ${suffix}`;
+  const won = r ?? {};
+  const name = typeof won.winnerName === "string" && won.winnerName.trim() ? won.winnerName.trim() : "Team";
+  const n = typeof won.margin === "number" && Number.isFinite(won.margin) ? Math.max(0, Math.trunc(won.margin)) : 0;
+  const unit = won.marginType === "wickets" ? "wicket" : "run";
+  return `${name} won by ${n} ${unit}${n === 1 ? "" : "s"} ${suffix}`;
+}
+var isScorerSide = (s) => s === "team" || s === "opponent";
+var isParValue = (p) => typeof p === "number" && Number.isFinite(p) && p >= 0;
+var otherScorerSide = (s) => s === "team" ? "opponent" : "team";
+function cricketAbandonReasonOf(e) {
+  if (!e || typeof e !== "object") return void 0;
+  const ev = e;
+  const other = typeof ev.interruptionReasonOther === "string" ? ev.interruptionReasonOther.trim() : "";
+  const base = typeof ev.interruptionReason === "string" ? ev.interruptionReason.trim() : "";
+  const reason = base === "Other" && other ? other : base || other;
+  return reason || void 0;
+}
+function readMarker(e, inningsNumber, eventIndex) {
+  if (!e || typeof e !== "object") return null;
+  const ev = e;
+  if (isScorerSide(ev.forfeitedSide)) {
+    return {
+      kind: "walkover",
+      forfeitedSide: ev.forfeitedSide,
+      winnerSide: otherScorerSide(ev.forfeitedSide),
+      ...typeof ev.walkoverWinnerName === "string" && ev.walkoverWinnerName.trim() ? { winnerName: ev.walkoverWinnerName.trim() } : {},
+      inningsNumber,
+      eventIndex
+    };
+  }
+  if (ev.abandonedTie === true) {
+    const reason = cricketAbandonReasonOf(ev);
+    return { kind: "abandoned-tie", ...reason ? { reason } : {}, inningsNumber, eventIndex };
+  }
+  if (isParValue(ev.terminalDlsPar)) {
+    return {
+      kind: "dls-par",
+      par: Math.trunc(ev.terminalDlsPar),
+      ...isRunRateParBasis(ev.terminalParBasis) ? { basis: "run-rate" } : {},
+      inningsNumber,
+      eventIndex
+    };
+  }
+  if (ev.terminalNoResult === true) {
+    const reason = cricketAbandonReasonOf(ev);
+    return { kind: "no-result", ...reason ? { reason } : {}, inningsNumber, eventIndex };
+  }
+  return null;
+}
+function readTerminalOutcomeFromDeliveries(deliveries, inningsNumber = 1) {
+  if (!Array.isArray(deliveries)) return null;
+  for (let i = deliveries.length - 1; i >= 0; i--) {
+    const read = readMarker(deliveries[i], inningsNumber, i);
+    if (read) return read;
+  }
+  return null;
+}
+function readCricketTerminalOutcome(data) {
+  if (!data || data.matchFormat === "time") return null;
+  const second = readTerminalOutcomeFromDeliveries(data.secondInnings?.deliveries, 2);
+  if (second) return second;
+  const honoured = (read) => read && !(read.kind === "dls-par" && read.inningsNumber < 2) ? read : null;
+  const first = honoured(readTerminalOutcomeFromDeliveries(data.firstInnings?.deliveries, 1));
+  if (first) return first;
+  if (Array.isArray(data.innings)) {
+    for (let i = data.innings.length - 1; i >= 0; i--) {
+      const read = honoured(readTerminalOutcomeFromDeliveries(data.innings[i]?.deliveries, i + 1));
+      if (read) return read;
+    }
+  }
+  return null;
+}
+
+// ../medicoach-wt-sc-correction/packages/types/src/cricket-summary/wire-result.ts
+var oneLine = (s) => (s ?? "").replace(/\s+/g, " ").trim();
+function notationToLegalBalls(overs, bpo) {
+  const whole = Math.floor(overs);
+  return whole * bpo + Math.round((overs - whole) * 10);
+}
+function summaryWireResult(card, sides) {
+  const cardMethod = card.result.method;
+  const other = sides.scoringSide === "home" ? "away" : "home";
+  const fixtureSideOf = (s) => s === "us" ? sides.scoringSide : other;
+  const nameOf = (s) => {
+    const raw = s === sides.scoringSide ? sides.us : sides.them;
+    return oneLine(raw) || (s === "home" ? "Home side" : "Away side");
+  };
+  if (cardMethod === "no-result" || cardMethod === "abandoned") {
+    return {
+      winner: "none",
+      method: cardMethod,
+      noResult: true,
+      summary: neutralResultSummary({ sport: "cricket", winner: "none", method: cardMethod }),
+      superOver: false
+    };
+  }
+  const ev = evaluateSummaryResult(card);
+  const tied = ev.result?.outcome === "tied";
+  if (ev.decidedBy === "super-over" && ev.winnerSide) {
+    const winner2 = fixtureSideOf(ev.winnerSide);
+    return {
+      winner: winner2,
+      method: "normal",
+      noResult: false,
+      summary: neutralResultSummary({
+        sport: "cricket",
+        homeName: nameOf("home"),
+        awayName: nameOf("away"),
+        winner: winner2,
+        method: "normal",
+        superOver: true
+      }),
+      superOver: true
+    };
+  }
+  const winner = tied ? "tie" : ev.winnerSide ? fixtureSideOf(ev.winnerSide) : null;
+  const base = { winner, method: cardMethod, noResult: false, superOver: false };
+  const margin = ev.result?.margin;
+  const marginType = ev.result?.marginType;
+  if (tied && (cardMethod === "dls" || cardMethod === "run-rate")) {
+    return { ...base, summary: dlsParResultText({ tied: true }, cardMethod === "run-rate" ? "run-rate" : void 0) };
+  }
+  if (cardMethod === "dls" && (winner === "home" || winner === "away") && typeof margin === "number" && marginType) {
+    return { ...base, summary: dlsParResultText({ winnerName: nameOf(winner), margin, marginType }) };
+  }
+  let cricketMargin = null;
+  if (cardMethod === "normal" && (winner === "home" || winner === "away") && typeof margin === "number" && margin > 0) {
+    if (marginType === "runs") cricketMargin = { runs: margin };
+    else if (marginType === "wickets") {
+      cricketMargin = { wickets: margin };
+      const limit = summaryInningsOversLimit(card, 1) ?? summaryInningsOversLimit(card, 0);
+      const chase = card.innings[1];
+      if (typeof limit === "number" && limit > 0 && chase) {
+        const bpo = card.format.ballsPerOver > 0 ? card.format.ballsPerOver : DEFAULT_BALLS_PER_OVER;
+        const left = notationToLegalBalls(limit, bpo) - chase.total.legalBalls;
+        if (left > 0) cricketMargin.ballsRemaining = left;
+      }
+    }
+  }
+  return {
+    ...base,
+    summary: neutralResultSummary({
+      sport: "cricket",
+      homeName: nameOf("home"),
+      awayName: nameOf("away"),
+      winner,
+      method: cardMethod,
+      cricketMargin
+    })
+  };
 }
 
 // ../medicoach-wt-sc-correction/packages/types/src/cricket-summary/limits.ts
@@ -962,7 +1163,8 @@ function resultCheck(summary) {
     );
   }
   if (noResult && inns.length === 2 && !abandonedInnings) {
-    problems.push("Both innings were completed, so this was not a no result. Record the result, or mark the innings that was cut short as abandoned");
+    const chosen = method === "abandoned" ? "it wasn't abandoned" : "it wasn't a no result";
+    problems.push(`Both innings were completed, so ${chosen}. Record the result, or mark the innings that was cut short as abandoned`);
   }
   if (method === "run-rate" && chaseWon) problems.push("The chase reached its target, so the runs decide this match: record it as normal");
   if (summary.tier !== "full") problems.push("Result and loads summaries are not supported yet: enter the full scorecard");
@@ -1475,7 +1677,7 @@ function summaryEditorStatus(draft, names) {
 }
 var joinWords = (xs) => xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`;
 var sentence = (s) => `${s.trim().replace(/[.\s]+$/, "")}.`;
-var plural2 = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+var plural3 = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 function summaryConfirmBlockers(draft, names) {
   const status = summaryEditorStatus(draft, names);
   if (status.confirmable) return [];
@@ -1513,7 +1715,7 @@ function summaryConfirmBlockers(draft, names) {
         push(`${block}-rows`, block, `${who(g)} isn't finished`, `Add ${joinWords(g.fields)} on the ${card}, or remove the row if they ${didnt}.`);
       } else if (list.length > 1) {
         const each = list.map((g) => `${who(g).replace(/^./, (c) => c.toUpperCase())} needs ${joinWords(g.fields)}`).join("; ");
-        push(`${block}-rows`, block, `${plural2(list.length, kind)} aren't finished`, `${each}. Finish them on the ${card}, or remove the rows for anyone who ${didnt}.`);
+        push(`${block}-rows`, block, `${plural3(list.length, kind)} aren't finished`, `${each}. Finish them on the ${card}, or remove the rows for anyone who ${didnt}.`);
       }
     };
     rows("batter", "batting", "Batting card", "didn't bat");
@@ -1533,7 +1735,7 @@ function summaryConfirmBlockers(draft, names) {
             "runs",
             "batting",
             "runs don't add up",
-            `Batting runs plus extras add up to ${allocated} but the total is ${total} \u2014 ${plural2(Math.abs(diff), "run")} ${diff > 0 ? "short" : "too many"}. Check the batting scores or extras.`
+            `Batting runs plus extras add up to ${allocated} but the total is ${total} \u2014 ${plural3(Math.abs(diff), "run")} ${diff > 0 ? "short" : "too many"}. Check the batting scores or extras.`
           );
           break;
         }
@@ -1727,75 +1929,6 @@ function sheetPlayerInUse(draft, side, playerId) {
     }
     return inn.bowling.some((b) => b.playerId === playerId && !isBlankSheetRow(b)) || inn.wicketKeeperId === playerId || inn.batting.some((b) => b.bowlerId === playerId || (b.fielderIds ?? []).includes(playerId));
   });
-}
-
-// ../medicoach-wt-sc-correction/packages/types/src/limited-overs/terminal-outcome.ts
-var isRunRateParBasis = (b) => b === "run-rate";
-var isScorerSide = (s) => s === "team" || s === "opponent";
-var isParValue = (p) => typeof p === "number" && Number.isFinite(p) && p >= 0;
-var otherScorerSide = (s) => s === "team" ? "opponent" : "team";
-function cricketAbandonReasonOf(e) {
-  if (!e || typeof e !== "object") return void 0;
-  const ev = e;
-  const other = typeof ev.interruptionReasonOther === "string" ? ev.interruptionReasonOther.trim() : "";
-  const base = typeof ev.interruptionReason === "string" ? ev.interruptionReason.trim() : "";
-  const reason = base === "Other" && other ? other : base || other;
-  return reason || void 0;
-}
-function readMarker(e, inningsNumber, eventIndex) {
-  if (!e || typeof e !== "object") return null;
-  const ev = e;
-  if (isScorerSide(ev.forfeitedSide)) {
-    return {
-      kind: "walkover",
-      forfeitedSide: ev.forfeitedSide,
-      winnerSide: otherScorerSide(ev.forfeitedSide),
-      ...typeof ev.walkoverWinnerName === "string" && ev.walkoverWinnerName.trim() ? { winnerName: ev.walkoverWinnerName.trim() } : {},
-      inningsNumber,
-      eventIndex
-    };
-  }
-  if (ev.abandonedTie === true) {
-    const reason = cricketAbandonReasonOf(ev);
-    return { kind: "abandoned-tie", ...reason ? { reason } : {}, inningsNumber, eventIndex };
-  }
-  if (isParValue(ev.terminalDlsPar)) {
-    return {
-      kind: "dls-par",
-      par: Math.trunc(ev.terminalDlsPar),
-      ...isRunRateParBasis(ev.terminalParBasis) ? { basis: "run-rate" } : {},
-      inningsNumber,
-      eventIndex
-    };
-  }
-  if (ev.terminalNoResult === true) {
-    const reason = cricketAbandonReasonOf(ev);
-    return { kind: "no-result", ...reason ? { reason } : {}, inningsNumber, eventIndex };
-  }
-  return null;
-}
-function readTerminalOutcomeFromDeliveries(deliveries, inningsNumber = 1) {
-  if (!Array.isArray(deliveries)) return null;
-  for (let i = deliveries.length - 1; i >= 0; i--) {
-    const read = readMarker(deliveries[i], inningsNumber, i);
-    if (read) return read;
-  }
-  return null;
-}
-function readCricketTerminalOutcome(data) {
-  if (!data || data.matchFormat === "time") return null;
-  const second = readTerminalOutcomeFromDeliveries(data.secondInnings?.deliveries, 2);
-  if (second) return second;
-  const honoured = (read) => read && !(read.kind === "dls-par" && read.inningsNumber < 2) ? read : null;
-  const first = honoured(readTerminalOutcomeFromDeliveries(data.firstInnings?.deliveries, 1));
-  if (first) return first;
-  if (Array.isArray(data.innings)) {
-    for (let i = data.innings.length - 1; i >= 0; i--) {
-      const read = honoured(readTerminalOutcomeFromDeliveries(data.innings[i]?.deliveries, i + 1));
-      if (read) return read;
-    }
-  }
-  return null;
 }
 
 // ../medicoach-wt-sc-correction/packages/types/src/time-cricket.ts
@@ -6258,9 +6391,11 @@ function probes() {
   badId.innings[1].batting[0].playerId = "u9";
   const noResult = balanced();
   noResult.result = { method: "no-result" };
+  const abandoned = balanced();
+  abandoned.result = { method: "abandoned" };
   const dls = balanced();
   dls.result = { method: "dls" };
-  return [balanced(), unbalanced, noWho, badId, noResult, dls, newSummaryDraft({ oversPerSide: 20, teamSheet: [] })];
+  return [balanced(), unbalanced, noWho, badId, noResult, abandoned, dls, newSummaryDraft({ oversPerSide: 20, teamSheet: [] })];
 }
 function summaryValidatorProbe() {
   const verdicts = probes().map((d) => {
@@ -6342,6 +6477,7 @@ export {
   summarySheetsFromMatch,
   summaryToCards,
   summaryValidatorProbe,
+  summaryWireResult,
   teamSheetPickerList,
   updateExtras,
   updateFormat,
@@ -6357,4 +6493,4 @@ export {
  * sha256 (hex) of this bundle's `summaryValidatorProbe()`, computed when it was vendored —
  * compare with the §9 prefill's `validatorSha`.
  */
-export const VALIDATOR_SHA = "3152f33702a57712f69423d934771bcaa87395920430f70209141923dfb40e7c";
+export const VALIDATOR_SHA = "702fe3e1cfd39e198d5d3cec375f83c0d3209a0e87fa8779a83eb21a39c32df8";

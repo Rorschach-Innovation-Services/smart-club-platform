@@ -794,7 +794,10 @@ Body:
   "replay": false
 } }
 ```
-- `resultText`: the card's own result line, with the fixture's side names.
+- `resultText`: the card's result line in §1's `summary` wording ("X won by 5 runs (DLS)", "X won by 3
+  wickets (12 balls remaining)", "Abandoned", "No result"), with the fixture's side names. It is the
+  vendored module's `summaryWireResult(card, { us: sides.us, them: sides.them, scoringSide }).summary`,
+  so the dialog can show the admin these exact words before saving.
 - `previousResultText`: §1's `summary` for the fixture before the correction (null when it had no result).
 - `result`: the fixture's result exactly as §1 `/changes` emits it after the correction — the same
   score formatting ("184/6 (20)", "178 all out (19.2)"), `winner`, `method` and `summary` — with
