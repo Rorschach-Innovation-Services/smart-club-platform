@@ -852,6 +852,21 @@ export const CorrectionPrefillSchema = z.object({
   origin: z.enum(['summary', 'live', 'manual', 'none']),
   openScorerDraft: z.boolean(),
   overridden: z.boolean(),
+  /**
+   * The office's ruling in force, or null. Additive (§9): an older medicoach leaves it out, read
+   * as null.
+   */
+  override: z
+    .object({
+      summary: z.string().nullable(),
+      note: z.string().nullable(),
+      at: z.string(),
+      by: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  /** Locked without a ruling: confirming unlocks it. Additive (§9): absent ⇒ false. */
+  staleLock: z.boolean().default(false),
   currentResult: z
     .object({
       summary: z.string(),

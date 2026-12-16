@@ -9631,23 +9631,58 @@ export async function putUser(user: UserProfile): Promise<void> {
 /**
  * Set the user's display name (already normalised) on the USER# META item, and nothing else:
  * a targeted update, so it never races a membership change the way a whole-profile put would.
- * Only an existing profile is updated (`attribute_exists(pk)`). Returns whether it was written.
+ * An existing profile is updated (`attribute_exists(pk)`). Returns whether it was written.
+ *
+ * With `createAs`, a MISSING profile is created to hold the name — conditionally
+ * (`attribute_not_exists(pk)`), so it can never replace a profile written meanwhile, and with NO
+ * memberships: access is granted by invites and the token, never by this write (a profile
+ * deleted by an offboard while the token was still valid must not come back with its access).
+ * A profile can be missing for a caller the token alone admits — the offline stack's dev-auth
+ * identities, which no invite ever wrote. If the create loses a race, the update is retried once.
  */
-export async function setUserDisplayName(sub: string, displayName: string): Promise<boolean> {
+export async function setUserDisplayName(
+  sub: string,
+  displayName: string,
+  createAs?: { email: string },
+): Promise<boolean> {
+  const update = async () => {
+    try {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: userKey(sub),
+          UpdateExpression: 'SET displayName = :n',
+          ConditionExpression: 'attribute_exists(pk)',
+          ExpressionAttributeValues: { ':n': displayName },
+        }),
+      );
+      return true;
+    } catch (err) {
+      if (isCcf(err)) return false;
+      throw err;
+    }
+  };
+  if (await update()) return true;
+  if (!createAs) return false;
+  const profile: UserProfile = {
+    sub,
+    email: createAs.email,
+    memberships: [],
+    onboardingSeen: {},
+    displayName,
+  };
   try {
     await ddb.send(
-      new UpdateCommand({
+      new PutCommand({
         TableName: TABLE,
-        Key: userKey(sub),
-        UpdateExpression: 'SET displayName = :n',
-        ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: { ':n': displayName },
+        Item: { ...userKey(sub), ...profile },
+        ConditionExpression: 'attribute_not_exists(pk)',
       }),
     );
     return true;
   } catch (err) {
-    if (isCcf(err)) return false;
-    throw err;
+    if (!isCcf(err)) throw err;
+    return update();
   }
 }
 

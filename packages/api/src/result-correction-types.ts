@@ -22,6 +22,18 @@ export interface CorrectionWindow {
 /** Where the prefilled draft came from. */
 export type CorrectionOrigin = 'summary' | 'live' | 'manual' | 'none';
 
+/** The union office's ruling on a result in medicoach (§9 prefill `override`). */
+export interface CorrectionOverride {
+  /** The result line the ruling set, e.g. "Alpha CC won (awarded)". */
+  summary: string | null;
+  /** The office's reason, as typed. */
+  note: string | null;
+  /** When it was set (ISO). */
+  at: string;
+  /** Who set it (a name), when medicoach knows. */
+  by: string | null;
+}
+
 /** §9 GET `data`, and the body of smart club's GET …/result/correction (passed through). */
 export interface ResultCorrectionPrefill {
   externalRef: string;
@@ -51,6 +63,17 @@ export interface ResultCorrectionPrefill {
   openScorerDraft: boolean;
   /** The result was set by the union office in medicoach (an admin override). */
   overridden: boolean;
+  /**
+   * The union office's ruling in force (an admin override), with who set it and why; null when
+   * none. Absent from an older medicoach: smart club's API fills null (then `overridden` alone
+   * says whether there is one).
+   */
+  override: CorrectionOverride | null;
+  /**
+   * The result is locked in medicoach without a ruling (a stale lock): confirming unlocks it.
+   * Absent from an older medicoach: smart club's API fills false.
+   */
+  staleLock: boolean;
   currentResult: {
     summary: string;
     winner: 'home' | 'away' | 'tie' | 'none';
@@ -144,7 +167,9 @@ export type SmartClubCorrectionErrorCode =
   /** 409: outside fixture day → day + 8 (SAST), or the fixture has no date. `window` rides along. */
   | 'correction_window_closed'
   /** 502: medicoach could not be reached, or answered outside the contract. */
-  | 'medicoach_unreachable';
+  | 'medicoach_unreachable'
+  /** 502: medicoach refused smart club's signature (401/403): the connection is misconfigured. */
+  | 'medicoach_auth_failed';
 
 /**
  * An error body from either correction route: `{ error, code, ...extra }`. Extras by code:

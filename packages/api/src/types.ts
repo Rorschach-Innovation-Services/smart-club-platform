@@ -1514,6 +1514,18 @@ export interface PendingCorrectionConfirmation {
   expectedRecordedAt: string;
   /** Medicoach's result text for the corrected card. */
   resultText: string;
+  /**
+   * The corrected result as medicoach answered it (scores, winner, method, line). While the row
+   * is unapplied (the sync has not stored it yet), the NEXT correction's audit "before" is this,
+   * not the stale result smart club still holds. Absent on rows written before it was stored.
+   */
+  result?: {
+    homeScore: string | null;
+    awayScore: string | null;
+    winner: string | null;
+    method: string | null;
+    summary: string | null;
+  };
   /** Set once the corrected result landed and was confirmed (the item is kept as the marker). */
   appliedAt?: string;
   /** `recordedAt` of the result it confirmed. */

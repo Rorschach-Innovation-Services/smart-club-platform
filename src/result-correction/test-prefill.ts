@@ -92,6 +92,8 @@ export function testPrefill(over: Partial<ResultCorrectionPrefill> = {}): Result
     origin: 'summary',
     openScorerDraft: false,
     overridden: false,
+    override: null,
+    staleLock: false,
     currentResult: { summary: 'Alpha CC won by 20 runs', winner: 'home', method: 'normal' },
     validatorSha: VALIDATOR_SHA,
     ...over,

@@ -116,6 +116,7 @@ import { MedicoachSyncError } from './medicoach-sync/puller.js';
 import {
   correctionWindow,
   getCorrectionPrefill,
+  MedicoachCorrectionAuthError,
   MedicoachCorrectionError,
   MedicoachCorrectionUnavailableError,
   submitCorrection,
@@ -8887,7 +8888,8 @@ app.delete('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async
  * fixture whose result medicoach owns (409 `fixture_not_synced`) and a configured medicoach
  * connection (409 `medicoach_not_configured`). Medicoach's own refusals pass through with
  * their HTTP status and `code` (plus `problems` / `reconcile` / `rev` / `window`); medicoach
- * unreachable or off-contract is 502 `medicoach_unreachable`.
+ * unreachable or off-contract is 502 `medicoach_unreachable`; medicoach refusing smart club's
+ * signature (401/403: a wrong shared secret) is 502 `medicoach_auth_failed`, reported to Sentry.
  */
 async function correctionTarget(tenant: string, seriesId: string, fixtureId: string) {
   const config = await repo.getTenantConfig(tenant);
@@ -8897,9 +8899,9 @@ async function correctionTarget(tenant: string, seriesId: string, fixtureId: str
     });
   const series = await repo.getSeries(tenant, seriesId);
   if (!series) throw new HttpError(404, 'series not found');
-  const fixture = ((series.fixtures ?? []) as Array<IdentityFixture & { id?: unknown }>).find(
-    (f) => f?.id === fixtureId,
-  );
+  const fixture = (
+    (series.fixtures ?? []) as Array<IdentityFixture & { id?: unknown; dateTbc?: boolean }>
+  ).find((f) => f?.id === fixtureId);
   if (!fixture) throw new HttpError(404, 'fixture not found');
   if (!seriesIsSyncMapped(tenant, series, config))
     throw new HttpError(409, "medicoach doesn't keep this fixture's result", {
@@ -8915,6 +8917,16 @@ async function correctionTarget(tenant: string, seriesId: string, fixtureId: str
 
 /** Medicoach's refusal → the same status and code; anything else → 502. */
 function correctionHttpError(err: unknown): never {
+  if (err instanceof MedicoachCorrectionAuthError) {
+    // Never the admin's doing, and every correction fails until the secret is fixed: page us.
+    Sentry.captureException(err, {
+      level: 'error',
+      tags: { feature: 'result-correction', medicoachStatus: String(err.status) },
+    });
+    throw new HttpError(502, "medicoach refused smart club's credentials — nothing was changed", {
+      code: 'medicoach_auth_failed',
+    });
+  }
   if (err instanceof MedicoachCorrectionError)
     throw new HttpError(err.status, err.message, { ...err.extra, code: err.code });
   if (err instanceof MedicoachCorrectionUnavailableError)
@@ -8928,7 +8940,7 @@ function correctionHttpError(err: unknown): never {
 /** The prefill: what medicoach knows about the fixture's result, for the editor. */
 app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
   const ra = c.get('requestAuth')!;
-  const { ref, deps } = await correctionTarget(
+  const { ref, deps, fixture } = await correctionTarget(
     ra.tenant,
     c.req.param('id'),
     c.req.param('fixtureId'),
@@ -8939,7 +8951,13 @@ app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async
       throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
         code: 'medicoach_not_configured',
       });
-    return c.json(res.data satisfies ResultCorrectionPrefill);
+    // A fixture whose date is still TBC has no match day here, whatever placeholder date
+    // medicoach holds: smart club's window is closed (the submit refuses it too), so the editor
+    // opens read only, saying why.
+    const data: ResultCorrectionPrefill = fixture.dateTbc
+      ? { ...res.data, window: correctionWindow(fixture.date, new Date(), true) }
+      : res.data;
+    return c.json(data);
   } catch (err) {
     return correctionHttpError(err);
   }
@@ -8980,33 +8998,49 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
     throw new HttpError(400, 'actorName must be text');
   const actorName = typeof body.actorName === 'string' ? normalizeDisplayName(body.actorName) : '';
   const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
-  const window = correctionWindow(fixture.date);
+  const window = correctionWindow(fixture.date, new Date(), fixture.dateTbc === true);
   if (!window.open)
     throw new HttpError(
       409,
-      fixture.date
+      window.closesAt
         ? 'results can be corrected from the match day until 7 days after it'
-        : 'this fixture has no date, so its result cannot be corrected here',
+        : "this fixture has no confirmed date, so its result can't be corrected here",
       { code: 'correction_window_closed', window },
     );
   // The audit's "before": the result smart club holds now, snapshotted per idempotency key
   // BEFORE medicoach is asked. A retry with the same key keeps the first snapshot, so a lost
   // answer followed by the cron storing the corrected result cannot turn "before" into "after".
-  const held = await repo.getFixtureResult(ra.tenant, seriesId, fixtureId);
+  // Back-to-back corrections: while the previous correction (another key) has not synced yet,
+  // what medicoach holds — and what this one replaces — is THAT correction's result, not the
+  // stale one smart club still stores. Its pending row carries it.
+  const [held, previous] = await Promise.all([
+    repo.getFixtureResult(ra.tenant, seriesId, fixtureId),
+    repo.getPendingCorrection(ra.tenant, seriesId, fixtureId),
+  ]);
+  const unsynced =
+    previous &&
+    !previous.appliedAt &&
+    previous.result &&
+    previous.idempotencyKey !== body.idempotencyKey &&
+    !(held?.recordedAt && isoInstant(held.recordedAt) >= previous.expectedRecordedAt)
+      ? previous
+      : null;
   const intent = await repo.putCorrectionIntent(ra.tenant, {
     seriesId,
     fixtureId,
     idempotencyKey: body.idempotencyKey,
-    before: held
-      ? {
-          homeScore: held.homeScore ?? null,
-          awayScore: held.awayScore ?? null,
-          winner: held.winner ?? null,
-          method: held.method ?? null,
-          summary: held.summary ?? null,
-          recordedAt: held.recordedAt ?? null,
-        }
-      : null,
+    before: unsynced?.result
+      ? { ...unsynced.result, recordedAt: unsynced.expectedRecordedAt }
+      : held
+        ? {
+            homeScore: held.homeScore ?? null,
+            awayScore: held.awayScore ?? null,
+            winner: held.winner ?? null,
+            method: held.method ?? null,
+            summary: held.summary ?? null,
+            recordedAt: held.recordedAt ?? null,
+          }
+        : null,
     at: now(),
   });
   const email = ra.email || 'unknown';
@@ -9045,7 +9079,7 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         .catch((e: unknown) => Sentry.captureException(e));
     return correctionHttpError(err);
   }
-  if (actorName) await rememberDisplayName(ra.sub, actorName);
+  if (actorName) await rememberDisplayName(ra.sub, ra.email, actorName);
   // The pending "confirmed for the admin" names the EXACT result medicoach stamped
   // (`result.recordedAt`): only that result is ever confirmed in the admin's name. No result
   // (§1 would report none) ⇒ nothing to confirm. The row is also the audit's once-only marker:
@@ -9069,6 +9103,13 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
         correctedBy: email,
         expectedRecordedAt: isoInstant(outcome.result.recordedAt),
         resultText: outcome.resultText,
+        result: {
+          homeScore: outcome.result.homeScore,
+          awayScore: outcome.result.awayScore,
+          winner: outcome.result.winner,
+          method: outcome.result.method,
+          summary: outcome.result.summary,
+        },
       }));
     if (ours)
       audit = await repo.markPendingCorrectionAudited(
@@ -9097,13 +9138,16 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
 
 /**
  * Keep the name an admin gave in the correction dialog on their profile (`displayName`), so the
- * next correction prefills it. Best effort, after medicoach accepted the correction: a failure
- * only means the name is asked for again. Written only when it differs.
+ * next correction prefills it (GET /me). Best effort, after medicoach accepted the correction: a
+ * failure only means the name is asked for again. Written only when it differs. A caller with
+ * no profile yet (one the token alone admits, e.g. the offline stack's dev-auth admins) gets a
+ * membership-less profile holding the name — see `repo.setUserDisplayName`.
  */
-async function rememberDisplayName(sub: string, displayName: string): Promise<void> {
+async function rememberDisplayName(sub: string, email: string, displayName: string) {
   try {
     const user = await repo.getUser(sub);
-    if (user && user.displayName !== displayName) await repo.setUserDisplayName(sub, displayName);
+    if (user?.displayName === displayName) return;
+    await repo.setUserDisplayName(sub, displayName, { email });
   } catch (err) {
     Sentry.captureException(err);
   }

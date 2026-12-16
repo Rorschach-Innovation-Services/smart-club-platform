@@ -110,6 +110,8 @@ const series = (id: string, over: Partial<Series> = {}) =>
       { id: 'f1', round: 1, date: sastDate(-1), time: '10:00', home: 'a', away: 'b' },
       { id: 'f-old', round: 1, date: sastDate(-8), time: '10:00', home: 'b', away: 'a' },
       { id: 'f-undated', round: 2, time: '10:00', home: 'a', away: 'b' },
+      // A placeholder date (TBC): yesterday on paper, but not a day the game was played.
+      { id: 'f-tbc', round: 3, date: sastDate(-1), dateTbc: true, home: 'b', away: 'a' },
     ],
     kind: 'series',
     approved: true,
@@ -347,6 +349,16 @@ describe('the correction window (SAST, fixture day → day + 8)', () => {
     });
     assert.equal(correction.correctionWindow('not-a-date').open, false);
   });
+
+  test('a date still TBC is closed like an undated one, whatever the placeholder says', () => {
+    const now = new Date('2026-12-06T10:00:00.000Z');
+    assert.equal(correction.correctionWindow('2026-12-05', now).open, true);
+    assert.deepEqual(correction.correctionWindow('2026-12-05', now, true), {
+      opensAt: null,
+      closesAt: null,
+      open: false,
+    });
+  });
 });
 
 /* ───────────────────────────── Guards ───────────────────────────── */
@@ -416,6 +428,23 @@ describe('guards', () => {
     assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
   });
 
+  test('a fixture whose date is TBC is closed: the submit is refused before medicoach is asked, and the prefill reads closed', async () => {
+    const tbc = await json<{
+      code: string;
+      error: string;
+      window: { opensAt: null; closesAt: null; open: boolean };
+    }>(call('POST', correctionPath('f-tbc'), draftBody('key-tbc-0001')), 409);
+    assert.equal(tbc.code, 'correction_window_closed');
+    assert.deepEqual(tbc.window, { opensAt: null, closesAt: null, open: false });
+    assert.match(tbc.error, /no confirmed date/);
+    assert.equal(seen.length, 0);
+    // Medicoach, holding the placeholder day, would call the window open: smart club's wins.
+    const ref = `smartclub:${T}:fixture:s-cor:f-tbc`;
+    reply = () => ({ status: 200, body: { data: prefill(ref) } });
+    const body = await json<{ window: unknown }>(call('GET', correctionPath('f-tbc')));
+    assert.deepEqual(body.window, { opensAt: null, closesAt: null, open: false });
+  });
+
   test('a malformed body is a 400 (draft, rev, idempotency key, overwrite flag)', async () => {
     for (const bad of [
       { rev: 3, idempotencyKey: 'key-bad-0001' },
@@ -441,7 +470,8 @@ describe('the prefill', () => {
     const ref = `smartclub:${T}:fixture:s-cor:f1`;
     reply = () => ({ status: 200, body: { data: prefill(ref) } });
     const body = await json(call('GET', correctionPath('f1')));
-    assert.deepEqual(body, prefill(ref));
+    // An older medicoach leaves out the additive §9 fields: read as no ruling, no stale lock.
+    assert.deepEqual(body, { ...prefill(ref), override: null, staleLock: false });
     assert.equal(seen.length, 1);
     assert.equal(seen[0].method, 'GET');
     assert.equal(seen[0].signed, true);
@@ -449,6 +479,25 @@ describe('the prefill', () => {
       seen[0].url,
       `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction?tenant=${T}`,
     );
+  });
+
+  test('the ruling in force and the stale lock pass through as medicoach sent them', async () => {
+    const ref = `smartclub:${T}:fixture:s-cor:f1`;
+    const override = {
+      summary: 'Alpha CC won (awarded)',
+      note: 'Beta CC fielded an ineligible player',
+      at: '2026-12-14T08:00:00.000Z',
+      by: 'Union Office',
+    };
+    reply = () => ({
+      status: 200,
+      body: { data: { ...prefill(ref), overridden: true, override, staleLock: true } },
+    });
+    const body = await json<{ override: unknown; staleLock: boolean }>(
+      call('GET', correctionPath('f1')),
+    );
+    assert.deepEqual(body.override, override);
+    assert.equal(body.staleLock, true);
   });
 
   test("medicoach's 409 passes through with its code; an off-contract answer is 502", async () => {
@@ -753,6 +802,29 @@ describe('medicoach refusals pass through', () => {
   });
 });
 
+describe("medicoach refuses smart club's signature (a wrong shared secret)", () => {
+  for (const status of [401, 403])
+    test(`${status} → 502 medicoach_auth_failed on the prefill and the submit; nothing written`, async () => {
+      const entriesBefore = await correctEntryCount('s-cor#f1');
+      const pendingBefore = await repo.getPendingCorrection(T, 's-cor', 'f1');
+      reply = () => ({ status, body: { error: 'bad signature', code: 'UNAUTHORIZED' } });
+      for (const [m, b] of [
+        ['GET', undefined],
+        ['POST', draftBody(`key-auth-${status}`)],
+      ] as const) {
+        const body = await json<{ code: string; error: string }>(
+          call(m, correctionPath('f1'), b),
+          502,
+        );
+        assert.equal(body.code, 'medicoach_auth_failed', m);
+        assert.match(body.error, /nothing was changed/);
+      }
+      assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+      assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
+      assert.equal(await correctEntryCount('s-cor#f1'), entriesBefore);
+    });
+});
+
 describe("the actor: the admin's name, not their email", () => {
   const ADMIN2 = devAuth('sub-admin-2', 'second@union.test', [
     { tenantId: T, role: 'admin', clubIds: [] },
@@ -810,7 +882,7 @@ describe("the actor: the admin's name, not their email", () => {
     assert.equal((await repo.getUser('sub-admin'))?.displayName, 'N'.repeat(80));
   });
 
-  test('no name (or a blank one) falls back to the email; a profile that does not exist is not created', async () => {
+  test('no name (or a blank one) falls back to the email and saves nothing', async () => {
     reply = () => ({ status: 200, body: outcome() });
     await json(
       call(
@@ -821,6 +893,12 @@ describe("the actor: the admin's name, not their email", () => {
       ),
     );
     assert.deepEqual(actorSent(), { name: 'second@union.test', email: 'second@union.test' });
+    assert.equal(await repo.getUser('sub-admin-2'), null);
+  });
+
+  test('an admin with no profile yet (the token alone admits them) gets one holding the name, with no memberships; /me prefills it next time', async () => {
+    reply = () => ({ status: 200, body: outcome() });
+    assert.equal(await repo.getUser('sub-admin-2'), null);
     await json(
       call(
         'POST',
@@ -830,7 +908,60 @@ describe("the actor: the admin's name, not their email", () => {
       ),
     );
     assert.equal(actorSent().name, 'Second Admin');
-    assert.equal(await repo.getUser('sub-admin-2'), null);
+    const created = await repo.getUser('sub-admin-2');
+    assert.equal(created?.displayName, 'Second Admin');
+    assert.equal(created?.email, 'second@union.test');
+    // Access comes from invites and the token, never from this write.
+    assert.deepEqual(created?.memberships, []);
+    const me = await json<{ displayName?: string }>(call('GET', '/me', undefined, ADMIN2));
+    assert.equal(me.displayName, 'Second Admin');
+    // The next name replaces it in place.
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0007', { actorName: 'Second A. Admin' }),
+        ADMIN2,
+      ),
+    );
+    assert.equal((await repo.getUser('sub-admin-2'))?.displayName, 'Second A. Admin');
+  });
+
+  test("saving the name never touches an existing profile's memberships", async () => {
+    const before = await repo.getUser('sub-admin');
+    reply = () => ({ status: 200, body: outcome() });
+    await json(
+      call(
+        'POST',
+        correctionPath('f1', 's-actor'),
+        draftBody('key-actor-0008', { actorName: 'Thandi Mokoena' }),
+      ),
+    );
+    const after = await repo.getUser('sub-admin');
+    assert.equal(after?.displayName, 'Thandi Mokoena');
+    assert.deepEqual(after?.memberships, before?.memberships);
+    assert.ok((after?.memberships ?? []).length > 0);
+  });
+
+  test('a profile created meanwhile is never replaced: setUserDisplayName only creates a MISSING one', async () => {
+    await repo.putUser({
+      sub: 'sub-race',
+      email: 'race@union.test',
+      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
+      onboardingSeen: { fixtures: true },
+    } as Parameters<typeof repo.putUser>[0]);
+    assert.equal(
+      await repo.setUserDisplayName('sub-race', 'Race Admin', { email: 'other@x.test' }),
+      true,
+    );
+    const u = await repo.getUser('sub-race');
+    assert.equal(u?.displayName, 'Race Admin');
+    assert.equal(u?.email, 'race@union.test');
+    assert.equal(u?.memberships.length, 1);
+    assert.deepEqual(u?.onboardingSeen, { fixtures: true });
+    // Without `createAs` a missing profile stays missing.
+    assert.equal(await repo.setUserDisplayName('sub-none', 'Nobody'), false);
+    assert.equal(await repo.getUser('sub-none'), null);
   });
 
   test('a non-text actorName is a 400 and medicoach is never asked', async () => {
@@ -960,6 +1091,89 @@ describe('partial failures and delayed retries', () => {
     const entries = await corrections('s-stale#f1');
     assert.equal(entries.length, 2);
     assert.equal(withDiff(entries).length, 2);
+  });
+
+  test('back to back before a sync: the second correction\'s "before" is the first correction\'s result, not the stale one held', async () => {
+    await repo.putSeries(T, series('s-b2b'));
+    await repo.putFixtureResultIfNewer(T, stored('s-b2b', 'f1', R0));
+    // 1st correction: Beta CC won by 2 runs (not synced back yet).
+    reply = () => ({ status: 200, body: outcome() });
+    await json(call('POST', correctionPath('f1', 's-b2b'), draftBody('key-b2b-0001')));
+    const pending = await repo.getPendingCorrection(T, 's-b2b', 'f1');
+    assert.equal(pending?.appliedAt, undefined);
+    // The pending row keeps the corrected result it is waiting for.
+    assert.deepEqual(pending?.result, {
+      homeScore: '148/8 (20)',
+      awayScore: '150/7 (20)',
+      winner: 'away',
+      method: 'normal',
+      summary: 'Beta CC won by 2 runs',
+    });
+    // 2nd correction straight after, before any sync: Beta CC won by 3 wickets.
+    reply = () => ({
+      status: 200,
+      body: outcome({
+        resultText: 'Beta CC won by 3 wickets',
+        previousResultText: null,
+        result: {
+          recordedAt: '2026-12-14T09:30:00Z',
+          homeScore: '148/8 (20)',
+          awayScore: '149/7 (19.2)',
+          winner: 'away',
+          method: 'normal',
+          summary: 'Beta CC won by 3 wickets',
+        },
+      }),
+    });
+    await json(call('POST', correctionPath('f1', 's-b2b'), draftBody('key-b2b-0002')));
+    const snap = await repo.getCorrectionIntent(T, 's-b2b', 'f1', 'key-b2b-0002');
+    assert.deepEqual(snap?.before, {
+      homeScore: '148/8 (20)',
+      awayScore: '150/7 (20)',
+      winner: 'away',
+      method: 'normal',
+      summary: 'Beta CC won by 2 runs',
+      recordedAt: R1,
+    });
+    const entries = await corrections('s-b2b#f1');
+    assert.equal(entries.length, 2);
+    const second = entries.find((c) =>
+      c.some((x) => x.field === 'summary' && x.to === 'Beta CC won by 3 wickets'),
+    )!;
+    const byField = new Map(second.map((c) => [c.field, c]));
+    // One consistent "before": the first correction's line AND its scores.
+    assert.deepEqual(byField.get('summary'), {
+      field: 'summary',
+      from: 'Beta CC won by 2 runs',
+      to: 'Beta CC won by 3 wickets',
+    });
+    assert.deepEqual(byField.get('awayScore'), {
+      field: 'awayScore',
+      from: '150/7 (20)',
+      to: '149/7 (19.2)',
+    });
+    // homeScore and winner did not change between the two corrections: not listed.
+    assert.equal(byField.get('homeScore'), undefined);
+    assert.equal(byField.get('winner'), undefined);
+  });
+
+  test('once the previous correction has synced, "before" is the result held again', async () => {
+    await repo.putSeries(T, series('s-b2b-synced'));
+    await repo.putFixtureResultIfNewer(T, stored('s-b2b-synced', 'f1', R0));
+    reply = () => ({ status: 200, body: outcome() });
+    await json(call('POST', correctionPath('f1', 's-b2b-synced'), draftBody('key-b2s-0001')));
+    // The sync stores a newer result than the correction's (a scorer edited it since).
+    await repo.putFixtureResultIfNewer(T, {
+      ...stored('s-b2b-synced', 'f1', '2026-12-14T10:00:00.000Z'),
+      summary: 'Scorer: Alpha CC won by 1 run',
+    });
+    reply = () => ({
+      status: 200,
+      body: outcome({ result: correctedResult('2026-12-14T11:00:00Z') }),
+    });
+    await json(call('POST', correctionPath('f1', 's-b2b-synced'), draftBody('key-b2s-0002')));
+    const snap = await repo.getCorrectionIntent(T, 's-b2b-synced', 'f1', 'key-b2s-0002');
+    assert.equal(snap?.before?.summary, 'Scorer: Alpha CC won by 1 run');
   });
 
   test('a lost answer, the cron storing the corrected result, then the retry: "before" is the ORIGINAL result', async () => {

@@ -11,7 +11,8 @@
  *  - 2xx with a body that matches §9 → `{ status: 'ok', data }`;
  *  - a §9 error body (`{ error, code, ...extra }`, any 4xx) → `MedicoachCorrectionError`
  *    carrying medicoach's HTTP status, code and extras, for the route to pass through;
- *  - unreachable, a timeout, 5xx/401/503, or a body outside the contract →
+ *  - 401/403 (medicoach refused our signature or secret) → `MedicoachCorrectionAuthError`;
+ *  - unreachable, a timeout, 5xx, or a body outside the contract →
  *    `MedicoachCorrectionUnavailableError` (technical text only).
  *
  * PERSONAL DATA: the draft and the prefill carry player names. Never log a body.
@@ -74,6 +75,17 @@ export class MedicoachCorrectionError extends Error {
   ) {
     super(message);
     this.name = 'MedicoachCorrectionError';
+  }
+}
+
+/**
+ * Medicoach refused smart club itself (401/403): the shared secret or the signature is wrong, so
+ * no correction can work until someone fixes the connection. Nothing was changed in medicoach.
+ */
+export class MedicoachCorrectionAuthError extends Error {
+  constructor(public status: number) {
+    super(`medicoach refused smart club's signature (HTTP ${status})`);
+    this.name = 'MedicoachCorrectionAuthError';
   }
 }
 
@@ -145,8 +157,8 @@ async function send(deps: CorrectionClientDeps, pq: string, init: RequestInit): 
 }
 
 /**
- * A 2xx body, or a thrown error: a §9 error body on a 4xx (other than 401) becomes a
- * `MedicoachCorrectionError`; anything else is "unavailable".
+ * A 2xx body, or a thrown error: 401/403 is `MedicoachCorrectionAuthError`; a §9 error body on
+ * any other 4xx becomes a `MedicoachCorrectionError`; anything else is "unavailable".
  */
 async function readBody(res: Response): Promise<unknown> {
   let body: unknown;
@@ -162,8 +174,9 @@ async function readBody(res: Response): Promise<unknown> {
       );
     return body;
   }
-  // 401 is our signature/secret, never the admin's doing; 5xx is medicoach's.
-  if (res.status >= 400 && res.status < 500 && res.status !== 401) {
+  // 401/403 is our signature/secret, never the admin's doing; 5xx is medicoach's.
+  if (res.status === 401 || res.status === 403) throw new MedicoachCorrectionAuthError(res.status);
+  if (res.status >= 400 && res.status < 500) {
     const err = CorrectionErrorSchema.safeParse(body);
     if (err.success) {
       const { error, code, ...extra } = err.data;
@@ -175,13 +188,15 @@ async function readBody(res: Response): Promise<unknown> {
 
 /**
  * Smart club's pre-check of medicoach's window (medicoach is authoritative): open from 00:00
- * SAST on the fixture day until 00:00 SAST eight days later. An undated fixture is closed.
+ * SAST on the fixture day until 00:00 SAST eight days later. An undated fixture is closed, and
+ * so is one whose date is a placeholder (`dateTbc`): its `date` is not a day it was played.
  */
 export function correctionWindow(
   date: string | null | undefined,
   now: Date = new Date(),
+  dateTbc = false,
 ): CorrectionWindow {
-  if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)))
+  if (dateTbc || !date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)))
     return { opensAt: null, closesAt: null, open: false };
   const opens = Date.parse(`${date}T00:00:00Z`) - TENANT_UTC_OFFSET_MINUTES * 60_000;
   const closes = opens + 8 * 86_400_000;
