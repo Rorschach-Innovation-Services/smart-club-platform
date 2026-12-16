@@ -28,6 +28,7 @@ export const RESPONSE_ONLY_FIXTURE_KEYS = ['result', 'syncMapped'] as const;
 export {
   FORMER_STAFF,
   FORMER_STAFF_LABEL,
+  UNRESOLVED_CONFIRMER_LABEL,
   confirmerIds,
   confirmerLabel,
   type ConfirmerDisplays,
@@ -37,12 +38,13 @@ export {
  * The public view of a stored result: scores, the medicoach link, ground time/balls and the
  * office's confirmation — nothing personal. A confirmation counts only for the exact result
  * it checked (same `recordedAt`); one for an earlier result reads as `changedSinceConfirmed`.
- * `users` names the confirmer (`confirmedByLabel`); without it an id reads "Former staff member".
+ * `users` labels the confirmer (`confirmedByLabel`, the profile's email); an id with no profile
+ * reads "Former staff member", and `null` (the profiles could not be read) reads "Admin".
  */
 export function toResultView(
   r: StoredFixtureResult,
   conf?: ResultConfirmation | null,
-  users?: ConfirmerDisplays,
+  users?: ConfirmerDisplays | null,
 ): FixtureResultView | null {
   if (r.cleared || !r.recordedAt) return null;
   const current = !!conf && conf.recordedAt === r.recordedAt;
@@ -96,7 +98,7 @@ export function joinFixtureResults(
   results: StoredFixtureResult[],
   mapped?: (s: Series) => boolean,
   confirmations: ResultConfirmation[] = [],
-  users?: ConfirmerDisplays,
+  users?: ConfirmerDisplays | null,
 ): Series[] {
   const confs = new Map(confirmations.map((c) => [`${c.seriesId}#${c.fixtureId}`, c]));
   const byKey = new Map<string, FixtureResultView>();

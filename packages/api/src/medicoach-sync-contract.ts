@@ -908,6 +908,12 @@ export interface CorrectionSubmitRequest {
   actor: { name: string; email: string };
 }
 
+/**
+ * A §9 idempotency key: a UUID, exactly as medicoach validates it (`z.string().uuid()`). The
+ * dialog mints one per opening with `crypto.randomUUID`.
+ */
+export const CorrectionIdempotencyKeySchema = z.string().uuid();
+
 /** §9 reconcile POST body. */
 export interface CorrectionReconcileRequest {
   tenant: string;
@@ -936,9 +942,9 @@ export const CorrectionOutcomeSchema = z.object({
 });
 
 /**
- * §9 reconcile `data`: `applied: false` (nothing was applied with this key; `inFlight` while
- * medicoach is still applying it), or `applied: true` with exactly the POST's 200 data (a
- * replay: `replay: true`).
+ * §9 reconcile `data`: `applied: false` (nothing was applied with this key), or `applied: true`
+ * with exactly the POST's 200 data (a replay: `replay: true`). Medicoach has no in-flight state;
+ * `inFlight` is read defensively (default false).
  */
 export const CorrectionReconcileSchema = z.union([
   CorrectionOutcomeSchema.extend({ applied: z.literal(true) }),

@@ -316,7 +316,7 @@ describe('confirming a result', () => {
     assert.equal(r.changedSinceConfirmed, false);
   });
 
-  test('who confirmed is named on read: the profile name, else its email; no profile reads "Former staff member"', async () => {
+  test('who confirmed is labelled on read by the profile\'s email (never its self-reported name); no profile reads "Former staff member"', async () => {
     const label = async () =>
       (
         ((await fixtureOf('s-res', 'f1'))!.result as Record<string, unknown>).confirmation as {
@@ -332,8 +332,9 @@ describe('confirming a result', () => {
       onboardingSeen: {},
     });
     assert.equal(await label(), 'admin@test');
+    // A self-reported display name never labels who confirmed (ADR 0023): still the email.
     await repo.setUserDisplayName('u', 'Thandi Mokoena');
-    assert.equal(await label(), 'Thandi Mokoena');
+    assert.equal(await label(), 'admin@test');
     // A row written before the change still holds an email: shown as it was.
     const conf = (await repo.getResultConfirmation(T, 's-res', 'f1'))!;
     await repo.putResultConfirmation(T, { ...conf, confirmedBy: 'legacy@test' });
@@ -342,6 +343,33 @@ describe('confirming a result', () => {
     await repo.putResultConfirmation(T, { ...conf, confirmedBy: 'former-staff' });
     assert.equal(await label(), 'Former staff member');
     await repo.putResultConfirmation(T, conf);
+  });
+
+  test('a failed profile read never fails the page or the confirm: "Admin" on read, the token email on confirm', async () => {
+    const { DynamoDBDocumentClient, BatchGetCommand } = await import('@aws-sdk/lib-dynamodb');
+    const original = DynamoDBDocumentClient.prototype.send;
+    DynamoDBDocumentClient.prototype.send = function (this: unknown, command: unknown, ...rest) {
+      if (command instanceof BatchGetCommand)
+        return Promise.reject(
+          Object.assign(new Error('throttled'), { name: 'ThrottlingException' }),
+        );
+      return (original as (...a: unknown[]) => unknown).call(this, command, ...rest);
+    } as typeof original;
+    try {
+      const view = ((await fixtureOf('s-res', 'f1'))!.result as Record<string, unknown>)
+        .confirmation as { confirmedBy: string; confirmedByLabel: string };
+      assert.equal(view.confirmedBy, 'u');
+      // Neutral, not "Former staff member": the profile may well exist.
+      assert.equal(view.confirmedByLabel, 'Admin');
+      const res = await confirm({ recordedAt: R1 });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as { confirmedBy: string; confirmedByLabel: string };
+      assert.equal(body.confirmedBy, 'u');
+      assert.equal(body.confirmedByLabel, 'admin@test');
+      assert.equal((await repo.getResultConfirmation(T, 's-res', 'f1'))?.confirmedBy, 'u');
+    } finally {
+      DynamoDBDocumentClient.prototype.send = original;
+    }
   });
 
   test('a token with no user id is refused (400): nothing is stored', async () => {

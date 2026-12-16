@@ -14,6 +14,11 @@
  * tenant. Matching is case-insensitive. An email matching no account, or more than one, becomes
  * `former-staff` (shown as "Former staff member"): the email is still removed.
  *
+ * Deliberately, someone who has left the union but still has a USER# profile (a member of
+ * another union, say) is not in this tenant's markers, so their old confirmations become
+ * `former-staff` too. The backfill names only people who are still staff of this union (or
+ * platform operators) and never reaches into another tenant's membership to do it.
+ *
  * Every write is conditional on the row still holding the email it read, so a confirmation
  * re-made meanwhile is left alone, and a re-run is a no-op. Rows of a series that no longer
  * exists are not visited (deleting a series deletes them). Intent snapshots

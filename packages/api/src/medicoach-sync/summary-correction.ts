@@ -24,7 +24,6 @@ import {
   CorrectionOutcomeResponseSchema,
   CorrectionPrefillResponseSchema,
   CorrectionReconcileResponseSchema,
-  CorrectionReconcileSchema,
   type CorrectionOutcomeSchema,
   type CorrectionPrefillSchema,
   signRequest,
@@ -151,13 +150,17 @@ export async function submitCorrection(
   return { status: 'ok', data: parsed.data.data as OutcomeWire };
 }
 
-/** What medicoach knows about one idempotency key (§9 reconcile). */
+/**
+ * What medicoach knows about one idempotency key (§9 reconcile). `inFlight` is never sent by
+ * medicoach (its key record is written with the outcome, all or nothing); it is read
+ * defensively and defaults to false.
+ */
 export type CorrectionReconcileResult =
   | { applied: false; inFlight: boolean }
   | { applied: true; outcome: ResultCorrectionOutcome };
 
-/** The reconcile is a read: medicoach answers fast or not at all. */
-const RECONCILE_TIMEOUT_MS = 10_000;
+/** The reconcile is a read: medicoach answers fast or not at all (the sweep has 30 s a tenant). */
+export const RECONCILE_TIMEOUT_MS = 5_000;
 
 /**
  * Ask medicoach whether the correction sent with `idempotencyKey` was applied. It never applies
@@ -166,7 +169,7 @@ const RECONCILE_TIMEOUT_MS = 10_000;
  * fixture or tenant), and an unreachable or off-contract medicoach throws
  * `MedicoachCorrectionUnavailableError`.
  *
- * The answer is read as `{ data: … }` like every §9 success; a bare body is accepted too.
+ * The answer is `{ data: … }` like every §9 success; anything else is off-contract.
  */
 export async function reconcileCorrection(
   externalRef: string,
@@ -187,13 +190,10 @@ export async function reconcileCorrection(
     signal: AbortSignal.timeout(deps.timeoutMs ?? RECONCILE_TIMEOUT_MS),
   });
   const body = await readBody(res);
-  const wrapped = CorrectionReconcileResponseSchema.safeParse(body);
-  const parsed = wrapped.success
-    ? { success: true as const, data: wrapped.data.data }
-    : CorrectionReconcileSchema.safeParse(body);
+  const parsed = CorrectionReconcileResponseSchema.safeParse(body);
   if (!parsed.success)
     throw new MedicoachCorrectionUnavailableError('medicoach reconcile failed the §9 contract');
-  const data = parsed.data;
+  const data = parsed.data.data;
   if (!data.applied) return { status: 'ok', data: { applied: false, inFlight: data.inFlight } };
   const { applied: _applied, ...outcome } = data;
   return { status: 'ok', data: { applied: true, outcome: outcome as OutcomeWire } };

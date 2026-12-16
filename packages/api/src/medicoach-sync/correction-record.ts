@@ -5,7 +5,8 @@
  * exactly this, so a correction is recorded the same way whoever learns of it:
  *
  *  1. the pending "confirm for the admin" (RESULTCORR#), written conditionally (a newer
- *     correction's row is kept) and keyed to the idempotency key;
+ *     correction's row is kept, and this correction's own row is never rewritten: a refused
+ *     write re-reads the row to learn whether it is ours) and keyed to the idempotency key;
  *  2. the once-only `fixture-result.correct` audit entry. The claim is the pending row's
  *     `auditedAt` when the row is ours; with no row of ours to track (no result, or a newer
  *     correction holds the row), it is the conditional delete of the intent's open-index row,
@@ -14,6 +15,9 @@
  *  4. the corrected result confirmed for the admin at once if the sync already stored it.
  *
  * Exactly one caller claims, so a sweep that runs twice, or races a live replay, records once.
+ * If the entry cannot be written after the claim (the sweep's standalone write throws), the
+ * claim is released (`auditedAt` removed only while it is this call's stamp, or the open row
+ * put back) and the error rethrown, so the next run claims and records it.
  */
 import { auditResultCorrection, type CorrectionAuditWriter } from './correction-audit.js';
 import { applyPendingCorrectionConfirmation } from './correction-confirm.js';
@@ -28,7 +32,9 @@ export type CorrectionRecordRepo = Pick<
   | 'getPendingCorrection'
   | 'putPendingCorrection'
   | 'markPendingCorrectionAudited'
+  | 'releasePendingCorrectionAudit'
   | 'claimCorrectionOpen'
+  | 'restoreCorrectionOpen'
   | 'deleteCorrectionOpen'
   | 'getFixtureResult'
   | 'markPendingCorrectionApplied'
@@ -46,6 +52,8 @@ export interface AppliedCorrection {
   outcome: ResultCorrectionOutcome;
   /** Who corrected it: the admin's opaque id (Cognito `sub`), never an email. */
   correctedBy: string;
+  /** When it was corrected (default: now). The sweep passes the intent's `at`, when it was sent. */
+  correctedAt?: string;
   now?: () => Date;
 }
 
@@ -72,6 +80,9 @@ export async function recordAppliedCorrection(
   const key = intent.idempotencyKey;
   let ours = false;
   let audit = false;
+  /** This call's claim on the pending row (`auditedAt`), to release if the entry fails. */
+  let auditStamp: string | null = null;
+  let openClaimed = false;
   if (outcome.result) {
     const pendingNow = await repo.getPendingCorrection(tenant, seriesId, fixtureId);
     ours =
@@ -80,7 +91,7 @@ export async function recordAppliedCorrection(
         seriesId,
         fixtureId,
         idempotencyKey: key,
-        correctedAt: now(),
+        correctedAt: c.correctedAt ?? now(),
         correctedBy: c.correctedBy,
         expectedRecordedAt: isoInstant(outcome.result.recordedAt),
         resultText: outcome.resultText,
@@ -91,20 +102,38 @@ export async function recordAppliedCorrection(
           method: outcome.result.method,
           summary: outcome.result.summary,
         },
-      }));
-    if (ours)
-      audit = await repo.markPendingCorrectionAudited(tenant, seriesId, fixtureId, key, now());
+      })) ||
+      // Refused: another correction's newer row, or OUR row written since the read above by a
+      // concurrent caller (whose claims it carries). Re-read to tell which.
+      (await repo.getPendingCorrection(tenant, seriesId, fixtureId))?.idempotencyKey === key;
+    if (ours) {
+      const stamp = now();
+      audit = await repo.markPendingCorrectionAudited(tenant, seriesId, fixtureId, key, stamp);
+      if (audit) auditStamp = stamp;
+    }
   }
   if (!ours) {
     // No row of ours to claim: the open-index row is the once-only marker. Medicoach's first
     // (non-replay) answer reaches exactly one request, which records it even if the row is
     // gone (expired, or written before the index existed).
-    const claimed = await repo.claimCorrectionOpen(tenant, intent);
-    audit = claimed || !outcome.replay;
+    openClaimed = await repo.claimCorrectionOpen(tenant, intent);
+    audit = openClaimed || !outcome.replay;
   }
   // Audit before confirming: an entry recorded here is kept even if the confirmation throws.
   if (audit)
-    await writeAudit(() => auditResultCorrection(c.series, fixtureId, intent.before, outcome));
+    try {
+      await writeAudit(() => auditResultCorrection(c.series, fixtureId, intent.before, outcome));
+    } catch (err) {
+      // Not recorded: give the claim back so the next attempt records it, then fail.
+      try {
+        if (auditStamp)
+          await repo.releasePendingCorrectionAudit(tenant, seriesId, fixtureId, key, auditStamp);
+        else if (openClaimed) await repo.restoreCorrectionOpen(tenant, intent);
+      } catch {
+        /* the original error is the one to report */
+      }
+      throw err;
+    }
   // The outcome is known now: the sweep has nothing left to find out about this intent.
   await repo.deleteCorrectionOpen(tenant, intent);
   if (ours) {

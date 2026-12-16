@@ -1801,10 +1801,13 @@ export async function getPendingCorrection(
 }
 
 /**
- * Write the fixture's pending correction, only when there is none, it is this same correction
- * (same key), or it names an OLDER corrected result (`expectedRecordedAt`, canonical ISO, so the
- * string compare is chronological). The newest correction wins: a delayed retry of an older
- * correction never replaces a newer one's row. Returns whether the row was written.
+ * Write the fixture's pending correction, only when there is none, or ANOTHER correction's row
+ * names an OLDER corrected result (`expectedRecordedAt`, canonical ISO, so the string compare is
+ * chronological). The newest correction wins: a delayed retry of an older correction never
+ * replaces a newer one's row. This correction's own row (same key) is NEVER rewritten: it carries
+ * the once-only claims (`auditedAt`, `appliedAt`) that a concurrent caller may already have set,
+ * and a rewrite would wipe them. Returns whether the row was written; on `false` the caller
+ * re-reads the row to learn whether it is this correction's.
  */
 export async function putPendingCorrection(
   tenant: string,
@@ -1816,7 +1819,7 @@ export async function putPendingCorrection(
         TableName: TABLE,
         Item: { ...pendingCorrectionKey(tenant, pending.seriesId, pending.fixtureId), ...pending },
         ConditionExpression:
-          'attribute_not_exists(sk) OR idempotencyKey = :k OR expectedRecordedAt < :e',
+          'attribute_not_exists(sk) OR (idempotencyKey <> :k AND expectedRecordedAt < :e)',
         ExpressionAttributeValues: {
           ':k': pending.idempotencyKey,
           ':e': pending.expectedRecordedAt,
@@ -1848,6 +1851,35 @@ export async function markPendingCorrectionAudited(
         Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
         UpdateExpression: 'SET auditedAt = :a',
         ConditionExpression: 'idempotencyKey = :k AND attribute_not_exists(auditedAt)',
+        ExpressionAttributeValues: { ':a': auditedAt, ':k': idempotencyKey },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Release a claim taken by {@link markPendingCorrectionAudited} whose entry could not be written:
+ * removes `auditedAt` only while it is still THIS claim's stamp (same key, same instant), so the
+ * next attempt claims and records it. Best effort; returns whether it released.
+ */
+export async function releasePendingCorrectionAudit(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+  auditedAt: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingCorrectionKey(tenant, seriesId, fixtureId),
+        UpdateExpression: 'REMOVE auditedAt',
+        ConditionExpression: 'idempotencyKey = :k AND auditedAt = :a',
         ExpressionAttributeValues: { ':a': auditedAt, ':k': idempotencyKey },
       }),
     );
@@ -2048,14 +2080,16 @@ export interface CorrectionOpenRow {
 }
 
 /**
- * The open correction intents snapshotted before `before` (ISO), oldest first, at most
- * `limit`. ONE Query on the sort key's instant prefix (no scan, no filter).
+ * One page of the open correction intents snapshotted before `before` (ISO), oldest first, at
+ * most `limit`, continuing after `startKey` (the previous page's `lastKey`). ONE Query on the
+ * sort key's instant prefix (no scan, no filter). `lastKey` is absent on the last page.
  */
-export async function listCorrectionOpensBefore(
+export async function pageCorrectionOpensBefore(
   tenant: string,
   before: string,
   limit = 50,
-): Promise<CorrectionOpenRow[]> {
+  startKey?: Record<string, unknown>,
+): Promise<{ rows: CorrectionOpenRow[]; lastKey?: Record<string, unknown> }> {
   const { pk, skPrefix } = correctionOpenListKey(tenant);
   const res = await ddb.send(
     new QueryCommand({
@@ -2063,9 +2097,50 @@ export async function listCorrectionOpensBefore(
       KeyConditionExpression: 'pk = :p AND sk BETWEEN :lo AND :hi',
       ExpressionAttributeValues: { ':p': pk, ':lo': skPrefix, ':hi': `${skPrefix}${before}` },
       Limit: limit,
+      ...(startKey ? { ExclusiveStartKey: startKey } : {}),
     }),
   );
-  return (res.Items ?? []).map((i) => stripKeys<CorrectionOpenRow>(i)!);
+  return {
+    rows: (res.Items ?? []).map((i) => stripKeys<CorrectionOpenRow>(i)!),
+    ...(res.LastEvaluatedKey ? { lastKey: res.LastEvaluatedKey } : {}),
+  };
+}
+
+/** The first page of {@link pageCorrectionOpensBefore}: at most `limit` rows. */
+export async function listCorrectionOpensBefore(
+  tenant: string,
+  before: string,
+  limit = 50,
+): Promise<CorrectionOpenRow[]> {
+  return (await pageCorrectionOpensBefore(tenant, before, limit)).rows;
+}
+
+/**
+ * Put an open-index row back after its claim was taken but the audit entry could not be
+ * written, so the next sweep asks again. Only if the row is absent (idempotent).
+ */
+export async function restoreCorrectionOpen(
+  tenant: string,
+  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at'>,
+): Promise<void> {
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...correctionOpenKey(tenant, row.at, row.seriesId, row.fixtureId, row.idempotencyKey),
+          seriesId: row.seriesId,
+          fixtureId: row.fixtureId,
+          idempotencyKey: row.idempotencyKey,
+          at: row.at,
+          expiresAt: Math.floor(Date.parse(row.at) / 1000) + CORRECTION_INTENT_TTL_SECONDS,
+        },
+        ConditionExpression: 'attribute_not_exists(sk)',
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
 }
 
 /**
@@ -9730,14 +9805,13 @@ export async function getUser(sub: string): Promise<UserProfile | null> {
 }
 
 /**
- * The display facts (`email`, `displayName`) of these users' profiles, by sub: BatchGet of the
- * USER# META rows, 100 keys a call, unprocessed keys retried a few times. A sub with no
- * profile (an erased or offboarded user) is absent from the map. Never a scan.
+ * The sign-in email of these users' profiles, by sub: BatchGet of the USER# META rows, 100
+ * keys a call, unprocessed keys retried a few times. A sub with no profile (an erased or
+ * offboarded user) is absent from the map. Never a scan. Only the email: a profile's
+ * `displayName` is self-reported, so it never labels who did something (ADR 0023).
  */
-export async function getUserDisplays(
-  subs: string[],
-): Promise<Map<string, { email: string; displayName?: string }>> {
-  const out = new Map<string, { email: string; displayName?: string }>();
+export async function getUserDisplays(subs: string[]): Promise<Map<string, { email: string }>> {
+  const out = new Map<string, { email: string }>();
   const unique = [...new Set(subs.filter(Boolean))];
   const chunks: string[][] = [];
   for (let i = 0; i < unique.length; i += 100) chunks.push(unique.slice(i, i + 100));
@@ -9750,7 +9824,7 @@ export async function getUserDisplays(
             RequestItems: {
               [TABLE]: {
                 Keys: keys,
-                ProjectionExpression: '#sub, email, displayName',
+                ProjectionExpression: '#sub, email',
                 ExpressionAttributeNames: { '#sub': 'sub' },
               },
             },
@@ -9758,12 +9832,7 @@ export async function getUserDisplays(
         );
         for (const item of res.Responses?.[TABLE] ?? [])
           if (typeof item.sub === 'string')
-            out.set(item.sub, {
-              email: typeof item.email === 'string' ? item.email : '',
-              ...(typeof item.displayName === 'string' && item.displayName
-                ? { displayName: item.displayName }
-                : {}),
-            });
+            out.set(item.sub, { email: typeof item.email === 'string' ? item.email : '' });
         keys = (res.UnprocessedKeys?.[TABLE]?.Keys ?? []) as typeof keys;
         if (keys.length) await new Promise((r) => setTimeout(r, 50 * (attempt + 1)));
       }

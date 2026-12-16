@@ -4,31 +4,45 @@
  * the dialog without retrying, nobody would record it. Every intent snapshot therefore writes
  * an open-index row (`correctionOpenKey`), deleted once the correction is claimed (audited) or
  * definitively refused. This sweep, run by the sync Lambda for each tenant (the 15-minute cron
- * and the API-queued run), reads that index with ONE Query and asks medicoach about each
- * intent older than {@link RECONCILE_AFTER_MS}:
+ * and the API-queued run), reads that index with Queries (oldest first, paged with
+ * `ExclusiveStartKey`) and asks medicoach about each intent older than
+ * {@link RECONCILE_AFTER_MS}:
  *
  *  - applied     → exactly the route's bookkeeping (`recordAppliedCorrection`): the pending
  *                  confirmation, the once-only `fixture-result.correct` entry in the name of the
  *                  admin who submitted it (`via: 'reconcile'`), the open row deleted;
  *  - not applied → the open row and the intent snapshot are deleted (`inFlight`, which
- *                  medicoach does not send today, is handled defensively: kept);
+ *                  medicoach never sends, is handled defensively: kept);
  *  - 409 `IDEMPOTENCY_KEY_REUSED` → the key belongs to another fixture or tenant, so it says
  *                  nothing about this intent: cleaned up like "not applied", with a Sentry
  *                  warning;
- *  - an error    → the row stays and the next run asks again. It expires with the snapshot's
- *                  TTL (30 days); one Sentry warning once it is over 24 hours old.
+ *  - another refusal or error → the row stays and the next run asks again; one Sentry warning
+ *                  once it is over 24 hours old;
+ *  - medicoach unreachable, or our signature refused → this tenant's sweep stops at once: every
+ *                  other ask would fail the same way, and the run's time is better spent on
+ *                  the pull.
  *
- * An intent older than {@link RECONCILE_MAX_AGE_MS} is never asked about: medicoach's key
- * binding also lasts 30 days, after which "not applied" proves nothing. It is left to expire
- * (with the one warning, if not already sent).
+ * Rows that can never be answered do not block the ones behind them: an expired row, a stale
+ * one (its snapshot gone or retaken), one with nobody to record it for, and one whose fixture
+ * left its series (no ref to ask by: dropped with one warning) are deleted; one over
+ * {@link RECONCILE_MAX_AGE_MS} is never asked about (medicoach's key binding also lasts 30 days,
+ * after which "not applied" proves nothing) and is deleted after its one warning. Rows kept for
+ * later are paged past, until {@link RECONCILE_BATCH} asks or the end of the index.
  *
- * Never fails the sync run (the caller catches). Logs ids and counts only, never a name or
- * an email.
+ * Bounded by its own budget ({@link RECONCILE_BUDGET_MS}, inside the run's deadline) and a 5 s
+ * timeout per ask. Never fails the sync run (the caller catches). Logs ids and counts only,
+ * never a name or an email.
  */
 import { fixtureSyncRef, type IdentityFixture } from '../fixture-identity.js';
 import { writeReconciledCorrectionAudit } from './correction-audit.js';
 import { recordAppliedCorrection, type CorrectionRecordRepo } from './correction-record.js';
-import { MedicoachCorrectionError, reconcileCorrection } from './summary-correction.js';
+import {
+  MedicoachCorrectionAuthError,
+  MedicoachCorrectionError,
+  MedicoachCorrectionUnavailableError,
+  reconcileCorrection,
+} from './summary-correction.js';
+import type { CorrectionOpenRow } from '../repo.js';
 
 type RepoModule = typeof import('../repo.js');
 
@@ -38,17 +52,21 @@ export const RECONCILE_AFTER_MS = 5 * 60_000;
 export const RECONCILE_WARN_AFTER_MS = 24 * 60 * 60_000;
 /**
  * Past this age the sweep stops asking (medicoach forgets the key at 30 days, so its answer
- * would mean nothing): the row is left to expire with its snapshot.
+ * would mean nothing): the row is deleted after its one warning; the snapshot expires.
  */
 export const RECONCILE_MAX_AGE_MS = 29 * 24 * 60 * 60_000;
 /** Intents asked about per tenant per run (the rest wait for the next run). */
 export const RECONCILE_BATCH = 25;
+/** Index rows read per Query page. */
+export const RECONCILE_PAGE = 25;
+/** The sweep's own time per tenant, inside the run's deadline. */
+export const RECONCILE_BUDGET_MS = 30_000;
 
 export interface CorrectionSweepDeps {
   repo: CorrectionRecordRepo &
     Pick<
       RepoModule,
-      | 'listCorrectionOpensBefore'
+      | 'pageCorrectionOpensBefore'
       | 'getCorrectionIntent'
       | 'deleteCorrectionIntent'
       | 'markCorrectionOpenWarned'
@@ -59,9 +77,11 @@ export interface CorrectionSweepDeps {
   secret: string;
   fetch?: typeof fetch;
   now?: () => Date;
-  /** Stop asking once past this instant (epoch ms); leftovers wait for the next run. */
+  /** The run's deadline (epoch ms): the sweep stops asking past it, or past its own budget. */
   deadlineMs?: number;
-  /** Report an intent stuck for over 24 hours (default: a Sentry warning). */
+  /** This sweep's budget (ms, default {@link RECONCILE_BUDGET_MS}). */
+  budgetMs?: number;
+  /** Report a stuck or unanswerable intent (default: a Sentry warning). */
   warn?: (message: string, extra: Record<string, string>) => void | Promise<void>;
   log?: (line: string) => void;
 }
@@ -75,12 +95,17 @@ export interface CorrectionSweepSummary {
   notApplied: number;
   inFlight: number;
   failed: number;
-  /** Rows dropped without asking: expired, their snapshot gone, or nothing to name the admin by. */
+  /**
+   * Rows dropped without asking: expired, their snapshot gone, nothing to name the admin by,
+   * or their fixture gone from its series.
+   */
   dropped: number;
   /** Cleaned up after 409 IDEMPOTENCY_KEY_REUSED (the key is another fixture's or tenant's). */
   keyReused: number;
-  /** Over {@link RECONCILE_MAX_AGE_MS}: not asked about, left to expire. */
+  /** Over {@link RECONCILE_MAX_AGE_MS}: never asked about, deleted after their one warning. */
   tooOld: number;
+  /** Why the sweep stopped before the end of the index, if it did. */
+  stopped?: 'unavailable' | 'budget';
 }
 
 async function sentryWarn(message: string, extra: Record<string, string>) {
@@ -111,11 +136,14 @@ export async function sweepOpenCorrections(
   const { repo } = deps;
   const nowDate = () => (deps.now ?? (() => new Date()))();
   const log = deps.log ?? ((l: string) => console.log(l));
-  const cutoff = new Date(nowDate().getTime() - RECONCILE_AFTER_MS).toISOString();
-  const rows = await repo.listCorrectionOpensBefore(tenant, cutoff, RECONCILE_BATCH);
   const warn = deps.warn ?? sentryWarn;
-  type Row = (typeof rows)[number];
-  const extraOf = (row: Row, reason: string) => ({
+  const stopAt = Math.min(
+    deps.deadlineMs ?? Number.POSITIVE_INFINITY,
+    Date.now() + (deps.budgetMs ?? RECONCILE_BUDGET_MS),
+  );
+  const cutoff = new Date(nowDate().getTime() - RECONCILE_AFTER_MS).toISOString();
+  const ageOf = (row: CorrectionOpenRow) => nowDate().getTime() - Date.parse(row.at);
+  const extraOf = (row: CorrectionOpenRow, reason: string) => ({
     tenant,
     seriesId: row.seriesId,
     fixtureId: row.fixtureId,
@@ -123,34 +151,41 @@ export async function sweepOpenCorrections(
     at: row.at,
     reason,
   });
-  /** The one "still unknown" warning per row (ids only), stamped so it is never repeated. */
-  const warnStuck = async (row: Row, reason: string) => {
-    if (row.warnedAt) return;
+  const report = async (row: CorrectionOpenRow, message: string, reason: string) => {
     try {
-      await warn(
-        'result-correction: a correction outcome is still unknown after 24 hours',
-        extraOf(row, reason),
-      );
+      await warn(`result-correction: ${message}`, extraOf(row, reason));
+    } catch {
+      /* reporting must not stop the sweep */
+    }
+  };
+  /** The one "still unknown" warning per row (ids only), stamped so it is never repeated. */
+  const warnStuck = async (row: CorrectionOpenRow, reason: string) => {
+    if (row.warnedAt) return;
+    await report(row, 'a correction outcome is still unknown after 24 hours', reason);
+    try {
       await repo.markCorrectionOpenWarned(tenant, row, nowDate().toISOString());
     } catch {
       /* reporting must not stop the sweep */
     }
   };
-  for (const row of rows) {
-    if (deps.deadlineMs !== undefined && Date.now() > deps.deadlineMs) break;
+
+  /** One row: `'stop'` ends this tenant's sweep. */
+  const handle = async (row: CorrectionOpenRow): Promise<'next' | 'stop'> => {
     const ids = `${row.seriesId}/${row.fixtureId} key ${row.idempotencyKey}`;
     // DynamoDB's TTL deletes lag: an expired row is dropped here instead of asked about.
     if (row.expiresAt * 1000 <= nowDate().getTime()) {
       await repo.deleteCorrectionOpen(tenant, row);
       summary.dropped++;
-      continue;
+      return 'next';
     }
     // Too old to ask: medicoach's key binding has lapsed (or is about to), so "not applied"
-    // would prove nothing. Left to expire with its snapshot.
-    if (nowDate().getTime() - Date.parse(row.at) > RECONCILE_MAX_AGE_MS) {
-      summary.tooOld++;
+    // would prove nothing. Warned once, then dropped; the snapshot expires on its own.
+    if (ageOf(row) > RECONCILE_MAX_AGE_MS) {
       await warnStuck(row, 'too-old');
-      continue;
+      await repo.deleteCorrectionOpen(tenant, row);
+      summary.tooOld++;
+      log(`[result-correction] ${tenant}: ${ids} too old to reconcile — dropped`);
+      return 'next';
     }
     try {
       const intent = await repo.getCorrectionIntent(
@@ -164,21 +199,31 @@ export async function sweepOpenCorrections(
       if (!intent || intent.at !== row.at || !intent.actor?.sub) {
         await repo.deleteCorrectionOpen(tenant, row);
         summary.dropped++;
-        continue;
+        return 'next';
       }
       const series = await repo.getSeries(tenant, row.seriesId);
       const fixture = ((series?.fixtures ?? []) as Array<IdentityFixture & { id?: unknown }>).find(
         (f) => f?.id === row.fixtureId,
       );
-      if (!series || !fixture)
-        throw new Error('the fixture is no longer in its series, so it has no ref to ask by');
+      // No ref to ask by, now or ever: dropped with one warning.
+      if (!series || !fixture) {
+        await report(
+          row,
+          'a correction cannot be reconciled: its fixture is no longer in its series',
+          'fixture-gone',
+        );
+        await repo.deleteCorrectionOpen(tenant, row);
+        summary.dropped++;
+        log(`[result-correction] ${tenant}: ${ids} fixture gone — dropped`);
+        return 'next';
+      }
       summary.checked++;
       const res = await reconcileCorrection(
         fixtureSyncRef(tenant, row.seriesId, fixture),
         { tenant, idempotencyKey: row.idempotencyKey },
         { url: deps.url, secret: deps.secret, ...(deps.fetch ? { fetch: deps.fetch } : {}) },
       );
-      if (res.status === 'dry-run') break;
+      if (res.status === 'dry-run') return 'stop';
       if (res.data.applied) {
         const actor = intent.actor;
         const out = await recordAppliedCorrection(
@@ -190,6 +235,8 @@ export async function sweepOpenCorrections(
             intent,
             outcome: res.data.outcome,
             correctedBy: actor.sub,
+            // When the admin sent it, not when the sweep found out.
+            correctedAt: intent.at,
             now: nowDate,
           },
           (record) => writeReconciledCorrectionAudit(repo, tenant, actor, record, nowDate()),
@@ -213,6 +260,7 @@ export async function sweepOpenCorrections(
         summary.notApplied++;
         log(`[result-correction] ${tenant}: reconciled ${ids} — not applied`);
       }
+      return 'next';
     } catch (err) {
       // The key was used on another fixture or tenant: medicoach's answer is about that, not
       // this intent. Nothing can be learned here, so clean up and tell Sentry (ids only).
@@ -227,15 +275,12 @@ export async function sweepOpenCorrections(
           );
           summary.keyReused++;
           log(`[result-correction] ${tenant}: reconcile of ${ids} — key reused elsewhere, dropped`);
-          try {
-            await warn(
-              'result-correction: reconcile answered IDEMPOTENCY_KEY_REUSED (key bound to another fixture or tenant)',
-              extraOf(row, 'IDEMPOTENCY_KEY_REUSED'),
-            );
-          } catch {
-            /* reporting must not stop the sweep */
-          }
-          continue;
+          await report(
+            row,
+            'reconcile answered IDEMPOTENCY_KEY_REUSED (key bound to another fixture or tenant)',
+            'IDEMPOTENCY_KEY_REUSED',
+          );
+          return 'next';
         } catch {
           /* the clean-up failed: counted as failed below, retried next run */
         }
@@ -243,9 +288,32 @@ export async function sweepOpenCorrections(
       summary.failed++;
       const reason = err instanceof Error ? `${err.name}: ${err.message}` : 'error';
       log(`[result-correction] ${tenant}: reconcile of ${ids} failed — ${reason}`);
-      if (nowDate().getTime() - Date.parse(row.at) > RECONCILE_WARN_AFTER_MS)
+      if (ageOf(row) > RECONCILE_WARN_AFTER_MS)
         await warnStuck(row, err instanceof Error ? err.name : 'error');
+      // Medicoach is down or refuses our signature: every other ask would fail the same way.
+      if (
+        err instanceof MedicoachCorrectionUnavailableError ||
+        err instanceof MedicoachCorrectionAuthError
+      ) {
+        summary.stopped = 'unavailable';
+        return 'stop';
+      }
+      return 'next';
     }
-  }
+  };
+
+  let startKey: Record<string, unknown> | undefined;
+  do {
+    const page = await repo.pageCorrectionOpensBefore(tenant, cutoff, RECONCILE_PAGE, startKey);
+    for (const row of page.rows) {
+      if (summary.checked >= RECONCILE_BATCH) return summary;
+      if (Date.now() >= stopAt) {
+        summary.stopped = 'budget';
+        return summary;
+      }
+      if ((await handle(row)) === 'stop') return summary;
+    }
+    startKey = page.lastKey;
+  } while (startKey);
   return summary;
 }

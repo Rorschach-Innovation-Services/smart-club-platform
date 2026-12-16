@@ -460,6 +460,7 @@ import { isCaptainScope } from './captain-scope.js';
 import { flushSquadOutbox } from './medicoach-sync/squads.js';
 import { applyWhatsAppStatuses, parseStatuses } from './notify/whatsapp-status.js';
 import {
+  CorrectionIdempotencyKeySchema,
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
@@ -5199,9 +5200,15 @@ app.get('/series', async (c) => {
         results,
         (s) => mapped.has(s.id),
         confirmations,
-        // Confirmers are stored by opaque id (ADR 0025): name them from their profiles, one
-        // BatchGet of the USER# rows (never a scan).
-        await repo.getUserDisplays(confirmerIds(confirmations)),
+        // Confirmers are stored by opaque id (ADR 0025): labelled by their profiles' emails,
+        // one BatchGet of the USER# rows (never a scan). If that read fails the results still
+        // load, each id labelled with the neutral "Admin" (null).
+        await repo.getUserDisplays(confirmerIds(confirmations)).catch((err: unknown) => {
+          console.warn(
+            `[series] confirmer labels unavailable: ${err instanceof Error ? err.name : 'error'}`,
+          );
+          return null;
+        }),
       ),
     );
   }
@@ -8859,10 +8866,12 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     confirmedBy: confirmer,
     ...(typeof body.note === 'string' && body.note.trim() ? { note: body.note.trim() } : {}),
   });
-  const label = confirmerLabel(confirmer, await repo.getUserDisplays([confirmer]));
+  // Stored already: the label is display only. If the profile read fails, or there is no
+  // profile (a dev identity), the token's own email labels it.
+  const users = await repo.getUserDisplays([confirmer]).catch(() => null);
+  const label = users ? confirmerLabel(confirmer, users) : FORMER_STAFF_LABEL;
   const confirmation = {
     ...conf,
-    // A profile-less dev identity still has its token's email.
     confirmedByLabel: label === FORMER_STAFF_LABEL && ra.email ? ra.email : label,
   };
   auditResultConfirmation(series, fixtureId, view.confirmation ? view : null, {
@@ -9021,11 +9030,12 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
     throw new HttpError(400, 'draft (the summary scorecard) is required');
   if (typeof body.rev !== 'number' || !Number.isInteger(body.rev) || body.rev < 0)
     throw new HttpError(400, "rev must be the prefill's rev");
+  // A UUID, as medicoach requires (it would refuse anything else with BAD_REQUEST).
   if (
     typeof body.idempotencyKey !== 'string' ||
-    !/^[A-Za-z0-9_-]{8,128}$/.test(body.idempotencyKey)
+    !CorrectionIdempotencyKeySchema.safeParse(body.idempotencyKey).success
   )
-    throw new HttpError(400, 'idempotencyKey must be 8–128 letters, digits, - or _');
+    throw new HttpError(400, 'idempotencyKey must be a UUID');
   if (body.overwriteScorerDraft !== undefined && typeof body.overwriteScorerDraft !== 'boolean')
     throw new HttpError(400, 'overwriteScorerDraft must be true or false');
   if (
