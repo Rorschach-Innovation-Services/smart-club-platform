@@ -530,6 +530,15 @@ export default $config({
       },
     });
 
+    // The API's async invoke after a correction must not be retried by Lambda: a failed run is
+    // picked up by the next 15-minute run anyway, and a retry would only repeat the pull. This
+    // applies to every async invoke of the function, the schedule's included (it runs again in
+    // 15 minutes regardless).
+    new aws.lambda.FunctionEventInvokeConfig('MedicoachSyncPullerAsyncConfig', {
+      functionName: medicoachSyncPuller.nodes.function.name,
+      maximumRetryAttempts: 0,
+    });
+
     // Declared AFTER the web StaticSite: non-prod VERIFY_BASE_URL is `web.url`. No cycle — the
     // site depends only on the gateway's url, never on this route's function.
     api.route('$default', {
