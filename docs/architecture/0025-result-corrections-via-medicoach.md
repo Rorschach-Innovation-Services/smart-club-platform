@@ -138,12 +138,13 @@ medicoach's `summaryValidatorProbe()`, and the vendor script records the same ha
 probe as `VALIDATOR_SHA`. On a mismatch the editor still works but logs a warning and sends one
 Sentry message so someone re-vendors.
 
-It is also caught locally, before a deploy. `src/result-correction/vendor-drift.test.ts`, part of
-the root vitest run, bundles medicoach's module from `MC_DIR` (default `../medicoach`) in memory,
-using the vendor script's own code (`scripts/mc-summary-bundle.mjs`). It hashes the probe and
-fails if the hash differs from `VALIDATOR_SHA`, naming `npm run vendor:mc-summary`. It is
-skipped, with the reason in the test name, when there is no checkout at `MC_DIR` or the checkout
-predates §9 (no probe). The deploy runbook (`docs/guides/deploy-and-spike.md`) runs it first.
+It is also caught locally, before a deploy. `src/result-correction/vendor-drift.test.ts` bundles
+medicoach's module from `MC_DIR` in memory, using the vendor script's own code
+(`scripts/mc-summary-bundle.mjs`). It hashes the probe and fails if the hash differs from
+`VALIDATOR_SHA`, naming `npm run vendor:mc-summary`. It is opt-in: it runs only when `MC_DIR` is
+set (`it.runIf`), and esbuild is loaded inside the test, so the ordinary root vitest run does no
+bundling. With `MC_DIR` set, a missing checkout or one that predates §9 (no probe) fails, naming
+the reason. The deploy runbook (`docs/guides/deploy-and-spike.md`) runs it first.
 
 ### Audit
 
@@ -202,12 +203,11 @@ when an override was cleared, recording the actor.
 - **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
   endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
   unused until smart club calls them.
-- **Re-vendoring is still manual, and drift is now caught locally.** The drift test fails the
-  root vitest run when `MC_DIR` holds a §9 medicoach whose validator differs from the vendored
-  copy. It is skipped when `MC_DIR` has no §9 module, which includes today's `../medicoach` on
-  `development` until §9 merges there, so it only protects someone who points it at the
-  medicoach being deployed. The deploy runbook says to do that. The Sentry warning remains the
-  production signal.
+- **Re-vendoring is still manual, and drift is caught locally on request.** The drift test runs
+  only with `MC_DIR` set, pointing at the medicoach being deployed, and fails when that
+  checkout's validator differs from the vendored copy (or has no §9 module). A plain root vitest
+  run skips it, so it protects only someone who runs it. The deploy runbook says to. The Sentry
+  warning remains the production signal.
 - A correction in the last minutes of the window can pass smart club's pre-check and still be
   refused by medicoach (fixture timezone versus SAST, clock skew). Medicoach's 409 is shown as
   the same "outside the window" message.

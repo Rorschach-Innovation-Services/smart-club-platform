@@ -23,8 +23,9 @@ cd packages/api && npm install && cd ../..
 > out at the branch it is deployed from, run
 > `MC_DIR=../medicoach npx vitest run src/result-correction/vendor-drift.test.ts`. A failure
 > means medicoach's summary validator changed since it was vendored: run
-> `MC_DIR=../medicoach npm run vendor:mc-summary` and commit the result. A skip means MC_DIR
-> has no §9 module, so nothing was checked.
+> `MC_DIR=../medicoach npm run vendor:mc-summary` and commit the result. The test runs only
+> when MC_DIR is set (a plain `npx vitest run` skips it), and with MC_DIR set it also fails when
+> that checkout has no §9 module, so a pass always means the hashes were compared.
 
 ```bash
 npm run deploy:dev
