@@ -34,7 +34,7 @@ import type {
   ResultCorrectionOutcome,
   ResultCorrectionPrefill,
 } from '../result-correction-types.js';
-import { TENANT_UTC_OFFSET_MINUTES } from '../tenant-time.js';
+import { correctionWindowView } from '../correction-window.js';
 
 // Compile-time drift checks: the §9 zod shapes and the shared plain types must be assignable
 // both ways (`Required`: zod infers an `unknown` field as optional). Kept here, not in the
@@ -187,23 +187,15 @@ async function readBody(res: Response): Promise<unknown> {
 }
 
 /**
- * Smart club's pre-check of medicoach's window (medicoach is authoritative): open from 00:00
- * SAST on the fixture day until 00:00 SAST eight days later. An undated fixture is closed, and
- * so is one whose date is a placeholder (`dateTbc`): its `date` is not a day it was played.
+ * Smart club's pre-check of medicoach's window (medicoach is authoritative): open from 00:00 on
+ * the fixture day (union time) until 00:00 eight days later. An undated fixture is closed, and
+ * so is one whose date is a placeholder (`dateTbc`): its `date` is not a day it was played. The
+ * rule is the shared `correction-window.ts`, the same code the web app's button uses.
  */
 export function correctionWindow(
   date: string | null | undefined,
   now: Date = new Date(),
   dateTbc = false,
 ): CorrectionWindow {
-  if (dateTbc || !date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)))
-    return { opensAt: null, closesAt: null, open: false };
-  const opens = Date.parse(`${date}T00:00:00Z`) - TENANT_UTC_OFFSET_MINUTES * 60_000;
-  const closes = opens + 8 * 86_400_000;
-  const t = now.getTime();
-  return {
-    opensAt: new Date(opens).toISOString(),
-    closesAt: new Date(closes).toISOString(),
-    open: t >= opens && t < closes,
-  };
+  return correctionWindowView(date, now.getTime(), dateTbc);
 }
