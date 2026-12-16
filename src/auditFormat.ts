@@ -85,6 +85,12 @@ export interface ActorDisplay {
   operator: boolean;
   /** A second, quieter line (e.g. "Operator portal"); absent when nothing adds to it. */
   detail?: string;
+  /**
+   * A name the person typed for the change (a result correction's "Your name"), marked as
+   * self-reported (`Name given: "Thandi"`). Never the label: the authenticated email is, so a
+   * typed name cannot pose as someone else. Absent unless there is also an email to lead.
+   */
+  nameGiven?: string;
 }
 
 /** Who made the change, as the feed shows it. */
@@ -98,14 +104,13 @@ export function auditActorDisplay(actor: AuditActor | undefined): ActorDisplay {
       : (SHARED_LINK_LABELS[actor.via] ?? 'Someone');
     return { label: `${who} via ${via}`, operator: false };
   }
-  // A name given for the change (a result correction's "Your name") leads: "Name (email)".
+  // The authenticated email is ALWAYS the label. A name typed for the change (a result
+  // correction's "Your name") is only a secondary, self-reported line, and never shown without
+  // the email: on its own it proves nothing about who made the change.
   const name = actor.name?.trim();
   return {
-    label: name
-      ? actor.email
-        ? `${name} (${actor.email})`
-        : name
-      : actor.email || 'Unknown person',
+    label: actor.email || 'Unknown person',
+    ...(name && actor.email ? { nameGiven: `Name given: “${name}”` } : {}),
     operator: !!actor.operator,
     ...(actor.via === 'platform' ? { detail: 'Operator portal' } : {}),
   };

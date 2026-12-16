@@ -84,19 +84,32 @@ describe('auditActionSentence', () => {
 });
 
 describe('auditActorDisplay', () => {
-  it('a name given for the change (a result correction) leads: "Name (email)"', () => {
-    expect(
-      auditActorDisplay({
-        kind: 'user',
-        key: 's1',
-        email: 'office@union.test',
-        name: 'Thandi Mokoena',
-        via: 'console',
-      }).label,
-    ).toBe('Thandi Mokoena (office@union.test)');
-    expect(
-      auditActorDisplay({ kind: 'user', key: 's1', name: 'Thandi Mokoena', via: 'console' }).label,
-    ).toBe('Thandi Mokoena');
+  it('a typed name never leads: the signed-in email is the label, the name a self-reported line', () => {
+    const who = auditActorDisplay({
+      kind: 'user',
+      key: 's1',
+      email: 'office@union.test',
+      name: 'Thandi Mokoena',
+      via: 'console',
+    });
+    expect(who.label).toBe('office@union.test');
+    expect(who.nameGiven).toBe('Name given: “Thandi Mokoena”');
+    // A name posing as someone else stays in the self-reported line, under the real email.
+    const spoof = auditActorDisplay({
+      kind: 'user',
+      key: 's1',
+      email: 'office@union.test',
+      name: 'ceo@club.org (ceo@club.org)',
+      via: 'console',
+    });
+    expect(spoof.label).toBe('office@union.test');
+    expect(spoof.nameGiven).toBe('Name given: “ceo@club.org (ceo@club.org)”');
+  });
+
+  it('a name without an email is never shown', () => {
+    const who = auditActorDisplay({ kind: 'user', key: 's1', name: 'Thandi', via: 'console' });
+    expect(who.label).toBe('Unknown person');
+    expect(who.nameGiven).toBeUndefined();
   });
 
   it('shows a signed-in person by email, flagging operators', () => {

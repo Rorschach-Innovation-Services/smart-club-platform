@@ -2,6 +2,7 @@
  * Refusals in the office's words: the window copy (smart club's code and medicoach's are one
  * message, with its own copy for an undated fixture) and a misconfigured medicoach connection.
  */
+import { DISPLAY_NAME_REFUSED } from '../../packages/api/src/display-name';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
 import { GENERIC_FAILURE, UNDATED, UNKNOWN_OUTCOME, explainCorrectionError } from './errors';
@@ -78,6 +79,12 @@ describe('explainCorrectionError', () => {
     );
     expect(v.text).toMatch(/^An earlier version of this correction was already saved in Medicoach/);
     expect(v.loadLatest).toBe(true);
+  });
+
+  it("invalid_actor_name (an older tab sent an identity-like name): the shared rule's words", () => {
+    const v = explainCorrectionError(new ApiError(400, 'x', 'invalid_actor_name'), null, 'submit');
+    expect(v.text).toBe(DISPLAY_NAME_REFUSED);
+    expect(v.retrySame).toBeUndefined();
   });
 
   it('BAD_REQUEST and unknown codes: generic words, never the raw detail', () => {

@@ -1010,6 +1010,29 @@ describe("the actor: the admin's name, not their email", () => {
     assert.equal(await repo.getCorrectionIntent(T, 's-actor', 'f1', 'key-noemail-01'), null);
   });
 
+  test('a name that poses as an identity (an email, brackets, a link) is a 400: not sent, not saved', async () => {
+    const before = (await repo.getUser('sub-admin'))?.displayName;
+    for (const [i, name] of [
+      'ceo@club.org',
+      'Thandi (ceo@club.org)',
+      'https://evil.example',
+    ].entries()) {
+      seen = [];
+      const refused = await json<{ code: string; error: string }>(
+        call(
+          'POST',
+          correctionPath('f1', 's-actor'),
+          draftBody(`key-badname-0${i}`, { actorName: name }),
+        ),
+        400,
+      );
+      assert.equal(refused.code, 'invalid_actor_name', name);
+      assert.match(refused.error, /can't contain @/);
+      assert.equal(seen.length, 0, 'medicoach never asked');
+    }
+    assert.equal((await repo.getUser('sub-admin'))?.displayName, before);
+  });
+
   test('a non-text actorName is a 400 and medicoach is never asked', async () => {
     seen = [];
     await json(

@@ -28,7 +28,11 @@ import { ErrorBoundary } from 'react-error-boundary';
 import { Btn, Modal, ModalCancelBtn } from '../atoms';
 import { ErrorBox } from '../FixtureManage';
 import { Sentry } from '../sentry';
-import { DISPLAY_NAME_MAX, normalizeDisplayName } from '../../packages/api/src/display-name';
+import {
+  DISPLAY_NAME_MAX,
+  displayNameProblem,
+  normalizeDisplayName,
+} from '../../packages/api/src/display-name';
 import type {
   ResultCorrectionPrefill,
   ResultCorrectionResponse,
@@ -303,7 +307,10 @@ export function CorrectResultDialog({
   const needsOverwrite = !!prefill?.openScorerDraft && !overwrite;
   const confirmable = !!status?.confirmable && !oversReasonMissing && blockers.length === 0;
   const canReview = windowOpen && confirmable && !needsOverwrite;
-  const actorNameClean = normalizeDisplayName(actorName);
+  const actorNameNormal = normalizeDisplayName(actorName);
+  // The API refuses the same names (400): an email, markup or a link is not a name.
+  const actorNameProblem = actorNameNormal ? displayNameProblem(actorNameNormal) : null;
+  const actorNameClean = actorNameProblem ? '' : actorNameNormal;
   const dirty = draft !== initial;
   // A submit's outcome is unknown: the card is frozen until "Try again" finds out.
   const locked = !!err?.retrySame;
@@ -510,6 +517,7 @@ export function CorrectResultDialog({
           value={actorName}
           disabled={busy || locked}
           aria-invalid={actorNameClean ? undefined : true}
+          aria-describedby={actorNameProblem ? 'rc-actor-name-problem' : undefined}
           data-testid="rc-actor-name"
           onChange={(e) => {
             actorTouched.current = true;
@@ -517,6 +525,11 @@ export function CorrectResultDialog({
           }}
         />
       </label>
+      {actorNameProblem && (
+        <p className="rc-warn-text rc-small" id="rc-actor-name-problem" role="alert">
+          {actorNameProblem}
+        </p>
+      )}
       {errorBox(err)}
       {err?.fatal ? (
         // Trying again cannot help: nothing to retry, only Close.

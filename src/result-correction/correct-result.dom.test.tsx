@@ -350,6 +350,21 @@ describe('your name (the actor medicoach records)', () => {
     expect(submit.mock.calls[0][2].actorName).toBe('Sipho Dlamini');
   });
 
+  it("refuses a name that poses as an identity, inline, with the API's rule", async () => {
+    const { user, submit, name, confirm } = await toReview(null);
+    await user.type(name, 'Thandi (ceo@club.org)');
+    expect(name).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(/can't contain @/);
+    expect(confirm).toBeDisabled();
+    await user.clear(name);
+    await user.type(name, 'Thandi Mokoena');
+    expect(screen.queryByText(/can't contain @/)).toBeNull();
+    expect(confirm).toBeEnabled();
+    await user.click(confirm);
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    expect(submit.mock.calls[0][2].actorName).toBe('Thandi Mokoena');
+  });
+
   it('accepts at most 80 characters', async () => {
     const { name } = await toReview(null);
     expect(name).toHaveAttribute('maxLength', '80');

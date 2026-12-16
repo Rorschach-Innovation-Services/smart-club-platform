@@ -19,3 +19,23 @@ export function normalizeDisplayName(raw: string): string {
   // By code point, so a cap never splits a surrogate pair.
   return Array.from(clean).slice(0, DISPLAY_NAME_MAX).join('').trim();
 }
+
+/** Why a typed name is refused, in the admin's words (the API's 400 and the dialog's inline note). */
+export const DISPLAY_NAME_REFUSED =
+  "Use just your name: it can't contain @, <, >, brackets or a web address.";
+
+/**
+ * Characters and shapes a name never needs, refused so a self-typed name cannot pose as an
+ * identity next to the real one ("ceo@club.org", "x (ceo@club.org)", "<b>", a link): `@ < > ( )`,
+ * a scheme (`://`, `http:`), `www.` or a host with a common top-level domain.
+ */
+const NOT_A_NAME =
+  /[@<>()]|:\/\/|\bhttps?:|\bwww\.|\b[\w-]+\.(?:com|org|net|io|co|za|gov|edu|info|biz|app|dev|me|uk|us|africa)\b/i;
+
+/**
+ * {@link DISPLAY_NAME_REFUSED} when a (normalised) name contains anything {@link NOT_A_NAME}
+ * refuses, else null. Shared by the API (400) and the dialog (inline), so both refuse the same.
+ */
+export function displayNameProblem(name: string): string | null {
+  return NOT_A_NAME.test(name) ? DISPLAY_NAME_REFUSED : null;
+}

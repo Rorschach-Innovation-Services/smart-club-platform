@@ -160,8 +160,13 @@ the reason. The deploy runbook (`docs/guides/deploy-and-spike.md`) runs it first
 
 Smart club audits the POST (ADR 0023) as a `fixture-result` target, op `correct`, with summary,
 scores, winner and method before and after: exactly one entry per applied correction. The entry's
-actor carries the name the admin gave (`actor.name`) beside the email snapshot, and the Activity
-view shows "Name (email)". The route
+actor carries the name the admin gave (`actor.name`) beside the email snapshot. The Activity
+view always leads with the signed-in email and shows the name only as a separate, self-reported
+line (`Name given: "Thandi"`), never on its own. A typed name is self-reported, so it must not
+pose as an identity: `displayNameProblem` (`display-name.ts`, shared by API and dialog) refuses
+`@ < > ( )`, a URL scheme, `www.` or a host-like word. The API answers 400
+`invalid_actor_name` before anything is snapshotted, sent to medicoach (whose audit also keeps
+the email) or saved to the profile, and the dialog refuses the same names inline. The route
 is a `skip` in the audit registry, so the middleware writes only what the handler records. The
 handler records (`auditSet` + `auditTarget`) only when this request claims the pending row's
 `auditedAt`, or, when there is no row to track, when medicoach did not answer `replay`. Nothing

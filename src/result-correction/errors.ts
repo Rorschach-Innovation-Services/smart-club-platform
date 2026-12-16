@@ -7,6 +7,7 @@
  */
 import { ApiError } from '../api';
 import { Sentry } from '../sentry';
+import { DISPLAY_NAME_REFUSED } from '../../packages/api/src/display-name';
 import type { ReconcileCheck, SummaryReconcile } from '../vendor/medicoach-cricket-summary';
 
 export interface CorrectionErrorView {
@@ -139,6 +140,9 @@ export function explainCorrectionError(
         reload: true,
       };
     }
+    // The dialog checks the same rule inline; an older tab may still send such a name.
+    case 'invalid_actor_name':
+      return { text: DISPLAY_NAME_REFUSED };
     case 'CRICKET_SUMMARY_DOWNSTREAM_PLAYED':
       return {
         text: "The next round has already been played from this result, so the winner can't change.",

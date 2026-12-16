@@ -154,6 +154,12 @@ function WhoCell({ entry }: { entry: AuditEntry }) {
   return (
     <td data-label="Changed by" style={{ overflowWrap: 'anywhere' }}>
       <div style={{ fontWeight: 600 }}>{who.label}</div>
+      {who.nameGiven && (
+        // Self-reported, so visibly apart from the signed-in email above it.
+        <div style={muted} data-testid="audit-name-given">
+          {who.nameGiven}
+        </div>
+      )}
       {(who.operator || who.detail) && (
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 3 }}>
           {who.operator && <Pill tone="navy">Platform operator</Pill>}

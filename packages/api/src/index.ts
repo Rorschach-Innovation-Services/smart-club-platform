@@ -384,7 +384,7 @@ import type {
   FixtureResultView,
   CorrectionIntent,
 } from './types.js';
-import { normalizeDisplayName } from './display-name.js';
+import { displayNameProblem, normalizeDisplayName } from './display-name.js';
 import { teamIdsForClub, resolveTeam } from './teams.js';
 import { applySetSide, orphanSides, parseSetSide } from './set-side.js';
 import { orgCopy } from './branding.js';
@@ -9020,6 +9020,10 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
   if (body.actorName !== undefined && typeof body.actorName !== 'string')
     throw new HttpError(400, 'actorName must be text');
   const actorName = typeof body.actorName === 'string' ? normalizeDisplayName(body.actorName) : '';
+  // The name is self-typed: it must never pose as an identity (an email, markup, a link) in
+  // medicoach's records, smart club's Activity view or the saved profile.
+  const nameProblem = actorName ? displayNameProblem(actorName) : null;
+  if (nameProblem) throw new HttpError(400, nameProblem, { code: 'invalid_actor_name' });
   // Medicoach records who corrected it, and the confirmation names them: never 'unknown'.
   const email = ra.email?.trim() ?? '';
   if (!email)
