@@ -30,6 +30,7 @@ const okResponse: ResultCorrectionResponse = {
     previousResultText: 'Alpha CC won by 20 runs',
     result: null,
     replay: false,
+    currentRev: null,
   },
   syncQueued: true,
 };

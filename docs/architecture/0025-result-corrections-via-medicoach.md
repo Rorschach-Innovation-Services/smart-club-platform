@@ -69,17 +69,47 @@ card. The deliveries are kept, but:
   the computed summary, public reads and Smart Club `/live`. The overlay shows nothing rather
   than the old ball-by-ball score.
 
-An unfinished book (stalled, rained off, abandoned) is superseded like any other, provided it has
-not moved since the prefill.
+A finished book (scored to completion, abandoned, no result) and a STALLED one (no live save for 2
+hours or more) are superseded like any other, provided it has not moved since the prefill. A book
+a scorer is still scoring is not: the prefill says `liveInProgress: true` with `lastBallAt`
+(medicoach's server clock only, never the device's), and the POST is refused with 409
+`LIVE_BOOK_IN_PROGRESS`. The dialog shows "Being scored live in Medicoach — last update {time}.
+You can correct it once scoring has been idle for 2 hours, from {time + 2h}." (SAST), holds
+Review and Confirm, and offers **Check again** (a fresh prefill that keeps the admin's edits).
+The same 409 on submit raises the same banner.
+
+A revised chase target records how it was revised (`result.revisedTarget.method`: DLS, Manual,
+ARR or Other; DLS is stored as no method). The Result step offers it as **Revision method** under
+the DLS fields, as medicoach's result panel does; only a DLS revision reads "(DLS)", and the
+vendored `summaryWireResult` keeps the derived line in step.
 
 ### Administrator overrides are cleared, fenced on what was read
 
 A medicoach administrator's result override (`overridden: true` in the prefill) is CLEARED by a
 correction: the override marker and the match's result lock are removed together, in the same
 transaction. The write is fenced on the override as read: none, or exactly the one shown. An
-override set or replaced since the GET refuses the POST (409 `CRICKET_SUMMARY_REV_CONFLICT`). A
+override set or replaced since the GET refuses the POST (409 `CRICKET_SUMMARY_REV_CONFLICT`).
+The conflict's `reason` names the fence (`result-overridden`, `balls-scored`, `card-changed`) and
+each has its own words in the dialog, with the same **Reload latest** (asking before it discards
+edits); an older medicoach without `reason` falls back to comparing `liveRev`. A
 locked match with no override on the fixture means an override is landing (it locks the match
 first), so the correction is refused rather than racing it.
+
+### Refusals with nothing to retry
+
+`PLAYOFF_NO_SUPER_OVER` asks the admin to clear the Super Over winner. `FIXTURE_RESULT_OVERRIDDEN`,
+`FIXTURE_SCORED_BY_OTHER_TEAM`, `CRICKET_SCORING_MODE_CONFLICT` and `CANNOT_LINK_SHADOW_MATCH` say
+what is wrong in plain words, refer the admin to the Medicoach team and offer only Close. 503
+`CRICKET_SUMMARY_SHEET_CHECK_FAILED` is a coded refusal, not an outage: smart club's API passes
+it through (a 5xx WITHOUT a code stays 502 `medicoach_unreachable`) and the dialog offers **Try
+again** with the identical body and key. `CRICKET_SUMMARY_INVALID` also covers a scorebook photo
+key that is not the match's own. A `BAD_REQUEST` (including a missing `liveRev` when a live book is
+superseded, which would be a smart club bug) shows the generic message and reports to Sentry.
+`FIXTURE_RESULT_STALE` comes from medicoach's override path, not this route; it is mapped
+defensively to **Load the latest**.
+
+A replay whose card a scorer has since replaced carries `currentRev`; smart club reads its absence
+as null, and the success toast adds "A newer version has since been saved in Medicoach".
 
 ### Side-effects
 

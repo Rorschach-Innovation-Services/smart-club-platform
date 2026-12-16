@@ -470,8 +470,15 @@ describe('the prefill', () => {
     const ref = `smartclub:${T}:fixture:s-cor:f1`;
     reply = () => ({ status: 200, body: { data: prefill(ref) } });
     const body = await json(call('GET', correctionPath('f1')));
-    // An older medicoach leaves out the additive §9 fields: read as no ruling, no stale lock.
-    assert.deepEqual(body, { ...prefill(ref), override: null, staleLock: false });
+    // An older medicoach leaves out the additive §9 fields: read as no ruling, no stale lock,
+    // no live book in progress.
+    assert.deepEqual(body, {
+      ...prefill(ref),
+      override: null,
+      staleLock: false,
+      liveInProgress: false,
+      lastBallAt: null,
+    });
     assert.equal(seen.length, 1);
     assert.equal(seen[0].method, 'GET');
     assert.equal(seen[0].signed, true);
@@ -498,6 +505,21 @@ describe('the prefill', () => {
     );
     assert.deepEqual(body.override, override);
     assert.equal(body.staleLock, true);
+  });
+
+  test('a live book still being scored passes through (liveInProgress, lastBallAt)', async () => {
+    const ref = `smartclub:${T}:fixture:s-cor:f1`;
+    reply = () => ({
+      status: 200,
+      body: {
+        data: { ...prefill(ref), liveInProgress: true, lastBallAt: '2026-12-14T09:30:00.000Z' },
+      },
+    });
+    const body = await json<{ liveInProgress: boolean; lastBallAt: string | null }>(
+      call('GET', correctionPath('f1')),
+    );
+    assert.equal(body.liveInProgress, true);
+    assert.equal(body.lastBallAt, '2026-12-14T09:30:00.000Z');
   });
 
   test("medicoach's 409 passes through with its code; an off-contract answer is 502", async () => {
@@ -638,6 +660,8 @@ describe('submitting a correction', () => {
     );
     assert.equal(body.ok, true);
     assert.equal(body.corrected.replay, true);
+    // No newer card: medicoach leaves currentRev out, read as null.
+    assert.equal((body.corrected as { currentRev?: unknown }).currentRev, null);
     assert.deepEqual(await repo.getPendingCorrection(T, 's-cor', 'f1'), pendingBefore);
     // Still flagged: the retry did not confirm the later, unrelated result.
     assert.equal((await resultOf('f1'))!.changedSinceConfirmed, true);
@@ -736,7 +760,15 @@ describe('medicoach refusals pass through', () => {
     ['CRICKET_SUMMARY_UNBALANCED', 422, { reconcile: { innings: [{ diff: 4 }] } }],
     ['CRICKET_SUMMARY_INVALID', 422, { problems: ['Innings 1: total missing'] }],
     ['SCORER_DRAFT_OPEN', 409, {}],
-    ['CRICKET_SUMMARY_REV_CONFLICT', 409, { rev: 5, liveRev: 21 }],
+    ['CRICKET_SUMMARY_REV_CONFLICT', 409, { reason: 'balls-scored', rev: 5, liveRev: 21 }],
+    ['LIVE_BOOK_IN_PROGRESS', 409, { lastBallAt: '2026-12-14T09:30:00.000Z' }],
+    ['PLAYOFF_NO_SUPER_OVER', 409, {}],
+    ['FIXTURE_RESULT_OVERRIDDEN', 409, {}],
+    ['FIXTURE_SCORED_BY_OTHER_TEAM', 409, {}],
+    ['CRICKET_SCORING_MODE_CONFLICT', 409, {}],
+    ['CANNOT_LINK_SHADOW_MATCH', 409, {}],
+    // §9: a coded 5xx is a refusal (retry with the same key), not "unreachable".
+    ['CRICKET_SUMMARY_SHEET_CHECK_FAILED', 503, {}],
     ['CORRECTION_WINDOW_CLOSED', 409, { window: { opensAt: null, closesAt: null, open: false } }],
     ['IDEMPOTENCY_KEY_REUSED', 409, {}],
     ['FIXTURE_NOT_FOUND', 404, {}],
@@ -778,7 +810,7 @@ describe('medicoach refusals pass through', () => {
     assert.equal('liveRev' in JSON.parse(seen[0].body), false);
   });
 
-  test('a medicoach 5xx or an unreachable medicoach is 502 medicoach_unreachable', async () => {
+  test('a medicoach 5xx WITHOUT a code, or an unreachable medicoach, is 502 medicoach_unreachable', async () => {
     const entriesBefore = await correctEntryCount('s-cor#f1');
     reply = () => ({ status: 503, body: { error: 'down' } });
     const down = await json<{ code: string }>(

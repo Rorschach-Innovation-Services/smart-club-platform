@@ -29,6 +29,12 @@ export interface CorrectionErrorView {
    * offer "Load the latest" (a fresh prefill and a new key).
    */
   loadLatest?: boolean;
+  /**
+   * Medicoach refused because a scorer is still scoring the live book (409
+   * LIVE_BOOK_IN_PROGRESS): hold Review and Confirm and show the live-scoring banner instead.
+   * `lastBallAt` (ISO) is medicoach's last save of the book, or null.
+   */
+  liveHold?: { lastBallAt: string | null };
 }
 
 /** A submit that may or may not have been applied. */
@@ -44,6 +50,48 @@ const WINDOW_CLOSED =
 export const RELOAD_DISCARDS = "Reloading loads Medicoach's latest card and discards your changes.";
 /** An undated fixture (date TBC): there is no match day to count the window from. */
 export const UNDATED = "This fixture has no confirmed date, so its result can't be corrected here.";
+
+/** How long a live book must sit idle before a correction may replace it (§9). */
+export const LIVE_IDLE_MS = 2 * 60 * 60 * 1000;
+
+/** An instant in union time (SAST), e.g. "14:05 on Sat 14 Dec". */
+export function unionTime(ms: number): string {
+  const d = new Date(ms);
+  const time = d.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Africa/Johannesburg',
+  });
+  const day = d.toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'Africa/Johannesburg',
+  });
+  return `${time} on ${day}`;
+}
+
+/**
+ * The live-scoring hold, in the office's words: when medicoach last saved the book and when a
+ * correction may replace it (2 hours idle). Medicoach decides on its own clock; this only says.
+ */
+export function liveInProgressText(lastBallAt: string | null | undefined): string {
+  const at = lastBallAt ? Date.parse(lastBallAt) : NaN;
+  if (!Number.isFinite(at))
+    return 'Being scored live in Medicoach. You can correct it once scoring has been idle for 2 hours.';
+  return `Being scored live in Medicoach — last update ${unionTime(at)}. You can correct it once scoring has been idle for 2 hours, from ${unionTime(at + LIVE_IDLE_MS)}.`;
+}
+
+/** Which §9 fence moved since the prefill (REV_CONFLICT `reason`), in the office's words. */
+const REV_CONFLICT_TEXT: Record<string, string> = {
+  'result-overridden': 'An administrator changed this result in Medicoach since you opened it.',
+  'balls-scored': 'Balls were scored in Medicoach since you opened this.',
+  'card-changed': 'This scorecard changed in Medicoach since you opened it.',
+};
+
+/** Ask the medicoach team: smart club can't fix this from here, so only Close is offered. */
+const ASK_MEDICOACH = 'Ask the Medicoach team to sort it out.';
 
 /** The failing checks of medicoach's `reconcile`, labelled with their innings. */
 export function reconcileFailures(reconcile: unknown): string[] {
@@ -131,15 +179,53 @@ export function explainCorrectionError(
         text: 'A scorer has a draft in progress of this scorecard in Medicoach. Tick “overwrite it” above to replace their draft, or ask them to finish first.',
       };
     case 'CRICKET_SUMMARY_REV_CONFLICT': {
+      // `reason` names the fence; an older medicoach leaves it out, so infer from liveRev.
+      const known = typeof d.reason === 'string' ? REV_CONFLICT_TEXT[d.reason] : undefined;
       const ballsScored =
         d.liveRev !== undefined && d.liveRev !== null && d.liveRev !== (sentLiveRev ?? null);
-      return {
-        text: ballsScored
-          ? `Balls were scored in Medicoach since you opened this. ${RELOAD_DISCARDS}`
-          : `This scorecard changed in Medicoach since you opened it. ${RELOAD_DISCARDS}`,
-        reload: true,
-      };
+      const why = known ?? REV_CONFLICT_TEXT[ballsScored ? 'balls-scored' : 'card-changed'];
+      return { text: `${why} ${RELOAD_DISCARDS}`, reload: true };
     }
+    case 'LIVE_BOOK_IN_PROGRESS': {
+      const lastBallAt = typeof d.lastBallAt === 'string' ? d.lastBallAt : null;
+      return { text: liveInProgressText(lastBallAt), liveHold: { lastBallAt } };
+    }
+    case 'PLAYOFF_NO_SUPER_OVER':
+      return {
+        text: 'In this playoff a tie is decided on sixes, then fours — not by a Super Over. Clear the Super Over winner on the Result step, then confirm again.',
+      };
+    case 'FIXTURE_RESULT_OVERRIDDEN':
+      return {
+        text: `The union office's ruling on this result stands, but the match it was scored in is gone from Medicoach, so there's nothing to correct. ${ASK_MEDICOACH}`,
+        fatal: true,
+      };
+    case 'FIXTURE_SCORED_BY_OTHER_TEAM':
+      return {
+        text: `In Medicoach this fixture is scored by the other team, so its scorecard can't be corrected from this side. ${ASK_MEDICOACH}`,
+        fatal: true,
+      };
+    case 'CRICKET_SCORING_MODE_CONFLICT':
+      return {
+        text: `In Medicoach this fixture is scored ball by ball, so a summary scorecard can't replace it from here. ${ASK_MEDICOACH}`,
+        fatal: true,
+      };
+    case 'CANNOT_LINK_SHADOW_MATCH':
+      return {
+        text: `The match scored for this fixture in Medicoach is an unofficial copy, so it can't carry this result. ${ASK_MEDICOACH}`,
+        fatal: true,
+      };
+    // Refused before anything was saved; medicoach asks for a retry with the SAME key.
+    case 'CRICKET_SUMMARY_SHEET_CHECK_FAILED':
+      return {
+        text: "Medicoach couldn't check the team sheet just now, so nothing was saved. Try again in a moment.",
+        retrySame: true,
+      };
+    // Not expected on this route (medicoach's override path raises it); words, just in case.
+    case 'FIXTURE_RESULT_STALE':
+      return {
+        text: 'The result changed in Medicoach while this was being saved. Load the latest and check it again.',
+        loadLatest: true,
+      };
     // The dialog checks the same rule inline; an older tab may still send such a name.
     case 'invalid_actor_name':
       return { text: DISPLAY_NAME_REFUSED };

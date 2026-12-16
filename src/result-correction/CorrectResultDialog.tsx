@@ -51,7 +51,12 @@ import {
   type SummaryConfirmBlockerStep,
   type SummaryDraftCard,
 } from '../vendor/medicoach-cricket-summary';
-import { UNDATED, explainCorrectionError, type CorrectionErrorView } from './errors';
+import {
+  UNDATED,
+  explainCorrectionError,
+  liveInProgressText,
+  type CorrectionErrorView,
+} from './errors';
 import { InningsStep } from './InningsStep';
 import { ResultStep } from './ResultStep';
 import { SUMMARY_OVERS_REASON_BLOCKER, SetupStep, summaryOversReasonNeeded } from './SetupStep';
@@ -173,6 +178,10 @@ export function CorrectResultDialog({
   const [editErr, setEditErr] = useState(false);
   // "Reload latest" with edits on the card: asking before they are discarded.
   const [askReload, setAskReload] = useState(false);
+  // A submit refused with LIVE_BOOK_IN_PROGRESS (the prefill may have said otherwise): hold
+  // Review and Confirm until a fresh prefill says scoring has stopped.
+  const [liveHold, setLiveHold] = useState<{ lastBallAt: string | null } | null>(null);
+  const liveBannerRef = useRef<HTMLDivElement>(null);
   const warnedSha = useRef(false);
   // The draft as of the last edit, so an edit computes its next draft NOW (not inside a later
   // state updater, when its event is long gone) and two edits in one handler compose.
@@ -180,7 +189,7 @@ export function CorrectResultDialog({
   draftRef.current = draft;
   // Where focus goes after the next render: the review heading, the current step's heading, or
   // the error a submit just came back with.
-  const [focusTo, setFocusTo] = useState<'review' | 'step' | 'error' | null>(null);
+  const [focusTo, setFocusTo] = useState<'review' | 'step' | 'error' | 'live' | null>(null);
   const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
@@ -190,7 +199,9 @@ export function CorrectResultDialog({
       ? reviewHeadingRef
       : focusTo === 'error'
         ? errorRef
-        : stepHeadingRef
+        : focusTo === 'live'
+          ? liveBannerRef
+          : stepHeadingRef
     ).current?.focus();
     setFocusTo(null);
   }, [focusTo]);
@@ -213,6 +224,7 @@ export function CorrectResultDialog({
       setEditErr(false);
       setAskReload(false);
       setOverwrite(false);
+      setLiveHold(null);
     } catch (e) {
       setLoadErr(explainCorrectionError(e));
     } finally {
@@ -306,7 +318,10 @@ export function CorrectResultDialog({
   const windowOpen = prefill?.window.open ?? false;
   const needsOverwrite = !!prefill?.openScorerDraft && !overwrite;
   const confirmable = !!status?.confirmable && !oversReasonMissing && blockers.length === 0;
-  const canReview = windowOpen && confirmable && !needsOverwrite;
+  // A scorer is still scoring the live book (medicoach's server clock): no correction yet.
+  const live =
+    liveHold ?? (prefill?.liveInProgress ? { lastBallAt: prefill.lastBallAt ?? null } : null);
+  const canReview = windowOpen && confirmable && !needsOverwrite && !live;
   const actorNameNormal = normalizeDisplayName(actorName);
   // The API refuses the same names (400): an email, markup or a link is not a name.
   const actorNameProblem = actorNameNormal ? displayNameProblem(actorNameNormal) : null;
@@ -347,8 +362,16 @@ export function CorrectResultDialog({
       onCorrected(res, wireSummary);
       onClose();
     } catch (e) {
-      setErr(explainCorrectionError(e, body.liveRev ?? null, 'submit'));
-      setFocusTo('error');
+      const view = explainCorrectionError(e, body.liveRev ?? null, 'submit');
+      if (view.liveHold) {
+        // The banner says it (and holds Review/Confirm); no second copy in the error box.
+        setLiveHold(view.liveHold);
+        setReviewing(false);
+        setFocusTo('live');
+      } else {
+        setErr(view);
+        setFocusTo('error');
+      }
       setBusy(false);
     } finally {
       busyRef.current = false;
@@ -717,6 +740,26 @@ export function CorrectResultDialog({
             {prefill.window.closesAt
               ? ` This fixture's window closed on ${sastDay(prefill.window.closesAt)}.`
               : ` ${UNDATED}`}
+          </div>
+        )}
+        {live && (
+          <div
+            className="insights-callout warn"
+            role="status"
+            data-testid="rc-live-in-progress"
+            ref={liveBannerRef}
+            tabIndex={-1}
+          >
+            {liveInProgressText(live.lastBallAt)}{' '}
+            <Btn
+              tone="outline"
+              size="sm"
+              type="button"
+              onClick={() => void fetchPrefill()}
+              disabled={loading}
+            >
+              {loading ? 'Checking…' : 'Check again'}
+            </Btn>
           </div>
         )}
         {editErr && (

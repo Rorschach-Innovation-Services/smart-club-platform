@@ -124,6 +124,7 @@ function renderHub(admin = true, extra: Record<string, unknown> = {}) {
         previousResultText: null,
         result: null,
         replay: false,
+        currentRev: null,
       },
       syncQueued: true,
     } satisfies ResultCorrectionResponse),

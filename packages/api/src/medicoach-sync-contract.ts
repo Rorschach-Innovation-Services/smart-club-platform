@@ -867,6 +867,10 @@ export const CorrectionPrefillSchema = z.object({
     .default(null),
   /** Locked without a ruling: confirming unlocks it. Additive (§9): absent ⇒ false. */
   staleLock: z.boolean().default(false),
+  /** A scorer is still scoring the live book (server clock). Additive (§9): absent ⇒ false. */
+  liveInProgress: z.boolean().default(false),
+  /** When medicoach last saved the live book (ISO). Additive (§9): absent ⇒ null. */
+  lastBallAt: z.string().nullable().default(null),
   currentResult: z
     .object({
       summary: z.string(),
@@ -906,6 +910,8 @@ export const CorrectionOutcomeSchema = z.object({
     })
     .nullable(),
   replay: z.boolean(),
+  /** Replay only, when the card has since been replaced: its rev now. Absent ⇒ null. */
+  currentRev: z.number().int().nonnegative().nullable().default(null),
 });
 
 /** Every §9 success is wrapped in `{ data }`. */

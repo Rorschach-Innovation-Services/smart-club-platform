@@ -5,7 +5,14 @@
 import { DISPLAY_NAME_REFUSED } from '../../packages/api/src/display-name';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
-import { GENERIC_FAILURE, UNDATED, UNKNOWN_OUTCOME, explainCorrectionError } from './errors';
+import { Sentry } from '../sentry';
+import {
+  GENERIC_FAILURE,
+  UNDATED,
+  UNKNOWN_OUTCOME,
+  explainCorrectionError,
+  liveInProgressText,
+} from './errors';
 
 vi.mock('../sentry', () => ({ Sentry: { captureMessage: vi.fn(), captureException: vi.fn() } }));
 
@@ -92,5 +99,73 @@ describe('explainCorrectionError', () => {
       expect(explainCorrectionError(new ApiError(400, 'raw detail', code)).text).toBe(
         GENERIC_FAILURE,
       );
+  });
+
+  it('LIVE_BOOK_IN_PROGRESS: when it was last saved and when it can be corrected (SAST), and a hold', () => {
+    const v = explainCorrectionError(
+      new ApiError(409, 'x', 'LIVE_BOOK_IN_PROGRESS', { lastBallAt: '2026-12-14T21:15:00.000Z' }),
+      null,
+      'submit',
+    );
+    // 21:15 UTC = 23:15 SAST; two hours idle crosses midnight.
+    expect(v.text).toBe(
+      'Being scored live in Medicoach — last update 23:15 on Mon 14 Dec. You can correct it once scoring has been idle for 2 hours, from 01:15 on Tue 15 Dec.',
+    );
+    expect(v.liveHold).toEqual({ lastBallAt: '2026-12-14T21:15:00.000Z' });
+    expect(liveInProgressText(null)).toBe(
+      'Being scored live in Medicoach. You can correct it once scoring has been idle for 2 hours.',
+    );
+  });
+
+  it.each([
+    ['PLAYOFF_NO_SUPER_OVER', /decided on sixes, then fours/, false],
+    ['FIXTURE_RESULT_OVERRIDDEN', /ruling on this result stands/, true],
+    ['FIXTURE_SCORED_BY_OTHER_TEAM', /scored by the other team/, true],
+    ['CRICKET_SCORING_MODE_CONFLICT', /scored ball by ball/, true],
+    ['CANNOT_LINK_SHADOW_MATCH', /unofficial copy/, true],
+  ])('%s: plain words (only Close when nothing here can fix it)', (code, text, fatal) => {
+    const v = explainCorrectionError(new ApiError(409, 'raw', code), null, 'submit');
+    expect(v.text).toMatch(text);
+    expect(v.text).not.toContain('raw');
+    expect(!!v.fatal).toBe(fatal);
+    expect(v.retrySame).toBeUndefined();
+  });
+
+  it('503 CRICKET_SUMMARY_SHEET_CHECK_FAILED: nothing saved, retry the same body (same key)', () => {
+    const v = explainCorrectionError(
+      new ApiError(503, 'x', 'CRICKET_SUMMARY_SHEET_CHECK_FAILED'),
+      null,
+      'submit',
+    );
+    expect(v.text).toBe(
+      "Medicoach couldn't check the team sheet just now, so nothing was saved. Try again in a moment.",
+    );
+    expect(v.retrySame).toBe(true);
+  });
+
+  it('FIXTURE_RESULT_STALE (not expected here): offers Load the latest', () => {
+    const v = explainCorrectionError(
+      new ApiError(409, 'x', 'FIXTURE_RESULT_STALE'),
+      null,
+      'submit',
+    );
+    expect(v.loadLatest).toBe(true);
+  });
+
+  it('400 BAD_REQUEST for a missing liveRev (a smart club bug): generic words, detail to Sentry', () => {
+    vi.mocked(Sentry.captureMessage).mockClear();
+    const v = explainCorrectionError(
+      new ApiError(400, 'liveRev is required when superseding a live book', 'BAD_REQUEST'),
+      null,
+      'submit',
+    );
+    expect(v.text).toBe(GENERIC_FAILURE);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'result-correction: an error with no explanation',
+      expect.objectContaining({
+        tags: expect.objectContaining({ code: 'BAD_REQUEST', status: '400' }),
+        extra: { message: 'liveRev is required when superseding a live book' },
+      }),
+    );
   });
 });

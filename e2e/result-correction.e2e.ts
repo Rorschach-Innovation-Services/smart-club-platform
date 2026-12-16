@@ -33,6 +33,8 @@ const LIVE_REV = 5;
 
 let stub: Server;
 let changes: unknown = null;
+/** Set: medicoach reports its live book is still being scored, last saved at this instant. */
+let liveScoringAt: string | null = null;
 const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
 let priorFeatures: Record<string, boolean> | undefined;
 let priorIntegrations: unknown;
@@ -132,11 +134,19 @@ function startStub(): Promise<void> {
           rev: 3,
           liveRev: LIVE_REV,
           origin: 'live',
+          liveInProgress: liveScoringAt !== null,
+          lastBallAt: liveScoringAt,
           currentResult: { summary: 'Phoenix CC won by 20 runs', winner: 'home', method: 'normal' },
         }),
       });
     const body = JSON.parse(raw) as Record<string, unknown>;
     posts.push({ url: req.url ?? '', body });
+    if (liveScoringAt)
+      return send(409, {
+        error: 'live book in progress',
+        code: 'LIVE_BOOK_IN_PROGRESS',
+        lastBallAt: liveScoringAt,
+      });
     // A real medicoach refuses a stale live book: echo-check the revision it handed out.
     if (body.liveRev !== LIVE_REV)
       return send(409, {
@@ -386,6 +396,43 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   await expect(dialog.getByText('Discard your changes?')).toBeVisible();
   await dialog.getByRole('button', { name: 'Discard' }).click();
   await expect(dialog).toHaveCount(0);
+});
+
+test('a live book still being scored holds the correction until scoring stops', async ({
+  page,
+  request,
+}) => {
+  const name = `E2E Correction live ${RUN}`;
+  await seedPlayed(request, name, sastDay(-1));
+  liveScoringAt = new Date(Date.now() - 10 * 60_000).toISOString();
+  try {
+    await page.goto('/admin/fixtures?tab=results');
+    await page.getByPlaceholder('Search a team, ground or series').fill(name);
+    const toConfirm = page.getByRole('region', { name: 'Results to confirm' });
+    await toConfirm.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+    await page.getByRole('menuitem', { name: 'Correct result' }).click();
+    const dialog = page.getByRole('dialog', { name: /Correct result · Phoenix CC v Verulam CC/ });
+    const banner = dialog.getByTestId('rc-live-in-progress');
+    await expect(banner).toContainText('Being scored live in Medicoach — last update');
+    await expect(banner).toContainText('once scoring has been idle for 2 hours, from');
+    await dialog
+      .getByRole('navigation', { name: 'Scorecard steps' })
+      .getByRole('button', { name: /^1st innings/ })
+      .click();
+    await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+    await expect(dialog.getByRole('button', { name: 'Review correction' })).toBeDisabled();
+
+    // Scoring stops: "Check again" lifts the hold and keeps the edit.
+    liveScoringAt = null;
+    await banner.getByRole('button', { name: 'Check again' }).click();
+    await expect(dialog.getByTestId('rc-live-in-progress')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Review correction' })).toBeEnabled();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await dialog.getByRole('button', { name: 'Discard' }).click();
+    await expect(dialog).toHaveCount(0);
+  } finally {
+    liveScoringAt = null;
+  }
 });
 
 test('a correction that has not synced back when the Results tab stops polling says so, and Sync now brings it', async ({

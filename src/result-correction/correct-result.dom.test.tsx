@@ -33,6 +33,7 @@ const okResponse: ResultCorrectionResponse = {
       summary: 'Alpha CC won by 11 runs',
     },
     replay: false,
+    currentRev: null,
   },
   syncQueued: true,
 };
@@ -401,6 +402,40 @@ describe('the result line is the one medicoach stores (summaryWireResult)', () =
     expect(derived()).toMatch(/^Alpha CC won by \d+ runs? \(DLS\)$/);
   });
 
+  it('a DLS revision method other than DLS reads without "(DLS)", and is sent; DLS sends no method', async () => {
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    const user = userEvent.setup();
+    open(testPrefill({ draft: balancedTestDraft(0) }), submit);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^Result/));
+    await user.selectOptions(screen.getByLabelText('How it was decided'), 'dls');
+    const method = screen.getByLabelText('Revision method');
+    expect(method).toHaveValue('dls');
+    await user.type(screen.getByLabelText('Revised target (runs to win)'), '25');
+    await user.type(screen.getByLabelText('Revised overs'), '2');
+    expect(derived()).toBe('Alpha CC won by 4 runs (DLS)');
+    await user.selectOptions(method, 'manual');
+    expect(derived()).toBe('Alpha CC won by 4 runs');
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    expect(submit.mock.calls[0][2].draft.result).toMatchObject({
+      method: 'dls',
+      revisedTarget: { runs: 25, overs: 2, method: 'manual' },
+    });
+  });
+
+  it('back to DLS: the "(DLS)" returns and no method is stored', async () => {
+    const user = await onResultStep(testPrefill({ draft: balancedTestDraft(0) }));
+    await user.selectOptions(screen.getByLabelText('How it was decided'), 'dls');
+    await user.type(screen.getByLabelText('Revised target (runs to win)'), '25');
+    await user.type(screen.getByLabelText('Revised overs'), '2');
+    await user.selectOptions(screen.getByLabelText('Revision method'), 'arr');
+    expect(derived()).toBe('Alpha CC won by 4 runs');
+    await user.selectOptions(screen.getByLabelText('Revision method'), 'dls');
+    expect(derived()).toBe('Alpha CC won by 4 runs (DLS)');
+  });
+
   it('names the sides in the fixture frame when the scoring side is away', async () => {
     await onResultStep(
       testPrefill({
@@ -500,6 +535,23 @@ describe("medicoach's refusals", () => {
     await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
     expect(summary().textContent).toBe('Balanced — ready to review');
   });
+
+  it.each([
+    ['result-overridden', 'An administrator changed this result in Medicoach since you opened it.'],
+    ['balls-scored', 'Balls were scored in Medicoach since you opened this.'],
+    ['card-changed', 'This scorecard changed in Medicoach since you opened it.'],
+  ])(
+    'REV_CONFLICT reason %s has its own words and still offers Reload latest',
+    async (reason, text) => {
+      await submitAndFail(
+        new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { reason, rev: 9 }),
+      );
+      expect(screen.getByTestId('rc-error').textContent).toContain(
+        `${text} Reloading loads Medicoach's latest card and discards your changes.`,
+      );
+      expect(screen.getByRole('button', { name: 'Reload latest' })).toBeTruthy();
+    },
+  );
 
   it('a plain REV_CONFLICT says the scorecard changed', async () => {
     await submitAndFail(new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 9 }));
@@ -617,5 +669,69 @@ describe('team sheets', () => {
       .map((o) => o.textContent);
     // Beta CC bowled the 1st innings: their sheet only, minus the bowler already on the card.
     expect(options).toEqual(['Pick bowler', 'Ben Zulu', 'Chris Dlamini', 'Dumisani Khumalo']);
+  });
+});
+
+describe('a live book still being scored (§9 liveInProgress / LIVE_BOOK_IN_PROGRESS)', () => {
+  // 09:30 UTC = 11:30 SAST; idle 2 hours ⇒ 13:30 SAST.
+  const LAST = '2026-12-14T09:30:00.000Z';
+  const LIVE_TEXT =
+    'Being scored live in Medicoach — last update 11:30 on Mon 14 Dec. You can correct it once scoring has been idle for 2 hours, from 13:30 on Mon 14 Dec.';
+
+  it('the prefill says so up front, and Review stays shut', async () => {
+    open(
+      testPrefill({
+        draft: balancedTestDraft(0),
+        origin: 'live',
+        liveRev: 42,
+        liveInProgress: true,
+        lastBallAt: LAST,
+      }),
+    );
+    const banner = await screen.findByTestId('rc-live-in-progress');
+    expect(banner.textContent).toContain(LIVE_TEXT);
+    expect(summary().textContent).toBe('Balanced — ready to review');
+    expect(reviewBtn()).toBeDisabled();
+  });
+
+  it('without lastBallAt it says the rule without times', async () => {
+    open(testPrefill({ draft: balancedTestDraft(0), liveInProgress: true, lastBallAt: null }));
+    expect((await screen.findByTestId('rc-live-in-progress')).textContent).toContain(
+      'Being scored live in Medicoach. You can correct it once scoring has been idle for 2 hours.',
+    );
+  });
+
+  it('a 409 on submit shows the same banner, holds Confirm, and "Check again" lifts it once scoring stops', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(409, 'live', 'LIVE_BOOK_IN_PROGRESS', { lastBallAt: LAST }),
+      )
+      .mockResolvedValue(okResponse);
+    const h = open(
+      [
+        testPrefill({ draft: balancedTestDraft(0), liveRev: 42 }),
+        testPrefill({ draft: balancedTestDraft(0), liveRev: 50, liveInProgress: false }),
+      ],
+      submit,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    const banner = await screen.findByTestId('rc-live-in-progress');
+    expect(banner.textContent).toContain(LIVE_TEXT);
+    expect(banner).toHaveFocus();
+    expect(screen.queryByTestId('rc-error')).toBeNull();
+    expect(reviewBtn()).toBeDisabled();
+    await user.click(within(banner).getByRole('button', { name: 'Check again' }));
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('rc-live-in-progress')).toBeNull());
+    expect(reviewBtn()).toBeEnabled();
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    // The fresh prefill's live revision is the one sent.
+    expect(submit.mock.calls[1][2].liveRev).toBe(50);
   });
 });

@@ -11,6 +11,7 @@ import {
   type ReconcileCheck,
   type SummaryDraftCard,
   type SummaryResultMethod,
+  type SummaryRevisionMethod,
   type SummarySide,
 } from '../vendor/medicoach-cricket-summary';
 import { CountInput } from './fields';
@@ -24,6 +25,17 @@ const METHODS: Array<{ value: SummaryResultMethod; label: string }> = [
   { value: 'tie', label: 'Tie' },
   { value: 'no-result', label: 'No result' },
   { value: 'abandoned', label: 'Abandoned' },
+];
+
+/**
+ * How the target was revised (medicoach's result panel). DLS is the default and is stored as
+ * no method, so older cards read the same; any other method reads without "(DLS)".
+ */
+const REVISION_METHODS: Array<{ value: SummaryRevisionMethod; label: string }> = [
+  { value: 'dls', label: 'DLS' },
+  { value: 'manual', label: 'Manual' },
+  { value: 'arr', label: 'ARR' },
+  { value: 'other', label: 'Other' },
 ];
 
 /** A revised target's overs are over.ball NOTATION (22.3), converted from the typed text. */
@@ -52,20 +64,30 @@ export function ResultStep({
     r.revisedTarget ? oversText(ballsFromNotation(r.revisedTarget.overs, bpo), bpo) : '',
   );
   const [overError, setOverError] = useState<string | null>(null);
-  // Half a revised target (runs without overs) is kept here until both are in.
-  const [pending, setPending] = useState<{ runs?: number; overs?: number }>({
+  // Half a revised target (runs without overs) is kept here until both are in, with its method.
+  const [pending, setPending] = useState<{
+    runs?: number;
+    overs?: number;
+    method: SummaryRevisionMethod;
+  }>({
     runs: r.revisedTarget?.runs,
     overs: r.revisedTarget?.overs,
+    method: r.revisedTarget?.method ?? 'dls',
   });
 
-  const setRevised = (patch: { runs?: number; overs?: number }) => {
+  const setRevised = (patch: { runs?: number; overs?: number; method?: SummaryRevisionMethod }) => {
     const cur = { ...pending, ...patch };
     setPending(cur);
     edit((d) =>
       updateResult(d, {
         revisedTarget:
           cur.runs !== undefined && cur.overs !== undefined
-            ? { runs: cur.runs, overs: cur.overs }
+            ? {
+                runs: cur.runs,
+                overs: cur.overs,
+                // DLS is stored as no method (medicoach's default).
+                ...(cur.method !== 'dls' ? { method: cur.method } : {}),
+              }
             : undefined,
       }),
     );
@@ -129,6 +151,23 @@ export function ResultStep({
                 {overError}
               </span>
             )}
+          </label>
+          <label className="fm-field">
+            Revision method
+            <select
+              value={pending.method}
+              data-testid="rc-revision-method"
+              onChange={(e) => {
+                // Read the value now: `edit` runs its updater later, when the event is gone.
+                setRevised({ method: e.currentTarget.value as SummaryRevisionMethod });
+              }}
+            >
+              {REVISION_METHODS.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
           </label>
         </div>
       )}

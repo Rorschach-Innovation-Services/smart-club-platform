@@ -94,6 +94,8 @@ export function testPrefill(over: Partial<ResultCorrectionPrefill> = {}): Result
     overridden: false,
     override: null,
     staleLock: false,
+    liveInProgress: false,
+    lastBallAt: null,
     currentResult: { summary: 'Alpha CC won by 20 runs', winner: 'home', method: 'normal' },
     validatorSha: VALIDATOR_SHA,
     ...over,

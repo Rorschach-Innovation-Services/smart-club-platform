@@ -174,9 +174,11 @@ async function readBody(res: Response): Promise<unknown> {
       );
     return body;
   }
-  // 401/403 is our signature/secret, never the admin's doing; 5xx is medicoach's.
+  // 401/403 is our signature/secret, never the admin's doing; a 5xx is medicoach's failure,
+  // except a coded refusal (§9: 503 CRICKET_SUMMARY_SHEET_CHECK_FAILED, retried with the same
+  // key), which passes through like a 4xx. A 5xx with no code stays "unavailable".
   if (res.status === 401 || res.status === 403) throw new MedicoachCorrectionAuthError(res.status);
-  if (res.status >= 400 && res.status < 500) {
+  if (res.status >= 400) {
     const err = CorrectionErrorSchema.safeParse(body);
     if (err.success) {
       const { error, code, ...extra } = err.data;

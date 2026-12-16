@@ -101,6 +101,7 @@ function renderHub(admin = true, extra: Record<string, unknown> = {}) {
         previousResultText: null,
         result: null,
         replay: false,
+        currentRev: null,
       },
       syncQueued: true,
     } satisfies ResultCorrectionResponse),
@@ -174,6 +175,35 @@ describe('"Correct result" in the Results tab', () => {
     expect(h.onSubmitCorrection.mock.calls[0].slice(0, 2)).toEqual(['s1', 'f1']);
     expect(h.onSubmitCorrection.mock.calls[0][2].actorName).toBe('Office Admin');
     await waitFor(() => expect(screen.queryByText(/Summary scorecard/)).toBeNull());
+  });
+
+  it('a replay whose card a scorer has since replaced (currentRev) says a newer version exists', async () => {
+    const user = userEvent.setup();
+    const h = renderHub(true, {
+      onSubmitCorrection: vi.fn().mockResolvedValue({
+        ok: true,
+        corrected: {
+          confirmed: {},
+          rev: 4,
+          resultText: 'Alpha CC won by 11 runs',
+          previousResultText: null,
+          result: null,
+          replay: true,
+          currentRev: 6,
+        },
+        syncQueued: true,
+      } satisfies ResultCorrectionResponse),
+    });
+    const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(screen.getByRole('button', { name: 'Review correction' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() =>
+      expect(h.toast).toHaveBeenCalledWith(
+        'Result corrected — Alpha CC won by 11 runs. A newer version has since been saved in Medicoach',
+      ),
+    );
   });
 
   it('is not offered 8 days after the match, nor on a fixture medicoach does not keep', async () => {

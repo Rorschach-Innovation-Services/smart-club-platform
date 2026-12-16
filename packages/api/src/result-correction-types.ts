@@ -74,6 +74,15 @@ export interface ResultCorrectionPrefill {
    * Absent from an older medicoach: smart club's API fills false.
    */
   staleLock: boolean;
+  /**
+   * A scorer is still scoring the live book this correction would replace: it is not finished
+   * and medicoach last saved it under 2 hours ago (medicoach's server clock). The POST is then
+   * refused (409 `LIVE_BOOK_IN_PROGRESS`) until the book finishes or 2 hours after
+   * `lastBallAt`. Additive (§9): absent ⇒ false.
+   */
+  liveInProgress: boolean;
+  /** When medicoach last saved the live book (server time, ISO); null when none. Additive. */
+  lastBallAt: string | null;
   currentResult: {
     summary: string;
     winner: 'home' | 'away' | 'tie' | 'none';
@@ -129,6 +138,11 @@ export interface ResultCorrectionOutcome {
   result: CorrectedResult | null;
   /** True when medicoach had already applied this idempotency key (nothing written again). */
   replay: boolean;
+  /**
+   * A replay only: the card's rev NOW, when a scorer has since replaced the card this
+   * correction wrote (a newer version exists). Null otherwise. Additive (§9): absent ⇒ null.
+   */
+  currentRev: number | null;
 }
 
 /** 200 body of smart club's POST …/result/correction. */
@@ -154,6 +168,16 @@ export type MedicoachCorrectionErrorCode =
   | 'IDEMPOTENCY_KEY_REUSED'
   | 'CRICKET_SUMMARY_INVALID'
   | 'CRICKET_SUMMARY_UNBALANCED'
+  | 'LIVE_BOOK_IN_PROGRESS'
+  | 'PLAYOFF_NO_SUPER_OVER'
+  | 'FIXTURE_RESULT_OVERRIDDEN'
+  | 'FIXTURE_SCORED_BY_OTHER_TEAM'
+  | 'CRICKET_SCORING_MODE_CONFLICT'
+  | 'CANNOT_LINK_SHADOW_MATCH'
+  /** 503: the team sheet could not be checked just now; retry with the SAME key. */
+  | 'CRICKET_SUMMARY_SHEET_CHECK_FAILED'
+  /** Raised by medicoach's override path; not expected on this route, mapped defensively. */
+  | 'FIXTURE_RESULT_STALE'
   | 'BAD_REQUEST';
 
 /** Smart club's own refusals on the correction routes. */
@@ -184,6 +208,10 @@ export interface ResultCorrectionErrorBody {
   reconcile?: unknown;
   rev?: number;
   liveRev?: number | null;
+  /** REV_CONFLICT: which fence moved. */
+  reason?: 'result-overridden' | 'balls-scored' | 'card-changed';
+  /** LIVE_BOOK_IN_PROGRESS: when medicoach last saved the live book (ISO), or null. */
+  lastBallAt?: string | null;
   window?: CorrectionWindow;
   [extra: string]: unknown;
 }

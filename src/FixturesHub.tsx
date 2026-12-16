@@ -381,7 +381,13 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
               onClose={close}
               // The line medicoach stores (the dialog's summaryWireResult); its own answer if none.
               onCorrected={(res, summary) =>
-                saved(`Result corrected — ${summary ?? res.corrected.resultText}`)
+                saved(
+                  `Result corrected — ${summary ?? res.corrected.resultText}` +
+                    // A replay whose card a scorer has since replaced (§9 currentRev).
+                    (res.corrected.currentRev != null
+                      ? '. A newer version has since been saved in Medicoach'
+                      : ''),
+                )
               }
               defaultActorName={manage.myDisplayName}
               stash={correctionStash}
