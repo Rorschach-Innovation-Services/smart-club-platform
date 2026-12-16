@@ -82,7 +82,8 @@ A book that was never finished and is not being scored now (no live save for 2 h
 completed) is an **unfinished** book: the scorer may still hold unsynced balls on a phone. The
 prefill says `liveUnfinished: true` (absent from an older medicoach ⇒ false), and medicoach
 refuses the POST with 409 `LIVE_BOOK_UNFINISHED` `{ lastBallAt }` unless it carries
-`replaceUnfinishedLiveBook: true` (`LIVE_BOOK_IN_PROGRESS` still wins inside the 2 hours). The
+`replaceUnfinishedLiveBook: true` (`LIVE_BOOK_IN_PROGRESS` still wins inside the 2 hours,
+consent or not). Medicoach includes the flag in its idempotency hash only when it is true. The
 dialog shows "This match was being scored ball by ball and the scorer never finished it. They
 may still have unsynced balls on their phone. If they sync later, Medicoach keeps their balls
 for review, but this correction stays the result." with a required **Replace the unfinished live
@@ -303,12 +304,18 @@ when an override was cleared, recording the actor.
       `via: 'reconcile'` (Activity: "Recorded later by the Medicoach sync"), and "before" is the
       snapshot. It is written standalone (`writeReconciledCorrectionAudit`, the same entry
       builder as the middleware), since the sweep runs outside any request;
-    - `applied: false` → the open row and the intent are deleted (`inFlight: true`: kept for the
-      next run);
-    - an error (medicoach unreachable, `IDEMPOTENCY_KEY_REUSED` on a scope mismatch, a fixture
-      no longer in its series) → the row stays and the next run asks again. It expires with the
-      snapshot (30 days); once it is over 24 hours old the sweep sends ONE Sentry warning (ids
-      and key only), stamping `warnedAt` on the row.
+    - `applied: false` → the open row and the intent are deleted. Medicoach writes its record
+      and its outcome in one transaction, so it never answers `inFlight`; the sweep still keeps
+      such a row for the next run, defensively;
+    - 409 `IDEMPOTENCY_KEY_REUSED` → the key is bound to another fixture or tenant, so the
+      answer says nothing about this intent: cleaned up as "not applied", with a Sentry warning;
+    - any other error (medicoach unreachable, a fixture no longer in its series) → the row
+      stays and the next run asks again. It expires with the snapshot (30 days); once it is
+      over 24 hours old the sweep sends ONE Sentry warning (ids and key only), stamping
+      `warnedAt` on the row;
+    - an intent over 29 days old is never asked about. Medicoach's key binding also lasts 30
+      days, after which `applied: false` proves nothing. The row is left to expire, with the
+      one warning if it was not already sent.
   - **Once only, whoever learns of it.** The claim is the pending row's `auditedAt` when the
     row is ours; with no row of ours to track (`result: null`, or a newer correction holds the
     row) it is the conditional delete of the open row, or medicoach's first, non-replay answer

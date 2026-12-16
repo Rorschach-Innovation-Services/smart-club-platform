@@ -1853,11 +1853,11 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     assert.ok(await repo.getCorrectionIntent(T, 's-rc-fly', 'f1', 'key-rc-fly-01'));
   });
 
-  test('medicoach unreachable (or a refusal such as IDEMPOTENCY_KEY_REUSED): kept and retried; one Sentry warning past 24 hours', async () => {
+  test('medicoach unreachable (or another refusal): kept and retried; one Sentry warning past 24 hours', async () => {
     await submitUnknown('s-rc-down', 'key-rc-down-1');
     for (const r of [
       { status: 500, body: {} },
-      { status: 409, body: { error: 'scope', code: 'IDEMPOTENCY_KEY_REUSED' } },
+      { status: 404, body: { error: 'gone', code: 'FIXTURE_NOT_FOUND' } },
     ]) {
       reply = () => r;
       const out = await sweep();
@@ -1881,6 +1881,57 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
     assert.equal((await sweep(later(27 * 60 * 60_000))).recorded, 1);
     assert.equal((await entryOf('s-rc-down#f1')).length, 1);
+  });
+
+  test('409 IDEMPOTENCY_KEY_REUSED (the key is bound to another fixture or tenant): cleaned up, with a Sentry warning', async () => {
+    await submitUnknown('s-rc-reuse', 'key-rc-reuse1');
+    reply = (req) =>
+      RECONCILE.test(req.url)
+        ? { status: 409, body: { error: 'scope', code: 'IDEMPOTENCY_KEY_REUSED' } }
+        : { status: 404, body: {} };
+    const out = await sweep();
+    assert.equal(out.keyReused, 1);
+    assert.equal(out.failed, 0);
+    assert.equal((await openRows('s-rc-reuse')).length, 0);
+    assert.equal(await repo.getCorrectionIntent(T, 's-rc-reuse', 'f1', 'key-rc-reuse1'), null);
+    assert.equal((await entryOf('s-rc-reuse#f1')).length, 0);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].reason, 'IDEMPOTENCY_KEY_REUSED');
+    assert.equal(warnings[0].idempotencyKey, 'key-rc-reuse1');
+    assert.equal(JSON.stringify(warnings[0]).includes('@'), false);
+    // Nothing left to ask about.
+    seen = [];
+    await sweep();
+    assert.equal(reconcileSeen().length, 0);
+  });
+
+  test('an intent over 29 days old is never asked about (medicoach has forgotten the key): left to expire, warned once', async () => {
+    await repo.putSeries(T, series('s-rc-aged'));
+    const at = new Date(Date.now() - 29.5 * 86_400_000).toISOString();
+    await repo.putCorrectionIntent(T, {
+      seriesId: 's-rc-aged',
+      fixtureId: 'f1',
+      idempotencyKey: 'key-rc-aged-1',
+      before: null,
+      at,
+      actor: { sub: 'sub-admin', email: 'office@union.test', role: 'admin' },
+    });
+    seen = [];
+    reply = (req) =>
+      RECONCILE.test(req.url)
+        ? { status: 200, body: { data: { applied: false } } }
+        : { status: 404, body: {} };
+    const out = await sweep();
+    assert.equal(out.tooOld, 1);
+    assert.equal(out.checked, 0);
+    assert.equal(reconcileSeen().length, 0, 'not asked: "not applied" would prove nothing');
+    // Kept (not cleaned as "not applied"): it expires with its snapshot.
+    assert.equal((await openRows('s-rc-aged')).length, 1);
+    assert.ok(await repo.getCorrectionIntent(T, 's-rc-aged', 'f1', 'key-rc-aged-1'));
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].reason, 'too-old');
+    await sweep();
+    assert.equal(warnings.length, 1, 'warned once');
   });
 
   test('an intent younger than 5 minutes is left to its own request: not asked about', async () => {
