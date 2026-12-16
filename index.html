@@ -2502,12 +2502,25 @@
   .rc-review-h:focus{outline:none}
   .rc-review-h:focus-visible{outline:2px solid var(--green-bright);outline-offset:2px}
   .rc-nochange{margin:0}
-  /* The batting / bowling cards scroll sideways inside their block, never the dialog: the name
-     column stays put (sticky) so every figure can be read against its player. */
+  /* The batting / bowling cards fit their block with no sideways scroll. From 600px a fixed
+     table: the figures and the row controls get fixed widths, the name and dismissal selects
+     share the rest (and truncate a long name rather than widen the table). Below 600px each row
+     is a stacked card: the player and the row controls on top, the figures in a compact grid,
+     each labelled from its cell's data-label. The scroll wrapper stays as a last resort. */
   .rc-table-wrap{max-width:100%}
-  .rc-table th:first-child,.rc-table td:first-child{position:sticky;left:0;z-index:1;background:var(--white)}
-  .rc-table .rc-select{min-width:112px}
-  .rc-table td:first-child .rc-select{min-width:150px;max-width:220px}
+  .rc-table{width:100%;min-width:0;table-layout:fixed}
+  .rc-table th,.rc-table td{padding:4px 3px}
+  .rc-table th{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .rc-table .rc-select{width:100%;min-width:0;max-width:none;font-size:12.5px;padding:6px 4px;text-overflow:ellipsis}
+  .rc-table .rc-cell{display:flex;width:100%}
+  .rc-table .rc-num{width:100%;min-width:0;padding:6px 4px}
+  .rc-table .rc-row-actions{gap:0}
+  .rc-table .rc-row-actions .fh-icon-btn{width:24px}
+  .rc-table th:nth-child(n+5){width:42px}
+  .rc-bowling th:nth-child(n+2){width:44px}
+  .rc-bowling th:first-child{width:auto}
+  .rc-table th:last-child{width:80px}
+  .rc-batting th:first-child{width:22%}
   .rc-dialog,.rc-fieldset,.rc-block,.rc-stack{min-width:0;max-width:100%}
   @media (max-width:760px){
     .rc-choice-row,.rc-sheets,.rc-two{grid-template-columns:1fr}
@@ -2515,11 +2528,20 @@
     .rc-grid6{grid-template-columns:repeat(3,minmax(0,1fr))}
     .rc-sheet-list{grid-template-columns:1fr}
     .rc-block{padding:14px 12px}
-    .rc-table .rc-select{min-width:104px}
-    .rc-table td:first-child .rc-select{min-width:136px;max-width:144px;font-size:12.5px;padding:6px 6px}
-    .rc-table th,.rc-table td{padding:4px 4px}
-    .rc-table td:first-child{box-shadow:6px 0 6px -6px rgba(10,15,20,0.18)}
     .rc-counter{min-width:0;flex-basis:100%}
+  }
+  @media (max-width:599px){
+    .rc-table,.rc-table tbody{display:block;width:100%}
+    .rc-table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+    .rc-table tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px 8px;padding:10px 0;border-bottom:1px solid var(--line2)}
+    .rc-table tr:first-child{padding-top:0}
+    .rc-table td{display:flex;flex-direction:column;gap:2px;padding:0;border:0;min-width:0}
+    .rc-table td[data-label]::before{content:attr(data-label);font-size:10.5px;font-weight:700;color:var(--muted)}
+    .rc-table td.rc-c-name{grid-column:1 / 4;grid-row:1;justify-content:center}
+    .rc-table td.rc-c-name .rc-select{font-weight:700;font-size:13.5px}
+    .rc-table td.rc-c-act{grid-column:4;grid-row:1;align-items:flex-end;justify-content:center}
+    .rc-batting td[data-label="How out"],.rc-batting td[data-label="Fielder"],.rc-batting td[data-label="Bowler"]{grid-column:span 2}
+    .rc-batting td[data-label="Bowler"]{grid-column:1 / 3}
   }
   /* ─── Fixtures & Venues → Leagues & tournaments (ADR 0022) ─── */
   .cmp-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}

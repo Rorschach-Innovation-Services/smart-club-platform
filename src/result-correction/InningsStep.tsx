@@ -280,7 +280,7 @@ export function InningsStep({
         testId={`rc-block-batting-${i}`}
       >
         <div className="rc-table-wrap">
-          <table className="rc-table">
+          <table className="rc-table rc-batting">
             <thead>
               <tr>
                 <th>Batter</th>
@@ -306,7 +306,7 @@ export function InningsStep({
                 const label = b.name || `batter ${j + 1}`;
                 return (
                   <tr key={`${b.playerId ?? 'new'}-${j}`} data-testid={`rc-batting-row-${i}-${j}`}>
-                    <td>
+                    <td className="rc-c-name">
                       <PlayerSelect
                         label={`${tag}: batter ${j + 1}`}
                         value={b.playerId}
@@ -322,7 +322,7 @@ export function InningsStep({
                         }
                       />
                     </td>
-                    <td>
+                    <td data-label="How out">
                       <select
                         aria-label={`How ${label} was out`}
                         className="rc-select"
@@ -350,7 +350,7 @@ export function InningsStep({
                         ))}
                       </select>
                     </td>
-                    <td>
+                    <td data-label="Fielder">
                       {needs.fielder ? (
                         <PlayerSelect
                           label={`${label} fielder`}
@@ -367,7 +367,7 @@ export function InningsStep({
                         <span className="rc-muted">–</span>
                       )}
                     </td>
-                    <td>
+                    <td data-label="Bowler">
                       {needs.bowler ? (
                         <PlayerSelect
                           label={`${label} dismissed by`}
@@ -382,14 +382,14 @@ export function InningsStep({
                         <span className="rc-muted">–</span>
                       )}
                     </td>
-                    <td>
+                    <td data-label="R">
                       <CountInput
                         ariaLabel={`${label} runs`}
                         value={b.runs}
                         onCommit={(v) => edit((d) => updateRow(d, i, 'batting', j, { runs: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="B">
                       <CountInput
                         ariaLabel={`${label} balls`}
                         placeholder="–"
@@ -397,7 +397,7 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'batting', j, { balls: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="4s">
                       <CountInput
                         ariaLabel={`${label} fours`}
                         placeholder="–"
@@ -405,7 +405,7 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'batting', j, { fours: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="6s">
                       <CountInput
                         ariaLabel={`${label} sixes`}
                         placeholder="–"
@@ -413,7 +413,7 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'batting', j, { sixes: v }))}
                       />
                     </td>
-                    <td>
+                    <td className="rc-c-act">
                       <RowActions
                         label={label}
                         onUp={
@@ -475,7 +475,7 @@ export function InningsStep({
         testId={`rc-block-bowling-${i}`}
       >
         <div className="rc-table-wrap">
-          <table className="rc-table">
+          <table className="rc-table rc-bowling">
             <thead>
               <tr>
                 <th>Bowler</th>
@@ -499,7 +499,7 @@ export function InningsStep({
                 const label = b.name || `bowler ${j + 1}`;
                 return (
                   <tr key={`${b.playerId ?? 'new'}-${j}`} data-testid={`rc-bowling-row-${i}-${j}`}>
-                    <td>
+                    <td className="rc-c-name">
                       <PlayerSelect
                         label={`${tag}: bowler ${j + 1}`}
                         value={b.playerId}
@@ -515,7 +515,7 @@ export function InningsStep({
                         }
                       />
                     </td>
-                    <td>
+                    <td data-label="O">
                       <OversInput
                         ariaLabel={`${label} overs`}
                         legalBalls={b.legalBalls}
@@ -525,7 +525,7 @@ export function InningsStep({
                         }
                       />
                     </td>
-                    <td>
+                    <td data-label="M">
                       <CountInput
                         ariaLabel={`${label} maidens`}
                         placeholder="–"
@@ -533,21 +533,21 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'bowling', j, { maidens: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="R">
                       <CountInput
                         ariaLabel={`${label} runs conceded`}
                         value={b.runs}
                         onCommit={(v) => edit((d) => updateRow(d, i, 'bowling', j, { runs: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="W">
                       <CountInput
                         ariaLabel={`${label} wickets`}
                         value={b.wickets}
                         onCommit={(v) => edit((d) => updateRow(d, i, 'bowling', j, { wickets: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="Wd">
                       <CountInput
                         ariaLabel={`${label} wides`}
                         placeholder="–"
@@ -555,7 +555,7 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'bowling', j, { wides: v }))}
                       />
                     </td>
-                    <td>
+                    <td data-label="Nb">
                       <CountInput
                         ariaLabel={`${label} no balls`}
                         placeholder="–"
@@ -563,7 +563,7 @@ export function InningsStep({
                         onCommit={(v) => edit((d) => updateRow(d, i, 'bowling', j, { noBalls: v }))}
                       />
                     </td>
-                    <td>
+                    <td className="rc-c-act">
                       <RowActions
                         label={label}
                         onUp={
