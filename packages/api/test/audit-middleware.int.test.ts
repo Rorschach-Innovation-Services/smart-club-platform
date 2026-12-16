@@ -235,6 +235,13 @@ describe('flush rules', () => {
   });
 
   test('a skip route writes nothing', async () => {
+    // PATCH /me only updates an existing profile (it never creates one from the token).
+    await repo.putUser({
+      sub: 'sub-admin',
+      email: 'admin@test',
+      memberships: [{ tenantId: TENANT, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    });
     let res!: Response;
     const added = await newHeadlines(async () => {
       res = await call('PATCH', '/me', { onboardingSeen: { a: true } });

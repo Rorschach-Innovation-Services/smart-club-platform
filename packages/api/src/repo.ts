@@ -9851,6 +9851,37 @@ export async function setUserName(sub: string, name: string | null): Promise<boo
   }
 }
 
+/**
+ * Merge walkthrough "seen" flags into a user's own `onboardingSeen` (`PATCH /me`). Writes only
+ * that map, conditioned on the profile existing, so it never recreates a deleted (removed or
+ * erased) profile, never re-adds tenant markers and never overwrites a concurrent membership
+ * edit. Returns the profile as stored after the write, or null when there is no profile.
+ */
+export async function mergeUserOnboardingSeen(
+  sub: string,
+  seen: Record<string, boolean>,
+): Promise<UserProfile | null> {
+  const existing = await getUser(sub);
+  if (!existing) return null;
+  const merged = { ...(existing.onboardingSeen ?? {}), ...seen };
+  try {
+    const res = await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(sub),
+        UpdateExpression: 'SET onboardingSeen = :s',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':s': merged },
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+    return stripKeys<UserProfile>(res.Attributes);
+  } catch (err) {
+    if ((err as Error)?.name === 'ConditionalCheckFailedException') return null;
+    throw err;
+  }
+}
+
 export async function setUserCell(sub: string, cell: string | null): Promise<boolean> {
   try {
     await ddb.send(

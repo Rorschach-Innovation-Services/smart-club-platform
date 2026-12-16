@@ -2405,18 +2405,44 @@ app.get('/me', async (c) => {
     user ?? { sub: auth.sub, email: auth.email, memberships: auth.memberships, onboardingSeen: {} },
   );
 });
+/** Most walkthrough keys `PATCH /me` stores, and the longest key, in characters. */
+const ONBOARDING_MAX_KEYS = 500;
+const ONBOARDING_KEY_MAX = 200;
+
+/**
+ * PATCH /me — merge the caller's walkthrough "seen" flags (`{onboardingSeen: {key: bool}}`)
+ * into their OWN existing profile. Writes only `onboardingSeen`: memberships, cell, name and
+ * the tenant markers are never touched. 404 `profile-missing` when there is no profile: one
+ * that was removed or erased is never recreated from the token's claims (profiles are created
+ * by an invite, or locally by local/dev-profile.ts). 400 `onboarding-invalid` unless the value
+ * is an object of at most 500 booleans with keys of at most 200 characters.
+ */
 app.patch('/me', async (c) => {
   const auth = c.get('auth')!;
-  const body = await c.req.json<{ onboardingSeen?: Record<string, boolean> }>();
-  const existing = await repo.getUser(auth.sub);
-  const user = existing ?? {
-    sub: auth.sub,
-    email: auth.email,
-    memberships: auth.memberships,
-    onboardingSeen: {},
-  };
-  user.onboardingSeen = { ...user.onboardingSeen, ...(body.onboardingSeen ?? {}) };
-  await repo.putUser(user);
+  const body = await c.req.json<{ onboardingSeen?: unknown }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new HttpError(400, 'Send a JSON object.', { code: 'onboarding-invalid' });
+  const seen = body.onboardingSeen;
+  if (seen === undefined) {
+    const existing = await repo.getUser(auth.sub);
+    if (!existing) throw profileMissing();
+    return c.json(existing);
+  }
+  const entries =
+    seen && typeof seen === 'object' && !Array.isArray(seen) ? Object.entries(seen) : null;
+  if (
+    !entries ||
+    entries.length > ONBOARDING_MAX_KEYS ||
+    entries.some(([k, v]) => typeof v !== 'boolean' || !k || k.length > ONBOARDING_KEY_MAX)
+  )
+    throw new HttpError(400, 'onboardingSeen must be an object of true/false flags.', {
+      code: 'onboarding-invalid',
+    });
+  const user = await repo.mergeUserOnboardingSeen(
+    auth.sub,
+    Object.fromEntries(entries) as Record<string, boolean>,
+  );
+  if (!user) throw profileMissing();
   return c.json(user);
 });
 
@@ -2472,8 +2498,8 @@ app.put('/me/cell', async (c) => {
 });
 
 /**
- * 404 `profile-missing`: PUT /me/cell and /me/name only update an existing profile; one that
- * was deleted (erased) is never recreated from the token's claims.
+ * 404 `profile-missing`: PATCH /me, PUT /me/cell and PUT /me/name only update an existing
+ * profile; one that was deleted (removed or erased) is never recreated from the token's claims.
  */
 const profileMissing = () =>
   new HttpError(404, "Your Smart Club profile wasn't found. Sign out and back in.", {

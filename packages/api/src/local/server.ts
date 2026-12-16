@@ -143,6 +143,7 @@ async function main(): Promise<void> {
   const { app } = await import('../index.js');
   const { setNoticeWindowOverride } = await import('../notice-window.js');
   const { handleE2eRoute } = await import('./e2e-hooks.js');
+  const { ensureDevProfile } = await import('./dev-profile.js');
   serve({
     fetch: async (req, ...rest) => {
       const { pathname } = new URL(req.url);
@@ -158,6 +159,9 @@ async function main(): Promise<void> {
       // 'squads') targets one window. Lives here (outside the Hono app), so the Lambda never has it.
       if (pathname === '/__e2e/report-notice-window' && req.method === 'POST')
         return setReportNoticeWindow(req, setNoticeWindowOverride);
+      // Dev identities have no invite step: create a missing profile before /me requests, so
+      // PATCH /me (walkthrough flags), /me/cell and /me/name work offline. See dev-profile.ts.
+      await ensureDevProfile(req);
       return app.fetch(req, ...rest);
     },
     port: API_PORT,

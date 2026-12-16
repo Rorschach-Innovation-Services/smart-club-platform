@@ -476,6 +476,21 @@ exists yet. `cell` is returned only here, to the user themself: no admin listing
 Body: `{ onboardingSeen: { [clubId]: true } }`. Merged into the user record so the
 onboarding modal is shown once per club, per user (not per session).
 
+- Writes only the `onboardingSeen` attribute (`repo.mergeUserOnboardingSeen`, conditioned on
+  the profile existing) of an existing profile. Memberships, cell, name and the tenant markers
+  are never touched, so a membership change made at the same moment is never overwritten.
+- A caller with no `USER#` record (never created, or removed/erased) gets
+  `404 { code: 'profile-missing' }`, as `PUT /me/cell` and `PUT /me/name` do. A profile is never
+  recreated from the token's claims: before this, a removed user whose token was still valid
+  (up to an hour) came back on their old unions' user lists by dismissing a walkthrough.
+- `onboardingSeen` must be an object of at most 500 `true`/`false` flags, keys 1–200
+  characters; otherwise `400 { code: 'onboarding-invalid' }` and nothing is written. Omitting it
+  returns the stored profile unchanged.
+- Returns the updated `UserProfile`.
+- **Local dev:** the offline stack's "login as" identities have no invite step, so the local
+  server creates a missing profile from the `x-dev-auth` identity before `/me` requests
+  (`packages/api/src/local/dev-profile.ts`, outside the Hono app; the Lambda never runs it).
+
 ## `PUT /me/name` — set or clear your own display name (authenticated)
 
 Self-serve, like `PUT /me/cell`: a signed-in user edits only their **own** profile. The name
