@@ -497,6 +497,7 @@ function MoreMenu({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent | KeyboardEvent) => {
@@ -515,6 +516,7 @@ function MoreMenu({
   return (
     <span className="fh-more-menu" ref={ref}>
       <button
+        ref={trigger}
         className="fh-icon-btn"
         aria-haspopup="menu"
         aria-expanded={open}
@@ -531,6 +533,9 @@ function MoreMenu({
               role="menuitem"
               className={tone ?? ''}
               onClick={() => {
+                // The item goes with the menu: the "⋯" button holds focus while an action's
+                // dialog is open, so the dialog hands focus back to it when it closes.
+                trigger.current?.focus();
                 setOpen(false);
                 run();
               }}

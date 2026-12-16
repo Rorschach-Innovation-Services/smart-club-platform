@@ -256,6 +256,61 @@ describe('"Correct result" in the Results tab', () => {
     expect(screen.queryByTestId('rc-awaiting-sync')).toBeNull();
   });
 
+  describe('focus goes back to what opened the dialog when it closes', () => {
+    const MORE = 'More for Spartan Sporting CC v Tongaat CC';
+    async function openFromMenu(user: ReturnType<typeof userEvent.setup>) {
+      const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+      await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+      await screen.findByText(/Summary scorecard/);
+    }
+    const closed = () => waitFor(() => expect(screen.queryByText(/Summary scorecard/)).toBeNull());
+
+    it('Escape: back to the row’s "More for …" button', async () => {
+      const user = userEvent.setup();
+      renderHub();
+      await openFromMenu(user);
+      await user.keyboard('{Escape}');
+      await closed();
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: MORE }));
+    });
+
+    it('Discard (after an edit): back to the "More for …" button', async () => {
+      const user = userEvent.setup();
+      renderHub();
+      await openFromMenu(user);
+      const runs = within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs');
+      await user.clear(runs);
+      await user.type(runs, '40');
+      await user.click(screen.getByRole('button', { name: 'Cancel' }));
+      await user.click(screen.getByRole('button', { name: 'Discard' }));
+      await closed();
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: MORE }));
+    });
+
+    it('after a confirmed correction: back to the "More for …" button', async () => {
+      const user = userEvent.setup();
+      const h = renderHub();
+      await openFromMenu(user);
+      await user.click(screen.getByRole('button', { name: 'Review correction' }));
+      await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+      await waitFor(() => expect(h.toast).toHaveBeenCalled());
+      await closed();
+      expect(document.activeElement).toBe(screen.getByRole('button', { name: MORE }));
+    });
+
+    it('Close (the ×): back to the direct "Correct result" button', async () => {
+      const user = userEvent.setup();
+      renderHub();
+      const name = 'Correct the result of Tongaat CC v Ilembe CC';
+      const missing = screen.getByRole('region', { name: /without a result/i });
+      await user.click(within(missing).getByRole('button', { name }));
+      await screen.findByText(/Summary scorecard/);
+      await user.click(screen.getByTitle('Close'));
+      await closed();
+      expect(document.activeElement).toBe(screen.getByRole('button', { name }));
+    });
+  });
+
   it('is never offered to a non-admin (no correction handlers)', async () => {
     const user = userEvent.setup();
     renderHub(false);
