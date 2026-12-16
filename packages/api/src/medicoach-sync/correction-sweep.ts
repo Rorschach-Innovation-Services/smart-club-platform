@@ -16,6 +16,9 @@
  *  - 409 `IDEMPOTENCY_KEY_REUSED` → the key belongs to another fixture or tenant, so it says
  *                  nothing about this intent: cleaned up like "not applied", with a Sentry
  *                  warning;
+ *  - 404 `FIXTURE_NOT_FOUND` → nothing committed under the key AND medicoach does not know
+ *                  the tenant or the ref: terminal, like a fixture gone from its series
+ *                  (dropped with one warning);
  *  - another refusal or error → the row stays and the next run asks again; one Sentry warning
  *                  once it is over 24 hours old;
  *  - medicoach unreachable, or our signature refused → this tenant's sweep stops at once: every
@@ -24,7 +27,8 @@
  *
  * Rows that can never be answered do not block the ones behind them: an expired row, a stale
  * one (its snapshot gone or retaken), one with nobody to record it for, and one whose fixture
- * left its series (no ref to ask by: dropped with one warning) are deleted; one over
+ * left its series or that medicoach answers FIXTURE_NOT_FOUND (dropped with one warning) are
+ * deleted; one over
  * {@link RECONCILE_MAX_AGE_MS} is never asked about (medicoach's key binding also lasts 30 days,
  * after which "not applied" proves nothing) and is deleted after its one warning. Rows kept for
  * later are paged past, until {@link RECONCILE_BATCH} asks or the end of the index.
@@ -169,6 +173,16 @@ export async function sweepOpenCorrections(
     }
   };
 
+  /** A row that can never be answered: one warning, then the row is dropped. */
+  const dropTerminal = async (row: CorrectionOpenRow, message: string, reason: string) => {
+    await report(row, message, reason);
+    await repo.deleteCorrectionOpen(tenant, row);
+    summary.dropped++;
+    log(
+      `[result-correction] ${tenant}: ${row.seriesId}/${row.fixtureId} key ${row.idempotencyKey} ${reason} — dropped`,
+    );
+  };
+
   /** One row: `'stop'` ends this tenant's sweep. */
   const handle = async (row: CorrectionOpenRow): Promise<'next' | 'stop'> => {
     const ids = `${row.seriesId}/${row.fixtureId} key ${row.idempotencyKey}`;
@@ -207,14 +221,11 @@ export async function sweepOpenCorrections(
       );
       // No ref to ask by, now or ever: dropped with one warning.
       if (!series || !fixture) {
-        await report(
+        await dropTerminal(
           row,
           'a correction cannot be reconciled: its fixture is no longer in its series',
           'fixture-gone',
         );
-        await repo.deleteCorrectionOpen(tenant, row);
-        summary.dropped++;
-        log(`[result-correction] ${tenant}: ${ids} fixture gone — dropped`);
         return 'next';
       }
       summary.checked++;
@@ -279,6 +290,20 @@ export async function sweepOpenCorrections(
             row,
             'reconcile answered IDEMPOTENCY_KEY_REUSED (key bound to another fixture or tenant)',
             'IDEMPOTENCY_KEY_REUSED',
+          );
+          return 'next';
+        } catch {
+          /* the clean-up failed: counted as failed below, retried next run */
+        }
+      }
+      // Nothing was committed under the key, and medicoach does not know this tenant or ref:
+      // no later ask can answer differently.
+      if (err instanceof MedicoachCorrectionError && err.code === 'FIXTURE_NOT_FOUND') {
+        try {
+          await dropTerminal(
+            row,
+            'reconcile answered FIXTURE_NOT_FOUND (medicoach does not know this tenant or fixture)',
+            'FIXTURE_NOT_FOUND',
           );
           return 'next';
         } catch {

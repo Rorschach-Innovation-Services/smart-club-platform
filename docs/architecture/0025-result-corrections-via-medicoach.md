@@ -322,7 +322,9 @@ when an override was cleared, recording the actor.
     - any other refusal → the row stays and the next run asks again. Once it is over 24 hours
       old the sweep sends ONE Sentry warning (ids and key only), stamping `warnedAt` on the row;
     - rows that can never be answered are deleted so they cannot block the ones behind them: a
-      fixture no longer in its series (no ref to ask by; one warning), and an intent over 29
+      fixture no longer in its series (no ref to ask by; one warning), a 404
+      `FIXTURE_NOT_FOUND` from the reconcile (nothing committed under the key and medicoach
+      does not know the tenant or ref; one warning), and an intent over 29
       days old, which is never asked about (medicoach's key binding also lasts 30 days, after
       which `applied: false` proves nothing) and is deleted after its one warning. The
       snapshot itself expires with its TTL.
@@ -336,6 +338,11 @@ when an override was cleared, recording the actor.
   - A snapshot written before the sweep existed has no actor and no open row: it is never
     reconciled. The narrow loss in the audit section (the claim written, the process dead before
     the entry is flushed) remains.
+- **Medicoach binds the key to one fixture.** It records which tenant and fixture each committed
+  key was spent on (30 days), and a POST or reconcile sending that key for another fixture is
+  409 `IDEMPOTENCY_KEY_REUSED`. Smart club mints a fresh UUID per correction, so this only
+  catches a client bug. The POST passes it through like any reuse (the snapshot is kept), and
+  the sweep's reconcile then gets the same 409 and cleans the intent up.
 - **Medicoach binds the key to the body, actor included.** Because the locked card cannot be
   edited, a retry is never a different body. If `IDEMPOTENCY_KEY_REUSED` still comes back (an
   earlier version of this correction was saved, e.g. from another tab), the dialog says so and

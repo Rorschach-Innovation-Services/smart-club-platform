@@ -2037,7 +2037,10 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     await submitUnknown('s-rc-down', K('key-rc-down-1'));
     for (const [r, stopped] of [
       [{ status: 500, body: {} }, 'unavailable'],
-      [{ status: 404, body: { error: 'gone', code: 'FIXTURE_NOT_FOUND' } }, undefined],
+      [
+        { status: 503, body: { error: 'busy', code: 'CRICKET_SUMMARY_SHEET_CHECK_FAILED' } },
+        undefined,
+      ],
     ] as const) {
       reply = () => r;
       const out = await sweep();
@@ -2126,6 +2129,27 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
       at: new Date(Date.now() - ageMs).toISOString(),
       actor: { sub: 'sub-admin', email: 'office@union.test', role: 'admin' },
     });
+
+  test('medicoach answers 404 FIXTURE_NOT_FOUND (unknown tenant or ref, nothing committed): terminal, dropped with one warning', async () => {
+    await submitUnknown('s-rc-404', K('key-rc-404-1'));
+    reply = (req) =>
+      RECONCILE.test(req.url)
+        ? { status: 404, body: { error: 'not found', code: 'FIXTURE_NOT_FOUND' } }
+        : { status: 404, body: {} };
+    const out = await sweep();
+    assert.equal(out.checked, 1);
+    assert.equal(out.dropped, 1);
+    assert.equal(out.failed, 0);
+    assert.equal((await openRows('s-rc-404')).length, 0);
+    assert.deepEqual(
+      warnings.map((w) => w.reason),
+      ['FIXTURE_NOT_FOUND'],
+    );
+    assert.equal(JSON.stringify(warnings).includes('@'), false);
+    seen = [];
+    await sweep();
+    assert.equal(reconcileSeen().length, 0, 'not asked again');
+  });
 
   test('a fixture gone from its series is terminal: dropped with one warning, not retried', async () => {
     await repo.putSeries(T, series('s-rc-gone'));
