@@ -2,9 +2,11 @@
  * Refusals in the office's words: the window copy (smart club's code and medicoach's are one
  * message, with its own copy for an undated fixture) and a misconfigured medicoach connection.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '../api';
-import { UNDATED, explainCorrectionError } from './errors';
+import { GENERIC_FAILURE, UNDATED, UNKNOWN_OUTCOME, explainCorrectionError } from './errors';
+
+vi.mock('../sentry', () => ({ Sentry: { captureMessage: vi.fn(), captureException: vi.fn() } }));
 
 const closedWindow = {
   opensAt: '2026-12-01T22:00:00.000Z',
@@ -47,5 +49,41 @@ describe('explainCorrectionError', () => {
     expect(explainCorrectionError(new ApiError(502, 'x', 'medicoach_unreachable')).fatal).toBe(
       undefined,
     );
+  });
+
+  it('loading the prefill: unreachable means nothing changed, try again', () => {
+    const v = explainCorrectionError(new ApiError(502, 'x', 'medicoach_unreachable'));
+    expect(v.text).toBe(
+      "Medicoach couldn't be reached. Nothing was changed — try again in a minute.",
+    );
+    expect(v.retrySame).toBeUndefined();
+  });
+
+  it('submitting: unreachable, no answer or a server failure is an UNKNOWN outcome, retried as sent', () => {
+    for (const e of [
+      new ApiError(502, 'x', 'medicoach_unreachable'),
+      new TypeError('Failed to fetch'),
+      new ApiError(500, 'boom'),
+    ]) {
+      const v = explainCorrectionError(e, null, 'submit');
+      expect(v).toEqual({ text: UNKNOWN_OUTCOME, retrySame: true });
+    }
+  });
+
+  it('IDEMPOTENCY_KEY_REUSED: an earlier version was saved; offer "Load the latest"', () => {
+    const v = explainCorrectionError(
+      new ApiError(409, 'x', 'IDEMPOTENCY_KEY_REUSED'),
+      null,
+      'submit',
+    );
+    expect(v.text).toMatch(/^An earlier version of this correction was already saved in Medicoach/);
+    expect(v.loadLatest).toBe(true);
+  });
+
+  it('BAD_REQUEST and unknown codes: generic words, never the raw detail', () => {
+    for (const code of ['BAD_REQUEST', 'SOMETHING_NEW', undefined])
+      expect(explainCorrectionError(new ApiError(400, 'raw detail', code)).text).toBe(
+        GENERIC_FAILURE,
+      );
   });
 });

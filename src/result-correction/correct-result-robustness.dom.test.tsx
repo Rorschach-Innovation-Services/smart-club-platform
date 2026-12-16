@@ -8,8 +8,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ResultCorrectionPrefill, ResultCorrectionResponse } from '../types';
+import { ApiError } from '../api';
+import { Sentry } from '../sentry';
+import type {
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from '../types';
 import { CorrectResultDialog } from './CorrectResultDialog';
+import { GENERIC_FAILURE, UNKNOWN_OUTCOME } from './errors';
 import { balancedTestDraft, testPrefill } from './test-prefill';
 
 vi.mock('../sentry', () => ({ Sentry: { captureMessage: vi.fn(), captureException: vi.fn() } }));
@@ -257,7 +264,7 @@ describe('confirming an unchanged card', () => {
 });
 
 describe('closing', () => {
-  it('while "Confirming…": Escape, the × and the backdrop do nothing; Back is disabled', async () => {
+  it('while "Confirming…": Escape, the × and the backdrop do nothing; Back is disabled; Confirm keeps focus but ignores clicks', async () => {
     const user = userEvent.setup();
     let finish!: (r: ResultCorrectionResponse) => void;
     const submit = vi.fn(
@@ -267,7 +274,14 @@ describe('closing', () => {
     await screen.findByText(/Summary scorecard/);
     await user.click(reviewBtn());
     await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
-    expect(screen.getByRole('button', { name: 'Confirming…' })).toBeDisabled();
+    // Still focusable (focus is not dropped to the page), announced as unavailable.
+    const confirming = screen.getByRole('button', { name: 'Confirming…' });
+    expect(confirming).not.toBeDisabled();
+    expect(confirming).toHaveAttribute('aria-disabled', 'true');
+    expect(document.activeElement).toBe(confirming);
+    await user.click(confirming);
+    await user.keyboard('{Enter}');
+    expect(submit).toHaveBeenCalledTimes(1);
     const x = screen.getByTitle('Close');
     expect(x).toBeDisabled();
     await user.keyboard('{Escape}');
@@ -331,5 +345,118 @@ describe('focus', () => {
         screen.getByRole('heading', { name: '1st innings · Alpha CC' }),
       ),
     );
+  });
+});
+
+describe('a submit whose outcome is unknown, or already applied', () => {
+  /** Open on a balanced card, go to review and confirm; `submit` decides what happens. */
+  async function confirmWith(submit: ReturnType<typeof vi.fn>, load?: ReturnType<typeof vi.fn>) {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const loader = load ?? vi.fn().mockResolvedValue(testPrefill({ draft: balancedTestDraft(0) }));
+    render(
+      <CorrectResultDialog
+        seriesId="s1"
+        fixtureId="f1"
+        matchLabel="Alpha CC v Beta CC"
+        load={loader}
+        submit={submit}
+        onClose={onClose}
+        onCorrected={vi.fn()}
+        defaultActorName="Thandi Mokoena"
+      />,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    return { user, onClose, load: loader };
+  }
+  const bodyOf = (submit: ReturnType<typeof vi.fn>, i: number) =>
+    submit.mock.calls[i][2] as ResultCorrectionSubmitBody;
+
+  it.each([
+    ['medicoach unreachable (502)', new ApiError(502, 'x', 'medicoach_unreachable')],
+    ['no answer at all (a network failure or a timeout)', new TypeError('Failed to fetch')],
+    ['a server failure (500)', new ApiError(500, 'Internal Server Error')],
+  ])(
+    '%s: the card locks, the error takes focus, and only "Try again" is offered — it resends the IDENTICAL body',
+    async (_, failure) => {
+      const submit = vi.fn().mockRejectedValueOnce(failure).mockResolvedValueOnce(okResponse);
+      const { user, onClose } = await confirmWith(submit);
+      const box = await screen.findByTestId('rc-error');
+      expect(box.textContent).toContain(UNKNOWN_OUTCOME);
+      expect(box.textContent).not.toMatch(/Nothing was changed/);
+      await waitFor(() => expect(document.activeElement).toBe(box));
+      // Locked: no edits, no name change, no way back to the card, no new confirm.
+      expect(screen.getByTestId('rc-actor-name')).toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Back to the scorecard' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Confirm correction' })).toBeNull();
+      expect(document.querySelector('fieldset.rc-fieldset')).toBeDisabled();
+
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+      expect(submit).toHaveBeenCalledTimes(2);
+      expect(bodyOf(submit, 1)).toEqual(bodyOf(submit, 0));
+      expect(bodyOf(submit, 1).idempotencyKey).toBe(bodyOf(submit, 0).idempotencyKey);
+    },
+  );
+
+  it('a retry that still gets no answer stays locked; a definite refusal unlocks the card', async () => {
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(502, 'x', 'medicoach_unreachable'))
+      .mockRejectedValueOnce(new ApiError(502, 'x', 'medicoach_unreachable'))
+      .mockRejectedValueOnce(
+        new ApiError(409, 'stale', 'CRICKET_SUMMARY_REV_CONFLICT', { rev: 5, liveRev: null }),
+      );
+    const { user } = await confirmWith(submit);
+    await user.click(await screen.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect((await screen.findByTestId('rc-error')).textContent).toContain(UNKNOWN_OUTCOME);
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(3));
+    expect(bodyOf(submit, 2)).toEqual(bodyOf(submit, 0));
+    // Medicoach answered: it had NOT applied the first send, and now refuses it.
+    expect(await screen.findByRole('button', { name: 'Reload latest' })).toBeTruthy();
+    expect(screen.getByTestId('rc-actor-name')).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Back to the scorecard' })).toBeTruthy();
+  });
+
+  it('IDEMPOTENCY_KEY_REUSED: an earlier version was saved; "Load the latest" refetches and starts a new key', async () => {
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError(409, 'reused', 'IDEMPOTENCY_KEY_REUSED'))
+      .mockResolvedValueOnce(okResponse);
+    const { user, load, onClose } = await confirmWith(submit);
+    const box = await screen.findByTestId('rc-error');
+    expect(box.textContent).toMatch(
+      /An earlier version of this correction was already saved in Medicoach/,
+    );
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    await user.click(screen.getByRole('button', { name: 'Load the latest' }));
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(bodyOf(submit, 1).idempotencyKey).not.toBe(bodyOf(submit, 0).idempotencyKey);
+  });
+
+  it.each([
+    ['BAD_REQUEST', new ApiError(400, 'draft.innings[0].total: expected object', 'BAD_REQUEST')],
+    ['a code this dialog does not know', new ApiError(409, 'some detail', 'SOMETHING_NEW')],
+  ])('%s: plain words for the admin, the detail to Sentry', async (_, failure) => {
+    vi.mocked(Sentry.captureMessage).mockClear();
+    const submit = vi.fn().mockRejectedValueOnce(failure);
+    await confirmWith(submit);
+    const box = await screen.findByTestId('rc-error');
+    expect(box.textContent).toBe(GENERIC_FAILURE);
+    expect(box.textContent).not.toContain(failure.message);
+    expect(Sentry.captureMessage).toHaveBeenCalledWith(
+      'result-correction: an error with no explanation',
+      expect.objectContaining({ extra: { message: failure.message } }),
+    );
+    // Not locked: a definite refusal, so the admin can change the card and send again.
+    expect(screen.getByRole('button', { name: 'Confirm correction' })).toBeTruthy();
   });
 });

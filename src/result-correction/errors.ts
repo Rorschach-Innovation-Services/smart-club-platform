@@ -6,6 +6,7 @@
  * unbalanced one. A stale prefill (REV_CONFLICT) offers a reload.
  */
 import { ApiError } from '../api';
+import { Sentry } from '../sentry';
 import type { ReconcileCheck, SummaryReconcile } from '../vendor/medicoach-cricket-summary';
 
 export interface CorrectionErrorView {
@@ -16,7 +17,25 @@ export interface CorrectionErrorView {
   reload?: boolean;
   /** Trying again cannot help (smart club's own setup is wrong): offer only Close. */
   fatal?: boolean;
+  /**
+   * A submit whose outcome is unknown (timed out, medicoach or the server failed after the
+   * request may have been applied): lock the card and offer only "Try again", which resends
+   * the IDENTICAL body with the same key — medicoach applies it at most once.
+   */
+  retrySame?: boolean;
+  /**
+   * The key was already used by an earlier version of this correction, which medicoach saved:
+   * offer "Load the latest" (a fresh prefill and a new key).
+   */
+  loadLatest?: boolean;
 }
+
+/** A submit that may or may not have been applied. */
+export const UNKNOWN_OUTCOME =
+  "We couldn't confirm whether Medicoach saved this. Try again to find out — it's safe, it won't be applied twice.";
+/** A refusal or failure with no words of its own (its detail goes to Sentry). */
+export const GENERIC_FAILURE =
+  "Something went wrong and the correction wasn't accepted. Try again, or contact support if it keeps happening.";
 
 const WINDOW_CLOSED =
   'Results can be corrected from the match day until 7 days after it. This fixture is outside that window.';
@@ -42,17 +61,33 @@ export function reconcileFailures(reconcile: unknown): string[] {
   return out;
 }
 
+/** A code or failure this file has no words for: the detail goes to Sentry, never the admin. */
+function reportUnexplained(err: ApiError) {
+  Sentry.captureMessage('result-correction: an error with no explanation', {
+    level: 'warning',
+    tags: { feature: 'result-correction', code: err.code ?? 'none', status: String(err.status) },
+    extra: { message: err.message },
+  });
+}
+
 /**
  * `sentLiveRev`: the live-book revision the dialog sent. A REV_CONFLICT whose `liveRev` moved
- * means balls were scored since the prefill.
+ * means balls were scored since the prefill. `phase`: `submit` for the POST, where an unknown
+ * outcome (no answer, medicoach unreachable, a server failure) must not read as "nothing was
+ * changed"; `load` (the default) for the prefill GET, where nothing is ever changed.
  */
 export function explainCorrectionError(
   err: unknown,
   sentLiveRev?: number | null,
+  phase: 'load' | 'submit' = 'load',
 ): CorrectionErrorView {
   if (!(err instanceof ApiError))
-    return { text: 'Could not reach the server — check your connection and try again.' };
+    return phase === 'submit'
+      ? { text: UNKNOWN_OUTCOME, retrySame: true }
+      : { text: 'Could not reach the server — check your connection and try again.' };
   const d = err.details ?? {};
+  if (phase === 'submit' && err.code === 'medicoach_unreachable')
+    return { text: UNKNOWN_OUTCOME, retrySame: true };
   switch (err.code) {
     case 'medicoach_sync_off':
       return {
@@ -110,7 +145,8 @@ export function explainCorrectionError(
       };
     case 'IDEMPOTENCY_KEY_REUSED':
       return {
-        text: 'This correction was already sent with different figures. Close this window and start again.',
+        text: 'An earlier version of this correction was already saved in Medicoach. Load the latest to see what was saved, then change it from there if you need to.',
+        loadLatest: true,
       };
     case 'CRICKET_SUMMARY_INVALID': {
       const problems = Array.isArray(d.problems)
@@ -128,9 +164,12 @@ export function explainCorrectionError(
         list: list.length ? list : [err.message],
       };
     }
-    case 'BAD_REQUEST':
-      return { text: `The correction could not be read: ${err.message}` };
   }
   if (err.status === 403) return { text: 'Only union administrators can correct results.' };
-  return { text: err.message || 'Could not correct the result — please try again.' };
+  // Anything else (BAD_REQUEST, a code this dialog doesn't know, a server failure): plain words
+  // for the admin, the detail to Sentry. A server failure on the submit may have come after
+  // medicoach applied the correction, so it is an unknown outcome, retried with the same body.
+  reportUnexplained(err);
+  if (phase === 'submit' && err.status >= 500) return { text: UNKNOWN_OUTCOME, retrySame: true };
+  return { text: GENERIC_FAILURE };
 }

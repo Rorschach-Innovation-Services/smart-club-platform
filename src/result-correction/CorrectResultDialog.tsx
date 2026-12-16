@@ -74,6 +74,11 @@ export interface CorrectResultDialogProps {
   /** The admin's saved `displayName` (from /me): prefills "Your name". */
   defaultActorName?: string;
   /**
+   * `enter`: the fixture has no result yet ("Result missing"), so the dialog is titled "Enter
+   * result"; `correct` (the default): "Correct result". The editor is the same.
+   */
+  mode?: 'enter' | 'correct';
+  /**
    * Survives a crash of the dialog: the draft as last edited. Reopened, the dialog starts from it
    * (on top of a fresh prefill) instead of medicoach's card. Cleared by "Reload latest".
    */
@@ -134,9 +139,16 @@ export function CorrectResultDialog({
   onClose,
   onCorrected,
   defaultActorName,
+  mode = 'correct',
   stash,
 }: CorrectResultDialogProps) {
-  const [idempotencyKey] = useState(newIdempotencyKey);
+  // One key per opening, kept across retries; "Load the latest" (after IDEMPOTENCY_KEY_REUSED)
+  // starts a new one.
+  const [idempotencyKey, setIdempotencyKey] = useState(newIdempotencyKey);
+  // The exact body last sent: "Try again" after an unknown outcome resends it unchanged.
+  const lastSent = useRef<ResultCorrectionSubmitBody | null>(null);
+  // Set synchronously, so a second click in the same frame never sends twice.
+  const busyRef = useRef(false);
   const [actorName, setActorName] = useState(defaultActorName ?? '');
   const actorTouched = useRef(false);
   // The profile may arrive after the dialog opened: take it unless the admin already typed.
@@ -162,13 +174,20 @@ export function CorrectResultDialog({
   // state updater, when its event is long gone) and two edits in one handler compose.
   const draftRef = useRef<SummaryDraftCard | null>(null);
   draftRef.current = draft;
-  // Where focus goes after the next render: the review heading, or the current step's heading.
-  const [focusTo, setFocusTo] = useState<'review' | 'step' | null>(null);
+  // Where focus goes after the next render: the review heading, the current step's heading, or
+  // the error a submit just came back with.
+  const [focusTo, setFocusTo] = useState<'review' | 'step' | 'error' | null>(null);
   const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!focusTo) return;
-    (focusTo === 'review' ? reviewHeadingRef : stepHeadingRef).current?.focus();
+    (focusTo === 'review'
+      ? reviewHeadingRef
+      : focusTo === 'error'
+        ? errorRef
+        : stepHeadingRef
+    ).current?.focus();
     setFocusTo(null);
   }, [focusTo]);
 
@@ -286,6 +305,8 @@ export function CorrectResultDialog({
   const canReview = windowOpen && confirmable && !needsOverwrite;
   const actorNameClean = normalizeDisplayName(actorName);
   const dirty = draft !== initial;
+  // A submit's outcome is unknown: the card is frozen until "Try again" finds out.
+  const locked = !!err?.retrySame;
 
   const edit = (fn: (d: SummaryDraftCard) => SummaryDraftCard) => {
     const cur = draftRef.current;
@@ -307,31 +328,62 @@ export function CorrectResultDialog({
     setDraft(next);
   };
 
-  async function confirm() {
-    if (!prefill || !draft || !canReview || !actorNameClean) return;
+  /** `retry`: the unknown-outcome error (and so the lock) stays up while it is asked again. */
+  async function send(body: ResultCorrectionSubmitBody, retry = false) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    lastSent.current = body;
     setBusy(true);
-    setErr(null);
+    if (!retry) setErr(null);
     try {
-      const res = await submit(seriesId, fixtureId, {
-        draft: draftForSave(draft),
-        rev: prefill.rev,
-        liveRev: prefill.liveRev ?? null,
-        idempotencyKey,
-        ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
-        actorName: actorNameClean,
-      });
+      const res = await submit(seriesId, fixtureId, body);
       onCorrected(res, wireSummary);
       onClose();
     } catch (e) {
-      setErr(explainCorrectionError(e, prefill.liveRev ?? null));
+      setErr(explainCorrectionError(e, body.liveRev ?? null, 'submit'));
+      setFocusTo('error');
       setBusy(false);
+    } finally {
+      busyRef.current = false;
     }
+  }
+
+  function confirm() {
+    if (busyRef.current || locked || !prefill || !draft || !canReview || !actorNameClean) return;
+    void send({
+      draft: draftForSave(draft),
+      rev: prefill.rev,
+      liveRev: prefill.liveRev ?? null,
+      idempotencyKey,
+      ...(prefill.openScorerDraft ? { overwriteScorerDraft: overwrite } : {}),
+      actorName: actorNameClean,
+    });
+  }
+
+  /** After an unknown outcome: the identical body, the same key (medicoach replays it). */
+  function retrySame() {
+    if (lastSent.current) void send(lastSent.current, true);
+  }
+
+  /** After IDEMPOTENCY_KEY_REUSED: medicoach's card as it now stands, and a new key. */
+  function loadLatest() {
+    lastSent.current = null;
+    setIdempotencyKey(newIdempotencyKey());
+    void fetchPrefill(true);
   }
 
   const errorBox = (e: CorrectionErrorView | null) =>
     e && (
-      <div data-testid="rc-error">
+      // Focusable so a submit's error takes focus (the button that sent it may have gone).
+      <div data-testid="rc-error" ref={errorRef} tabIndex={-1}>
         <ErrorBox err={{ text: e.text, clashes: e.list }} />
+        {e.loadLatest && (
+          <div className="fm-actions">
+            <Btn tone="ink" size="sm" type="button" onClick={loadLatest} disabled={loading}>
+              {loading ? 'Loading…' : 'Load the latest'}
+            </Btn>
+          </div>
+        )}
         {e.reload &&
           (askReload ? (
             <div className="fm-actions" role="group" aria-label="Discard your changes?">
@@ -368,7 +420,7 @@ export function CorrectResultDialog({
       </div>
     );
 
-  const title = `Correct result · ${matchLabel}`;
+  const title = `${mode === 'enter' ? 'Enter result' : 'Correct result'} · ${matchLabel}`;
   if (!prefill || !draft || !status)
     return (
       <Modal eyebrow={seriesName ?? 'Results'} title={title} maxWidth={560} onClose={onClose}>
@@ -456,7 +508,7 @@ export function CorrectResultDialog({
           required
           maxLength={DISPLAY_NAME_MAX}
           value={actorName}
-          disabled={busy}
+          disabled={busy || locked}
           aria-invalid={actorNameClean ? undefined : true}
           data-testid="rc-actor-name"
           onChange={(e) => {
@@ -471,6 +523,19 @@ export function CorrectResultDialog({
         <div className="rc-foot-actions">
           <Btn tone="ink" type="button" onClick={onClose}>
             Close
+          </Btn>
+        </div>
+      ) : locked ? (
+        // Unknown outcome: the card stays as sent; the only way on is to ask again.
+        <div className="rc-foot-actions">
+          <Btn
+            tone="ink"
+            type="button"
+            aria-disabled={busy || undefined}
+            onClick={retrySame}
+            data-testid="rc-retry-same"
+          >
+            {busy ? 'Checking…' : 'Try again'}
           </Btn>
         </div>
       ) : (
@@ -489,8 +554,10 @@ export function CorrectResultDialog({
           <Btn
             tone="ink"
             type="button"
-            onClick={() => void confirm()}
-            disabled={busy || !canReview || !actorNameClean}
+            onClick={confirm}
+            disabled={!canReview || !actorNameClean}
+            // Busy: still focusable (focus stays here while it sends), but clicks are ignored.
+            aria-disabled={busy || undefined}
           >
             {busy ? 'Confirming…' : 'Confirm correction'}
           </Btn>
@@ -677,7 +744,7 @@ export function CorrectResultDialog({
               <input
                 type="checkbox"
                 checked={overwrite}
-                disabled={!windowOpen}
+                disabled={!windowOpen || locked}
                 onChange={(e) => setOverwrite(e.currentTarget.checked)}
               />
               A scorer has a draft in progress in Medicoach — overwrite it
@@ -718,7 +785,7 @@ export function CorrectResultDialog({
 
         <fieldset
           className="rc-fieldset"
-          disabled={!windowOpen || busy}
+          disabled={!windowOpen || busy || locked}
           aria-labelledby="rc-step-heading"
         >
           <h3 className="sr-only" id="rc-step-heading" tabIndex={-1} ref={stepHeadingRef}>
