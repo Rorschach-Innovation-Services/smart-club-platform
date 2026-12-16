@@ -747,6 +747,7 @@ so its `validatorSha` matches medicoach's.
   "rev": 0,
   "liveRev": 0 | null,
   "liveInProgress": false,
+  "liveUnfinished": false,
   "lastBallAt": "ISO" | null,
   "origin": "summary" | "live" | "manual" | "none",
   "openScorerDraft": false,
@@ -782,6 +783,13 @@ so its `validatorSha` matches medicoach's.
   correction once the book finishes or 2 hours after `lastBallAt`. `false` when there is no live
   book to supersede. Decided on medicoach's SERVER clock only: the scoring device's ball times are
   never consulted, so a device with a wrong clock cannot hold a correction off.
+- `liveUnfinished` (additive): `true` when the match holds a live book that is NOT finished (not
+  scored to completion, abandoned or no result), NOT already superseded, and NOT Time Cricket —
+  whatever its age. The POST then refuses with 409 `LIVE_BOOK_UNFINISHED` unless it sends
+  `replaceUnfinishedLiveBook: true`: ask the admin to confirm that the correction replaces a
+  scorebook that was never finished. `liveInProgress` is unchanged and still refuses first (an
+  unfinished book saved under 2 hours ago is `liveInProgress` AND `liveUnfinished`). `false` when
+  there is no live book to supersede.
 - `lastBallAt` (additive): when medicoach last saved the live book (server time, ISO), `null` when
   there is no live book or it has not been live-saved since this field shipped (then it is never
   "in progress").
@@ -810,7 +818,8 @@ so its `validatorSha` matches medicoach's.
 Body:
 ```jsonc
 { "tenant": "string", "rev": 0, "liveRev": 0, "idempotencyKey": "uuid",
-  "overwriteScorerDraft": false, "draft": { /* SummaryDraftCard, strict-valid */ },
+  "overwriteScorerDraft": false, "replaceUnfinishedLiveBook": false,
+  "draft": { /* SummaryDraftCard, strict-valid */ },
   "actor": { "name": "string", "email": "string" } }
 ```
 200:
@@ -844,6 +853,10 @@ Body:
 - `liveRev` (optional): the GET's `liveRev`. REQUIRED, and must equal the book's current revision,
   when the correction supersedes a live book; ignored otherwise (send the GET's `null`, or omit it).
   It is part of the body an `idempotencyKey` is bound to.
+- `replaceUnfinishedLiveBook` (optional, additive): the admin's consent to supersede an UNFINISHED
+  live book (the GET's `liveUnfinished`). Required (`true`) when the book is unfinished; ignored
+  otherwise. When `true` it is part of the body an `idempotencyKey` is bound to (a body without it,
+  or with `false`, hashes exactly as before the field existed).
 - `replay: true`: this `idempotencyKey` was already applied with the SAME body. The stored outcome
   (including `result`) is returned and the correction is not written again. Keys are honoured for 30
   days. If the first request's follow-up (below) did not finish — it failed or timed out after the
@@ -878,6 +891,7 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 409 | SCORER_DRAFT_OPEN | | a scorer's draft is open and `overwriteScorerDraft` is not `true` |
 | 409 | CRICKET_SUMMARY_REV_CONFLICT | `reason`; `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded), the fixture's link, its override (one set, or replaced), or the book's lock changed since the GET: re-GET. `reason` (additive) says which: `result-overridden` ("An administrator changed this result…"), `balls-scored` ("Balls were scored…"), `card-changed` ("This scorecard changed…") |
 | 409 | LIVE_BOOK_IN_PROGRESS | `lastBallAt` (ISO \| null) | the live book is not finished and medicoach last saved it under 2 hours ago, server time (the GET's `liveInProgress`) |
+| 409 | LIVE_BOOK_UNFINISHED | `lastBallAt` (ISO \| null) | the live book is not finished (the GET's `liveUnfinished`) and `replaceUnfinishedLiveBook` is not `true`. `LIVE_BOOK_IN_PROGRESS` wins inside 2 hours |
 | 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | | the winner would change and a game fed by it was played |
 | 409 | PLAYOFF_NO_SUPER_OVER | | the card names a Super Over winner in a playoff whose ties are decided on sixes then fours |
 | 409 | FIXTURE_RESULT_OVERRIDDEN | | an administrator's override stands but its scored match is gone (nothing to correct onto): ask a medicoach administrator |
@@ -895,9 +909,50 @@ answered flat too, with its own code); a 5xx without a `code` is a failure, not 
 with the same key.
 
 Order of checks: replay → window → validity / balance / photo keys / Super Over / team sheet /
-downstream → open scorer draft → live book in progress → `liveRev` present and current / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
+downstream → open scorer draft → live book in progress → live book unfinished (consent) → `liveRev` present and current / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
 refused request writes nothing; a summary match created for a correction that is then refused is
 removed again.
+
+**Late live balls are kept, not lost.** Once a correction supersedes a live book, every live-scoring
+write to that match (the scoring app's live save and ball append, the match-day portal, the legacy
+scoring route, an offline book's bind / confirming save) is refused with the same 409
+`CRICKET_SCORING_MODE_CONFLICT` as before, now worded "This match's result was corrected by the union
+office. Your scoring was saved for review." The refused payload is stored on medicoach for its staff
+to review (never applied, never sent to smart club) and audited as `LIVE_SCORING_AFTER_CORRECTION`;
+an identical resend is stored once. A stored submission is kept 180 days from when medicoach received
+it, then deleted. Nothing changes on this contract's wire.
+
+### POST /integrations/smartclub/fixtures/:externalRef/summary-correction/reconcile
+
+Read-only: did a correction commit under this `idempotencyKey`? Use it after a timeout or a lost
+answer, instead of guessing. It NEVER applies a correction (it never writes a card).
+
+Body (`tenant` and `idempotencyKey` only; anything else is 400 `BAD_REQUEST`):
+```jsonc
+{ "tenant": "string", "idempotencyKey": "uuid" }
+```
+200, not applied:
+```jsonc
+{ "data": { "applied": false } }
+```
+200, applied — the POST's own 200 `data`, as its replay answers it, plus `applied`:
+```jsonc
+{ "data": { "applied": true, "replay": true,
+  "confirmed": { /* CricketSummaryScorecard */ }, "rev": 1, "resultText": "string",
+  "previousResultText": "string" | null, "result": { /* as the POST */ } | null,
+  "currentRev": 3   // only when the card has since been replaced
+} }
+```
+- `applied: false`: no correction committed under this key for this tenant's fixture. Keys are kept
+  for 30 days (as the POST's replay): after that, `applied: false` proves nothing.
+- `applied: true`: committed. If its follow-up (standings, the §1 stamp, tie-break) never finished,
+  reconcile finishes it first, exactly as the POST's replay does and fenced the same way (only while
+  the card is still the one this correction wrote): the §1 stamp is then guaranteed. The body the
+  key was first used with is not compared (reconcile sends none).
+- There is no in-flight state: a correction's key record is written in the correction's own
+  all-or-nothing write, together with its outcome, so it either exists with an outcome or not at all.
+- Errors (flat shape, as the POST): 409 `IDEMPOTENCY_KEY_REUSED` when the key was used for ANOTHER
+  fixture or tenant; 400 `BAD_REQUEST` (malformed body or ref).
 
 ## WhatsApp status forwarding (medicoach → smart club)
 

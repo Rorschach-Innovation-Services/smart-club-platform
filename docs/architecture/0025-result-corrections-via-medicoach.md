@@ -91,7 +91,9 @@ book** checkbox: Review and Confirm are held until it is ticked (the footer says
 POST then sends the consent. The same 409 on submit refetches the prefill (the edits are kept,
 as **Check again** keeps them) and raises the same banner and checkbox, even if the fresh
 prefill does not say so. Balls a scorer syncs after the supersede are not lost: medicoach saves
-them for review, and the 409 code those late writes get is unchanged.
+them for its staff to review (never applied, never sent to smart club) and keeps them 180 days.
+The 409 code those late writes get is unchanged. The prefill can be `liveInProgress` and
+`liveUnfinished` at once (an unfinished book saved under 2 hours ago); the in-progress hold wins.
 
 A revised chase target records how it was revised (`result.revisedTarget.method`: DLS, Manual,
 ARR or Other; DLS is stored as no method). The Result step offers it as **Revision method** under
