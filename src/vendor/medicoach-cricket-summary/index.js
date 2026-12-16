@@ -2,7 +2,7 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ c6e524bc8b3679c96a70838b6b211ef235630b73
+ * Source: medicoach packages/types/src/cricket-summary @ f7d832612260c4034e1540adc6cc6bca67dfee69
  * Vendored: 2026-12-16
  */
 var __defProp = Object.defineProperty;
@@ -113,6 +113,7 @@ var SUMMARY_SCHEMA_VERSION = 1;
 var SUMMARY_ONLY_DISMISSALS = ["timed out"];
 var SUMMARY_NOT_OUT_KINDS = ["not out", "retired hurt", "retired not out", "absent"];
 var SUMMARY_HOW_OUT = [...DISMISSAL_TYPES, ...SUMMARY_ONLY_DISMISSALS, ...SUMMARY_NOT_OUT_KINDS];
+var SUMMARY_REVISION_METHODS = ["manual", "dls", "arr", "other"];
 var ENGINE_DISMISSALS = new Set(DISMISSAL_TYPES);
 var NOT_OUT = new Set(SUMMARY_NOT_OUT_KINDS);
 function isEngineDismissal(howOut) {
@@ -401,6 +402,8 @@ function summaryWireResult(card, sides) {
   }
   const ev = evaluateSummaryResult(card);
   const tied = ev.result?.outcome === "tied";
+  const revisedBy = card.result.revisedTarget?.method;
+  const method = cardMethod === "dls" && card.result.revisedTarget && revisedBy !== void 0 && revisedBy !== "dls" ? tied ? "tie" : "normal" : cardMethod;
   if (ev.decidedBy === "super-over" && ev.winnerSide) {
     const winner2 = fixtureSideOf(ev.winnerSide);
     return {
@@ -419,17 +422,17 @@ function summaryWireResult(card, sides) {
     };
   }
   const winner = tied ? "tie" : ev.winnerSide ? fixtureSideOf(ev.winnerSide) : null;
-  const base = { winner, method: cardMethod, noResult: false, superOver: false };
+  const base = { winner, method, noResult: false, superOver: false };
   const margin = ev.result?.margin;
   const marginType = ev.result?.marginType;
-  if (tied && (cardMethod === "dls" || cardMethod === "run-rate")) {
-    return { ...base, summary: dlsParResultText({ tied: true }, cardMethod === "run-rate" ? "run-rate" : void 0) };
+  if (tied && (method === "dls" || method === "run-rate")) {
+    return { ...base, summary: dlsParResultText({ tied: true }, method === "run-rate" ? "run-rate" : void 0) };
   }
-  if (cardMethod === "dls" && (winner === "home" || winner === "away") && typeof margin === "number" && marginType) {
+  if (method === "dls" && (winner === "home" || winner === "away") && typeof margin === "number" && marginType) {
     return { ...base, summary: dlsParResultText({ winnerName: nameOf(winner), margin, marginType }) };
   }
   let cricketMargin = null;
-  if (cardMethod === "normal" && (winner === "home" || winner === "away") && typeof margin === "number" && margin > 0) {
+  if (method === "normal" && (winner === "home" || winner === "away") && typeof margin === "number" && margin > 0) {
     if (marginType === "runs") cricketMargin = { runs: margin };
     else if (marginType === "wickets") {
       cricketMargin = { wickets: margin };
@@ -449,7 +452,7 @@ function summaryWireResult(card, sides) {
       homeName: nameOf("home"),
       awayName: nameOf("away"),
       winner,
-      method: cardMethod,
+      method,
       cricketMargin
     })
   };
@@ -1307,6 +1310,9 @@ function validateSummaryDraft(summary, opts = {}) {
     const rt = r.revisedTarget;
     if (rt !== void 0 && !(rt && Number.isInteger(rt.runs) && rt.runs >= 1 && typeof rt.overs === "number" && rt.overs > 0)) {
       add("result.revisedTarget", "A revised target needs runs (1 or more) and overs");
+    }
+    if (rt && rt.method !== void 0 && !SUMMARY_REVISION_METHODS.includes(rt.method)) {
+      add("result.revisedTarget.method", "Choose how the target was revised");
     }
     if (r.superOverWinner !== void 0 && r.superOverWinner !== "us" && r.superOverWinner !== "them") {
       add("result.superOverWinner", "Choose which side won the Super Over");
@@ -6339,7 +6345,10 @@ function resultOf(cards, state) {
   if (r?.method === "dls" && !revised) return { method: "dls" };
   if (r?.method === "walkover" || r?.method === "abandoned-tie") return { method: "abandoned" };
   if (revised) {
-    return { method: r?.outcome === "tied" ? "tie" : "dls", revisedTarget: { runs: revised.target, overs: revised.overs } };
+    return {
+      method: r?.outcome === "tied" ? "tie" : "dls",
+      revisedTarget: { runs: revised.target, overs: revised.overs, ...revised.method ? { method: revised.method } : {} }
+    };
   }
   if (r?.outcome === "tied") return { method: "tie" };
   return { method: "normal" };
@@ -6395,7 +6404,22 @@ function probes() {
   abandoned.result = { method: "abandoned" };
   const dls = balanced();
   dls.result = { method: "dls" };
-  return [balanced(), unbalanced, noWho, badId, noResult, abandoned, dls, newSummaryDraft({ oversPerSide: 20, teamSheet: [] })];
+  const manualRevision = balanced();
+  manualRevision.result = { method: "dls", revisedTarget: { runs: 31, overs: 2, method: "manual" } };
+  const badRevision = balanced();
+  badRevision.result = { method: "dls", revisedTarget: { runs: 31, overs: 2, method: "DLS" } };
+  return [
+    balanced(),
+    unbalanced,
+    noWho,
+    badId,
+    noResult,
+    abandoned,
+    dls,
+    newSummaryDraft({ oversPerSide: 20, teamSheet: [] }),
+    manualRevision,
+    badRevision
+  ];
 }
 function summaryValidatorProbe() {
   const verdicts = probes().map((d) => {
@@ -6424,6 +6448,7 @@ export {
   SUMMARY_LIMITS,
   SUMMARY_NOT_OUT_KINDS,
   SUMMARY_ONLY_DISMISSALS,
+  SUMMARY_REVISION_METHODS,
   SUMMARY_SCHEMA_VERSION,
   addRow,
   availableBatters,
@@ -6493,4 +6518,4 @@ export {
  * sha256 (hex) of this bundle's `summaryValidatorProbe()`, computed when it was vendored —
  * compare with the §9 prefill's `validatorSha`.
  */
-export const VALIDATOR_SHA = "702fe3e1cfd39e198d5d3cec375f83c0d3209a0e87fa8779a83eb21a39c32df8";
+export const VALIDATOR_SHA = "8495d242e2a26e0b75c3414e9defef0160000e1fb7c83164873e68d5c258e983";

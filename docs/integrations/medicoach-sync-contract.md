@@ -711,6 +711,19 @@ exactly as a scorer's confirm would be, and the corrected result reaches smart c
 Same HMAC signing as every route here. `externalRef` is smart club's fixture ref (the value sent in
 §2 `POST /schedule`), URL-encoded in the path.
 
+**Trust.** The `actor` (name + email) is ASSERTED by smart club inside the HMAC-signed body.
+Medicoach does not authenticate the person: it trusts smart club, which holds the shared secret, to
+have checked that the actor is a tenant admin allowed to correct results. Medicoach records the
+assertion as given.
+
+**Deploy (infra diff).** The correction runs the scorer's post-confirm tail on the Smart Club
+Lambda (`ApiIntegrationsSmartclub`), which needs `AUDIT_TABLE_NAME`, `REWARDS_QUEUE_URL`,
+`NEWS_ARTICLE_QUEUE_URL` and `sqs:SendMessage` on the rewards and news-article queues
+(`infra/api.ts`, pinned by `infra/policies/smartclub-sync-lambda.test.ts`). It is an infra change:
+`sst diff` shows the three env vars and the one IAM statement on that function, nothing else.
+Deploy the API (with infra) BEFORE smart club enables corrections; without it a correction's
+Rewards job is silently skipped and its audit rows land in the master table.
+
 ### GET /integrations/smartclub/fixtures/:externalRef/summary-correction?tenant=<t>
 
 200:
@@ -726,6 +739,8 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   "draft": { /* SummaryDraftCard */ },
   "rev": 0,
   "liveRev": 0 | null,
+  "liveInProgress": false,
+  "lastBallAt": "ISO" | null,
   "origin": "summary" | "live" | "manual" | "none",
   "openScorerDraft": false,
   "overridden": false,
@@ -744,11 +759,24 @@ Same HMAC signing as every route here. `externalRef` is smart club's fixture ref
   book converted to a card (`live`, opposition ids already `opponent-…`); else the typed result's totals
   and method (`manual`); else an empty card (`none`). A scorer's open draft is never the prefill; it is
   flagged by `openScorerDraft`.
+  A revised target carries `result.revisedTarget.method` (additive, optional: `manual` | `dls` | `arr` |
+  `other`, absent = `dls`; `result.method` stays `dls`): any method but `dls` reaches `/changes` as a
+  live revision does, method `normal` (or `tie`) with no "(DLS)".
 - `rev`: send it back in the POST. 0 when the fixture has no summary yet.
 - `liveRev`: the ball-by-ball book's revision when the POST would SUPERSEDE a live book (the scoring
   match exists and is not a summary match; `origin` is then normally `live`), else `null`. Send it
-  back in the POST: a ball recorded after the GET moves it, and the POST is refused. An unfinished
-  book (stalled, rained off, abandoned) is superseded like any other, as long as it did not move.
+  back in the POST: a ball recorded after the GET moves it, and the POST is refused. A finished book
+  (scored to completion, abandoned, no result) and a STALLED one (no ball for 2 hours or more) are
+  superseded like any other, as long as it did not move.
+- `liveInProgress` (additive): `true` when the live book the POST would supersede is NOT finished AND
+  medicoach last received a live save for it less than 2 hours ago — a scorer is still scoring it.
+  The POST then refuses with 409 `LIVE_BOOK_IN_PROGRESS`; show this up front and offer the
+  correction once the book finishes or 2 hours after `lastBallAt`. `false` when there is no live
+  book to supersede. Decided on medicoach's SERVER clock only: the scoring device's ball times are
+  never consulted, so a device with a wrong clock cannot hold a correction off.
+- `lastBallAt` (additive): when medicoach last saved the live book (server time, ISO), `null` when
+  there is no live book or it has not been live-saved since this field shipped (then it is never
+  "in progress").
 - `overridden`: a medicoach administrator set this fixture's result, or the scoring match's book is
   still locked by one with no override standing (a stale lock). Show it as set by the union office
   either way. A correction CLEARS that override, or that stale lock.
@@ -791,7 +819,8 @@ Body:
     "method": "string" | null,
     "summary": "string"
   } | null,
-  "replay": false
+  "replay": false,
+  "currentRev": 3            // replay only, and only when the card has since been replaced
 } }
 ```
 - `resultText`: the card's result line in §1's `summary` wording ("X won by 5 runs (DLS)", "X won by 3
@@ -811,7 +840,11 @@ Body:
   (including `result`) is returned and the correction is not written again. Keys are honoured for 30
   days. If the first request's follow-up (below) did not finish — it failed or timed out after the
   card was committed — the replay finishes it before answering, so retrying a 5xx or a timeout with
-  the SAME key and body is always safe and is how the §1 stamp is guaranteed.
+  the SAME key and body is always safe and is how the §1 stamp is guaranteed. The follow-up is
+  finished ONLY while the card is still exactly the one this correction wrote: if a scorer reopened,
+  edited and re-confirmed it meanwhile, the replay runs nothing, answers this correction's stored
+  outcome (`rev`, `resultText`, `previousResultText`) with `confirmed` and `result` as they stand
+  NOW, and adds `currentRev` (the card's rev now).
 - What a correction does, in ONE all-or-nothing write: confirms the card on the scoring match (fenced
   on `rev`, on `liveRev` when superseding a book, on the fixture's override as read — none, or
   exactly the one shown as `overridden` — and on the book's lock as read), SUPERSEDES a ball-by-ball book (the match becomes a summary match; any later ball-by-ball
@@ -822,7 +855,8 @@ Body:
   lock was cleared, also `TOURNAMENT_FIXTURE_RESULT_OVERRIDE_CLEAR`), recording the actor, in that
   same write: a committed correction always has its audit. Then the usual result follow-up runs
   (standings, §1 stamp, the tie-break of a playoff), WITHOUT the full-time WhatsApp or a news article.
-- `actor.email` is stored as the card's `confirmedBy` (`smartclub:<email>`) and in the audit. PERSONAL DATA.
+- The card's `confirmedBy` is the opaque integration principal `smartclub-sync` (never the person).
+  `actor.name` and `actor.email` are recorded ONLY on the audit rows. PERSONAL DATA.
 - A fixture with no medicoach match yet gets the scoring team's summary match created first (as a
   scorer's "Enter scorecard" would), only once every check below has passed.
 
@@ -834,15 +868,26 @@ Errors are `{ "error": "human text", "code": "CODE", ...extra }` (flat, not §1'
 | 409 | CORRECTION_WINDOW_CLOSED | `window` | outside the window, or undated |
 | 409 | NO_MC_TEAM | | as GET |
 | 409 | SCORER_DRAFT_OPEN | | a scorer's draft is open and `overwriteScorerDraft` is not `true` |
-| 409 | CRICKET_SUMMARY_REV_CONFLICT | `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded, or `liveRev` missing), the fixture's link, its override (one set, or replaced), or the book's lock changed since the GET: re-GET |
+| 409 | CRICKET_SUMMARY_REV_CONFLICT | `reason`; `rev` (current); `liveRev` (current) when the match holds a live book | the card, the live book (a ball recorded), the fixture's link, its override (one set, or replaced), or the book's lock changed since the GET: re-GET. `reason` (additive) says which: `result-overridden` ("An administrator changed this result…"), `balls-scored` ("Balls were scored…"), `card-changed` ("This scorecard changed…") |
+| 409 | LIVE_BOOK_IN_PROGRESS | `lastBallAt` (ISO \| null) | the live book is not finished and medicoach last saved it under 2 hours ago, server time (the GET's `liveInProgress`) |
 | 409 | CRICKET_SUMMARY_DOWNSTREAM_PLAYED | | the winner would change and a game fed by it was played |
+| 409 | PLAYOFF_NO_SUPER_OVER | | the card names a Super Over winner in a playoff whose ties are decided on sixes then fours |
+| 409 | FIXTURE_RESULT_OVERRIDDEN | | an administrator's override stands but its scored match is gone (nothing to correct onto): ask a medicoach administrator |
+| 409 | FIXTURE_SCORED_BY_OTHER_TEAM | | creating the scoring team's summary match: the other team's match is linked to the fixture |
+| 409 | CRICKET_SCORING_MODE_CONFLICT | | creating the summary match: the fixture's linked match is this team's ball-by-ball book seen only through its mirror |
+| 409 | CANNOT_LINK_SHADOW_MATCH | | the scoring match is an unofficial (shadow) book |
 | 409 | IDEMPOTENCY_KEY_REUSED | | the same key with a different body |
-| 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, or the fixture is Time Cricket |
+| 422 | CRICKET_SUMMARY_INVALID | `problems: string[]` | the card is not strict-valid, a team-sheet player is not the scoring club's, a scorebook photo key is not the match's own, or the fixture is Time Cricket |
 | 422 | CRICKET_SUMMARY_UNBALANCED | `reconcile` (SummaryReconcile) | the card doesn't add up |
-| 400 | BAD_REQUEST | `issues` (zod) | the body is malformed |
+| 503 | CRICKET_SUMMARY_SHEET_CHECK_FAILED | | the team sheet couldn't be checked just now: retry with the SAME key |
+| 400 | BAD_REQUEST | `issues` (zod) when malformed | the body is malformed, or `liveRev` is missing when the correction supersedes a live book |
 
-Order of checks: replay → window → validity / balance / team sheet / downstream → open scorer draft →
-`liveRev` / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
+Every refusal on this route uses the flat shape (any other typed 4xx medicoach raises on the way is
+answered flat too, with its own code); a 5xx without a `code` is a failure, not a refusal: retry it
+with the same key.
+
+Order of checks: replay → window → validity / balance / photo keys / Super Over / team sheet /
+downstream → open scorer draft → live book in progress → `liveRev` present and current / override fences → the write (which re-asserts `rev`, `liveRev`, the override and the lock). A
 refused request writes nothing; a summary match created for a correction that is then refused is
 removed again.
 

@@ -2,7 +2,7 @@
 /**
  * GENERATED — do not edit. Medicoach's summary-scorecard module, vendored for result
  * corrections (contract §9) by scripts/vendor-medicoach-summary.mjs (npm run vendor:mc-summary).
- * Source: medicoach packages/types/src/cricket-summary @ c6e524bc8b3679c96a70838b6b211ef235630b73
+ * Source: medicoach packages/types/src/cricket-summary @ f7d832612260c4034e1540adc6cc6bca67dfee69
  * Vendored: 2026-12-16
  */
 
@@ -460,12 +460,24 @@ export interface SummaryInnings {
 	bowling: SummaryBowlingRow[];
 	fallOfWickets?: SummaryFallOfWicket[];
 }
+/**
+ * How a chase target was revised: the live book's `revisedTarget` event's own `method`
+ * (`RevisedTarget["method"]`, limited-overs/delivery-event.ts; a test pins the two equal).
+ */
+export type SummaryRevisionMethod = "manual" | "dls" | "arr" | "other";
+export declare const SUMMARY_REVISION_METHODS: readonly SummaryRevisionMethod[];
 export interface SummaryResult {
 	method: SummaryResultMethod;
-	/** The revised chase target (DLS or a manual revision): runs to WIN off `overs` (over.ball notation). */
+	/**
+	 * The revised chase target (DLS or a manual revision): runs to WIN off `overs` (over.ball notation).
+	 * `result.method` stays "dls" whenever there is one (the editor's "DLS / revised target" option);
+	 * `method` says how it was revised. Absent ⇒ "dls" (cards written before it existed). A revision
+	 * by any other method reaches the wire as the live book's would: "normal" (or "tie"), no "(DLS)".
+	 */
 	revisedTarget?: {
 		runs: number;
 		overs: number;
+		method?: SummaryRevisionMethod;
 	};
 	superOverWinner?: SummarySide;
 }
@@ -507,7 +519,9 @@ export interface CricketSummaryScorecard {
 	/**
 	 * Set ONLY on a card confirmed through a Smart Club result correction (sync contract §9): the
 	 * request's idempotency key, so a replay of the same request can be recognised on the card it
-	 * wrote. Never set by a scorer; a later confirm drops it with the rest of the old card.
+	 * wrote. Never set by a scorer. The coach paths strip it wherever a card passes through them —
+	 * a reopen (the draft never carries it), a draft save and a confirm — so a card re-confirmed
+	 * after a correction never carries the correction's key on. Public reads never expose it.
 	 */
 	correctionKey?: string;
 }
