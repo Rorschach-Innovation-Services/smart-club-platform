@@ -39,16 +39,21 @@ and code; medicoach unreachable or off-contract is 502 `medicoach_unreachable`.
 
 ### Who
 
-Tenant admins only: both routes sit behind `requireAdmin`, and the SPA offers **Correct result**
-only when the admin handlers are wired in. Club users and public links never see it.
+Tenant admins only: both routes sit behind `requireAdmin`, and the SPA offers the editor only
+when the admin handlers are wired in: **Correct result** in an existing result's ⋯ menu, and
+**Enter result** on a "Result missing" row (the same editor, titled to match). Club users and
+public links never see it.
 
 ### The window
 
 From 00:00 on the fixture's day to 00:00 on the fixture's day + 8, in the fixture's timezone
 (`opensAt ≤ now < closesAt`), so "until 7 days after the match". Medicoach is the authority
 (`correctionWindowFor`, using the fixture's institution timezone). Smart club pre-checks the same
-rule in SAST (`correctionWindow` in the API, `correctionWindowOpen` in the SPA) so a hidden button
-and a 409 agree. An undated fixture (date TBC, or none) fails closed on both sides: `open: false`
+rule in union time with ONE implementation, `packages/api/src/correction-window.ts`, used by the
+API (`correctionWindow`) and re-exported to the SPA (`src/result-correction/window.ts`), so a
+hidden button and a 409 agree. Its only import is `TENANT_UTC_OFFSET_MINUTES` from the
+import-free `tenant-time.ts`, which the SPA already shares. That offset is one constant for every
+union, so the SPA needs nothing from the server to apply it. An undated fixture (date TBC, or none) fails closed on both sides: `open: false`
 with both bounds `null`, 409 `CORRECTION_WINDOW_CLOSED` / `correction_window_closed`.
 
 ### A summary card supersedes a live book
@@ -121,9 +126,14 @@ config, so the 20:00 gate and "never twice" apply unchanged.
   only).
 - **Async sync invoke.** After a correction the route queues one tenant run of the existing sync
   Lambda (`InvocationType: 'Event'`, `sync-trigger.ts`), never a pull inside the request: a pull
-  can outlast API Gateway's 30 s, and the cron Lambda holds the notice config. The SPA polls the
-  Results tab (every 3 s, up to 45 s) for the exact stamped result. If the invoke fails, or
-  `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute cron still brings it.
+  can outlast API Gateway's 30 s, and the cron Lambda holds the notice config. The function's
+  async invoke config allows no retries (`MaximumRetryAttempts: 0`): a failed run is covered by
+  the next scheduled one. The API loads the Lambda SDK only when it queues a run. The SPA then
+  polls `GET /series/:id/fixtures/:fixtureId/result` (`{ recordedAt, summary } | null`, one read
+  of the tenant's `FIXRESULT#` row, admins only) 3, 6, 12 and 24 s apart (45 s in all), and
+  refetches the series once when the stamped result, or a later one, is there. If it is not
+  there by then, the card says "Saved in Medicoach" with **Sync now** until it is. If the invoke
+  fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute cron still brings it.
 
 ### Validation: medicoach's own module, vendored
 
@@ -149,7 +159,9 @@ the reason. The deploy runbook (`docs/guides/deploy-and-spike.md`) runs it first
 ### Audit
 
 Smart club audits the POST (ADR 0023) as a `fixture-result` target, op `correct`, with summary,
-scores, winner and method before and after: exactly one entry per applied correction. The route
+scores, winner and method before and after: exactly one entry per applied correction. The entry's
+actor carries the name the admin gave (`actor.name`) beside the email snapshot, and the Activity
+view shows "Name (email)". The route
 is a `skip` in the audit registry, so the middleware writes only what the handler records. The
 handler records (`auditSet` + `auditTarget`) only when this request claims the pending row's
 `auditedAt`, or, when there is no row to track, when medicoach did not answer `replay`. Nothing
@@ -192,9 +204,24 @@ when an override was cleared, recording the actor.
   stores the name in the card's `confirmedBy` and its audit rows. Both the name and the email are
   personal data, never logged or sent to Sentry. A caller that sends no name (an older SPA)
   still gets the email.
-- **Medicoach binds the key to the body, actor included.** If medicoach's answer is lost and
-  the admin then edits their name before retrying, the retry is a different body and comes back
-  409 `IDEMPOTENCY_KEY_REUSED`. The correction stands and the retry is only refused.
+- **An unknown outcome is retried exactly as sent.** A submit that times out (20 s), or that
+  ends in `medicoach_unreachable` (unreachable, 5xx, off-contract), a smart club 5xx or no
+  answer at all, may have been applied in medicoach. The dialog does not say "nothing was
+  changed". It locks the card (fieldset and name disabled, no way back to editing) and offers
+  only **Try again**, which resends the identical body with the same key: "We couldn't confirm
+  whether Medicoach saved this. Try again to find out — it's safe, it won't be applied twice."
+  Medicoach answers a replay if it had applied it, or its real verdict if not, which unlocks the
+  card. On the server, the unknown attempt keeps its intent snapshot and claims nothing, so the
+  replayed retry writes the audit entry and the pending confirmation then (tested through a real
+  timeout).
+- **Medicoach binds the key to the body, actor included.** Because the locked card cannot be
+  edited, a retry is never a different body. If `IDEMPOTENCY_KEY_REUSED` still comes back (an
+  earlier version of this correction was saved, e.g. from another tab), the dialog says so and
+  offers **Load the latest**, which refetches the prefill and starts a new key.
+- **Errors in plain words.** `BAD_REQUEST`, and any code the dialog has no words for, show a
+  generic message. The detail goes to Sentry, never to the admin.
+- **A token with no email is refused** (400) before anything is snapshotted or sent, rather
+  than recording `unknown` as the corrector.
 - **A medicoach audit row can be lost.** Medicoach writes its audit row after the transaction
   commits and before the tail. If the process dies between the commit and the audit, the
   correction stands without it, and a replay finishes the tail but does not write the audit again.
@@ -203,8 +230,13 @@ when an override was cleared, recording the actor.
   middleware flushes the entry after the response. A Lambda that dies between the two leaves the
   correction without a smart club entry, and a retry does not write it again. Medicoach's audit
   still records it.
-- **Bundle size.** The vendored validator is about 226 KB (`index.js`). The correction dialog is
-  lazy-loaded (`React.lazy` in `FixturesHub.tsx`), so only an admin who opens it pays for it.
+- **Bundle size.** 138 kB raw / 38.5 kB gzip, lazy chunk (`CorrectResultDialog-*.js`, the
+  dialog plus the vendored validator; 139 kB / 38.9 kB after this review's fixes). Only an admin
+  who opens it pays for it. It is loaded with `lazyWithRetry` (`src/lazy-retry.ts`): the crash
+  dialog's **Try again** imports it afresh rather than rethrowing `React.lazy`'s cached
+  failure, a `vite:preloadError` (a deploy removed the chunk) reloads the page once (a
+  sessionStorage stamp stops a loop), Sentry tags a failed load `crash: chunk-load` apart from
+  code crashes, and the dialog's shell says "Loading…" while it loads.
 - **Deploy order.** Medicoach must be deployed before smart club. Smart club's routes call §9
   endpoints that do not exist on an older medicoach. Medicoach's routes are additive and stay
   unused until smart club calls them.
@@ -214,8 +246,12 @@ when an override was cleared, recording the actor.
   run skips it, so it protects only someone who runs it. The deploy runbook says to. The Sentry
   warning remains the production signal.
 - A correction in the last minutes of the window can pass smart club's pre-check and still be
-  refused by medicoach (fixture timezone versus SAST, clock skew). Medicoach's 409 is shown as
+  refused by medicoach (fixture timezone versus union time, clock skew). Medicoach's 409 is shown as
   the same "outside the window" message.
+- **Personal data on the pending row.** `RESULTCORR#.correctedBy` holds the admin's email,
+  like `RESULTCONF#.confirmedBy`. Both are deleted with their series. No staff offboarding or
+  erasure path scrubs `confirmedBy` today, so none scrubs `correctedBy` either. An unapplied
+  pending row older than 7 days is deleted when a different result lands.
 - **Closed:** a retried request no longer writes an extra, diff-less audit entry. A lost answer
   followed by the cron storing the corrected result no longer makes the audit's "before" equal
   its "after" (the intent snapshot).
