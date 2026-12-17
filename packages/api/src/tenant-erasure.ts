@@ -94,6 +94,26 @@ export async function eraseMembers(
   }
 }
 
+/**
+ * The real run (`--confirm`), in order: revoke the club / official signup links, then the
+ * member step (planMemberErasure, then eraseMembers with `deleteLogin` removing each departing
+ * member's Cognito account), then repo.eraseTenantData. Revoking first matters: the member step
+ * makes one Cognito call per member, and a club signup landing in that window would create a
+ * USER# record and Cognito account that eraseTenantData (which only drops this tenant's
+ * markers) leaves behind. Returns what the CLI prints. `--dry-run` never calls this.
+ */
+export async function runTenantErasure(
+  tenant: string,
+  deleteLogin: (m: MemberErasure) => Promise<void>,
+): Promise<{ deleted: number; members: MemberErasure[] }> {
+  await repo.revokeSignupLinks(tenant);
+  // Reconcile users first (before their markers are deleted by eraseTenantData).
+  const members = await planMemberErasure(tenant);
+  await eraseMembers(members, deleteLogin);
+  const deleted = await repo.eraseTenantData(tenant);
+  return { deleted, members };
+}
+
 /** The `--dry-run` report: counts, and members by masked email. Nothing in it is changed. */
 export function formatErasurePlan(plan: repo.TenantErasurePlan, members: MemberErasure[]): string {
   const lines: string[] = [`DRY RUN: nothing was changed. Erasing "${plan.tenant}" would:`];

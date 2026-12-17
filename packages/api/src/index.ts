@@ -1764,6 +1764,7 @@ app.post('/official-signup', async (c) => {
     register.filter((r) => r.pending && !r.erasedAt).length >= MAX_PENDING_OFFICIALS;
   // Every submission files its OWN pending record: a public link must never let one
   // submission overwrite another (same-cell entries are surfaced as pendingDuplicates).
+  let filed: Umpire | Scorer | undefined;
   if (role === 'umpire') {
     const existing = await repo.listUmpires(tenant);
     if (overCap(existing)) throw tooMany();
@@ -1773,7 +1774,7 @@ app.post('/official-signup', async (c) => {
       const umpire = applyUmpireInput(undefined, input, id, at);
       const record: Umpire = { ...umpire, ...stamp, submittedAt: at, consentAt: at };
       await repo.createUmpire(tenant, record);
-      auditOfficial('umpire', null, record, 'create');
+      filed = record;
     });
   } else {
     const existing = await repo.listScorers(tenant);
@@ -1784,9 +1785,17 @@ app.post('/official-signup', async (c) => {
       const scorer = applyScorerInput(undefined, input as ScorerInput, id, at);
       const record: Scorer = { ...scorer, ...stamp, submittedAt: at, consentAt: at };
       await repo.createScorer(tenant, record);
-      auditOfficial('scorer', null, record, 'create');
+      filed = record;
     });
   }
+  // Revoked mid-request (a tenant erasure revokes the links first and may already have
+  // listed the register): remove the record this request filed. See POST /club-signup.
+  if (!(await signupLinkLive(token!, 'official-signup'))) {
+    if (filed && role === 'umpire') await repo.deleteUmpire(tenant, filed.id);
+    else if (filed) await repo.deleteScorer(tenant, filed.id);
+    throw new HttpError(410, 'this sign-up link is no longer valid');
+  }
+  if (filed) auditOfficial(role, null, filed, 'create');
   console.info(`[official-signup] ${tenant} ${role}: submission accepted`);
   return c.json({ ok: true });
 });
@@ -1892,10 +1901,68 @@ app.post('/club-signup', async (c) => {
     }
     throw err;
   }
+  let membership: SignupMembershipWrite;
+  try {
+    membership = await ensureSignupMembership(tenant, sub, email, club.id);
+  } catch (err) {
+    auditClub(null, club, 'create'); // the club is written: its entry closes as failed
+    throw err;
+  }
+  // The link may have been revoked (a tenant erasure revokes it first) after
+  // resolveSignupTenant passed: the erasure may already have listed this tenant, so undo
+  // what this request wrote rather than leave the rep's details behind. Checked before the
+  // audit record so a refused signup writes no audit row either.
+  if (!(await signupLinkLive(token!, 'club-signup'))) {
+    await undoClubSignup(tenant, club.id, sub, email, membership);
+    throw new HttpError(410, 'this sign-up link is no longer valid');
+  }
   auditClub(null, club, 'create');
-  await ensureSignupMembership(tenant, sub, email, club.id);
   return c.json({ clubId: club.id, clubName: club.name, email }, 201);
 });
+
+/**
+ * Whether a signup token still exists (and is still that kind of link). The routes re-check
+ * this after their writes; see POST /club-signup.
+ */
+async function signupLinkLive(
+  token: string,
+  kind: 'club-signup' | 'official-signup',
+): Promise<boolean> {
+  return (await repo.getToken(token))?.kind === kind;
+}
+
+/**
+ * Undo a club signup whose link was revoked mid-request: its club, and the membership it
+ * added. A USER# record this request created (no record existed before) goes with its
+ * Cognito account, which this request provisioned or found with no memberships; a user who
+ * already had a record keeps it and every other membership, losing only this club.
+ */
+async function undoClubSignup(
+  tenant: string,
+  clubId: string,
+  sub: string,
+  email: string,
+  membership: SignupMembershipWrite,
+): Promise<void> {
+  await repo.deleteClubItem(tenant, clubId);
+  if (membership === 'unchanged') return;
+  const profile = await repo.getUser(sub);
+  if (!profile) return;
+  const memberships = profile.memberships.flatMap((m) => {
+    if (m.tenantId !== tenant) return [m];
+    const clubIds = m.clubIds.filter((id) => id !== clubId);
+    // A membership this request created holds only this club: drop it whole.
+    return membership === 'created-membership' || membership === 'created-user'
+      ? []
+      : [{ ...m, clubIds }];
+  });
+  if (membership === 'created-user' && memberships.length === 0) {
+    await repo.deleteUser(sub);
+    await adminDeleteCognitoUser(cognito, USER_POOL_ID, email);
+    return;
+  }
+  await repo.putUser({ ...profile, memberships });
+}
 
 /**
  * Replay vs name-taken. A resubmit by the SAME chair (the colliding club's
@@ -1929,6 +1996,12 @@ async function signupReplayOr409(
 }
 
 /**
+ * What ensureSignupMembership wrote: nothing; this club appended to an existing membership
+ * in the tenant; a new membership on an existing USER# record; or a new USER# record.
+ */
+type SignupMembershipWrite = 'unchanged' | 'added-club' | 'created-membership' | 'created-user';
+
+/**
  * Idempotently ensure the signing-up rep can see their club: an existing admin
  * membership in the tenant is left untouched (admins see every club), an existing
  * rep membership gains the clubId only if absent, and a brand-new user gets a rep
@@ -1945,11 +2018,11 @@ async function ensureSignupMembership(
   sub: string,
   email: string,
   clubId: string,
-): Promise<void> {
+): Promise<SignupMembershipWrite> {
   const existing = await repo.getUser(sub);
   const current = existing?.memberships.find((m) => m.tenantId === tenant);
-  if (current?.role === 'admin') return;
-  if (current?.clubIds.includes(clubId)) return;
+  if (current?.role === 'admin') return 'unchanged';
+  if (current?.clubIds.includes(clubId)) return 'unchanged';
   const others = (existing?.memberships ?? []).filter((m) => m.tenantId !== tenant);
   const membership: Membership = current
     ? { ...current, clubIds: [...current.clubIds, clubId] }
@@ -1968,6 +2041,8 @@ async function ensureSignupMembership(
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
   };
   await writeUserGuarded(tenant, next, 0);
+  if (!existing) return 'created-user';
+  return current ? 'added-club' : 'created-membership';
 }
 
 const MAX_ID_DOC_BYTES = 5 * 1024 * 1024; // 5 MB — ID photos/scans

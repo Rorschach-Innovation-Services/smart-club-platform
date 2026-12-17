@@ -83,6 +83,11 @@ Behaviour:
   they are **not** sent to sign-in.
 - **Abuse:** the unguessable, admin-revocable token is the gate, backed by a per-token
   hourly rate cap. No TTL — rotation is an admin action.
+- **Link revoked mid-request:** after its writes the route checks the token again. If it was
+  revoked meanwhile (a tenant erasure revokes it first; an admin revoke or rotation does too),
+  the request undoes what it wrote and answers `410`: the club, and the membership it added. A
+  `USER#` record it created goes with the Cognito account; a user who already had a record
+  keeps it and every other membership. No audit row is written for a refused signup.
 
 ```
 201 → { clubId, clubName, email }
@@ -90,5 +95,6 @@ Behaviour:
 400 → missing/invalid fields, bad district, empty-slug name, consent not given
 404 → invalid/revoked token or erased tenant
 409 → { error, code: "name_taken" }
+410 → "this sign-up link is no longer valid": revoked while the request ran; nothing kept
 429 → too many signups this hour — retry later
 ```

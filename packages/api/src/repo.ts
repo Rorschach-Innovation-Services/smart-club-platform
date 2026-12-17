@@ -1054,6 +1054,16 @@ export async function createClub(tenant: string, club: Club): Promise<Club> {
   return club;
 }
 
+/**
+ * Delete just a club's META item (no cascade). Only for undoing a {@link createClub} made
+ * moments earlier in the same request, before anything else refers to the club: the club
+ * signup route uses it when its link was revoked mid-request. To remove a real club, use
+ * {@link eraseClubData}.
+ */
+export async function deleteClubItem(tenant: string, clubId: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: clubKey(tenant, clubId) }));
+}
+
 /** Upsert a club (used by seed; overwrites, no version guard). */
 export async function putClub(tenant: string, club: Club): Promise<void> {
   // The structure hook needs the prior state; read it only when the player sync is on.
@@ -10617,6 +10627,18 @@ export async function planTenantErasure(tenant: string): Promise<TenantErasurePl
 }
 
 /**
+ * Revoke a tenant's club and official signup links: delete the TOKEN# items its config
+ * names, so the public signup routes 404 from now on. The config pointers stay (the config
+ * row goes with the rest of the tenant). Idempotent: deleting a missing token is harmless,
+ * and a retry after a partial erase re-reads the config, so it still finds them while the
+ * config row stands. The erase-tenant CLI calls this before it reads the members, and
+ * {@link eraseTenantData} calls it again before it lists anything.
+ */
+export async function revokeSignupLinks(tenant: string): Promise<void> {
+  for (const token of signupTokensOf(await getTenantConfig(tenant))) await deleteToken(token);
+}
+
+/**
  * Delete a tenant's data (collectTenantErasure lists it). Returns the count of table items
  * it listed and removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
  * they harmlessly resolve to a now-deleted club (404) after erasure. The club and official
@@ -10636,9 +10658,9 @@ export async function planTenantErasure(tenant: string): Promise<TenantErasurePl
  */
 export async function eraseTenantData(tenant: string): Promise<number> {
   invalidatePlayerSyncFlag(tenant);
-  // Revoke the signup links before listing anything (see above). A retry after a partial
-  // erase re-reads the config, so it still finds them while the config row stands.
-  for (const token of signupTokensOf(await getTenantConfig(tenant))) await deleteToken(token);
+  // Revoke the signup links before listing anything (see above). The erase-tenant CLI has
+  // already done this before its member step; repeating it is harmless.
+  await revokeSignupLinks(tenant);
   const e = await collectTenantErasure(tenant);
   // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
   // addresses are never reissued. The address record is deleted below with everything else,

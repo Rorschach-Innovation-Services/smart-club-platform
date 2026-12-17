@@ -10,6 +10,10 @@
  * (repo.planTenantErasure shares its key list with repo.eraseTenantData). `--confirm` erases;
  * the two cannot be combined, and with neither nothing runs.
  *
+ * The real run first revokes the tenant's club and official signup links
+ * (repo.revokeSignupLinks), so no public signup can add a rep while members are removed;
+ * `--dry-run` revokes nothing. tenant-erasure.ts runTenantErasure holds the order.
+ *
  * Removes the tenant's config, clubs, series, player registrations, and user
  * markers (no table Scan — see repo.eraseTenantData). For each member: if the
  * tenant was their ONLY membership, their USER# record and Cognito account are
@@ -23,10 +27,10 @@ import {
 import * as repo from './repo.js';
 import { userPoolId } from './env.js';
 import {
-  eraseMembers,
   formatErasurePlan,
   parseEraseArgs,
   planMemberErasure,
+  runTenantErasure,
 } from './tenant-erasure.js';
 
 async function main(): Promise<void> {
@@ -37,15 +41,15 @@ async function main(): Promise<void> {
   }
   const { tenant, mode } = args;
 
-  // Reconcile users first (before their markers are deleted by eraseTenantData).
-  const members = await planMemberErasure(tenant);
   if (mode === 'dry-run') {
+    // Same reads as the real run; nothing is changed (signup links included).
+    const members = await planMemberErasure(tenant);
     console.log(formatErasurePlan(await repo.planTenantErasure(tenant), members));
     return;
   }
 
   const cognito = new CognitoIdentityProviderClient({});
-  await eraseMembers(members, async (m) => {
+  const { deleted, members } = await runTenantErasure(tenant, async (m) => {
     try {
       await cognito.send(
         new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
@@ -54,8 +58,6 @@ async function main(): Promise<void> {
       console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
     }
   });
-
-  const deleted = await repo.eraseTenantData(tenant);
   console.log(
     `erased tenant "${tenant}": ${deleted} items + ${members.length} user link(s) removed.`,
   );

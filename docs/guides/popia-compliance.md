@@ -139,8 +139,18 @@ tenant membership, so one union cannot access another's personal data. See
 POPIA's right to erasure and contract-end offboarding are supported by tenant-prefixed
 deletion:
 
-- `repo.eraseTenantData(tenant)` first revokes the tenant's club and official signup links,
-  so no public signup can land a club while the erasure is listing what to delete. It then
+- The signup links go first. The erase-tenant CLI's real run (`--confirm`) revokes the
+  tenant's club and official signup links (`repo.revokeSignupLinks`) before it reads the
+  members, so no public signup can create a rep's `USER#` record or Cognito account while
+  members are being removed (`--dry-run` revokes nothing).
+- A signup that passed its link check just before the revocation is caught by the route
+  itself: `POST /club-signup` and `POST /official-signup` check the token again after their
+  writes, and if it is gone they undo what that request wrote (the club, the membership it
+  added and, if the request created it, the `USER#` record and Cognito account; or the pending
+  official) and answer `410`. A user who already had an account keeps it and every other
+  membership.
+- `repo.eraseTenantData(tenant)` revokes the links again (harmless if already done), so no
+  public signup can land a club while the erasure is listing what to delete. It then
   queries each of the tenant's partitions (no table Scan) and batch-deletes all clubs,
   series, players, and the tenant config. The config and the Scouting settings row
   (`SCOUTCFG`) are deleted by key even if the listing missed them.
