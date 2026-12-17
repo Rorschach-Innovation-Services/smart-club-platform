@@ -24,9 +24,10 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Club, PlayerRegistration, TenantConfig } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo — it reads TABLE_NAME at module load.
-const DDB_PORT = 4713; // unique: 4599–4711 are taken
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubResolveDuplicatesTest';
 const UPLOADS = mkdtempSync(path.join(tmpdir(), 'resolve-dups-uploads-'));
 process.env.TABLE_NAME = TABLE;
@@ -104,7 +105,7 @@ const putDoc = (name: string) => {
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
   const { DynamoDBClient, CreateTableCommand, ScanCommand } =
     await import('@aws-sdk/client-dynamodb');

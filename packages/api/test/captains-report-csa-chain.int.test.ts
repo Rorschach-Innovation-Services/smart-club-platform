@@ -31,9 +31,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaptainsReport, League, Series, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4791;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCaptainsReportCsaChain';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';
@@ -424,7 +424,12 @@ describe('1. the Monday 04:30 chain', () => {
     assert.equal(stored?.available, true);
     assert.equal(stored?.medicoachMatchId, MATCH_CAA);
     // The sweep in the same run has nothing left to do.
-    assert.deepEqual(await sweep(at(MON, 4, 46)), { candidates: 0, fetched: 0, failed: 0 });
+    assert.deepEqual(await sweep(at(MON, 4, 46)), {
+      candidates: 0,
+      fetched: 0,
+      failed: 0,
+      stored: 0,
+    });
 
     // The captain's link carries the whole captured innings.
     const view = (await (await linkGet(PREMIER, 'f3', 'umzinto')).json()) as LinkPayload;
@@ -525,7 +530,12 @@ describe('2. correction propagation', () => {
     assert.equal((await reportOf(PREMIER, 'f3', 'umzinto')).scorecard?.stale, undefined);
 
     cards = { [MATCH_2F6D]: card(CARD_2F6D_CORRECTED) };
-    assert.deepEqual(await sweep(at(MON, 9, 30)), { candidates: 1, fetched: 1, failed: 0 });
+    assert.deepEqual(await sweep(at(MON, 9, 30)), {
+      candidates: 1,
+      fetched: 1,
+      failed: 0,
+      stored: 1,
+    });
     const v2 = await repo.getFixtureScorecard(T, PREMIER, 'f3');
     assert.deepEqual(v2?.innings, CARD_2F6D_CORRECTED.innings);
     assert.equal(v2?.fetchedAt, at(MON, 9, 30).toISOString());
@@ -567,7 +577,12 @@ describe('3. result-only Monday', () => {
     // Inside the 1h re-check interval the sweep leaves it; after it, the card is fetched.
     cards = { [MATCH_CAA]: card(CARD_CAA) };
     assert.equal((await sweep(at(MON, 5, 30))).candidates, 0);
-    assert.deepEqual(await sweep(at(MON, 5, 45)), { candidates: 1, fetched: 1, failed: 0 });
+    assert.deepEqual(await sweep(at(MON, 5, 45)), {
+      candidates: 1,
+      fetched: 1,
+      failed: 0,
+      stored: 1,
+    });
     const withCard = (await (await linkGet(PREMIER, 'f3', 'umzinto')).json()) as LinkPayload;
     assert.deepEqual(withCard.scorecard?.innings, CARD_CAA.innings);
     assert.equal(notices.length, 2, 'the card arriving notifies nobody');

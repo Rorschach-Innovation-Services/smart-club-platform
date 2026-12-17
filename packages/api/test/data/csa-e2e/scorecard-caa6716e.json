@@ -19,40 +19,40 @@
       "batters": [
         {
           "order": 1,
-          "name": "Thamsanqa Khumalo",
+          "name": "Thorne Fantasi",
           "runs": 22,
           "ballsFaced": 17,
           "fours": 3,
           "sixes": 0,
           "strikeRate": 129.41,
-          "howOut": "b Sakhelephi Khumalo",
+          "howOut": "b Soren Fantasi",
           "dismissal": "bowled"
         },
         {
           "order": 2,
-          "name": "Zaahid Mahomed",
+          "name": "Zephyr Spectro",
           "runs": 47,
           "ballsFaced": 45,
           "fours": 2,
           "sixes": 1,
           "strikeRate": 104.44,
-          "howOut": "c Andile Simelane b Luyanda Gasa",
+          "howOut": "c Aviwe Fabrico b Lysander Placeholm",
           "dismissal": "caught"
         },
         {
           "order": 3,
-          "name": "Kaeden Mcallister",
+          "name": "Kestrel Fableton",
           "runs": 22,
           "ballsFaced": 23,
           "fours": 1,
           "sixes": 1,
           "strikeRate": 95.65,
-          "howOut": "c †Mhlengi Ndaba b Tawanda Mawire",
+          "howOut": "c †Milo Dummond b Tamsin Ficcione",
           "dismissal": "caught"
         },
         {
           "order": 4,
-          "name": "Shahzaad Perumal",
+          "name": "Saxon Whimsby",
           "runs": 47,
           "ballsFaced": 30,
           "fours": 2,
@@ -62,7 +62,7 @@
         },
         {
           "order": 5,
-          "name": "Otsile Ntsele",
+          "name": "Orrin Figmento",
           "runs": 5,
           "ballsFaced": 9,
           "fours": 0,
@@ -74,7 +74,7 @@
       "bowlers": [
         {
           "order": 1,
-          "name": "Luyanda Gasa",
+          "name": "Lysander Placeholm",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 27,
@@ -85,7 +85,7 @@
         },
         {
           "order": 2,
-          "name": "Andile Simelane",
+          "name": "Aviwe Fabrico",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 46,
@@ -96,7 +96,7 @@
         },
         {
           "order": 3,
-          "name": "Sakhelephi Khumalo",
+          "name": "Soren Fantasi",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 15,
@@ -107,7 +107,7 @@
         },
         {
           "order": 4,
-          "name": "Tawanda Mawire",
+          "name": "Tamsin Ficcione",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 29,
@@ -118,7 +118,7 @@
         },
         {
           "order": 5,
-          "name": "Sabelo Shangase",
+          "name": "Silas Legendo",
           "overs": "2.0",
           "maidens": 0,
           "runsConceded": 14,
@@ -129,7 +129,7 @@
         },
         {
           "order": 6,
-          "name": "Owais Kader",
+          "name": "Osric Inkwright",
           "overs": "2.0",
           "maidens": 0,
           "runsConceded": 29,
@@ -144,19 +144,19 @@
           "wicket": 1,
           "runs": 49,
           "overs": "5.2",
-          "batterName": "Thamsanqa Khumalo"
+          "batterName": "Thorne Fantasi"
         },
         {
           "wicket": 2,
           "runs": 81,
           "overs": "10.5",
-          "batterName": "Kaeden Mcallister"
+          "batterName": "Kestrel Fableton"
         },
         {
           "wicket": 3,
           "runs": 140,
           "overs": "16.5",
-          "batterName": "Zaahid Mahomed"
+          "batterName": "Zephyr Spectro"
         }
       ]
     },
@@ -176,117 +176,117 @@
       "batters": [
         {
           "order": 1,
-          "name": "Lungelo Dlamini",
+          "name": "Lorcan Unrealo",
           "runs": 2,
           "ballsFaced": 10,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 20,
-          "howOut": "c Kamran Naraidu b Akhil Maharaj",
+          "howOut": "c Kester Notreal b Arlo Inventa",
           "dismissal": "caught"
         },
         {
           "order": 2,
-          "name": "Mhlengi Ndaba",
+          "name": "Milo Dummond",
           "runs": 2,
           "ballsFaced": 4,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 50,
-          "howOut": "b Akhil Maharaj",
+          "howOut": "b Arlo Inventa",
           "dismissal": "bowled"
         },
         {
           "order": 3,
-          "name": "Andile Simelane",
+          "name": "Aviwe Fabrico",
           "runs": 16,
           "ballsFaced": 12,
           "fours": 2,
           "sixes": 1,
           "strikeRate": 133.33,
-          "howOut": "c Zaahid Mahomed b Akhil Maharaj",
+          "howOut": "c Zephyr Spectro b Arlo Inventa",
           "dismissal": "caught"
         },
         {
           "order": 4,
-          "name": "Sbonelo Phewa",
+          "name": "Stellan Chimeron",
           "runs": 46,
           "ballsFaced": 41,
           "fours": 4,
           "sixes": 2,
           "strikeRate": 112.2,
-          "howOut": "b Dhilan Naraidu",
+          "howOut": "b Dorian Notreal",
           "dismissal": "bowled"
         },
         {
           "order": 5,
-          "name": "Tawanda Mawire",
+          "name": "Tamsin Ficcione",
           "runs": 10,
           "ballsFaced": 15,
           "fours": 1,
           "sixes": 0,
           "strikeRate": 66.67,
-          "howOut": "b Sinakhokonke Mfeka",
+          "howOut": "b Sorrel Rumoro",
           "dismissal": "bowled"
         },
         {
           "order": 6,
-          "name": "Sbusiso Phewa",
+          "name": "Sylvan Chimeron",
           "runs": 3,
           "ballsFaced": 6,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 50,
-          "howOut": "run out (Otsile Ntsele)",
+          "howOut": "run out (Orrin Figmento)",
           "dismissal": "run out"
         },
         {
           "order": 7,
-          "name": "Sakhelephi Khumalo",
+          "name": "Soren Fantasi",
           "runs": 0,
           "ballsFaced": 3,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 0,
-          "howOut": "lbw b Dhilan Naraidu",
+          "howOut": "lbw b Dorian Notreal",
           "dismissal": "lbw"
         },
         {
           "order": 8,
-          "name": "Vuyo Myeza",
+          "name": "Vesper Nominalo",
           "runs": 5,
           "ballsFaced": 8,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 62.5,
-          "howOut": "run out (Shahzaad Perumal/Kaeden Mcallister)",
+          "howOut": "run out (Saxon Whimsby/Kestrel Fableton)",
           "dismissal": "run out"
         },
         {
           "order": 9,
-          "name": "Owais Kader",
+          "name": "Osric Inkwright",
           "runs": 0,
           "ballsFaced": 1,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 0,
-          "howOut": "lbw b Dhilan Naraidu",
+          "howOut": "lbw b Dorian Notreal",
           "dismissal": "lbw"
         },
         {
           "order": 10,
-          "name": "Sabelo Shangase",
+          "name": "Silas Legendo",
           "runs": 0,
           "ballsFaced": 3,
           "fours": 0,
           "sixes": 0,
           "strikeRate": 0,
-          "howOut": "c †Kaeden Mcallister b Zaahid Mahomed",
+          "howOut": "c †Kestrel Fableton b Zephyr Spectro",
           "dismissal": "caught"
         },
         {
           "order": 11,
-          "name": "Luyanda Gasa",
+          "name": "Lysander Placeholm",
           "runs": 0,
           "ballsFaced": 0,
           "fours": 0,
@@ -298,7 +298,7 @@
       "bowlers": [
         {
           "order": 1,
-          "name": "Akhil Maharaj",
+          "name": "Arlo Inventa",
           "overs": "3.0",
           "maidens": 0,
           "runsConceded": 22,
@@ -309,7 +309,7 @@
         },
         {
           "order": 2,
-          "name": "Zedan Mahomed",
+          "name": "Zoltan Spectro",
           "overs": "2.0",
           "maidens": 0,
           "runsConceded": 6,
@@ -320,7 +320,7 @@
         },
         {
           "order": 3,
-          "name": "Conner Wilson",
+          "name": "Cosmo Sampleton",
           "overs": "2.0",
           "maidens": 0,
           "runsConceded": 6,
@@ -331,7 +331,7 @@
         },
         {
           "order": 4,
-          "name": "Sinakhokonke Mfeka",
+          "name": "Sorrel Rumoro",
           "overs": "2.0",
           "maidens": 0,
           "runsConceded": 21,
@@ -342,7 +342,7 @@
         },
         {
           "order": 5,
-          "name": "Kamran Naraidu",
+          "name": "Kester Notreal",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 27,
@@ -353,7 +353,7 @@
         },
         {
           "order": 6,
-          "name": "Dhilan Naraidu",
+          "name": "Dorian Notreal",
           "overs": "4.0",
           "maidens": 0,
           "runsConceded": 14,
@@ -364,7 +364,7 @@
         },
         {
           "order": 7,
-          "name": "Zaahid Mahomed",
+          "name": "Zephyr Spectro",
           "overs": "0.1",
           "maidens": 0,
           "runsConceded": 0,
@@ -379,61 +379,61 @@
           "wicket": 1,
           "runs": 3,
           "overs": "0.6",
-          "batterName": "Mhlengi Ndaba"
+          "batterName": "Milo Dummond"
         },
         {
           "wicket": 2,
           "runs": 7,
           "overs": "2.5",
-          "batterName": "Lungelo Dlamini"
+          "batterName": "Lorcan Unrealo"
         },
         {
           "wicket": 3,
           "runs": 24,
           "overs": "4.4",
-          "batterName": "Andile Simelane"
+          "batterName": "Aviwe Fabrico"
         },
         {
           "wicket": 4,
           "runs": 55,
           "overs": "8.6",
-          "batterName": "Tawanda Mawire"
+          "batterName": "Tamsin Ficcione"
         },
         {
           "wicket": 5,
           "runs": 72,
           "overs": "12.1",
-          "batterName": "Sbusiso Phewa"
+          "batterName": "Sylvan Chimeron"
         },
         {
           "wicket": 6,
           "runs": 75,
           "overs": "12.6",
-          "batterName": "Sakhelephi Khumalo"
+          "batterName": "Soren Fantasi"
         },
         {
           "wicket": 7,
           "runs": 95,
           "overs": "16.1",
-          "batterName": "Sbonelo Phewa"
+          "batterName": "Stellan Chimeron"
         },
         {
           "wicket": 8,
           "runs": 95,
           "overs": "16.2",
-          "batterName": "Owais Kader"
+          "batterName": "Osric Inkwright"
         },
         {
           "wicket": 9,
           "runs": 100,
           "overs": "16.5",
-          "batterName": "Vuyo Myeza"
+          "batterName": "Vesper Nominalo"
         },
         {
           "wicket": 10,
           "runs": 100,
           "overs": "17.1",
-          "batterName": "Sabelo Shangase"
+          "batterName": "Silas Legendo"
         }
       ]
     }

@@ -247,11 +247,33 @@ import {
   type ScorerInput,
 } from './scorers.js';
 import {
+  applySlidePatch,
+  editsView,
+  loadWeekendPosts,
+  parseResultPostsWindow,
+  resultPostsWatchUntil,
+  sinceDownloadOf,
+} from './result-posts.js';
+import {
+  checkResultPostsChanges,
+  createResultPostsWaitGate,
+  markResultPostsConfirmationDue,
+  resultPostsConfirmWaitMs,
+} from './result-posts-watch.js';
+import { resultPostsNow } from './local-harness.js';
+import {
+  diffPosts,
+  fingerprintPosts,
+  isPostsFingerprint,
+  POSTS_FINGERPRINT_LIMITS,
+} from '../../engine/src/resultPostsDiff.js';
+import {
   advanceCompetition,
   competitionSeriesName,
   parseCompetitionBody,
   seriesOfCompetition,
   seriesTable,
+  type LeagueContext,
   withResults,
 } from './competitions.js';
 import {
@@ -342,6 +364,7 @@ import {
   type SendResult,
 } from './notify/index.js';
 import { playerDocRequestTemplateReady, toE164 } from './notify/whatsapp.js';
+import { toSaCellE164 } from './notify/e164.js';
 import {
   DOC_REQUEST_DOCS,
   DOC_REQUEST_LINK_DAYS,
@@ -357,6 +380,7 @@ import {
 } from './doc-requests.js';
 import { findTeamBusy, type TeamBusyHit } from './team-busy.js';
 import { isSlotRef } from '../../engine/src/formats.js';
+import { DEFAULT_CRICKET_POINTS } from '../../engine/src/standings.js';
 import {
   clubFixturedInVeterans,
   veteransLeagueKeysForClub,
@@ -1069,6 +1093,9 @@ app.get('/tenant', async (c) => {
     // create-series form reads them off this already-fetched payload. Operator-only to
     // WRITE (stripped from PUT /tenant/config); public to read.
     calendars: config.calendars ?? [],
+    // Which results-posts template the admin page draws with (a registry key, no personal
+    // data). Operator-only to WRITE; absent ⇒ no template configured.
+    ...(config.resultPosts ? { resultPosts: config.resultPosts } : {}),
     // No `competitionDefaults`: the three fields the anonymous payload used to allowlist
     // (matchFormats/matchDays/timeSlots) reverted to built-ins, and the two that survive —
     // travel cost and venue aliases — are operational detail nobody on a public page reads,
@@ -2081,6 +2108,8 @@ async function ensureSignupMembership(
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   };
   await writeUserGuarded(tenant, next, 0);
   if (!existing) return 'created-user';
@@ -2529,6 +2558,7 @@ app.post('/integrations/whatsapp/status', async (c) => {
 // ───────────────────── Authenticated routes ─────────────────────
 
 app.use('/me', authenticate);
+app.use('/me/*', authenticate);
 app.get('/me', async (c) => {
   const auth = c.get('auth')!;
   const user = await repo.getUser(auth.sub);
@@ -2536,18 +2566,157 @@ app.get('/me', async (c) => {
     user ?? { sub: auth.sub, email: auth.email, memberships: auth.memberships, onboardingSeen: {} },
   );
 });
+/** Most walkthrough keys `PATCH /me` stores, and the longest key, in characters. */
+const ONBOARDING_MAX_KEYS = 500;
+const ONBOARDING_KEY_MAX = 200;
+
+/**
+ * PATCH /me — merge the caller's walkthrough "seen" flags (`{onboardingSeen: {key: bool}}`)
+ * into their OWN existing profile. Writes only `onboardingSeen`: memberships, cell, name and
+ * the tenant markers are never touched. 404 `profile-missing` when there is no profile: one
+ * that was removed or erased is never recreated from the token's claims (profiles are created
+ * by an invite, or locally by local/dev-profile.ts). 400 `onboarding-invalid` unless the value
+ * is an object of at most 500 booleans with keys of at most 200 characters.
+ */
 app.patch('/me', async (c) => {
   const auth = c.get('auth')!;
-  const body = await c.req.json<{ onboardingSeen?: Record<string, boolean> }>();
+  const body = await c.req.json<{ onboardingSeen?: unknown }>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new HttpError(400, 'Send a JSON object.', { code: 'onboarding-invalid' });
+  const seen = body.onboardingSeen;
+  if (seen === undefined) {
+    const existing = await repo.getUser(auth.sub);
+    if (!existing) throw profileMissing();
+    return c.json(existing);
+  }
+  const entries =
+    seen && typeof seen === 'object' && !Array.isArray(seen) ? Object.entries(seen) : null;
+  if (
+    !entries ||
+    entries.length > ONBOARDING_MAX_KEYS ||
+    entries.some(([k, v]) => typeof v !== 'boolean' || !k || k.length > ONBOARDING_KEY_MAX)
+  )
+    throw new HttpError(400, 'onboardingSeen must be an object of true/false flags.', {
+      code: 'onboarding-invalid',
+    });
+  const user = await repo.mergeUserOnboardingSeen(
+    auth.sub,
+    Object.fromEntries(entries) as Record<string, boolean>,
+  );
+  if (!user) throw profileMissing();
+  return c.json(user);
+});
+
+/**
+ * PUT /me/cell — the caller sets (`{cell: "082 123 4567"}`) or clears (`{cell: null}`) their
+ * OWN WhatsApp cell. Only a South African cell is accepted, stored as `+27…`; anything else is
+ * a 400 with a plain message. Used only for results-posts change alerts (UserProfile.cell).
+ * Updates an existing profile only: 404 `profile-missing` when there is none.
+ * Audited as `user.cell.update` with the value masked (a phone number is personal data); the
+ * entry goes to the request's union when the caller is a member of it, else the platform log.
+ */
+app.put('/me/cell', async (c) => {
+  const auth = c.get('auth')!;
+  const body = await c.req.json<{ cell?: unknown }>().catch(() => null);
+  const raw = body && typeof body === 'object' ? body.cell : undefined;
+  let cell: string | null;
+  if (raw === null) cell = null;
+  else if (typeof raw === 'string' && raw.trim()) {
+    cell = toSaCellE164(raw);
+    if (!cell)
+      throw new HttpError(
+        400,
+        'Enter a South African cell number, like 082 123 4567 or +27 82 123 4567.',
+      );
+  } else throw new HttpError(400, 'Send a cell number, or null to remove it.');
+
   const existing = await repo.getUser(auth.sub);
-  const user = existing ?? {
-    sub: auth.sub,
-    email: auth.email,
-    memberships: auth.memberships,
-    onboardingSeen: {},
-  };
-  user.onboardingSeen = { ...user.onboardingSeen, ...(body.onboardingSeen ?? {}) };
-  await repo.putUser(user);
+  // Never recreate a deleted (erased) profile from the token's claims.
+  if (!existing) throw profileMissing();
+  const before = existing.cell;
+  if (before !== (cell ?? undefined)) await repo.setUserCell(auth.sub, cell);
+  const user: UserProfile = { ...existing };
+  if (cell) user.cell = cell;
+  else delete user.cell;
+
+  await safeAudit(async () => {
+    const resolved = await resolveTenant(c).catch(() => null);
+    const tenant = resolved?.tenant;
+    if (tenant && auth.memberships.some((m) => m.tenantId === tenant)) auditSet({ tenant });
+    auditTarget({
+      type: 'user',
+      id: auth.sub,
+      op: 'update',
+      ...(user.email ? { label: user.email } : {}),
+      changes: diffFields(
+        { cell: before },
+        { cell: user.cell },
+        { fields: ['cell'], mask: ['cell'] },
+      ),
+    });
+  });
+  return c.json(user);
+});
+
+/**
+ * 404 `profile-missing`: PATCH /me, PUT /me/cell and PUT /me/name only update an existing
+ * profile; one that was deleted (removed or erased) is never recreated from the token's claims.
+ */
+const profileMissing = () =>
+  new HttpError(404, "Your Smart Club profile wasn't found. Sign out and back in.", {
+    code: 'profile-missing',
+  });
+
+/** Longest display name `PUT /me/name` accepts, in characters. */
+const USER_NAME_MAX = 60;
+// C0/C1 control characters (newlines and tabs included): a name is one plain line.
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/;
+
+/**
+ * PUT /me/name — the caller sets (`{name: "Alex Example"}`) or clears (`{name: null}`) their
+ * OWN display name: trimmed, 1–60 characters, no control characters (400 `name-invalid` with a
+ * plain message otherwise). Used to greet them in results-posts change notices and to name them
+ * on the Results posts page. 404 `profile-missing` when the caller has no profile (it is never
+ * recreated from the token). Audited as `user.name.update`, unmasked (a name is not a secret);
+ * the entry goes to the request's union when the caller is a member of it, else the platform log.
+ */
+app.put('/me/name', async (c) => {
+  const auth = c.get('auth')!;
+  const body = await c.req.json<{ name?: unknown }>().catch(() => null);
+  const raw = body && typeof body === 'object' ? body.name : undefined;
+  const bad = (message: string) => new HttpError(400, message, { code: 'name-invalid' });
+  let name: string | null;
+  if (raw === null) name = null;
+  else if (typeof raw === 'string') {
+    name = raw.trim();
+    if (!name) throw bad('Enter your name, or remove it.');
+    if ([...name].length > USER_NAME_MAX)
+      throw bad(`Your name can be at most ${USER_NAME_MAX} characters.`);
+    if (CONTROL_CHARS.test(name)) throw bad('Your name must be a single line of plain text.');
+  } else throw bad('Send your name, or null to remove it.');
+
+  const existing = await repo.getUser(auth.sub);
+  // Never recreate a deleted (erased) profile from the token's claims.
+  if (!existing) throw profileMissing();
+  const before = existing.name;
+  if (before !== (name ?? undefined)) await repo.setUserName(auth.sub, name);
+  const user: UserProfile = { ...existing };
+  if (name) user.name = name;
+  else delete user.name;
+
+  await safeAudit(async () => {
+    const resolved = await resolveTenant(c).catch(() => null);
+    const tenant = resolved?.tenant;
+    if (tenant && auth.memberships.some((m) => m.tenantId === tenant)) auditSet({ tenant });
+    auditTarget({
+      type: 'user',
+      id: auth.sub,
+      op: 'update',
+      ...(user.email ? { label: user.email } : {}),
+      changes: diffFields({ name: before }, { name: user.name }, { fields: ['name'] }),
+    });
+  });
   return c.json(user);
 });
 
@@ -2575,6 +2744,10 @@ app.use('/captains-reports', authenticate, requireTenantMembership);
 app.use('/captains-reports/*', authenticate, requireTenantMembership);
 app.use('/tenant/config', authenticate, requireTenantMembership);
 app.use('/tenant/support', authenticate, requireTenantMembership);
+// Results posts answer every error as `{ error, code }` in plain words (registered first, so it
+// also sees the auth middleware's 401/403).
+app.use('/admin/result-posts', resultPostsErrorBody);
+app.use('/admin/result-posts/*', resultPostsErrorBody);
 app.use('/admin/*', authenticate, requireTenantMembership, requireAdmin);
 app.use('/integrations/*', authenticate, requireTenantMembership, requireAdmin);
 // Platform operator portal — tenant-INDEPENDENT (no requireTenantMembership /
@@ -6029,6 +6202,40 @@ const SYNC_NOW_REPORT_BUDGET_MS = 20_000;
  */
 app.post('/integrations/medicoach/sync-now', async (c) => {
   const { tenant } = c.get('requestAuth')!;
+  // Optional `{ from, to }` (the Results posts page's weekend): that window's scorecards are
+  // fetched first. Validated like the posts window (real dates, from ≤ to, ≤ 14 days apart).
+  // No body (or an empty one) ⇒ the default run.
+  const raw = await c.req.text();
+  let scorecardPriority: { from: string; to: string } | undefined;
+  if (raw.trim()) {
+    let body: unknown;
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      throw new HttpError(
+        400,
+        'The sync request could not be read. Reload the page and try again.',
+        {
+          code: 'sync-validation',
+        },
+      );
+    }
+    const b = (body && typeof body === 'object' ? body : {}) as { from?: unknown; to?: unknown };
+    if (b.from !== undefined || b.to !== undefined) {
+      try {
+        scorecardPriority = parseResultPostsWindow(
+          typeof b.from === 'string' ? b.from : undefined,
+          typeof b.to === 'string' ? b.to : undefined,
+        );
+      } catch (err) {
+        if (err instanceof HttpError)
+          throw new HttpError(400, `The weekend to sync first is not valid. ${err.message}`, {
+            code: 'sync-validation',
+          });
+        throw err;
+      }
+    }
+  }
   try {
     // Outbox first, then the pull, then pending captain's reports — the cron's sequence.
     // Outside the audit scope: this entry records only who triggered the sync; nothing the
@@ -6040,6 +6247,7 @@ app.post('/integrations/medicoach/sync-now', async (c) => {
         secret: medicoachSyncSecret(),
         // Behind the 30 s gateway limit: the report drain stops after ~20 s; the cron does the rest.
         deadlineMs: Date.now() + SYNC_NOW_REPORT_BUDGET_MS,
+        ...(scorecardPriority ? { scorecardPriority } : {}),
       }),
     );
     if (summary.status === 'disabled')
@@ -8072,7 +8280,8 @@ const competitionOr404 = (all: Series[], id: string) => {
 };
 
 /**
- * Rename, or change the points: every series of the competition, version-checked. The series
+ * Rename, or change the points (`points: null` drops the competition's own points, so the
+ * league's apply again): every series of the competition, version-checked. The series
  * are patched one at a time, so a 409 on a later one leaves the earlier ones renamed; the 409
  * is surfaced and a retry (fresh versions) completes the rename, healing the partial state.
  */
@@ -8108,11 +8317,19 @@ app.patch('/competitions/:id', async (c) => {
   const name = typeof body.name === 'string' ? body.name.trim() : meta0.name;
   const out: Series[] = [];
   for (const s of series) {
-    const meta = {
+    const meta: CompetitionMeta = {
       ...s.competition!,
       name,
-      ...(body.points !== undefined ? { points: body.points as CompetitionMeta['points'] } : {}),
+      // Points written here are the admin's choice: they override the league's (resolvePoints).
+      // `points: null` drops that choice: back to the default stamp with no marker, so the
+      // league's points (or the default) apply again.
+      ...(body.points === null
+        ? { points: DEFAULT_CRICKET_POINTS }
+        : body.points !== undefined
+          ? { points: body.points as CompetitionMeta['points'], pointsExplicit: true as const }
+          : {}),
     };
+    if (body.points === null) delete meta.pointsExplicit;
     out.push(
       await applySeriesPatch(
         ra.tenant,
@@ -8279,17 +8496,33 @@ app.delete('/competitions/:id', async (c) => {
   return c.json({ ok: true, deleted: series.map((s) => s.id) });
 });
 
+/**
+ * The leagues a competition's tables resolve points from (`resolvePoints`). Season runs are
+ * read only when a series came from one (competition series carry their own `leagueKey`).
+ */
+async function competitionLeagueContext(
+  tenant: string,
+  series: Series[],
+  config: TenantConfig | null,
+): Promise<LeagueContext> {
+  const runs = series.some((s) => s.seasonRunId) ? await repo.listSeasonRuns(tenant) : [];
+  return { leagues: config?.leagues ?? [], runs };
+}
+
 /** The league table(s): one per league/group series, from the medicoach results. */
 app.get('/competitions/:id/standings', async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const [all, config] = await Promise.all([repo.listSeries(tenant), repo.getTenantConfig(tenant)]);
   const series = competitionOr404(all, c.req.param('id'));
-  const results = hasFeature(config, 'medicoachSync') ? await repo.listFixtureResults(tenant) : [];
+  const [results, leagueCtx] = await Promise.all([
+    hasFeature(config, 'medicoachSync') ? repo.listFixtureResults(tenant) : [],
+    competitionLeagueContext(tenant, series, config),
+  ]);
   return c.json({
     id: c.req.param('id'),
     tables: series
       .filter((s) => s.competition?.role !== 'knockout')
-      .map((s) => seriesTable(s, results)),
+      .map((s) => seriesTable(s, results, leagueCtx)),
   });
 });
 
@@ -8306,11 +8539,14 @@ app.post('/competitions/:id/advance', async (c) => {
     repo.getTenantConfig(ra.tenant),
   ]);
   const series = competitionOr404(all, c.req.param('id'));
-  const results = hasFeature(config, 'medicoachSync')
-    ? await repo.listFixtureResults(ra.tenant)
-    : [];
+  const [results, leagueCtx] = await Promise.all([
+    hasFeature(config, 'medicoachSync') ? repo.listFixtureResults(ra.tenant) : [],
+    competitionLeagueContext(ra.tenant, series, config),
+  ]);
+  // Seeding uses the same bonus-inclusive tables as the standings route (resolvePoints).
   const { ko, fixtures, filled, waiting } = advanceCompetition(series, results, {
     allowIncomplete: body?.allowIncomplete === true,
+    ...leagueCtx,
   });
   auditLabel('competition', c.req.param('id'), series[0].competition?.name);
   if (!filled) return c.json({ filled: 0, waiting });
@@ -8946,6 +9182,55 @@ app.post('/scorers/:id/merge', requireAdmin, async (c) => {
 });
 
 /**
+ * After a result confirmation (or its withdrawal): re-check the downloaded results posts
+ * whose weekend holds this fixture ("Result now confirmed by the office" is a change), and
+ * alert their downloaders (result-posts-watch.ts). First those weekends are flagged `checkDue`
+ * (a cheap guarded write each, awaited); then the check runs inline on those weekends (no
+ * second listing), bounded by the route's wait (RESULT_POSTS_CONFIRM_WAIT_MS, 3 s) both as
+ * its own deadline and as a race. Nothing is sent after the response: when the wait ends the
+ * gate closes and the check claims no notice; a notice already claimed is awaited before
+ * answering. A check and notice step that finish clear `checkDue`; anything left keeps it,
+ * and the next cron run (which always reloads `checkDue` weekends) checks and alerts. `known`
+ * passes the config and series the route already read. Never throws.
+ */
+async function resultPostsAfterConfirmation(
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  known: { config?: TenantConfig | null; series?: { fixtures?: unknown[] } | null } = {},
+): Promise<void> {
+  const waitMs = resultPostsConfirmWaitMs();
+  const config = known.config !== undefined ? known.config : await repo.getTenantConfig(tenant);
+  const weekends = await markResultPostsConfirmationDue(tenant, seriesId, fixtureId, {
+    repo,
+    config,
+    ...(known.series ? { series: known.series } : {}),
+  });
+  if (!weekends.length) return;
+  const gate = createResultPostsWaitGate();
+  const check = checkResultPostsChanges(
+    tenant,
+    { kind: 'confirmation', seriesId, fixtureId },
+    { repo, config, weekends, gate, deadlineMs: Date.now() + waitMs },
+  ).catch((err: unknown) =>
+    console.warn(
+      `[result-posts] ${tenant}: confirmation check failed — ${err instanceof Error ? err.name : 'error'}`,
+    ),
+  );
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const finished = await Promise.race([
+    check.then(() => true),
+    new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(false), waitMs);
+    }),
+  ]);
+  clearTimeout(timer);
+  // Out of time: close the gate. A notice already claimed is finished before the response
+  // (a Lambda may freeze once it answers); anything else is the cron's (`checkDue`).
+  if (!finished && gate.close()) await check;
+}
+
+/**
  * The office confirms a fixture's result ("checked and validated"). The body names the
  * `recordedAt` of the result the admin LOOKED AT; if medicoach has since sent a newer result
  * (or cleared it) the confirmation is refused with 409 `result_changed` and the current
@@ -8993,6 +9278,7 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     ...view,
     confirmation: conf,
   });
+  await resultPostsAfterConfirmation(ra.tenant, seriesId, fixtureId, { config, series });
   return c.json(conf);
 });
 
@@ -9019,6 +9305,9 @@ app.delete('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async
         : null,
     null,
   );
+  await resultPostsAfterConfirmation(ra.tenant, c.req.param('id'), c.req.param('fixtureId'), {
+    ...(auditKnown(series) && series ? { series } : {}),
+  });
   return c.json({ ok: true });
 });
 
@@ -10540,6 +10829,327 @@ app.put('/clubs/:id/teams/:teamId/captain', async (c) => {
   });
 });
 
+/**
+ * Weekend results posts (docs/api/result-posts.md): the engine's `WeekendPosts` model for one
+ * weekend, built from the latest synced data on every call — nothing is stored. Admin-only
+ * (the /admin/* middleware), behind `features.resultPosts` (404 `feature_off` when off).
+ * `from`/`to` are YYYY-MM-DD, at most 14 days apart (400 `rp-validation`). Holds player
+ * names (BAT/BOWL lines) — `Cache-Control: no-store`.
+ */
+app.get('/admin/result-posts', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const config = await resultPostsConfigOr404(ra.tenant);
+  const { from, to } = parseResultPostsWindow(c.req.query('from'), c.req.query('to'));
+  const [posts, watch, edits] = await Promise.all([
+    loadWeekendPosts(ra.tenant, from, to, { repo, config, now: resultPostsNow }),
+    repo.getResultPostsWatch(ra.tenant, from),
+    repo.getResultPostsEdits(ra.tenant, from),
+  ]);
+  // `sinceDownload`: the live diff against this weekend's latest download (null: none).
+  const sinceDownload = sinceDownloadOf(watch, posts, resultPostsNow());
+  // The downloader's CURRENT display name (set after the download, or changed since).
+  if (sinceDownload && watch) {
+    const name = await resultPostsUserName(watch.downloadedBy.sub);
+    if (name) sinceDownload.by = { ...sinceDownload.by, name };
+  }
+  // `edits`: the weekend's shared slide edits (null: none). Slide ids the posts no longer have
+  // are kept as they are; the page ignores them.
+  return c.json({ ...posts, sinceDownload, edits: editsView(edits) }, 200, {
+    'Cache-Control': 'no-store',
+  });
+});
+
+/**
+ * Every results-posts route answers an error as `{ error, code }` with `error` in plain words
+ * (the page shows it as is). Routes throw HttpErrors with codes; this fills in a code (and, for
+ * an unexpected failure, a plain message) for what reaches the route from elsewhere: the auth
+ * middleware's 401/403, a 404, or a 500.
+ */
+async function resultPostsErrorBody(c: Context, next: () => Promise<void>) {
+  await next();
+  if (c.res.status < 400) return;
+  const body = (await c.res
+    .clone()
+    .json()
+    .catch(() => null)) as { error?: unknown; code?: unknown } | null;
+  if (body && typeof body.code === 'string' && typeof body.error === 'string') return;
+  const status = c.res.status;
+  const fallback: Record<number, [string, string]> = {
+    401: ['unauthenticated', 'Your session has ended. Sign in again.'],
+    403: ['forbidden', 'Only union admins can use Results posts.'],
+    404: ['not_found', 'That Results posts page does not exist.'],
+    413: ['too_large', 'That request is too large.'],
+  };
+  const [code, message] = fallback[status] ?? [
+    status >= 500 ? 'internal' : 'rp-error',
+    status >= 500
+      ? 'Something went wrong on our side. Try again in a minute.'
+      : 'That request could not be completed.',
+  ];
+  const error =
+    status < 500 && typeof body?.error === 'string' && body.error ? body.error : message;
+  c.res = new Response(JSON.stringify({ ...(body ?? {}), code, error }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=UTF-8' },
+  });
+}
+
+/** A user's own display name (`UserProfile.name`), or undefined. A failed read is no name. */
+async function resultPostsUserName(sub: string): Promise<string | undefined> {
+  try {
+    return (await repo.getUser(sub))?.name || undefined;
+  } catch (err) {
+    console.warn(
+      `result-posts: could not read a user's name — ${err instanceof Error ? err.name : 'error'}`,
+    );
+    return undefined;
+  }
+}
+
+/** The tenant config when `features.resultPosts` is on, else 404 `feature_off`. */
+async function resultPostsConfigOr404(tenant: string) {
+  const config = await repo.getTenantConfig(tenant);
+  if (!hasFeature(config, 'resultPosts'))
+    throw new HttpError(404, 'Results posts are not turned on for this union.', {
+      code: 'feature_off',
+    });
+  return config;
+}
+
+/** Largest `POST /admin/result-posts/downloads` body: the fingerprint cap plus the window. */
+const RESULT_POSTS_DOWNLOAD_MAX_BODY = POSTS_FINGERPRINT_LIMITS.maxBytes + 4096;
+
+/**
+ * Record a results-posts download (docs/api/result-posts.md, change tracking). Body
+ * `{ from, to, fingerprint }`: the window is validated like the GET, the fingerprint by shape
+ * and size (400 `rp-validation`; a body over the cap 413). The STORED fingerprint is the one
+ * the server computes from its own data, so a client can't plant a fingerprint that hides or
+ * fakes changes; the client's is only compared with it (`fingerprintMatched`, false when the
+ * data moved between the page load and the download — the SPA can offer a regenerate).
+ * `watchUntil` is the server's (`to` + 7 days, 23:59 SAST).
+ */
+app.post('/admin/result-posts/downloads', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const config = await resultPostsConfigOr404(ra.tenant);
+  const raw = await c.req.text();
+  if (Buffer.byteLength(raw, 'utf8') > RESULT_POSTS_DOWNLOAD_MAX_BODY)
+    throw new HttpError(413, 'The download record is too large to save.', {
+      code: 'rp-validation',
+    });
+  let body: { from?: unknown; to?: unknown; fingerprint?: unknown };
+  try {
+    body = JSON.parse(raw) as typeof body;
+  } catch {
+    throw new HttpError(
+      400,
+      'The download record could not be read. Reload the page and try again.',
+      {
+        code: 'rp-validation',
+      },
+    );
+  }
+  if (!body || typeof body !== 'object')
+    throw new HttpError(400, 'The download record is incomplete. Reload the page and try again.', {
+      code: 'rp-validation',
+    });
+  const { from, to } = parseResultPostsWindow(
+    typeof body.from === 'string' ? body.from : undefined,
+    typeof body.to === 'string' ? body.to : undefined,
+  );
+  if (!isPostsFingerprint(body.fingerprint))
+    throw new HttpError(
+      400,
+      'The download record is damaged or too large. Reload the page and try again.',
+      { code: 'rp-validation' },
+    );
+  if (body.fingerprint.from !== from || body.fingerprint.to !== to)
+    throw new HttpError(
+      400,
+      'The download record is for another weekend. Reload the page and try again.',
+      { code: 'rp-validation' },
+    );
+
+  const posts = await loadWeekendPosts(ra.tenant, from, to, { repo, config, now: resultPostsNow });
+  const fingerprint = fingerprintPosts(posts);
+  // The server's own fingerprint must pass the same guard before it is stored (a team name
+  // or slide title over the limits, or a weekend too big to track).
+  if (!isPostsFingerprint(fingerprint))
+    throw new HttpError(
+      400,
+      'These posts are too big to track for changes (too many slides or results, or a team name that is too long). The download itself is fine.',
+      { code: 'rp-validation' },
+    );
+  const fingerprintMatched = diffPosts(body.fingerprint, posts).changes.length === 0;
+  if (!fingerprintMatched)
+    console.warn('result-posts: downloaded fingerprint differs from the server’s', {
+      tenant: ra.tenant,
+      from,
+    });
+  const now = resultPostsNow();
+  const downloaderName = await resultPostsUserName(ra.sub);
+  const watch = await repo.putResultPostsDownload(ra.tenant, {
+    from,
+    to,
+    fingerprint,
+    downloadedAt: now.toISOString(),
+    downloadedBy: {
+      sub: ra.sub,
+      ...(ra.email ? { email: ra.email } : {}),
+      ...(downloaderName ? { name: downloaderName } : {}),
+    },
+    watchUntil: resultPostsWatchUntil(to),
+  });
+  return c.json({
+    from,
+    to,
+    downloadedAt: watch.downloadedAt,
+    watchUntil: watch.watchUntil,
+    final: now.toISOString() > watch.watchUntil,
+    fingerprintMatched,
+  });
+});
+
+/**
+ * The in-app dot: watched weekends (`now <= watchUntil`) whose latest check found changes not
+ * yet handled. Reads the stored items only — no recompute (the sync's check keeps them fresh).
+ */
+app.get('/admin/result-posts/alerts', async (c) => {
+  const ra = c.get('requestAuth')!;
+  await resultPostsConfigOr404(ra.tenant);
+  const watched = await repo.listWatchedResultPosts(ra.tenant, resultPostsNow().toISOString());
+  const alerts = watched
+    .filter(
+      (w) =>
+        (w.pendingChanges?.count ?? 0) > 0 && w.pendingChanges!.signature !== w.handledSignature,
+    )
+    .map((w) => ({
+      from: w.from,
+      to: w.to,
+      count: w.pendingChanges!.count,
+      lines: w.pendingChanges!.lines,
+      watchUntil: w.watchUntil,
+    }));
+  return c.json(alerts, 200, { 'Cache-Control': 'no-store' });
+});
+
+/**
+ * "Mark as handled" `{ from }`: recompute the live diff for the downloaded window, store it as
+ * the pending changes and mark its signature handled, so the dot clears and stays clear until
+ * something else changes. 404 `rp-no-download` when the weekend was never downloaded.
+ */
+app.post('/admin/result-posts/handled', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const config = await resultPostsConfigOr404(ra.tenant);
+  const body = await c.req.json<{ from?: unknown }>().catch(() => null);
+  const fromIn = typeof body?.from === 'string' ? body.from : undefined;
+  const { from } = parseResultPostsWindow(fromIn, fromIn);
+  const watch = await repo.getResultPostsWatch(ra.tenant, from);
+  if (!watch || !isPostsFingerprint(watch.fingerprint))
+    throw new HttpError(
+      404,
+      'These posts have not been downloaded yet, so there is nothing to mark.',
+      {
+        code: 'rp-no-download',
+      },
+    );
+  const posts = await loadWeekendPosts(ra.tenant, watch.from, watch.to, {
+    repo,
+    config,
+    now: resultPostsNow,
+  });
+  const diff = diffPosts(watch.fingerprint, posts);
+  const checkedAt = resultPostsNow().toISOString();
+  await repo.setResultPostsPendingChanges(
+    ra.tenant,
+    from,
+    watch.downloadedAt,
+    diff.changes.length
+      ? {
+          count: diff.changes.length,
+          // Stored: the name-free lines (never a player name).
+          lines: diff.changes.map((x) => x.stored),
+          signature: diff.signature,
+          checkedAt,
+        }
+      : null,
+  );
+  await repo.markResultPostsHandled(ra.tenant, from, diff.signature);
+  return c.json({ from, handledSignature: diff.signature, count: diff.changes.length });
+});
+
+/** Tries at a write that only lost a race (no `rev` sent): the edit is re-applied each time. */
+const RESULT_POSTS_EDIT_TRIES = 5;
+
+/**
+ * Shared slide edits `{ from, slideId, patch: { hidden?, title?, highlight? }, rev? }`: one
+ * slide's headline, highlight or hidden flag for the weekend starting `from`, the same for
+ * every admin of the tenant. `title`/`highlight` null (or empty) ⇒ back to automatic;
+ * `hidden: false` ⇒ shown. Validated by `applySlidePatch` (400 `rp-validation`). With `rev`
+ * (the edits' rev the page last saw; 0 when it saw none) a write over someone else's newer
+ * edits is refused: 409 `rp-edit-conflict` with the current `edits`. Without it the patch is
+ * merged onto the latest edits. Answers the new `edits`. Audited as `result-posts.edit`.
+ */
+app.put('/admin/result-posts/edits', async (c) => {
+  const ra = c.get('requestAuth')!;
+  await resultPostsConfigOr404(ra.tenant);
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new HttpError(400, 'The edit could not be read. Reload the page and try again.', {
+      code: 'rp-validation',
+    });
+  const fromIn = typeof body.from === 'string' ? body.from : undefined;
+  const { from } = parseResultPostsWindow(fromIn, fromIn);
+  if (
+    body.rev !== undefined &&
+    (typeof body.rev !== 'number' || !Number.isInteger(body.rev) || body.rev < 0)
+  )
+    throw new HttpError(400, 'The edit is out of date. Reload the page and try again.', {
+      code: 'rp-validation',
+    });
+  const expected = body.rev as number | undefined;
+  const name = await resultPostsUserName(ra.sub);
+  const updatedBy = {
+    sub: ra.sub,
+    ...(name ? { name } : {}),
+    ...(ra.email ? { email: ra.email } : {}),
+  };
+  for (let attempt = 1; ; attempt++) {
+    const current = await repo.getResultPostsEdits(ra.tenant, from);
+    const currentRev = current?.rev ?? 0;
+    const conflict = () =>
+      new HttpError(
+        409,
+        'Someone else changed these slides while you were editing. Their changes are shown now: check them, then make your change again.',
+        { code: 'rp-edit-conflict', edits: editsView(current) },
+      );
+    if (expected !== undefined && expected !== currentRev) throw conflict();
+    const overrides = applySlidePatch(current?.overrides ?? {}, body.slideId, body.patch);
+    const saved = await repo.putResultPostsEdits(
+      ra.tenant,
+      { from, overrides, updatedAt: resultPostsNow().toISOString(), updatedBy },
+      currentRev,
+    );
+    if (saved) {
+      auditSet({ counts: { slides: Object.keys(saved.overrides).length } });
+      return c.json(editsView(saved));
+    }
+    // Lost a race. With a `rev` the caller must see the other edit first; without, retry.
+    if (expected !== undefined) {
+      const latest = await repo.getResultPostsEdits(ra.tenant, from);
+      throw new HttpError(
+        409,
+        'Someone else changed these slides while you were editing. Their changes are shown now: check them, then make your change again.',
+        { code: 'rp-edit-conflict', edits: editsView(latest) },
+      );
+    }
+    if (attempt >= RESULT_POSTS_EDIT_TRIES)
+      throw new HttpError(409, 'These slides are being edited by someone else. Try again.', {
+        code: 'rp-edit-conflict',
+        edits: editsView(await repo.getResultPostsEdits(ra.tenant, from)),
+      });
+  }
+});
+
 /** Admin console: every squad request, filtered by status and match-date range. */
 app.get('/admin/squad-requests', async (c) => {
   const ra = c.get('requestAuth')!;
@@ -11814,6 +12424,10 @@ async function applyTenantConfigPatch(
         setup: storedByKey.get(l.key)?.setup,
         // Operator-set notice timing (League.captainsReport): same rule as `setup`.
         captainsReport: storedByKey.get(l.key)?.captainsReport,
+        // Operator-set points rule (League.points, read by every table): same rule.
+        points: storedByKey.get(l.key)?.points,
+        // Operator-set playing category (League.category, results posts): same rule.
+        category: storedByKey.get(l.key)?.category,
       }));
     }
   }
@@ -12306,6 +12920,26 @@ function validateLeagues(
       400,
       `captainsReport on league "${badReport.label}" must be { deferMatchDayNotices?: boolean, noticeFromHour?: 0–23 }`,
     );
+  const badPoints = (leagues as League[]).find((l) => {
+    const pts = l.points as unknown;
+    // null = clear it (operator PUT); absent = keep what is stored (see keepStoredPoints).
+    return pts !== undefined && pts !== null && pointsRulesProblem(pts) !== null;
+  });
+  if (badPoints)
+    throw new HttpError(
+      400,
+      `points on league "${badPoints.label}": ${pointsRulesProblem(badPoints.points)}`,
+    );
+  const badCategory = (leagues as League[]).find((l) => {
+    const cat = l.category as unknown;
+    // null = clear it (operator PUT); absent = keep what is stored (see keepStoredCategory).
+    return cat !== undefined && cat !== null && !LEAGUE_CATEGORIES.has(cat as string);
+  });
+  if (badCategory)
+    throw new HttpError(
+      400,
+      `category on league "${badCategory.label}" must be "men", "women" or "mixed" (or null to clear it)`,
+    );
   if (validDistricts) {
     const bad = (leagues as League[]).find((l) => !validDistricts.has(l.district));
     if (bad)
@@ -12391,6 +13025,7 @@ app.put('/tenant/config', requireAdmin, async (c) => {
   delete (patch as { sport?: unknown }).sport;
   delete (patch as { seasonLabel?: unknown }).seasonLabel;
   delete (patch as { integrations?: unknown }).integrations;
+  delete (patch as { resultPosts?: unknown }).resultPosts;
   // Audited over the tenant-writable fields only: this entry is visible to tenant admins, so
   // it must never carry a field tenantConfigView holds back.
   const next = await applyTenantConfigPatch(tenant, patch, {
@@ -12993,6 +13628,88 @@ function keepStoredCaptainsReport(incoming: League[], stored: League[]): League[
 }
 
 /**
+ * A league's `points` (PointsRules), or why not: win/tie/noResult/loss whole numbers 0–20,
+ * and an optional `bonus` of a run-rate ratio 1–5 and whole points 0–20. Same bounds as the
+ * engine's `competitionProblems` for a competition's own points.
+ */
+function pointsRulesProblem(value: unknown): string | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return 'must be { win, tie, noResult, loss, bonus? }';
+  const { win, tie, noResult, loss, bonus, ...rest } = value as Record<string, unknown>;
+  if (Object.keys(rest).length) return `unknown field "${Object.keys(rest)[0]}"`;
+  const pt = (n: unknown) => Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 20;
+  if (![win, tie, noResult, loss].every(pt))
+    return 'win, tie, noResult and loss must be whole numbers from 0 to 20';
+  if (bonus === undefined) return null;
+  if (!bonus || typeof bonus !== 'object' || Array.isArray(bonus))
+    return 'bonus must be { minRunRateRatio, points }';
+  const { minRunRateRatio: r, points: bp, ...extra } = bonus as Record<string, unknown>;
+  if (Object.keys(extra).length) return `unknown bonus field "${Object.keys(extra)[0]}"`;
+  if (!(typeof r === 'number' && Number.isFinite(r) && r >= 1 && r <= 5))
+    return 'bonus.minRunRateRatio must be a number from 1 to 5';
+  if (!pt(bp)) return 'bonus.points must be a whole number from 0 to 20';
+  return null;
+}
+
+/** A league's playing category (`League.category`): who plays in it, for results posts. */
+const LEAGUE_CATEGORIES: ReadonlySet<string> = new Set(['men', 'women', 'mixed']);
+
+/**
+ * The operator PUT sets a league's `category`. Same rule as `points`: a league sent WITHOUT the
+ * field keeps the stored value; `null` clears it.
+ */
+function keepStoredCategory(incoming: League[], stored: League[]): League[] {
+  const storedByKey = new Map(stored.map((l) => [l.key, l.category]));
+  return incoming.map((l) => {
+    const { category, ...rest } = l as League & { category?: unknown };
+    if (category === null) return rest;
+    if (category === undefined) {
+      const kept = storedByKey.get(l.key);
+      return kept ? { ...rest, category: kept } : rest;
+    }
+    return l;
+  });
+}
+
+/**
+ * The operator PUT sets a league's `points`. Same rule as `captainsReport`: a league sent
+ * WITHOUT the field keeps the stored value (a portal tab built before it existed must not wipe
+ * it); `null` clears it (the league falls back to DEFAULT_CRICKET_POINTS).
+ */
+function keepStoredPoints(incoming: League[], stored: League[]): League[] {
+  const storedByKey = new Map(stored.map((l) => [l.key, l.points]));
+  return incoming.map((l) => {
+    const { points, ...rest } = l as League & { points?: unknown };
+    if (points === null) return rest;
+    if (points === undefined) {
+      const kept = storedByKey.get(l.key);
+      return kept ? { ...rest, points: kept } : rest;
+    }
+    return l;
+  });
+}
+
+/**
+ * `resultPosts` on PUT /platform/tenants/:slug: `{ template }` with a template key (lower-case
+ * letters, digits and dashes, ≤ 40), or `null` to clear it. Which keys exist is the SPA's
+ * registry; an unknown one shows "No template configured" there rather than failing here.
+ */
+function validateResultPosts(value: unknown): TenantConfig['resultPosts'] {
+  if (value === null) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new HttpError(400, 'resultPosts must be { template } or null');
+  const { template, ...rest } = value as Record<string, unknown>;
+  if (Object.keys(rest).length)
+    throw new HttpError(400, `resultPosts: unknown field "${Object.keys(rest)[0]}"`);
+  if (typeof template !== 'string' || !/^[a-z0-9][a-z0-9-]{0,39}$/.test(template))
+    throw new HttpError(
+      400,
+      'resultPosts.template must be a template key (lower-case letters, digits and dashes)',
+    );
+  return { template };
+}
+
+/**
  * PUT /platform/tenants/:slug — merge-patch branding / features / leagues /
  * districts / submissionDeadline (whitelisted: the operator portal edits nothing
  * else). Shares applyTenantConfigPatch with PUT /tenant/config, so the same
@@ -13047,7 +13764,15 @@ app.put('/platform/tenants/:slug', async (c) => {
   let tenantClubs: Club[] | undefined;
   const getClubs = async (): Promise<Club[]> => (tenantClubs ??= await repo.listClubs(slug));
   if (body.branding !== undefined) patch.branding = body.branding;
-  if (body.features !== undefined) patch.features = body.features;
+  if (body.features !== undefined) {
+    const rp = (body.features as Record<string, unknown> | null)?.resultPosts;
+    if (rp !== undefined && typeof rp !== 'boolean')
+      throw new HttpError(400, 'features.resultPosts must be true or false');
+    patch.features = body.features;
+  }
+  // Explicit clear (null): an own `undefined` key overrides the stored value in the merge and
+  // is dropped on write (removeUndefinedValues), same as `seasonLabel`.
+  if (body.resultPosts !== undefined) patch.resultPosts = validateResultPosts(body.resultPosts);
   if (body.sport !== undefined) {
     const sportError = validateSport(body.sport);
     if (sportError) throw new HttpError(400, sportError);
@@ -13065,8 +13790,14 @@ app.put('/platform/tenants/:slug', async (c) => {
   if (body.leagues !== undefined) {
     validateLeagues(body.leagues); // shape 400s must win over the guard's 409
     const storedLeagues = (await getCurrent()).leagues ?? [];
-    patch.leagues = keepStoredCaptainsReport(
-      keepStoredCompetitions(body.leagues, storedLeagues),
+    patch.leagues = keepStoredCategory(
+      keepStoredPoints(
+        keepStoredCaptainsReport(
+          keepStoredCompetitions(body.leagues, storedLeagues),
+          storedLeagues,
+        ),
+        storedLeagues,
+      ),
       storedLeagues,
     );
     // Operator-side delete guard: unlike the tenant admin console, the operator has
@@ -15610,6 +16341,8 @@ app.post('/platform/tenants/:slug/reps', async (c) => {
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   };
   // adminCount delta is always 0 — a rep invite never touches the admin tier (the
   // admin-membership 409 above is what stops a silent demote, not a delta of -1 here).
@@ -16291,6 +17024,8 @@ app.post('/admin/users', async (c) => {
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   };
 
   // adminCount delta = the admin-tier transition for this tenant: +1 when becoming an

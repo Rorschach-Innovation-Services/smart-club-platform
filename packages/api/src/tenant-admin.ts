@@ -42,6 +42,8 @@ export async function addAdminMembership(
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   });
   // Keep the transactional last-admin counter on CONFIG consistent. Recount (rather
   // than +1) so re-running is idempotent and repairs a drifted/absent count.
@@ -112,6 +114,8 @@ export async function grantClubRep(
     memberships,
     onboardingSeen: existing?.onboardingSeen ?? {},
     ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
+    ...(existing?.cell ? { cell: existing.cell } : {}),
+    ...(existing?.name ? { name: existing.name } : {}),
   });
   await repo.recountAdmins(tenant);
   return { sub, clubIds };

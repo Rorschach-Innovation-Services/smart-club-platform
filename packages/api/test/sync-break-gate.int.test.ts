@@ -16,9 +16,9 @@ import type { Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import type { Series, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4661; // next free odd port after 4659
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubSyncBreakGate';
 dynaliteEnv(DDB_PORT, TABLE);
 

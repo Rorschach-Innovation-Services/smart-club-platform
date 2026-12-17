@@ -33,6 +33,9 @@ export function localAuthEnv(apiUrl: string): Record<string, string> {
  * and the `*.e2e.ts` suffix, and out of the type-check gate (tsconfig.app.json includes only
  * `src`), so `npm test` and `tsc -p tsconfig.app.json` are unaffected.
  */
+/** The SPA's port (VITE_PORT, else 3201): vite.config.ts reads the same variable. */
+const WEB = `http://localhost:${process.env.VITE_PORT || 3201}`;
+
 export default defineConfig({
   testDir: 'e2e',
   testMatch: '**/*.e2e.ts',
@@ -46,7 +49,7 @@ export default defineConfig({
   expect: { timeout: 15_000 },
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:3201',
+    baseURL: WEB,
     // A hung navigation fails fast instead of eating the whole test budget (the cold-vite
     // first load is absorbed by the global-setup warm-up).
     navigationTimeout: 30_000,
@@ -55,7 +58,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'npm run dev:local:demo',
-    url: 'http://localhost:3201',
+    url: WEB,
     reuseExistingServer: true,
     timeout: 120_000,
     // The captain's-report spec stands up a stub medicoach on this port; the API's puller
@@ -64,7 +67,8 @@ export default defineConfig({
     env: {
       ...localAuthEnv('http://localhost:3333'),
       ...(process.env as Record<string, string>),
-      MEDICOACH_SYNC_URL: 'http://127.0.0.1:4799',
+      // The stub's port: e2e/helpers.ts STUB_PORT (E2E_STUB_PORT, else 4799).
+      MEDICOACH_SYNC_URL: `http://127.0.0.1:${process.env.E2E_STUB_PORT || 4799}`,
       MEDICOACH_SYNC_SECRET: 'e2e-medicoach-sync-secret',
     },
   },

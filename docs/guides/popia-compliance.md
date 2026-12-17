@@ -76,6 +76,19 @@ Basis and controls:
   credentials file stays outside both repos (mode 0600), and replies go to
   info@medicoach.co.za. **End-of-season step:** disable every `scorer*@medicoach.co.za` account
   in MediCoach.
+- **Results posts changed alert (WhatsApp template `result_posts_changed_v1`).** Purpose: tell
+  a union admin who downloaded a weekend's results posts that a result or scorecard behind them
+  has changed, so they can repost (see [the API doc](../api/result-posts.md#alerts-results-posts-changed)).
+  Only the **admin's own cell number** leaves the region via Meta, with the union name, the
+  weekend, the number of changes and a link to the Results posts page. **No player data** is
+  sent on WhatsApp: the change lines, which can name players, go only in the email to the
+  admins who downloaded the posts. Collection: the admin opts in by adding their own number on
+  the Results posts page (`PUT /me/cell`, [tenant.md](../api/tenant.md#put-mecell--set-or-clear-your-own-whatsapp-cell-authenticated));
+  no one else can set it. Controls: the change is audited with the number **masked**
+  (`user.cell.update`, never the number itself), and the number is removed when the user
+  profile is deleted. Fallback: the alert is email-only until Meta approves the template, and
+  for any admin with no cell number. Basis: operational communication necessary to deliver the
+  service the admin uses; confirm with counsel alongside the invite flow.
 - **Auditability:** sends are recorded (channel, recipient, status, timestamp, actor) so
   transfers are traceable. The per-send idempotency markers (`INVITE#<key>` items, still used
   by the fixtures broadcast) hold the recipient; both the `commLog` and the markers are

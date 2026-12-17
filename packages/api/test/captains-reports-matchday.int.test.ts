@@ -25,9 +25,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaptainsReport, Series, StoredFixtureResult, TenantConfig } from '../src/types.js';
 import type { SyncResult } from '../src/medicoach-sync-contract.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4721;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubReportMatchDay';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';

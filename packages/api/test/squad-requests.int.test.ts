@@ -18,9 +18,9 @@ import { test, before, after, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Series, SquadRequest, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4743; // unique: 4599–4741 are taken
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubSquadLinks';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';

@@ -1,0 +1,755 @@
+/*
+ * Dolphins Pipeline results posts, ported from kzn-weekly-results/posts/*.dc.html.
+ * Brand: black and gold only (no dark blue); green #22a64e / #1b8a3e, gold #f2c230 on a
+ * near-black #090b09 patterned background. Every rule is scoped to .rp-dolphins-pipeline so
+ * nothing leaks into the app, and the fonts use template-only family names so they never
+ * collide with the app's Google-hosted Montserrat.
+ */
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-400-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 500;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-500-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 600;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-600-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 700;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-700-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 800;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-800-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Montserrat';
+  font-style: normal;
+  font-weight: 900;
+  font-display: block;
+  src: url('/fonts/montserrat/montserrat-latin-900-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'RP Permanent Marker';
+  font-style: normal;
+  font-weight: 400;
+  font-display: block;
+  src: url('/fonts/permanent-marker/permanent-marker-latin-400-normal.woff2') format('woff2');
+}
+
+/* ── Frame ─────────────────────────────────────────────────────────── */
+.rp-dolphins-pipeline {
+  width: 1080px;
+  height: 1080px;
+  position: relative;
+  overflow: hidden;
+  background: #090b09;
+  color: #fff;
+  font-family: 'RP Montserrat', Arial, sans-serif;
+  font-weight: 400;
+  line-height: normal;
+  text-align: left;
+  box-sizing: border-box;
+  flex: none;
+}
+.rp-dolphins-pipeline *,
+.rp-dolphins-pipeline *::before,
+.rp-dolphins-pipeline *::after {
+  box-sizing: border-box;
+}
+.rp-dolphins-pipeline .bgimg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1080px;
+  height: 1080px;
+  display: block;
+  max-width: none;
+}
+.rp-dolphins-pipeline .wrap {
+  position: relative;
+  height: 1080px;
+  padding: 0 48px;
+  display: flex;
+  flex-direction: column;
+}
+.rp-dolphins-pipeline .logos {
+  height: 116px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 34px;
+  padding-top: 8px;
+}
+.rp-dolphins-pipeline .logos img {
+  display: block;
+  width: auto;
+  max-width: none;
+}
+.rp-dolphins-pipeline .lg-c {
+  height: 64px;
+}
+.rp-dolphins-pipeline .lg-k {
+  height: 84px;
+}
+.rp-dolphins-pipeline .lg-d {
+  height: 64px;
+}
+.rp-dolphins-pipeline .lg-m {
+  height: 24px;
+}
+
+/* Title block */
+.rp-dolphins-pipeline .ti {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 14px;
+  flex: none;
+}
+.rp-dolphins-pipeline .ti .k {
+  font-weight: 800;
+  font-size: 21px;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+}
+.rp-dolphins-pipeline .ti .h {
+  font-weight: 900;
+  font-size: 46px;
+  line-height: 1.05;
+  color: #22a64e;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .ti .s {
+  font-weight: 800;
+  font-size: 19px;
+  color: #f2c230;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.rp-dolphins-pipeline .ti.big {
+  gap: 2px;
+  margin-bottom: 18px;
+}
+.rp-dolphins-pipeline .ti.big .k {
+  font-size: 23px;
+}
+.rp-dolphins-pipeline .ti.big .h {
+  font-size: 60px;
+  line-height: 1.02;
+}
+.rp-dolphins-pipeline .ti.big .s {
+  font-size: 21px;
+}
+
+.rp-dolphins-pipeline .brush {
+  font-family: 'RP Permanent Marker', cursive;
+  font-weight: 400;
+  font-size: 34px;
+  line-height: 1;
+  margin: 6px 0 12px 4px;
+  transform: rotate(-2deg);
+  transform-origin: left;
+  white-space: nowrap;
+}
+.rp-dolphins-pipeline .hl {
+  font-size: 16px;
+  line-height: 1.4;
+  padding: 9px 16px;
+  border: 1px solid rgba(242, 194, 48, 0.55);
+  background: rgba(242, 194, 48, 0.1);
+  text-align: center;
+  margin-bottom: 6px;
+  flex: none;
+  overflow: hidden;
+  max-height: 64px;
+}
+.rp-dolphins-pipeline .hl b {
+  color: #f2c230;
+  font-weight: 700;
+}
+
+.rp-dolphins-pipeline .tag {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: #0b0d0b;
+  background: #22a64e;
+  padding: 2px 5px;
+  border-radius: 2px;
+  flex: none;
+}
+.rp-dolphins-pipeline .tag.bw {
+  background: #f2c230;
+}
+
+/* Footer */
+.rp-dolphins-pipeline .ft {
+  margin-top: auto;
+  height: 46px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  color: #b3bab3;
+  border-top: 1px solid rgba(255, 255, 255, 0.18);
+}
+.rp-dolphins-pipeline .ft .pw {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rp-dolphins-pipeline .ft img {
+  height: 17px;
+  width: auto;
+  display: block;
+}
+.rp-dolphins-pipeline .ft .pg {
+  font-weight: 800;
+  color: #fff;
+}
+
+/* ── Results ───────────────────────────────────────────────────────── */
+.rp-dolphins-pipeline .list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.rp-dolphins-pipeline .res {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr) 186px;
+  background: rgba(8, 10, 8, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  min-height: 132px;
+}
+.rp-dolphins-pipeline .grp {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 17px;
+  color: #f2c230;
+  border-right: 1px solid rgba(255, 255, 255, 0.24);
+  text-align: center;
+  line-height: 1.1;
+  overflow: hidden;
+}
+.rp-dolphins-pipeline .teams {
+  padding: 11px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 10px;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .tb {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .t {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  font-size: 21px;
+  font-weight: 500;
+  color: #bfc6bf;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .t .n {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .t .sc {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+.rp-dolphins-pipeline .t .ov {
+  font-size: 13px;
+  width: 116px;
+  flex: none;
+  text-align: left;
+  opacity: 0.85;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.rp-dolphins-pipeline .t.win {
+  color: #fff;
+  font-weight: 800;
+}
+.rp-dolphins-pipeline .t.win .sc {
+  color: #f2c230;
+  font-weight: 800;
+}
+.rp-dolphins-pipeline .pf {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  color: #d9ded9;
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .pf .fig,
+.rp-dolphins-pipeline .pf .tbc {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .fig {
+  font-weight: 700;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+}
+.rp-dolphins-pipeline .tbc {
+  color: #7f877f;
+  font-style: italic;
+}
+.rp-dolphins-pipeline .dot {
+  color: #5f675f;
+  margin: 0 3px;
+  flex: none;
+}
+.rp-dolphins-pipeline .by {
+  background: #1b8a3e;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  padding: 8px 10px;
+  gap: 3px;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .by.nr {
+  background: rgba(255, 255, 255, 0.1);
+}
+.rp-dolphins-pipeline .by.nr b {
+  font-size: 18px;
+}
+.rp-dolphins-pipeline .by .w {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  opacity: 0.9;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .by b {
+  font-size: 22px;
+  font-weight: 800;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .by .v {
+  font-size: 12px;
+  opacity: 0.9;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .key {
+  font-size: 13px;
+  color: #a9b0a9;
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ── Logs ──────────────────────────────────────────────────────────── */
+.rp-dolphins-pipeline .blk {
+  margin-bottom: 16px;
+}
+.rp-dolphins-pipeline .logs .brush {
+  font-size: 32px;
+  margin: 4px 0 9px 4px;
+}
+.rp-dolphins-pipeline .r {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr) 50px 50px 50px 50px 54px 100px 66px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-top: none;
+  background: rgba(8, 10, 8, 0.92);
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.rp-dolphins-pipeline .r.nobp {
+  grid-template-columns: 46px minmax(0, 1fr) 54px 54px 54px 54px 104px 70px;
+}
+/* An NR column (a row on the slide has a no result): one more narrow column after T. */
+.rp-dolphins-pipeline .r.withnr {
+  grid-template-columns: 46px minmax(0, 1fr) 48px 48px 48px 48px 48px 54px 100px 66px;
+}
+.rp-dolphins-pipeline .r.nobp.withnr {
+  grid-template-columns: 46px minmax(0, 1fr) 52px 52px 52px 52px 52px 104px 70px;
+}
+.rp-dolphins-pipeline .r > div {
+  padding: 7px 6px;
+  text-align: center;
+  border-right: 1px solid rgba(255, 255, 255, 0.18);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .r > div:last-child {
+  border-right: none;
+}
+.rp-dolphins-pipeline .r > .tm {
+  text-align: left;
+  padding-left: 14px;
+}
+.rp-dolphins-pipeline .r.hd {
+  background: #1b8a3e;
+  font-weight: 600;
+  font-size: 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.5);
+  border-color: rgba(255, 255, 255, 0.5);
+}
+.rp-dolphins-pipeline .r.hd > div {
+  border-right-color: rgba(255, 255, 255, 0.35);
+}
+.rp-dolphins-pipeline .r.lead {
+  background: rgba(242, 194, 48, 0.17);
+  font-weight: 700;
+}
+.rp-dolphins-pipeline .r .pts {
+  font-weight: 800;
+}
+.rp-dolphins-pipeline .r.lead .pts,
+.rp-dolphins-pipeline .r.lead .ps {
+  color: #f2c230;
+}
+.rp-dolphins-pipeline .r .ps {
+  color: #9aa39a;
+}
+.rp-dolphins-pipeline .r .tbc {
+  color: #8a928a;
+}
+.rp-dolphins-pipeline .lkey {
+  font-size: 13px;
+  color: #c3cac3;
+  text-align: center;
+  line-height: 1.5;
+}
+.rp-dolphins-pipeline .lkey b {
+  color: #fff;
+}
+/* Roomy (few rows, EMCU-style) and compact (Vets Promotion, 13+ rows) densities. */
+.rp-dolphins-pipeline .logs.roomy .brush {
+  font-size: 36px;
+  margin: 6px 0 12px 4px;
+}
+.rp-dolphins-pipeline .logs.roomy .blk {
+  margin-bottom: 24px;
+}
+.rp-dolphins-pipeline .logs.roomy .r {
+  font-size: 20px;
+}
+.rp-dolphins-pipeline .logs.roomy .r > div {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+.rp-dolphins-pipeline .logs.roomy .r > .tm {
+  padding-left: 16px;
+}
+.rp-dolphins-pipeline .logs.roomy .r.hd {
+  font-size: 15px;
+}
+.rp-dolphins-pipeline .logs.roomy .r.hd > div {
+  padding-top: 8px;
+  padding-bottom: 8px;
+}
+.rp-dolphins-pipeline .logs.compact .brush {
+  font-size: 28px;
+  margin: 0 0 8px 4px;
+  transform: rotate(-1.5deg);
+}
+.rp-dolphins-pipeline .logs.compact .blk {
+  margin-bottom: 14px;
+}
+.rp-dolphins-pipeline .logs.compact .r {
+  font-size: 17px;
+}
+.rp-dolphins-pipeline .logs.compact .r.hd {
+  font-size: 14px;
+}
+.rp-dolphins-pipeline .logs.compact .r > div {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.rp-dolphins-pipeline .logs.compact .lkey {
+  font-size: 12px;
+}
+
+/* ── Round-up ──────────────────────────────────────────────────────── */
+/* Fills the space between the title and the footer: stats on top, the swipe line at the
+   bottom, the leaders centred between with equal breathing room either side. */
+.rp-dolphins-pipeline .ru {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 4px 0 22px;
+}
+.rp-dolphins-pipeline .stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+  flex: none;
+}
+.rp-dolphins-pipeline .st {
+  background: rgba(8, 10, 8, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-top: 5px solid #f2c230;
+  padding: 20px 20px 18px;
+  min-width: 0;
+}
+.rp-dolphins-pipeline .st b {
+  display: block;
+  font-size: 62px;
+  font-weight: 900;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .st span {
+  display: block;
+  font-size: 16px;
+  font-weight: 600;
+  color: #c3cac3;
+  margin-top: 12px;
+  line-height: 1.35;
+  min-height: 43px;
+}
+.rp-dolphins-pipeline .st span i {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-style: normal;
+  font-weight: 700;
+  color: #fff;
+  overflow: hidden;
+}
+.rp-dolphins-pipeline .ru-leaders {
+  flex: none;
+}
+.rp-dolphins-pipeline .roundup .brush {
+  font-size: 40px;
+  margin: 0 0 16px 4px;
+}
+.rp-dolphins-pipeline .ld {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.rp-dolphins-pipeline .ldc {
+  background: rgba(8, 10, 8, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  border-left: 4px solid #22a64e;
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+/* 10–15 leaders: tighter stats and heading, so five rows of two-line names still fit. */
+.rp-dolphins-pipeline .roundup.dense .st {
+  padding: 14px 18px 12px;
+}
+.rp-dolphins-pipeline .roundup.dense .st b {
+  font-size: 50px;
+}
+.rp-dolphins-pipeline .roundup.dense .st span {
+  margin-top: 8px;
+}
+.rp-dolphins-pipeline .roundup.dense .brush {
+  font-size: 34px;
+  margin-bottom: 10px;
+}
+.rp-dolphins-pipeline .ldc .c {
+  font-size: 12px;
+  font-weight: 800;
+  color: #22a64e;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .ldc .n {
+  /* Dense (10–15 leaders): smaller type that wraps to two lines rather than ellipsizing. */
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1.15;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  margin-bottom: auto;
+}
+.rp-dolphins-pipeline .ldc .p {
+  font-size: 15px;
+  color: #f2c230;
+  font-weight: 700;
+}
+/* Three rows or fewer: taller cards with more air. */
+.rp-dolphins-pipeline .ld.roomy {
+  gap: 14px;
+}
+.rp-dolphins-pipeline .ld.roomy .ldc {
+  padding: 22px 20px 20px;
+  gap: 8px;
+}
+.rp-dolphins-pipeline .ld.roomy .ldc .c {
+  font-size: 13px;
+}
+.rp-dolphins-pipeline .ld.roomy .ldc .n {
+  font-size: 22px;
+  line-height: 1.15;
+  /* Room for two lines here, so long sponsor names wrap rather than ellipsize. */
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin-bottom: auto;
+}
+.rp-dolphins-pipeline .ld.roomy .ldc .p {
+  font-size: 17px;
+}
+.rp-dolphins-pipeline .swipe {
+  flex: none;
+  text-align: center;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+}
+.rp-dolphins-pipeline .swipe span {
+  color: #f2c230;
+  white-space: nowrap;
+}
+.rp-dolphins-pipeline .swipe .arr {
+  display: inline-block;
+  vertical-align: middle;
+  margin: -3px 0 0 4px;
+}
+
+/* ── Top performances ──────────────────────────────────────────────── */
+.rp-dolphins-pipeline .perf .ti {
+  margin-bottom: 12px;
+}
+.rp-dolphins-pipeline .perf .brush {
+  font-size: 32px;
+  margin: 4px 0 8px 4px;
+}
+.rp-dolphins-pipeline .perf .hl {
+  margin-bottom: 4px;
+}
+.rp-dolphins-pipeline .pc {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.rp-dolphins-pipeline .pc.one {
+  grid-template-columns: minmax(0, 1fr);
+}
+.rp-dolphins-pipeline .colh {
+  font-weight: 800;
+  font-size: 13px;
+  letter-spacing: 2px;
+  color: #22a64e;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+.rp-dolphins-pipeline .pe {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  background: rgba(8, 10, 8, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  padding: 9px 16px;
+  margin-bottom: 7px;
+}
+.rp-dolphins-pipeline .pe > div {
+  min-width: 0;
+}
+.rp-dolphins-pipeline .pe .n {
+  font-size: 18px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .pe .c {
+  font-size: 13px;
+  color: #c3cac3;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rp-dolphins-pipeline .pe .f {
+  font-size: 30px;
+  font-weight: 900;
+  color: #f2c230;
+  text-align: right;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.rp-dolphins-pipeline .pe .x {
+  font-size: 12px;
+  color: #c3cac3;
+  text-align: right;
+  margin-top: 3px;
+  white-space: nowrap;
+}
+.rp-dolphins-pipeline .empty {
+  font-size: 16px;
+  color: #a9b0a9;
+  text-align: center;
+  font-style: italic;
+  padding: 18px 0;
+}

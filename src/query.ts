@@ -53,6 +53,8 @@ export const qk = {
   linkedDocRequest: (token: string) => ['doc-request-link', token],
   docRequests: () => ['doc-requests', t()],
   squadRequests: () => ['squad-requests', t()],
+  resultPosts: (from: string, to: string) => ['result-posts', t(), from, to],
+  resultPostsAlerts: () => ['result-posts-alerts', t()],
   teamCaptain: (clubId: string, teamId: string) => ['team-captain', t(), clubId, teamId],
   captainCandidates: (clubId: string, teamId: string) => [
     'captain-candidates',

@@ -172,3 +172,8 @@ export function useTransferWindowStatus(): TransferWindowStatus | undefined {
 export function useSeasonLabel(): string {
   return useTenantPayload()?.seasonLabel?.trim() || currentSeasonLabel();
 }
+
+/** The tenant's results-posts template key (operator-set); undefined when none is configured. */
+export function useResultPostsTemplateId(): string | undefined {
+  return useTenantPayload()?.resultPosts?.template;
+}

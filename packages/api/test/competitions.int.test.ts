@@ -10,9 +10,9 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Series, StoredFixtureResult, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4695; // next free odd port after match-week-office (4693)
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCompetitions';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';
@@ -636,5 +636,190 @@ describe('advance onto a stacked finals ground (ADR 0022 §7, clash-gate asymmet
     } finally {
       await repo.deleteSeries(T, 's-stack');
     }
+  });
+});
+
+describe('league points (resolvePoints): bonus points in the tables and the knockout seeding', () => {
+  const BONUS_POINTS = {
+    win: 4,
+    tie: 2,
+    noResult: 2,
+    loss: 0,
+    bonus: { minRunRateRatio: 1.25, points: 1 },
+  };
+  let id = '';
+  let A = '';
+  let B = '';
+
+  test('a group decided by bonus points: without them the other side tops it on NRR', async () => {
+    const res = await call(
+      'POST',
+      '/competitions',
+      spec({
+        type: 'tournament',
+        name: 'Bonus Cup',
+        teams: [1, 2, 3, 4, 5, 6, 7, 8].map(team),
+        format: { kind: 'groups-knockout', groups: 2, qualifiers: 2, legs: 1 },
+        schedule: { startDate: '2027-01-09', everyDays: 7, times: ['10:00'] },
+      }),
+    );
+    assert.equal(res.status, 201);
+    id = (await json<{ id: string }>(res)).id;
+    // No points were sent: the competition carries the default stamp, not a choice.
+    const g1 = (await repo.getSeries(T, `${id}-g1`)) as unknown as S;
+    assert.equal(g1.competition.pointsExplicit, undefined);
+    const [a, b, c, d] = (g1.participants as Array<{ teamId: string }>).map((p) => p.teamId);
+    [A, B] = [a, b];
+    const play = async (w: string, ws: string, l: string, ls: string) => {
+      const f = g1.fixtures.find((x) => [x.home, x.away].sort().join() === [w, l].sort().join())!;
+      await repo.putFixtureResultIfNewer(
+        T,
+        result(id + '-g1', f.id, '2027-01-20T15:00:00.000Z', {
+          homeScore: f.home === w ? ws : ls,
+          awayScore: f.home === w ? ls : ws,
+          winner: f.home === w ? 'home' : 'away',
+        }),
+      );
+    };
+    // A: two bonus wins (7.5 v 5.75 an over = 1.30×) and a narrow loss to B.
+    await play(a, '150/5 (20)', c, '115/9 (20)');
+    await play(a, '150/5 (20)', d, '115/9 (20)');
+    await play(b, '141/5 (20)', a, '140/8 (20)');
+    // B: one huge bonus win, one narrow loss — the better NRR.
+    await play(b, '220/2 (20)', c, '80/10 (15.2)');
+    await play(d, '141/5 (20)', b, '140/8 (20)');
+    await play(c, '141/5 (20)', d, '140/8 (20)');
+    // Group 2 complete too (home wins), so the knockout can be filled.
+    const g2 = (await repo.getSeries(T, `${id}-g2`)) as unknown as S;
+    for (const f of g2.fixtures)
+      await repo.putFixtureResultIfNewer(
+        T,
+        result(`${id}-g2`, f.id, '2027-01-20T15:00:00.000Z', {
+          homeScore: '150/5 (20)',
+          awayScore: '140/8 (20)',
+          winner: 'home',
+        }),
+      );
+
+    type Row = { teamId: string; points: number; bonusPoints?: number };
+    const table = async () =>
+      (
+        await json<{ tables: Array<{ rows: Row[] }> }>(
+          await call('GET', `/competitions/${id}/standings`),
+        )
+      ).tables[0].rows;
+    const before = await table();
+    assert.deepEqual(
+      before.slice(0, 2).map((r) => [r.teamId, r.points]),
+      [
+        [B, 8],
+        [A, 8],
+      ],
+    );
+    assert.equal(before[0].bonusPoints, undefined, 'no bonus configured ⇒ no BP key');
+  });
+
+  test("the league's bonus points apply to the standings and seed the knockout", async () => {
+    const cfg = (await repo.getTenantConfig(T))!;
+    await repo.putTenantConfig({
+      ...cfg,
+      leagues: [{ key: 'premier', label: 'Premier', district: 'D', points: BONUS_POINTS }],
+    } as TenantConfig);
+    const rows = (
+      await json<{
+        tables: Array<{ rows: Array<{ teamId: string; points: number; bonusPoints?: number }> }>;
+      }>(await call('GET', `/competitions/${id}/standings`))
+    ).tables[0].rows;
+    assert.deepEqual(
+      rows.slice(0, 2).map((r) => [r.teamId, r.points, r.bonusPoints]),
+      [
+        [A, 10, 2],
+        [B, 9, 1],
+      ],
+    );
+
+    const res = await call('POST', `/competitions/${id}/advance`, {});
+    assert.equal(res.status, 200, await res.clone().text());
+    const ko = (await repo.getSeries(T, `${id}-ko`)) as unknown as S;
+    const sideOf = (slot: string) => {
+      const f = ko.fixtures.find((x) => x.slots?.home === slot || x.slots?.away === slot)!;
+      return f.slots!.home === slot ? f.home : f.away;
+    };
+    assert.equal(sideOf(`pos:${id}-g1:1`), A, 'the bonus-inclusive group winner is seeded first');
+    assert.equal(sideOf(`pos:${id}-g1:2`), B);
+  });
+
+  test('points the admin sets on the competition override the league (pointsExplicit)', async () => {
+    const res = await call('PATCH', `/competitions/${id}`, {
+      points: { win: 4, tie: 2, noResult: 2, loss: 0 },
+    });
+    assert.equal(res.status, 200);
+    const g1 = (await repo.getSeries(T, `${id}-g1`)) as unknown as S;
+    assert.equal(g1.competition.pointsExplicit, true);
+    const rows = (
+      await json<{ tables: Array<{ rows: Array<{ teamId: string; points: number }> }> }>(
+        await call('GET', `/competitions/${id}/standings`),
+      )
+    ).tables[0].rows;
+    assert.deepEqual(
+      rows.slice(0, 2).map((r) => [r.teamId, r.points]),
+      [
+        [B, 8],
+        [A, 8],
+      ],
+    );
+  });
+
+  test('a tenant-admin leagues save (rename) keeps the operator-set points; the operator validates them', async () => {
+    const OPERATOR = devAuth('operator@platform', [
+      { tenantId: '*', role: 'operator', clubIds: [] },
+    ]);
+    const put = await call('PUT', '/tenant/config', {
+      leagues: [
+        {
+          key: 'premier',
+          label: 'Premier League',
+          district: 'D',
+          points: { win: 9, tie: 0, noResult: 0, loss: 0 },
+        },
+      ],
+    });
+    assert.equal(put.status, 200, await put.clone().text());
+    let league = (await repo.getTenantConfig(T))!.leagues![0];
+    assert.equal(league.label, 'Premier League');
+    assert.deepEqual(league.points, BONUS_POINTS, 'renamed, points untouched (and not forged)');
+
+    const opPut = (leagues: unknown) =>
+      call('PUT', `/platform/tenants/${T}`, { leagues }, OPERATOR);
+    for (const points of [
+      { win: 4, tie: 2, noResult: 2 },
+      { win: 4, tie: 2, noResult: 2, loss: 21 },
+      { win: 4, tie: 2, noResult: 2, loss: 0, bonus: { minRunRateRatio: 0.9, points: 1 } },
+      { win: 4, tie: 2, noResult: 2, loss: 0, bonus: { minRunRateRatio: 1.25, points: 1.5 } },
+      { win: 4, tie: 2, noResult: 2, loss: 0, extra: 1 },
+    ]) {
+      const r = await opPut([{ key: 'premier', label: 'Premier League', district: 'D', points }]);
+      assert.equal(r.status, 400, JSON.stringify(points));
+    }
+    // Absent keeps what is stored (an older portal tab); a valid rule replaces it; null clears.
+    assert.equal(
+      (await opPut([{ key: 'premier', label: 'Premier League', district: 'D' }])).status,
+      200,
+    );
+    assert.deepEqual((await repo.getTenantConfig(T))!.leagues![0].points, BONUS_POINTS);
+    const emcu = { win: 2, tie: 1, noResult: 1, loss: 0 };
+    assert.equal(
+      (await opPut([{ key: 'premier', label: 'Premier League', district: 'D', points: emcu }]))
+        .status,
+      200,
+    );
+    assert.deepEqual((await repo.getTenantConfig(T))!.leagues![0].points, emcu);
+    assert.equal(
+      (await opPut([{ key: 'premier', label: 'Premier League', district: 'D', points: null }]))
+        .status,
+      200,
+    );
+    league = (await repo.getTenantConfig(T))!.leagues![0];
+    assert.equal(league.points, undefined);
   });
 });

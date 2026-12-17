@@ -63,7 +63,7 @@ export { isCertifiable };
 export function verifyBaseUrl(): string {
   const v = process.env.VERIFY_BASE_URL;
   if (v) return v.replace(/\/$/, '');
-  if (process.env.LOCAL_AUTH === '1') return 'http://localhost:3201';
+  if (process.env.LOCAL_AUTH === '1') return `http://localhost:${process.env.VITE_PORT || 3201}`;
   throw new Error('VERIFY_BASE_URL not set — certificates cannot be issued');
 }
 

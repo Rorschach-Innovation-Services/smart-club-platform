@@ -6,7 +6,17 @@ import { expect, type APIRequestContext, type Page } from '@playwright/test';
  * app at :3201 (driven in the browser).
  */
 
-export const API_BASE = 'http://localhost:3333';
+/** The local API: :3333, or LOCAL_API_PORT (the results-posts suite runs its own stack). */
+export const API_BASE = `http://localhost:${process.env.LOCAL_API_PORT || 3333}`;
+/** The SPA: :3201, or VITE_PORT (vite.config.ts reads the same variable). */
+export const WEB_BASE = `http://localhost:${process.env.VITE_PORT || 3201}`;
+/**
+ * The stub medicoach the sync specs stand up: :4799, or E2E_STUB_PORT. playwright.config.ts points
+ * the stack's MEDICOACH_SYNC_URL at the same port.
+ */
+export const STUB_PORT = Number(process.env.E2E_STUB_PORT) || 4799;
+/** The local stack's dynalite: :4567, or LOCAL_DDB_PORT (packages/api/src/local/server.ts). */
+export const DDB_ENDPOINT = `http://localhost:${process.env.LOCAL_DDB_PORT || 4567}`;
 export const TENANT = 'dolphins';
 
 type Membership = { tenantId: string; role: string; clubIds: string[] };

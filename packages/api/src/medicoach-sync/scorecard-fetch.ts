@@ -298,34 +298,67 @@ export interface ScorecardSweepSummary {
   candidates: number;
   fetched: number;
   failed: number;
+  /**
+   * Fetches that stored an AVAILABLE card (new or refreshed) — the ones that can change what a
+   * results post shows (the results-posts change check runs on them). `available: false`
+   * stubs are fetched but not counted here.
+   */
+  stored: number;
+}
+
+/** Options for one sweep. Absent ⇒ the default sweep (newest results first, no deadline). */
+export interface ScorecardSweepOptions {
+  /**
+   * Fetch the cards of fixtures dated in this window (YYYY-MM-DD, inclusive) first — "Sync now"
+   * from the Results posts page asks for the weekend on screen. Still at most
+   * SCORECARD_SWEEP_MAX_FETCHES fetches in all.
+   */
+  priority?: { from: string; to: string };
+  /** Wall-clock deadline (epoch ms): no new fetch starts after it; the rest wait for the next run. */
+  deadlineMs?: number;
 }
 
 /**
  * Fetch the scorecards the tenant's recent results still lack (see `needsScorecardFetch`),
  * at most SCORECARD_SWEEP_MAX_FETCHES, one at a time, stopping early after
  * SCORECARD_SWEEP_MAX_CONSECUTIVE_FAILURES failures in a row. A failed fetch is counted and
- * left for the next sweep. A repo read failure throws (the caller isolates it).
+ * left for the next sweep. With `opts.priority`, fixtures dated in that window go first (newest
+ * result first within each part). A repo read failure throws (the caller isolates it).
  */
 export async function sweepScorecards(
   deps: ScorecardFetchDeps,
   tenant: string,
+  opts: ScorecardSweepOptions = {},
 ): Promise<ScorecardSweepSummary> {
-  const summary: ScorecardSweepSummary = { candidates: 0, fetched: 0, failed: 0 };
+  const summary: ScorecardSweepSummary = { candidates: 0, fetched: 0, failed: 0, stored: 0 };
   if (!deps.url || !deps.secret) return summary; // dry run
   const nowMs = (deps.now ?? (() => new Date()))().getTime();
-  const [results, cards] = await Promise.all([
+  const [results, cards, series] = await Promise.all([
     deps.repo.listFixtureResults(tenant),
     deps.repo.listFixtureScorecards(tenant),
+    opts.priority ? deps.repo.listSeries(tenant) : Promise.resolve([]),
   ]);
   const byFixture = new Map(cards.map((c) => [`${c.seriesId}#${c.fixtureId}`, c]));
+  // Fixtures dated in the priority window (only read when one was asked for).
+  const inWindow = new Set<string>();
+  if (opts.priority) {
+    const { from, to } = opts.priority;
+    for (const s of series)
+      for (const f of (s.fixtures ?? []) as Array<{ id?: string; date?: string }>)
+        if (f?.id && f.date && f.date >= from && f.date <= to) inWindow.add(`${s.id}#${f.id}`);
+  }
+  const first = (r: StoredFixtureResult) => (inWindow.has(`${r.seriesId}#${r.fixtureId}`) ? 0 : 1);
   const due = results
     .filter((r) => needsScorecardFetch(r, byFixture.get(`${r.seriesId}#${r.fixtureId}`), nowMs))
-    // Newest results first: they are the ones a chair is about to confirm.
-    .sort((a, b) => String(b.recordedAt).localeCompare(String(a.recordedAt)));
+    // The priority window first; then newest results first: the ones a chair is about to confirm.
+    .sort(
+      (a, b) => first(a) - first(b) || String(b.recordedAt).localeCompare(String(a.recordedAt)),
+    );
   summary.candidates = due.length;
   let consecutiveFailures = 0;
   for (const r of due.slice(0, SCORECARD_SWEEP_MAX_FETCHES)) {
     if (consecutiveFailures >= SCORECARD_SWEEP_MAX_CONSECUTIVE_FAILURES) break;
+    if (opts.deadlineMs !== undefined && Date.now() >= opts.deadlineMs) break;
     const outcome = await fetchAndStoreScorecard(
       deps,
       tenant,
@@ -340,6 +373,7 @@ export async function sweepScorecards(
     } else {
       consecutiveFailures = 0;
       if (outcome !== 'skipped') summary.fetched++;
+      if (outcome === 'stored') summary.stored++;
     }
   }
   return summary;

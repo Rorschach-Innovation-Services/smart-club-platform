@@ -243,15 +243,15 @@ describe('shared contract checksum', () => {
     'medicoach-sync-examples/fixture-squad-response-stale.json':
       '83ef5299f2368d08f0ac90f297ebda7cd05fc76147d490a86d43bf5a5f7a40c4',
     'medicoach-sync-examples/fixture-squad-upsert-request.json':
-      '4e012137514b41163c93659845764989650c8c5d9317ff1cc941c9d86a30a52a',
+      '558103069e213d345b7ceba27cd47d67df9cb707784517dc25218da16dcb66cc',
     'medicoach-sync-examples/fixture-squad-void-request.json':
       '21e96301f7fb7f84af3eefe0c68964c75addfe5ef684bfa711f8165feb08524d',
     'medicoach-sync-examples/live-day.json':
       '751b15452d9754ecfa2cb03a505664a9e32e5f6aed413008f9da1fc4bd8a7b8e',
     'medicoach-sync-examples/player-push-request.json':
-      '27effdde2b8883acd4f1e8017bf038da84c55b866b206fe78c401722c02eb01c',
+      'b17c187fe78626690aa9cc7a99ce8578071f2f8861fcfb0d597f6730df717b9e',
     'medicoach-sync-examples/player-push-response.json':
-      'b2bfb563d61e6b1f1d777e0f968968678aad5fc55cd42c5e0b154d87bf9112ad',
+      'b655644261bd34d537993ec2c821ba7cba1c1afe6889ca43631f235b7b540cfd',
     'medicoach-sync-examples/schedule-push-create-delete-request.json':
       '13f3f1d505746e8d23c49d558e34b2b6d89fd1149f03a08725310de8b04c700b',
     'medicoach-sync-examples/schedule-push-create-delete-response.json':

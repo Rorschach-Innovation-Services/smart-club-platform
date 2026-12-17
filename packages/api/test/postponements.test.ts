@@ -13,9 +13,10 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { Server } from 'node:http';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
-const DDB_PORT = 4679; // dynalite (next free odd port after chair-roster's 4677)
-const PROXY_PORT = 4680; // the interleaving proxy the app talks to
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
+const PROXY_PORT = await freePort(); // the interleaving proxy the app talks to
 const TABLE = 'SmartClubTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${PROXY_PORT}`;
@@ -113,43 +114,46 @@ const mkSeries = (id: string, fixtures: unknown[], extra: Record<string, unknown
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   // The proxy forwards every request to dynalite untouched, but fires the armed `interleave`
   // hook first when it sees the accept path's version-conditioned Put of the s-main series.
-  proxy = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (c: Buffer) => chunks.push(c));
-    req.on('end', async () => {
-      const body = Buffer.concat(chunks);
-      if (interleave && req.headers['x-amz-target'] === 'DynamoDB_20120810.PutItem') {
-        const parsed = JSON.parse(body.toString()) as {
-          Item?: { pk?: { S?: string } };
-          ConditionExpression?: string;
-        };
-        if (parsed.Item?.pk?.S === SERIES_PK && parsed.ConditionExpression?.includes('version')) {
-          const hook = interleave;
-          interleave = null;
-          await hook();
+  // In-process like dynalite, so the same idle-timeout race applies (see noIdleTimeout).
+  proxy = noIdleTimeout(
+    http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', async () => {
+        const body = Buffer.concat(chunks);
+        if (interleave && req.headers['x-amz-target'] === 'DynamoDB_20120810.PutItem') {
+          const parsed = JSON.parse(body.toString()) as {
+            Item?: { pk?: { S?: string } };
+            ConditionExpression?: string;
+          };
+          if (parsed.Item?.pk?.S === SERIES_PK && parsed.ConditionExpression?.includes('version')) {
+            const hook = interleave;
+            interleave = null;
+            await hook();
+          }
         }
-      }
-      const fwd = http.request(
-        {
-          host: 'localhost',
-          port: DDB_PORT,
-          method: req.method,
-          path: req.url,
-          headers: req.headers,
-        },
-        (r) => {
-          res.writeHead(r.statusCode ?? 500, r.headers);
-          r.pipe(res);
-        },
-      );
-      fwd.end(body);
-    });
-  });
+        const fwd = http.request(
+          {
+            host: 'localhost',
+            port: DDB_PORT,
+            method: req.method,
+            path: req.url,
+            headers: req.headers,
+          },
+          (r) => {
+            res.writeHead(r.statusCode ?? 500, r.headers);
+            r.pipe(res);
+          },
+        );
+        fwd.end(body);
+      });
+    }),
+  );
   await new Promise<void>((resolve) => proxy.listen(PROXY_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

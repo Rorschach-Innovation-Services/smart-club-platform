@@ -14,10 +14,16 @@ import {
   type CompetitionMeta,
   type CompetitionSpec,
 } from '../../engine/src/competition.js';
-import { computeStandings, type StandingRow } from '../../engine/src/standings.js';
+import {
+  computeStandings,
+  maxOversOf,
+  resolvePoints,
+  type PointsRules,
+  type StandingRow,
+} from '../../engine/src/standings.js';
 import { isSlotRef } from '../../engine/src/formats.js';
 import { toResultView } from './medicoach-sync/series-results.js';
-import type { Club, Series, StoredFixtureResult } from './types.js';
+import type { Club, League, SeasonRun, Series, StoredFixtureResult } from './types.js';
 
 export type CompetitionSeries = Series & { competition?: CompetitionMeta; maxOvers?: number };
 
@@ -101,8 +107,38 @@ export interface SeriesTable {
   rows: StandingRow[];
 }
 
-/** The league table of one series, by its competition's points (cricket default otherwise). */
-export function seriesTable(s: CompetitionSeries, results: StoredFixtureResult[]): SeriesTable {
+/**
+ * Where a series' league comes from: TenantConfig.leagues (for its `points`) and the season
+ * runs (series generated from a run carry no `leagueKey`; the run does).
+ */
+export interface LeagueContext {
+  leagues?: Array<Pick<League, 'key'> & { points?: PointsRules }>;
+  runs?: Array<Pick<SeasonRun, 'id' | 'leagueKey'>>;
+}
+
+/** The series' league: its own `leagueKey`, else its season run's. Null when neither is known. */
+export function leagueOfSeries(
+  s: Series,
+  ctx: LeagueContext = {},
+): (Pick<League, 'key'> & { points?: PointsRules }) | null {
+  const own = typeof s.leagueKey === 'string' && s.leagueKey ? s.leagueKey : undefined;
+  const key = own ?? ctx.runs?.find((r) => r.id === s.seasonRunId)?.leagueKey;
+  return (key && ctx.leagues?.find((l) => l.key === key)) || null;
+}
+
+/** The points every table of this series uses (engine `resolvePoints`). */
+export const seriesPoints = (s: CompetitionSeries, ctx: LeagueContext = {}): PointsRules =>
+  resolvePoints(s, leagueOfSeries(s, ctx));
+
+/**
+ * The league table of one series, by `resolvePoints`: the competition's own points when the
+ * admin chose them, else its league's, else the cricket default.
+ */
+export function seriesTable(
+  s: CompetitionSeries,
+  results: StoredFixtureResult[],
+  ctx: LeagueContext = {},
+): SeriesTable {
   const fixtures = withResults(s, results).sort(
     (a, b) => (a.round ?? 0) - (b.round ?? 0) || (a.date ?? '').localeCompare(b.date ?? ''),
   );
@@ -124,8 +160,8 @@ export function seriesTable(s: CompetitionSeries, results: StoredFixtureResult[]
     rows: computeStandings({
       teams,
       fixtures: fixtures.map((f) => ({ ...f, result: f.result ?? null })),
-      points: s.competition?.points,
-      maxOvers: typeof s.maxOvers === 'number' ? s.maxOvers : undefined,
+      points: seriesPoints(s, ctx),
+      maxOvers: maxOversOf(s),
     }),
   };
 }
@@ -134,16 +170,21 @@ export function seriesTable(s: CompetitionSeries, results: StoredFixtureResult[]
 export function advanceCompetition(
   series: CompetitionSeries[],
   results: StoredFixtureResult[],
-  opts: { allowIncomplete?: boolean } = {},
+  opts: { allowIncomplete?: boolean } & LeagueContext = {},
 ) {
   const ko = series.find((s) => s.competition?.role === 'knockout');
   if (!ko) throw new HttpError(409, 'this competition has no knockout', { code: 'no_knockout' });
   const groups = new Map<string, { complete: boolean; order: string[] }>();
   for (const s of series.filter((x) => x.competition?.role === 'group')) {
-    const t = seriesTable(s, results);
+    const t = seriesTable(s, results, opts);
     groups.set(String(s.id), { complete: t.complete, order: t.rows.map((r) => r.teamId) });
   }
-  return { ko, ...advanceKnockout(withResults(ko, results), groups, opts) };
+  return {
+    ko,
+    ...advanceKnockout(withResults(ko, results), groups, {
+      allowIncomplete: opts.allowIncomplete,
+    }),
+  };
 }
 
 /** "Group A" / "Knockout" / the name — how a series reads within its competition. */

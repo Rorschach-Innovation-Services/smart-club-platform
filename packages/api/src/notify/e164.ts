@@ -20,3 +20,14 @@ export function toE164(cell: string | undefined | null): string | null {
   if (n.length < 10 || n.length > 15) return null;
   return n;
 }
+
+/**
+ * A South African cell number in display E.164 (`+27821234567`), or null when `cell` is not
+ * one. Built on {@link toE164} (082 123 4567, +27 82 123 4567 and 27821234567 all qualify),
+ * then held to a South African mobile shape: 27, then 6, 7 or 8, then eight digits. Used for
+ * the self-serve profile cell (PUT /me/cell), where anything else is refused.
+ */
+export function toSaCellE164(cell: string | undefined | null): string | null {
+  const n = toE164(cell);
+  return n && /^27[6-8]\d{8}$/.test(n) ? `+${n}` : null;
+}

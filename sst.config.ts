@@ -95,8 +95,9 @@ export default $config({
       globalIndexes: {
         gsi1: { hashKey: 'gsi1pk', rangeKey: 'gsi1sk' },
       },
-      // Self-expire only items that carry `expiresAt` (epoch seconds) — currently just
-      // the INVITE# idempotency markers, so they don't accumulate. Clubs/players/series
+      // Self-expire only items that carry `expiresAt` (epoch seconds) — e.g. the INVITE#
+      // idempotency markers, leases, and result-posts watches (30 days after their
+      // watch window, see docs/architecture/data-model.md). Clubs/players/series
       // have no `expiresAt`, so TTL never touches them.
       ttl: 'expiresAt',
     });

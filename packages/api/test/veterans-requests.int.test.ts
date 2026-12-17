@@ -10,8 +10,9 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import { createHash } from 'node:crypto';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
-const DDB_PORT = 4637; // next free even port after in-season-clash-gate (4635)
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -87,7 +88,7 @@ const mkPlayer = (clubId: string, idNumber: string, first: string, last: string,
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');
@@ -167,7 +168,7 @@ before(async () => {
     'dolphins',
     mkPlayer('pri', 'FIND0001', 'Thabo', 'Nkosi', { team: 'premier' }),
   );
-  await repo.createPlayer('dolphins', mkPlayer('pri', 'ACCE0002', 'Sipho', 'Dlamini'));
+  await repo.createPlayer('dolphins', mkPlayer('pri', 'ACCE0002', 'Sorin', 'Unrealo'));
   await repo.createPlayer(
     'dolphins',
     mkPlayer('pri', 'INAC0003', 'Ina', 'Ctive', { status: 'inactive' }),
@@ -253,18 +254,18 @@ describe('finder exclusions + candidate handle', () => {
         inactive: await collect('Ctive'),
         affiliated: await collect('Ready'),
         vetTeam: await collect('Vic Vet'),
-        active: await collect('Sipho'),
+        active: await collect('Sorin'),
       };
     })();
     assert.deepEqual(names.owner, [], 'own-club player excluded');
     assert.deepEqual(names.inactive, [], 'inactive row excluded');
     assert.deepEqual(names.affiliated, [], 'already-affiliated row excluded');
     assert.deepEqual(names.vetTeam, [], 'veterans-team row excluded');
-    assert.deepEqual(names.active, ['Sipho Dlamini'], 'eligible active player surfaces');
+    assert.deepEqual(names.active, ['Sorin Unrealo'], 'eligible active player surfaces');
   });
 
   test('candidateId is an opaque HMAC — not the natural key and not a plain sha256', async () => {
-    const res = await finder('Sipho');
+    const res = await finder('Sorin');
     const body = (await res.json()) as {
       candidates: { candidateId: string; primaryClubId: string }[];
     };
@@ -324,7 +325,7 @@ const createRequest = (body: Record<string, unknown>, auth = REP_VETS, club = 'v
 
 describe('create request', () => {
   test('201 with the public shape; mirror lacks the natural key; 409 duplicate', async () => {
-    const candidateId = await candidateIdFor('Sipho', 'Sipho Dlamini');
+    const candidateId = await candidateIdFor('Sorin', 'Sorin Unrealo');
     const res = await createRequest({ primaryClubId: 'pri', candidateId, note: 'strong batter' });
     assert.equal(res.status, 201);
     const created = (await res.json()) as Record<string, unknown>;
@@ -374,25 +375,25 @@ describe('create request', () => {
 
   test('403 when the requesting club is not fixtured in a released veterans series', async () => {
     // `third` is not a participant — even with a valid candidateId it must 403 on the gate.
-    const candidateId = await candidateIdFor('Sipho', 'Sipho Dlamini');
+    const candidateId = await candidateIdFor('Sorin', 'Sorin Unrealo');
     const res = await createRequest({ primaryClubId: 'pri', candidateId }, REP_THIRD, 'third');
     assert.equal(res.status, 403);
   });
 
   test('400 when leagueKey is not a veterans league', async () => {
-    const candidateId = await candidateIdFor('Sipho', 'Sipho Dlamini');
+    const candidateId = await candidateIdFor('Sorin', 'Sorin Unrealo');
     const res = await createRequest({ primaryClubId: 'pri', candidateId, leagueKey: 'premier' });
     assert.equal(res.status, 400);
   });
 
   test('400 when primaryClubId is the requesting (veterans) club itself', async () => {
-    const candidateId = await candidateIdFor('Sipho', 'Sipho Dlamini');
+    const candidateId = await candidateIdFor('Sorin', 'Sorin Unrealo');
     const res = await createRequest({ primaryClubId: 'vets', candidateId });
     assert.equal(res.status, 400);
   });
 
   test('400 when note exceeds 500 characters', async () => {
-    const candidateId = await candidateIdFor('Sipho', 'Sipho Dlamini');
+    const candidateId = await candidateIdFor('Sorin', 'Sorin Unrealo');
     const res = await createRequest({ primaryClubId: 'pri', candidateId, note: 'x'.repeat(501) });
     assert.equal(res.status, 400);
   });

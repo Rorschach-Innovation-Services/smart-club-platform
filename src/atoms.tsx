@@ -873,6 +873,15 @@ export function useNestedEscapeClose(onClose: () => void) {
 }
 
 /**
+ * A nav item's status dot (`.ni-dot <tone>`). With `label` it is announced (role img, e.g. the
+ * results-posts `alert` dot, "Results posts changed"); without, it is decorative.
+ */
+export function NavDot({ tone, label }: { tone: string; label?: string }) {
+  if (!label) return <span className={`ni-dot ${tone}`} />;
+  return <span className={`ni-dot ${tone}`} role="img" aria-label={label} title={label} />;
+}
+
+/**
  * The one modal shell. Every console dialog renders through it so they share the
  * `.task-modal*` look and the same accessibility behaviour:
  * - `role="dialog"` + `aria-modal`, named by the visible title (or `labelledBy`, when the

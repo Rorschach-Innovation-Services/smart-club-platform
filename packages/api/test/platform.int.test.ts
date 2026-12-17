@@ -26,10 +26,11 @@ import {
 import { DEFAULT_REQUIRED_DOCS, resolveRequiredDocs } from '../src/catalogue.js';
 import type { CompetitionStructure, SeasonCalendar, TenantConfig } from '../src/types.js';
 import { bindSetup } from './season-run-harness.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load,
 // index.ts reads TUTORIALS_BASE_URL / TUTORIALS_BUCKET at module load.
-const DDB_PORT = 4601; // distinct from api.int.test.ts (4599) — files can run in parallel
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubPlatformTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -74,7 +75,7 @@ let seed: typeof import('../src/seed-core.js');
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

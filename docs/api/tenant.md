@@ -12,7 +12,8 @@ explicit `[]` (freshly created client) comes through empty.
 
 ```
 200 → { tenant, branding, submissionDeadline, leagues, districts, requiredDocs,
-        tutorials, features, calendars, transferWindows, transferWindowStatus? }
+        tutorials, features, calendars, transferWindows, transferWindowStatus?,
+        resultPosts? }
 400 → unknown tenant          (nothing presented: no usable host, Origin, x-tenant or ?tenant=)
 404 → tenant not found        (a label was presented but names no client, or is retired)
 ```
@@ -108,6 +109,10 @@ operator's `PUT /platform/tenants/:slug`
 > can rename or reorder leagues but can never mint, drop or forge a binding — and an admin
 > console that builds its leagues list from a stale cache (no `setup` on it) cannot wipe
 > one. Set leagues up via `PUT /platform/tenants/:slug` only.
+> The same holds for a league's `points` (its table rule, with an optional run-rate bonus),
+> `captainsReport` and `category` (its playing category for the results posts' top
+> performances): operator-set, kept from the stored row on a tenant-admin save. See
+> [result-posts.md](result-posts.md#config-operator-only).
 
 > `competitionDefaults` ([ADR 0014](../architecture/0014-seasons-one-vocabulary-one-path-one-engine.md))
 > is **admin-level setup data**, like `leagues`: writable here AND via
@@ -712,10 +717,79 @@ Absent `status` means active.
 
 ## `GET /me` — current user (authenticated)
 
-Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`),
-falling back to token-derived values if no `USER#` record exists yet.
+Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`, and
+`lastLoginAt` / `cell` when set), falling back to token-derived values if no `USER#` record
+exists yet. `cell` is returned only here, to the user themself: no admin listing
+(`GET /admin/users`, the operator portal) includes it.
 
 ## `PATCH /me` — update onboarding-seen (authenticated)
 
 Body: `{ onboardingSeen: { [clubId]: true } }`. Merged into the user record so the
 onboarding modal is shown once per club, per user (not per session).
+
+- Writes only the `onboardingSeen` attribute (`repo.mergeUserOnboardingSeen`, conditioned on
+  the profile existing) of an existing profile. Memberships, cell, name and the tenant markers
+  are never touched, so a membership change made at the same moment is never overwritten.
+- A caller with no `USER#` record (never created, or removed/erased) gets
+  `404 { code: 'profile-missing' }`, as `PUT /me/cell` and `PUT /me/name` do. A profile is never
+  recreated from the token's claims: before this, a removed user whose token was still valid
+  (up to an hour) came back on their old unions' user lists by dismissing a walkthrough.
+- `onboardingSeen` must be an object of at most 500 `true`/`false` flags, keys 1–200
+  characters; otherwise `400 { code: 'onboarding-invalid' }` and nothing is written. Omitting it
+  returns the stored profile unchanged.
+- Returns the updated `UserProfile`.
+- **Local dev:** the offline stack's "login as" identities have no invite step, so the local
+  server creates a missing profile from the `x-dev-auth` identity before `/me` requests
+  (`packages/api/src/local/dev-profile.ts`, outside the Hono app; the Lambda never runs it).
+
+## `PUT /me/name` — set or clear your own display name (authenticated)
+
+Self-serve, like `PUT /me/cell`: a signed-in user edits only their **own** profile. The name
+greets them in results-posts change notices ("Hi Sipho", first word; without a name, "Hi
+there") and names them on the Results posts page (who downloaded, who last edited the slides).
+
+Body: `{ "name": "Alex Example" }` to set, `{ "name": null }` to remove.
+
+- Trimmed, then 1–60 characters, one line: no control characters (newlines and tabs
+  included). Otherwise `400 { error, code: 'name-invalid' }` with a plain message, e.g.
+  `"Your name can be at most 60 characters."`. A missing or non-string `name` is the same 400.
+  Nothing is written.
+- Writes only the `name` attribute (`repo.setUserName`: `SET` / `REMOVE`) of an existing
+  profile. A caller with no `USER#` record (never created, or deleted/erased) gets
+  `404 { code: 'profile-missing', error: "Your Smart Club profile wasn't found. Sign out and
+back in." }`: a profile is never recreated from the token's claims. Returned on the user's
+  own `GET /me` (`UserProfile.name`).
+- Returns the updated `UserProfile`.
+- **Audit:** `user.name.update` on the user (`op: update`), **not masked**
+  (`{ field: 'name', from?, to? }`), in the request's union when the caller is a member of it,
+  else the platform log.
+- **Kept and erased with the profile:** the same six profile rebuilds that carry `cell`
+  (signup membership, rep and admin invites, admin grants, the operator bootstrap) carry `name`
+  over; a full user delete removes it with the `USER#` record.
+
+## `PUT /me/cell` — set or clear your own WhatsApp cell (authenticated)
+
+Self-serve: a signed-in user edits only their **own** profile (the caller's token `sub`; there
+is no way to name another user). The number is used for one thing only: the WhatsApp leg of
+the results-posts change alerts ([result-posts.md](result-posts.md#who-is-notified-and-when)).
+The admin page (Results posts, step 3) offers it to admins.
+
+Body: `{ "cell": "082 123 4567" }` to set, `{ "cell": null }` to remove.
+
+- Only a South African cell is accepted (`toSaCellE164` in `notify/e164.ts`, built on
+  `toE164`): `082 123 4567`, `+27 82 123 4567` and `27821234567` are all stored as
+  `+27821234567` (27, then 6/7/8, then eight digits).
+- Anything else (another country, a landline, text, an empty string, a missing `cell`) is
+  `400 { error }` with a plain message, e.g. `"Enter a South African cell number, like
+082 123 4567 or +27 82 123 4567."`. Nothing is written.
+- Writes only the `cell` attribute (`repo.setUserCell`: `SET` / `REMOVE`), so a concurrent
+  membership change is never overwritten. A caller with no `USER#` record gets
+  `404 { code: 'profile-missing' }` (as `PUT /me/name`): a deleted profile is never recreated.
+- Returns the updated `UserProfile` (as `GET /me`).
+- **Audit:** `user.cell.update` on the user (`op: update`) with the change **masked**
+  (`{ field: 'cell', masked: true }`, never the number), in the request's union when the caller
+  is a member of it, else the platform log. See [audit.md](audit.md).
+- **Kept and erased with the profile:** invites, re-invites, admin grants and the operator
+  bootstrap rebuild the profile with `cell` carried over; a full user delete
+  (`DELETE /admin/users/:sub` removing the last membership, tenant erasure) deletes the
+  `USER#` record and the cell with it.

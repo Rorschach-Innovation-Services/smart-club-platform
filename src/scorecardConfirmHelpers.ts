@@ -2,6 +2,7 @@
  * Pure helpers for the scorecard the captain's report shows (ScorecardView.tsx): scorecard text
  * lines and the correction-feedback rule. No React, no I/O.
  */
+import { bestBatter, bestBowler, isNotOut } from '../packages/engine/src/performers';
 import type { InningsScorecard } from './types';
 
 /** A correction request is capped at this many characters (the API's SCORECARD_FEEDBACK_MAX). */
@@ -25,16 +26,12 @@ export function inningsHeading(
  * out when there is no one to name; empty when neither is.
  */
 export function inningsHint(inn: Pick<InningsScorecard, 'batters' | 'bowlers'>): string {
-  const bat = [...byOrder(inn.batters)].sort(
-    (a, b) => b.runs - a.runs || a.ballsFaced - b.ballsFaced,
-  )[0];
-  const bowl = [...byOrder(inn.bowlers)].sort(
-    (a, b) => b.wickets - a.wickets || a.runsConceded - b.runsConceded,
-  )[0];
+  const bat = bestBatter(inn.batters);
+  const bowl = bestBowler(inn.bowlers);
   const parts: string[] = [];
   if (bat)
     parts.push(
-      `Top score ${bat.name} ${bat.runs}${/\bnot out$/i.test(bat.howOut.trim()) ? '*' : ''} (${bat.ballsFaced})`,
+      `Top score ${bat.name} ${bat.runs}${isNotOut(bat.howOut) ? '*' : ''} (${bat.ballsFaced})`,
     );
   if (bowl) parts.push(`Best bowling ${bowl.name} ${bowl.wickets}/${bowl.runsConceded}`);
   return parts.join(' · ');

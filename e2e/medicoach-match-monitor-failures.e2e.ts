@@ -9,6 +9,7 @@ import {
   apiHeaders,
   operatorAuth,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -30,7 +31,6 @@ import {
  * other test skips there, so one spec covers both boots.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const SERIES_ID = `s-e2e-mmfail-${RUN}`;
 const SERIES_NAME = `Monitor failures E2E ${RUN}`;

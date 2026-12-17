@@ -18,9 +18,9 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Series, StoredFixtureResult, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4705; // moved off 4699: collides with set-side-edge/fixture-amendments tests
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubMedicoachScorecardFetch';
 dynaliteEnv(DDB_PORT, TABLE);
 
@@ -330,7 +330,7 @@ describe('medicoach scorecard fetch', () => {
     const f3 = await repo.getFixtureResult(T, SERIES, 'f3');
     assert.equal('medicoachMatchId' in f3!, false, 'an empty id is not stored');
     // …and the sweep does not chase them either.
-    assert.deepEqual(await sweep(), { candidates: 0, fetched: 0, failed: 0 });
+    assert.deepEqual(await sweep(), { candidates: 0, fetched: 0, failed: 0, stored: 0 });
   });
 
   test('404 and available:false both store a non-terminal stub the sweep re-checks later', async () => {
@@ -358,7 +358,7 @@ describe('medicoach scorecard fetch', () => {
     // An hour on, the sweep asks again for both, on the same cadence.
     const later = new Date(NOW.getTime() + scorecards.SCORECARD_UNAVAILABLE_RECHECK_MS);
     const summary = await scorecards.sweepScorecards(deps({ now: () => later }), T);
-    assert.deepEqual(summary, { candidates: 2, fetched: 2, failed: 0 });
+    assert.deepEqual(summary, { candidates: 2, fetched: 2, failed: 0, stored: 0 });
     assert.deepEqual(
       scorecardRequests()
         .map((r) => r.pathAndQuery)
@@ -448,7 +448,7 @@ describe('medicoach scorecard fetch', () => {
     assert.equal((await pull()).counts.resultsStored, 12);
     assert.equal(scorecardRequests().length, 10);
     assert.equal((await repo.listFixtureScorecards(T)).length, 10);
-    assert.deepEqual(await sweep(), { candidates: 2, fetched: 2, failed: 0 });
+    assert.deepEqual(await sweep(), { candidates: 2, fetched: 2, failed: 0, stored: 2 });
   });
 
   test('inline scorecard fetches stop after 3 failures in a row', async () => {
@@ -475,12 +475,12 @@ describe('medicoach scorecard fetch', () => {
 
     dropScorecards = false;
     cards = { 'pma-1': [503, { error: 'busy' }] };
-    assert.deepEqual(await sweep(), { candidates: 1, fetched: 0, failed: 1 });
+    assert.deepEqual(await sweep(), { candidates: 1, fetched: 0, failed: 1, stored: 0 });
     assert.equal(await repo.getFixtureScorecard(T, SERIES, 'f1'), null);
     assert.match(logs.join('\n'), /HTTP 503 — will retry/);
 
     cards = { 'pma-1': available('pma-1') };
-    assert.deepEqual(await sweep(), { candidates: 1, fetched: 1, failed: 0 });
+    assert.deepEqual(await sweep(), { candidates: 1, fetched: 1, failed: 0, stored: 1 });
     assert.equal((await repo.getFixtureScorecard(T, SERIES, 'f1'))?.available, true);
     // Done: nothing left to sweep.
     assert.equal((await sweep()).candidates, 0);
@@ -489,7 +489,7 @@ describe('medicoach scorecard fetch', () => {
   test('a sweep gives up after 3 failures in a row (medicoach down)', async () => {
     for (const f of ['f1', 'f2', 'f3', 'f4', 'f5']) await storeResult(f);
     dropScorecards = true;
-    assert.deepEqual(await sweep(), { candidates: 5, fetched: 0, failed: 3 });
+    assert.deepEqual(await sweep(), { candidates: 5, fetched: 0, failed: 3, stored: 0 });
     assert.equal(scorecardRequests().length, 3);
   });
 
@@ -567,7 +567,7 @@ describe('medicoach scorecard fetch', () => {
     cards = Object.fromEntries(
       ['f1', 'f2', 'f3', 'f4', 'f5'].map((f) => [`pma-${f}`, available(`pma-${f}`)]),
     );
-    assert.deepEqual(await sweep(), { candidates: 1, fetched: 1, failed: 0 });
+    assert.deepEqual(await sweep(), { candidates: 1, fetched: 1, failed: 0, stored: 1 });
     assert.deepEqual(
       scorecardRequests().map((r) => r.pathAndQuery),
       ['/integrations/smartclub/matches/pma-f1/scorecard?tournamentId=tour-9&tenant=dolphins'],
@@ -603,7 +603,7 @@ describe('medicoach scorecard fetch', () => {
       terminal: true,
     });
     cards = { 'pma-f1': available('pma-f1'), 'pma-new': available('pma-new') };
-    assert.deepEqual(await sweep(), { candidates: 2, fetched: 2, failed: 0 });
+    assert.deepEqual(await sweep(), { candidates: 2, fetched: 2, failed: 0, stored: 2 });
     assert.equal((await repo.getFixtureScorecard(T, SERIES, 'f1'))?.fetchedAt, NOW.toISOString());
     const f2 = await repo.getFixtureScorecard(T, SERIES, 'f2');
     assert.equal(f2?.medicoachMatchId, 'pma-new');
@@ -628,7 +628,7 @@ describe('medicoach scorecard fetch', () => {
   test('a dry run (no secret) never fetches a scorecard', async () => {
     await storeResult('f1');
     const summary = await scorecards.sweepScorecards(deps({ secret: '' }), T);
-    assert.deepEqual(summary, { candidates: 0, fetched: 0, failed: 0 });
+    assert.deepEqual(summary, { candidates: 0, fetched: 0, failed: 0, stored: 0 });
     assert.equal(
       await scorecards.fetchAndStoreScorecard(
         deps({ secret: '' }),
@@ -649,7 +649,7 @@ describe('medicoach scorecard fetch', () => {
     pages = [page('c1', [])];
     const summary = await runMod.runTenantSync(T, 'cron', deps());
     assert.equal(summary.status, 'ok');
-    assert.deepEqual(summary.scorecards, { candidates: 1, fetched: 1, failed: 0 });
+    assert.deepEqual(summary.scorecards, { candidates: 1, fetched: 1, failed: 0, stored: 1 });
     assert.equal((await repo.getFixtureScorecard(T, SERIES, 'f2'))?.available, true);
 
     // A repo failure inside the sweep is isolated: the run still completes.

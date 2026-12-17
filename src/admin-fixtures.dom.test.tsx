@@ -15,10 +15,11 @@
  * ground while the data said another.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, within, waitFor } from '@testing-library/react';
+import { act, screen, within, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AdminFixtures, AdminLeagues, FixtureTable, SCHEDULE_COLS } from './admin';
 import { ApiError } from './api';
+import { fixtureReviewHref } from './fixtureLink';
 import { renderWithProviders } from './test-utils';
 import type { Clash, Club, SeasonCalendar, SeasonRun, Series, TenantConfig } from './types';
 
@@ -1009,6 +1010,16 @@ describe('the "Start a season" launcher — one entry point, routed by league', 
     { id: 'c2', name: 'Club 2', affiliation: 'complete', leagues: ['premier', 'friendlies'] },
   ] as unknown as Club[];
 
+  // Readiness is judged against today: once every block of `seasonCalendar` has ended, the
+  // league needs the operator to renew its dates (league-readiness `calendar-ended`) and is no
+  // longer startable. Pin today inside the calendar so these tests describe a live season and
+  // don't expire with the wall clock. Only Date is faked; userEvent keeps its real timers.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-10-05T08:00:00Z'));
+  });
+  afterEach(() => vi.useRealTimers());
+
   // What belongs to THIS boundary is the routing decision: a ready league can start in the
   // same modal, one without setup is listed disabled with the hand-off to the operator.
   const renderPage = () => ({
@@ -1693,5 +1704,105 @@ describe('approve, duplicate and delete toast success only after the write lands
     await settle();
     expect(toast).not.toHaveBeenCalledWith('Series duplicated');
     expect(toast).not.toHaveBeenCalledWith('Series deleted');
+  });
+});
+
+describe('a "Review result" deep link (?fixture=)', () => {
+  // Monday 5 October 2026: This week would open on the weekend just played (28 Sep week).
+  const result = {
+    homeScore: '150/9 (20)',
+    awayScore: '151/2 (16.4)',
+    summary: 'Tongaat CC won by 8 wickets',
+    winner: 'away',
+    noResult: false,
+    source: 'live',
+    recordedAt: '2026-10-17T16:00:00.000Z',
+    play: null,
+    confirmation: null,
+    changedSinceConfirmed: false,
+  };
+  const played = () =>
+    series({
+      released: true,
+      approved: true,
+      fixtures: [
+        { id: 'f1', round: 1, date: '2026-10-03', time: '10:00', home: 'spartan', away: 'ilembe' },
+        {
+          id: 'f9',
+          round: 3,
+          date: '2026-10-17',
+          time: '13:00',
+          home: 'spartan',
+          away: 'tongaat',
+          result,
+        },
+      ],
+    } as Partial<Series>);
+
+  const renderHub = () =>
+    renderWithProviders(
+      <AdminFixtures
+        clubs={clubs}
+        allSeries={[played()]}
+        onUpdateSeries={vi.fn().mockResolvedValue(undefined)}
+        onDeleteSeries={vi.fn()}
+        onDuplicateSeries={vi.fn()}
+        onSetReleased={vi.fn()}
+        onSetApproved={vi.fn()}
+        toast={vi.fn()}
+        allVenues={[]}
+        allSeasonRuns={[]}
+        allLeagues={[]}
+        tenantConfig={{ structures: [], calendars: [] } as unknown as TenantConfig}
+        onSaveVenue={vi.fn()}
+        onDeleteVenue={vi.fn()}
+        onAllocateVenues={vi.fn()}
+        onCreateSeasonRun={vi.fn()}
+        onPatchSeasonRun={vi.fn()}
+        onDeleteSeasonRun={vi.fn()}
+        onGenerateStageSeries={vi.fn()}
+        onConfirmResult={vi.fn().mockResolvedValue({})}
+        onUnconfirmResult={vi.fn().mockResolvedValue({})}
+      />,
+    );
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    vi.setSystemTime(new Date('2026-10-05T08:00:00Z'));
+  });
+  afterEach(() => vi.useRealTimers());
+
+  it('builds the link the results-posts checklist uses', () => {
+    expect(fixtureReviewHref('s1', 'f9')).toBe('/admin/fixtures?fixture=s1%3Af9');
+  });
+
+  it("opens This week on the fixture's week, marks its row and focuses its confirm", () => {
+    const scroll = vi.spyOn(Element.prototype, 'scrollIntoView');
+    window.history.replaceState(null, '', fixtureReviewHref('s1', 'f9'));
+    renderHub();
+    expect(screen.getByRole('tab', { name: 'This week', selected: true })).toBeTruthy();
+    expect(screen.getByText('Next week')).toBeTruthy();
+    const day = screen.getByRole('region', { name: 'Saturday 17 October' });
+    const row = within(day).getByRole('listitem');
+    expect(row).toHaveClass('fh-focus');
+    expect(scroll).toHaveBeenCalled();
+    const confirm = within(row).getByRole('button', {
+      name: 'Confirm the result of Spartan Sporting CC v Tongaat CC',
+    });
+    expect(confirm).toHaveFocus();
+    // Marked briefly, not for good.
+    act(() => vi.advanceTimersByTime(4000));
+    expect(row).not.toHaveClass('fh-focus');
+    expect(screen.queryByRole('status')).toBeNull();
+    scroll.mockRestore();
+  });
+
+  it('says so gently when the fixture is not there, and opens the usual week', () => {
+    window.history.replaceState(null, '', fixtureReviewHref('s1', 'gone'));
+    renderHub();
+    expect(screen.getByRole('status').textContent).toMatch(/couldn.t find that fixture/i);
+    expect(screen.getByText('Last week')).toBeTruthy();
+    expect(screen.getByRole('region', { name: 'Saturday 3 October' })).toBeTruthy();
+    expect(document.querySelector('.fh-focus')).toBeNull();
   });
 });

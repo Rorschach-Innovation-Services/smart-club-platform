@@ -640,3 +640,82 @@ Passwords never appear in the console, dry-run samples (•••), the manifest
 
 **End of season:** disable every `scorer*@medicoach.co.za` account in MediCoach (POPIA note in
 `docs/guides/popia-compliance.md`).
+
+---
+
+## Appendix — `result_posts_changed_v1` (results posts changed) — NOT YET SUBMITTED
+
+**Email-only until this template is approved in Meta and its registry entry says
+`'registered'`.** Nothing needs doing for the email: it works as soon as the code deploys.
+
+After an admin downloads a weekend's results posts (admin console, **Results posts**), the
+medicoach sync run and office result confirmations re-check that weekend for 7 days. When
+the results behind the downloaded slides change, every admin who downloaded them gets an email
+and, once this template is live, a WhatsApp. Source: `packages/api/src/result-posts-watch.ts`;
+behaviour in [docs/api/result-posts.md](../api/result-posts.md#alerts-results-posts-changed).
+
+| Template purpose      | Registry name (code)      | Sent to                                          | When                                                                    |
+| --------------------- | ------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------- |
+| Results posts changed | `result_posts_changed_v1` | admins who downloaded the weekend's posts (cell) | the posts changed since their download (07:00–20:00 SAST, ≤ 1 per 12 h) |
+
+**Runtime gate:** the `resultPostsChanged` entry's `status` in
+`packages/api/src/notify/whatsapp-templates.ts` is read at runtime. While it is `'pending'` the
+change check never attempts the WhatsApp send: each notice's comm-log row records WhatsApp as
+`skipped` / `template-pending` and the email goes. The sender itself
+(`sendResultPostsChangedWhatsApp`) also throws `WhatsAppTemplatePendingError` until then.
+WhatsApp also needs the tenant's `whatsappInvites` feature on (the default), a link (no
+canonical origin ⇒ `skipped` / `no-link`) and the admin's cell on their user profile
+(`UserProfile.cell`, set by the admin on the Results posts page with `PUT /me/cell`; none ⇒
+`skipped` / `no-cell`).
+
+Category **Utility**, language **English (`en`)**, **body-only** (no header, no buttons).
+
+### Body variables
+
+| Var     | Value                                                            | Sample                                                                     |
+| ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `{{1}}` | recipient's first name (`PUT /me/name`), else "there"            | `Sipho`                                                                    |
+| `{{2}}` | union name (`orgCopy(config).name`)                              | `KZN Coastal`                                                              |
+| `{{3}}` | the weekend                                                      | `Sat 17 – Sun 18 Oct`                                                      |
+| `{{4}}` | the number of changes since the download (a plain number)        | `3`                                                                        |
+| `{{5}}` | link to the admin page (`/admin/result_posts?from=<YYYY-MM-DD>`) | `https://dolphins.club.medicoach.co.za/admin/result_posts?from=2026-10-17` |
+
+`{{1}}`–`{{3}}` are whitespace-collapsed and length-bounded (`cleanParam`); `{{5}}` is built by
+the server from the tenant's canonical origin and is never truncated. The change lines
+themselves (which name players) go in the **email only**, never in the WhatsApp.
+
+### Body copy (submit exactly this)
+
+```
+Hi {{1}},
+
+Update on your {{2}} results posts for {{3}}: the results behind them have changed since you downloaded them.
+
+Number of changes: {{4}}
+
+Review the changes and download the updated slides here: {{5}}
+
+This is an automated service message.
+```
+
+The copy is transaction-anchored (it refers to something the admin did and asks for one
+specific action) so Meta's classifier keeps it **Utility**, not Marketing (the ops-digest v1
+lesson). It does not end on a variable, which Meta rejects. `bodyText` in the registry entry
+must match it character for character.
+
+### Submitting it to Meta (manual, by the WABA owner — not done by code)
+
+1. In **WhatsApp Manager** for the medicoach WABA, go to **Message templates → Create template**.
+2. Category **Utility**, name `result_posts_changed_v1`, language **English (`en`)**.
+3. No header, no footer, no buttons. Paste the body above.
+4. Enter the sample values from the table (Meta needs one per variable) and submit.
+5. When Meta shows it **Active**, note its template id, then in
+   `packages/api/src/notify/whatsapp-templates.ts` change `resultPostsChanged.status` from
+   `'pending'` to `'registered'` (add `metaId`), and deploy. No secret is involved.
+6. If Meta rejects the URL variable, drop `{{5}}`: change `paramCount`/`params`/`bodyText` in the
+   registry and `resultPostsChangedParams` in `whatsapp.ts`. The arity test
+   (`test/whatsapp-template-arity.test.ts`) flags anything you miss.
+
+If Meta approves it as **Marketing**, don't flip it to `'registered'`: the category can't be
+changed, so create `result_posts_changed_v2` with reworded copy instead (as for
+`captains_report_ops_digest_v2`).

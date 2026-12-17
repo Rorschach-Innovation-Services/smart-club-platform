@@ -639,6 +639,37 @@ export const scoutListsListKey = (tenant: string) => ({
   skPrefix: 'LIST#',
 });
 
+/**
+ * Results-posts download watch (docs/api/result-posts.md, change tracking): one item per tenant
+ * and weekend, keyed by the weekend's first day. Holds the download fingerprint (scores and
+ * hashes, never player names), who downloaded (user ids, the latest downloader's email and
+ * name) and the pending change summary (name-free lines). Its own partition so the change check
+ * lists a tenant's recent weekends with one Query; erased with the tenant and the cohort, and
+ * deleted by DynamoDB's TTL 30 days after the weekend stops being watched.
+ */
+export const resultPostsPartitionPk = (tenant: string) => `${tenantPrefix(tenant)}#RESULTPOSTS`;
+
+export const resultPostsWatchKey = (tenant: string, from: string) => ({
+  pk: resultPostsPartitionPk(tenant),
+  sk: `RESULTPOSTS#${from}`,
+});
+
+/** pk + sk-prefix to query every watched weekend in a tenant. */
+export const resultPostsWatchListKey = (tenant: string) => ({
+  pk: resultPostsPartitionPk(tenant),
+  skPrefix: 'RESULTPOSTS#',
+});
+
+/**
+ * Results-posts shared slide edits (headline / highlight / hidden) for one tenant and weekend,
+ * keyed by the weekend's first day. Same partition as the download watches, so tenant erasure
+ * and cohort clear remove both with one Query.
+ */
+export const resultPostsEditsKey = (tenant: string, from: string) => ({
+  pk: resultPostsPartitionPk(tenant),
+  sk: `RESULTPOSTEDITS#${from}`,
+});
+
 /** The medicoach sync puller's cursor (the last `nextCursor` it fully processed). */
 export const syncCursorKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#SYNC`,

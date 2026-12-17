@@ -53,11 +53,11 @@ const MEDICOACH_REVIEW: api.MedicoachPlayerReview = {
   reason: 'medicoach-needs-review',
   message: 'name+dob match at a different institution',
   detectedAt: '2026-10-07T08:00:00.000Z',
-  playerName: 'Sipho Dlamini',
+  playerName: 'Sorin Unrealo',
   dob: '2008-03-14',
   clubName: 'Crusaders CC',
   candidates: [
-    { playerId: 'pl_1', name: 'Sipho Dlamini', dob: '2008-03-14', institutionName: 'Umzinto CC' },
+    { playerId: 'pl_1', name: 'Sorin Unrealo', dob: '2008-03-14', institutionName: 'Umzinto CC' },
     { playerId: 'pl_2', name: 'S. Dlamini', dob: null, institutionName: null },
   ],
 };
@@ -355,8 +355,8 @@ describe('Players panel', () => {
         ...MEDICOACH_REVIEW,
         clubName: 'Crusaders CC',
         candidates: [
-          { playerId: 'pl_1', name: 'Sipho Dlamini', dob: null, institutionName: 'Umzinto CC' },
-          { playerId: 'pl_2', name: 'Sipho Dlamini', dob: null, institutionName: 'crusaders  cc' },
+          { playerId: 'pl_1', name: 'Sorin Unrealo', dob: null, institutionName: 'Umzinto CC' },
+          { playerId: 'pl_2', name: 'Sorin Unrealo', dob: null, institutionName: 'crusaders  cc' },
         ],
       },
     ]);

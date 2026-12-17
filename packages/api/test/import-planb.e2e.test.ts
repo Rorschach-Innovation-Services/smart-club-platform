@@ -31,7 +31,7 @@
  * See docs/runbooks/planb-fixtures-import.md → "Local rehearsal (e2e test)".
  *
  * ── Harness ──────────────────────────────────────────────────────────────────────────────
- * In-process dynalite on port 4627 (next free odd port after progressive-release's 4625).
+ * In-process dynalite on an OS-assigned free port (dynalite-harness `freePort`).
  * The single table is created EXACTLY as src/local/server.ts creates it (pk/sk + gsi1). The
  * raw JSON items are already marshalled, so they are seeded straight through BatchWriteItem.
  * A FRESH table is delete+recreated and re-seeded before EACH scenario (beforeEach), so the
@@ -51,12 +51,13 @@ import os from 'node:os';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
 import type { Series } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 const SHEETS_DIR = process.env.PLANB_SHEETS_DIR;
 const SEED_DIR = process.env.PLANB_SEED_DIR;
 const ENABLED = Boolean(SHEETS_DIR && SEED_DIR);
 
-const DDB_PORT = 4627; // next free ODD port after progressive-release (4625); local-uploads (4623), reps (4621), structure-intake (4619)
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubPlanbE2E';
 const TENANT = 'dolphins';
 const ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -297,7 +298,7 @@ if (!ENABLED) {
   before(async () => {
     ddbMod = await import('@aws-sdk/client-dynamodb');
     const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-    ddbServer = dynalite({ createTableMs: 0 });
+    ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
     await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
     ddb = new ddbMod.DynamoDBClient({
       endpoint: ENDPOINT,

@@ -10,6 +10,7 @@ import {
   operatorAuth,
   setReportNoticeWindow,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -35,7 +36,6 @@ import {
  * residue (the player sync is switched off again, so they are never pushed later).
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 
 const NAME = {

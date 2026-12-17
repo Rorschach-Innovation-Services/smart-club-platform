@@ -161,6 +161,10 @@ import {
   auditKeyId,
   auditClubPointerPrefix,
   auditActorPointerPrefix,
+  resultPostsEditsKey,
+  resultPostsPartitionPk,
+  resultPostsWatchKey,
+  resultPostsWatchListKey,
 } from './keys.js';
 import {
   AUDIT_CAPS,
@@ -210,6 +214,9 @@ import type {
   RegistrationReviewResolution,
   StoredFixtureResult,
   StoredFixtureScorecard,
+  ResultPostsEdits,
+  ResultPostsNoticeDelivery,
+  ResultPostsWatch,
   SyncHealth,
   McAwaitRow,
   McReconcileStamp,
@@ -2557,6 +2564,386 @@ export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
  * can fall under that rule.
  */
 export const scoutPendingPrefix = (tenant: string) => `scouting-pending/${tenant}/`;
+
+// ── Results posts: download watch (RESULTPOSTS#<from>) ──
+
+/** Most downloaders one weekend remembers (the newest are kept). */
+export const RESULT_POSTS_MAX_DOWNLOADERS = 20;
+/** Most change lines kept in `pendingChanges.lines`. */
+export const RESULT_POSTS_MAX_PENDING_LINES = 10;
+/** Days after `watchUntil` that DynamoDB's TTL deletes a download watch (`expiresAt`). */
+export const RESULT_POSTS_WATCH_TTL_DAYS = 30;
+/**
+ * How far back a still-watched weekend can start: `watchUntil` is `to` + 7 days and `to` is at
+ * most 14 days after `from`, so a weekend watched today started at most 21 days ago (+1 spare).
+ */
+export const RESULT_POSTS_WATCH_LOOKBACK_DAYS = 22;
+
+/** The watch's TTL (epoch seconds): RESULT_POSTS_WATCH_TTL_DAYS after `watchUntil`. */
+function resultPostsWatchExpiresAt(watchUntil: string): number | undefined {
+  const ms = Date.parse(watchUntil);
+  if (!Number.isFinite(ms)) return undefined;
+  return Math.floor(ms / 1000) + RESULT_POSTS_WATCH_TTL_DAYS * 24 * 60 * 60;
+}
+
+export async function getResultPostsWatch(
+  tenant: string,
+  from: string,
+): Promise<ResultPostsWatch | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: resultPostsWatchKey(tenant, from) }),
+  );
+  return stripKeys<ResultPostsWatch>(res.Item);
+}
+
+/**
+ * Record a download: replace the fingerprint, add the downloader (de-duplicated, newest last,
+ * capped), set `watchUntil` and the TTL (`expiresAt`, RESULT_POSTS_WATCH_TTL_DAYS later), and
+ * clear the pending changes, the handled mark and the notified signatures (they were about the
+ * previous fingerprint: the same change against the new baseline is news again). The per-
+ * recipient `lastNotifiedAt` (the 12-hour throttle) and the notices' comm log are kept.
+ * Read-modify-write guarded by `rev`, retried on a concurrent download.
+ */
+export async function putResultPostsDownload(
+  tenant: string,
+  d: Pick<
+    ResultPostsWatch,
+    'from' | 'to' | 'fingerprint' | 'downloadedAt' | 'downloadedBy' | 'watchUntil'
+  >,
+): Promise<ResultPostsWatch> {
+  for (let attempt = 0; ; attempt++) {
+    const prev = await getResultPostsWatch(tenant, d.from);
+    const downloaders = [
+      ...(prev?.downloaders ?? []).filter((s) => s !== d.downloadedBy.sub),
+      d.downloadedBy.sub,
+    ].slice(-RESULT_POSTS_MAX_DOWNLOADERS);
+    const expiresAt = resultPostsWatchExpiresAt(d.watchUntil);
+    const next: ResultPostsWatch = {
+      ...(prev?.lastNotifiedAt ? { lastNotifiedAt: prev.lastNotifiedAt } : {}),
+      // The notices' comm log outlives a new baseline (it records what was sent, not the diff).
+      ...(prev?.notices?.length ? { notices: prev.notices } : {}),
+      from: d.from,
+      to: d.to,
+      fingerprint: d.fingerprint,
+      downloadedAt: d.downloadedAt,
+      downloadedBy: d.downloadedBy,
+      downloaders,
+      watchUntil: d.watchUntil,
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      rev: (prev?.rev ?? 0) + 1,
+    };
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          Item: { ...next, ...resultPostsWatchKey(tenant, d.from) },
+          ...(prev
+            ? { ConditionExpression: 'rev = :r', ExpressionAttributeValues: { ':r': prev.rev } }
+            : { ConditionExpression: 'attribute_not_exists(pk)' }),
+        }),
+      );
+      return next;
+    } catch (err) {
+      if (!isCcf(err) || attempt >= 4) throw err;
+    }
+  }
+}
+
+/** Every download watch in a tenant (all weekends, final ones included). */
+export async function listResultPostsWatches(tenant: string): Promise<ResultPostsWatch[]> {
+  const { pk, skPrefix } = resultPostsWatchListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  return items.map((i) => stripKeys<ResultPostsWatch>(i)!);
+}
+
+/**
+ * The weekends still watched at `nowIso` (`watchUntil >= now`), oldest first. Reads only the
+ * weekends that could still be watched (sort key from RESULT_POSTS_WATCH_LOOKBACK_DAYS ago),
+ * not every download ever made.
+ */
+export async function listWatchedResultPosts(
+  tenant: string,
+  nowIso: string,
+): Promise<ResultPostsWatch[]> {
+  const { pk, skPrefix } = resultPostsWatchListKey(tenant);
+  const since = new Date(Date.parse(nowIso));
+  since.setUTCDate(since.getUTCDate() - RESULT_POSTS_WATCH_LOOKBACK_DAYS);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND sk BETWEEN :lo AND :hi',
+    ExpressionAttributeValues: {
+      ':p': pk,
+      ':lo': `${skPrefix}${since.toISOString().slice(0, 10)}`,
+      ':hi': `${skPrefix}\uffff`,
+    },
+  });
+  return items.map((i) => stripKeys<ResultPostsWatch>(i)!).filter((w) => w.watchUntil >= nowIso);
+}
+
+/**
+ * Store the latest check's change summary (null clears it). `pending.lines` must name no
+ * player (the diff's `stored` lines). Conditional on the watch still holding the fingerprint
+ * downloaded at `downloadedAt`: a check that raced a new download must not pin the old diff on
+ * the new fingerprint. Clears `checkDue` too unless `keepCheckDue` (a notice still to be sent:
+ * the caller clears it with `clearResultPostsCheckDue` once the notice step is done). Returns
+ * false when the condition failed (or the weekend has no watch).
+ */
+export async function setResultPostsPendingChanges(
+  tenant: string,
+  from: string,
+  downloadedAt: string,
+  pending: { count: number; lines: string[]; signature: string; checkedAt: string } | null,
+  opts: { keepCheckDue?: boolean } = {},
+): Promise<boolean> {
+  const removeCheckDue = opts.keepCheckDue ? '' : ' REMOVE checkDue';
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultPostsWatchKey(tenant, from),
+        ConditionExpression: 'attribute_exists(pk) AND downloadedAt = :d',
+        // A check clears `checkDue` (a skipped check's marker): this one ran.
+        ...(pending
+          ? {
+              UpdateExpression: `SET pendingChanges = :p${removeCheckDue}`,
+              ExpressionAttributeValues: {
+                ':d': downloadedAt,
+                ':p': { ...pending, lines: pending.lines.slice(0, RESULT_POSTS_MAX_PENDING_LINES) },
+              },
+            }
+          : {
+              UpdateExpression: opts.keepCheckDue
+                ? 'REMOVE pendingChanges'
+                : 'REMOVE pendingChanges, checkDue',
+              ExpressionAttributeValues: { ':d': downloadedAt },
+            }),
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Flag a weekend whose change check was skipped for lack of time ("Sync now" deadline): the
+ * next cron run re-checks it even when it pulled nothing. Conditional on the same download
+ * still being stored; false otherwise.
+ */
+export async function markResultPostsCheckDue(
+  tenant: string,
+  from: string,
+  downloadedAt: string,
+  at: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultPostsWatchKey(tenant, from),
+        UpdateExpression: 'SET checkDue = :at',
+        ConditionExpression: 'attribute_exists(pk) AND downloadedAt = :d',
+        ExpressionAttributeValues: { ':d': downloadedAt, ':at': at },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Clear `checkDue` once a check AND its notice step finished (`setResultPostsPendingChanges`
+ * with `keepCheckDue` left it). Conditional on the same download; false otherwise.
+ */
+export async function clearResultPostsCheckDue(
+  tenant: string,
+  from: string,
+  downloadedAt: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultPostsWatchKey(tenant, from),
+        UpdateExpression: 'REMOVE checkDue',
+        ConditionExpression: 'attribute_exists(pk) AND downloadedAt = :d',
+        ExpressionAttributeValues: { ':d': downloadedAt },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** Most rows the results-posts notices' comm log keeps (`ResultPostsWatch.notices`). */
+export const RESULT_POSTS_MAX_NOTICES = 60;
+
+/**
+ * Claim a results-posts change notice BEFORE sending it: record, per recipient about to be
+ * notified, when (`lastNotifiedAt`) and which signature (`notifiedSignatures`), and — once no
+ * recipient is still held — the weekend's `lastNotifiedSignature`. Guarded by the `rev` and
+ * `downloadedAt` the caller read, and bumps `rev`: of two checks racing (the cron and an
+ * admin's confirmation) only one wins, so nobody gets the same notice twice. False when the
+ * guard failed (another check or a new download got there first); the caller sends nothing.
+ */
+export async function claimResultPostsNotice(
+  tenant: string,
+  from: string,
+  guard: { rev: number; downloadedAt: string },
+  claim: {
+    lastNotifiedAt: Record<string, string>;
+    notifiedSignatures: Record<string, string>;
+    lastNotifiedSignature?: string;
+  },
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultPostsWatchKey(tenant, from),
+        UpdateExpression:
+          'SET lastNotifiedAt = :at, notifiedSignatures = :ns, rev = rev + :one' +
+          (claim.lastNotifiedSignature ? ', lastNotifiedSignature = :s' : ''),
+        ConditionExpression: 'attribute_exists(pk) AND rev = :r AND downloadedAt = :d',
+        ExpressionAttributeValues: {
+          ':at': claim.lastNotifiedAt,
+          ':ns': claim.notifiedSignatures,
+          ':one': 1,
+          ':r': guard.rev,
+          ':d': guard.downloadedAt,
+          ...(claim.lastNotifiedSignature ? { ':s': claim.lastNotifiedSignature } : {}),
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/**
+ * Append a notice's delivery rows to the weekend's comm log (`notices`), keeping the newest
+ * RESULT_POSTS_MAX_NOTICES. Read-modify-write on `rev` (retried); best-effort for the caller —
+ * the messages already went. False when the weekend has no watch any more.
+ */
+export async function appendResultPostsNotices(
+  tenant: string,
+  from: string,
+  rows: ResultPostsNoticeDelivery[],
+): Promise<boolean> {
+  if (!rows.length) return true;
+  for (let attempt = 0; ; attempt++) {
+    const prev = await getResultPostsWatch(tenant, from);
+    if (!prev) return false;
+    const notices = [...(prev.notices ?? []), ...rows].slice(-RESULT_POSTS_MAX_NOTICES);
+    try {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: resultPostsWatchKey(tenant, from),
+          UpdateExpression: 'SET notices = :n, rev = rev + :one',
+          ConditionExpression: 'attribute_exists(pk) AND rev = :r',
+          ExpressionAttributeValues: { ':n': notices, ':one': 1, ':r': prev.rev },
+        }),
+      );
+      return true;
+    } catch (err) {
+      if (!isCcf(err) || attempt >= 4) throw err;
+    }
+  }
+}
+
+/**
+ * Mark `signature` as handled (the in-app dot clears). Bumps `rev`, so a change check that read
+ * the watch before this and is about to claim a notice loses its claim (`claimResultPostsNotice`
+ * is guarded on `rev`): nobody is alerted about changes an admin already handled. False when
+ * the weekend has no watch.
+ */
+export async function markResultPostsHandled(
+  tenant: string,
+  from: string,
+  signature: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: resultPostsWatchKey(tenant, from),
+        UpdateExpression: 'SET handledSignature = :s, rev = rev + :one',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':s': signature, ':one': 1 },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+// ── Results posts: shared slide edits (RESULTPOSTEDITS#<from>) ──
+
+export async function getResultPostsEdits(
+  tenant: string,
+  from: string,
+): Promise<ResultPostsEdits | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: resultPostsEditsKey(tenant, from) }),
+  );
+  return stripKeys<ResultPostsEdits>(res.Item);
+}
+
+/**
+ * Write a weekend's edits, guarded on the rev the caller read (`expectedRev` 0 ⇒ none stored
+ * yet). The stored item gets `rev: expectedRev + 1`. False when another write got there first
+ * (the caller re-reads: retries or answers 409).
+ */
+export async function putResultPostsEdits(
+  tenant: string,
+  edits: Omit<ResultPostsEdits, 'rev'>,
+  expectedRev: number,
+): Promise<ResultPostsEdits | null> {
+  const next: ResultPostsEdits = { ...edits, rev: expectedRev + 1 };
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...next, ...resultPostsEditsKey(tenant, edits.from) },
+        ...(expectedRev > 0
+          ? { ConditionExpression: 'rev = :r', ExpressionAttributeValues: { ':r': expectedRev } }
+          : { ConditionExpression: 'attribute_not_exists(pk)' }),
+      }),
+    );
+    return next;
+  } catch (err) {
+    if (isCcf(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Every key in a tenant's results-posts partition — download watches (RESULTPOSTS#) and shared
+ * slide edits (RESULTPOSTEDITS#) — for tenant erasure and cohort clear.
+ */
+async function listResultPostsKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p',
+    ExpressionAttributeValues: { ':p': resultPostsPartitionPk(tenant) },
+    ProjectionExpression: 'pk, sk',
+  });
+  return items.map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
+}
 
 /** The puller's cursor, or null before the first pull (⇒ a full resync). */
 export async function getSyncCursor(tenant: string): Promise<string | null> {
@@ -10152,6 +10539,88 @@ export async function stampFirstLogin(sub: string): Promise<void> {
 }
 
 /**
+ * Set (or, with null, remove) a user's own `cell` on the USER# META item, touching no other
+ * attribute, so a concurrent membership write is never overwritten. Returns false when the
+ * user has no stored profile (nothing is written; the caller creates one).
+ */
+/**
+ * Set (or with null, remove) a user's own display name (`PUT /me/name`). Touches only `name`,
+ * so a concurrent membership edit is never overwritten. False when the profile doesn't exist.
+ */
+export async function setUserName(sub: string, name: string | null): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(sub),
+        ...(name
+          ? {
+              UpdateExpression: 'SET #n = :n',
+              ExpressionAttributeNames: { '#n': 'name' },
+              ExpressionAttributeValues: { ':n': name },
+            }
+          : { UpdateExpression: 'REMOVE #n', ExpressionAttributeNames: { '#n': 'name' } }),
+        ConditionExpression: 'attribute_exists(pk)',
+      }),
+    );
+    return true;
+  } catch (err) {
+    if ((err as Error)?.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Merge walkthrough "seen" flags into a user's own `onboardingSeen` (`PATCH /me`). Writes only
+ * that map, conditioned on the profile existing, so it never recreates a deleted (removed or
+ * erased) profile, never re-adds tenant markers and never overwrites a concurrent membership
+ * edit. Returns the profile as stored after the write, or null when there is no profile.
+ */
+export async function mergeUserOnboardingSeen(
+  sub: string,
+  seen: Record<string, boolean>,
+): Promise<UserProfile | null> {
+  const existing = await getUser(sub);
+  if (!existing) return null;
+  const merged = { ...(existing.onboardingSeen ?? {}), ...seen };
+  try {
+    const res = await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(sub),
+        UpdateExpression: 'SET onboardingSeen = :s',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':s': merged },
+        ReturnValues: 'ALL_NEW',
+      }),
+    );
+    return stripKeys<UserProfile>(res.Attributes);
+  } catch (err) {
+    if ((err as Error)?.name === 'ConditionalCheckFailedException') return null;
+    throw err;
+  }
+}
+
+export async function setUserCell(sub: string, cell: string | null): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userKey(sub),
+        ...(cell
+          ? { UpdateExpression: 'SET cell = :c', ExpressionAttributeValues: { ':c': cell } }
+          : { UpdateExpression: 'REMOVE cell' }),
+        ConditionExpression: 'attribute_exists(pk)',
+      }),
+    );
+    return true;
+  } catch (err) {
+    if ((err as Error)?.name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
  * Count a tenant's admins from the AUTHORITATIVE source (each user's `memberships`,
  * never the possibly-stale marker `role`) and write it to CONFIG.adminCount. Used to
  * lazily backfill the counter on legacy tenants before the lockout guard runs, and as
@@ -10539,6 +11008,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   // Scorecards (FIXSCORECARD#) carry player names and hang off the same results.
   add('scorecards', ...(await listFixtureScorecardKeys(tenant)));
   add('medicoach sync', ...(await listSyncPartitionKeys(tenant)));
+  // Results-posts download watches and shared edits (RESULTPOSTS#, RESULTPOSTEDITS#) hold
+  // downloader user ids, emails and names.
+  add('results posts', ...(await listResultPostsKeys(tenant)));
   // Umpires carry contact details; officials are per-fixture rows. Neither is in a club
   // partition or the series listing, so enumerate both explicitly.
   add('umpires / officials', ...(await listUmpireAndOfficialsKeys(tenant)));
@@ -10746,6 +11218,8 @@ export async function clearCohort(tenant: string): Promise<number> {
   // Scorecards (FIXSCORECARD#) carry player names and hang off the same results.
   for (const k of await listFixtureScorecardKeys(tenant)) keys.push(k);
   for (const k of await listSyncPartitionKeys(tenant)) keys.push(k);
+  // Results-posts download watches fingerprint the fixtures being cleared.
+  for (const k of await listResultPostsKeys(tenant)) keys.push(k);
   // Officials hang off the series being cleared; the umpire registry itself is union data,
   // not cohort data, so it stays.
   for (const o of await listFixtureOfficials(tenant))

@@ -10,6 +10,9 @@ The KZNCU T20 Premier Men/Women matches are scored on cricketpvcms.co.za, not Ma
 the 10 scorecards of 18 Oct come from the scraped workbook. The import stores them as
 FIXSCORECARD rows (`medicoachMatchId: csa-…`, `terminal: true` — the sync never fetches over
 them) so the report form shows the card and requires the captain's confirm/correction answer.
+The import now also stores each match's result. See
+[csa-premier-import.md](csa-premier-import.md) for the result rules, `--overwrite-results` and
+the re-run for these dates.
 
 ```bash
 # Dry run — expect TEAM_ALIASES gaps on the first pass (hard stop, nothing written):

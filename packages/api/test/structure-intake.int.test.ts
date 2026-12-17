@@ -16,10 +16,10 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import ExcelJS from 'exceljs';
 import type { Club, League, RequiredDoc, Series } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
-// Port distinct from every other *.int.test.ts (next free after roster-intake's 4617).
-const DDB_PORT = 4619;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubStructureIntakeTest';
 process.env.TABLE_NAME = TABLE;
 process.env.DYNAMO_ENDPOINT = `http://localhost:${DDB_PORT}`;
@@ -91,7 +91,7 @@ async function buildStructureWorkbookBase64(): Promise<string> {
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

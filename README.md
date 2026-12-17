@@ -42,11 +42,19 @@ VITE_DEFAULT_TENANT=dolphins
 
 ```bash
 npm run dev:local        # local API + dynalite (:3333) AND the SPA (:3201), BLANK cohort
-npm run dev:local:demo   # same, but pre-loads 14 sample clubs + 2 series to click through
+npm run dev:local:demo   # same, plus 14 sample clubs, 2 series and a results-posts weekend
 ```
 
 (Starts both together and stops both on Ctrl-C. To run just the API: `npm --prefix
-packages/api run dev:local`.) Open the SPA, pick **Administrator** (or **Club rep** + club
+packages/api run dev:local`.) To run a second stack next to one already on the default ports
+(another worktree, say), move it with `LOCAL_API_PORT`, `LOCAL_DDB_PORT` and `VITE_PORT`:
+
+```bash
+LOCAL_API_PORT=3433 LOCAL_DDB_PORT=4767 VITE_PORT=3301 npm run dev:local:demo
+```
+
+The SPA follows `LOCAL_API_PORT` unless `VITE_API_URL` is set in the environment. The results-posts
+e2e suite does this itself (`e2e/result-posts/README.md`). Open the SPA, pick **Administrator** (or **Club rep** + club
 ids) — no email/OTP. Tenants start **blank** (like production) — onboard a club to begin; use
 `dev:local:demo` if you want the sample cohort. Data persists within a run and resets when you
 restart (dynalite is in-memory); uploads are stubbed (no S3).
@@ -105,6 +113,11 @@ npx sst shell --stage dev -- npm --prefix packages/api run bootstrap-operator --
   register plus CSVs the operator uploads. See
   [ADR 0025](docs/architecture/0025-operator-scouting.md) and the
   [operator guide](docs/guides/scouting.md).
+- **Weekend results posts.** Union admins turn a weekend's results, logs and top performers
+  into ready-to-post 1080 × 1080 images (Union office → Results posts), built from the latest
+  synced data and drawn in the browser with a per-client template. See
+  [ADR 0026](docs/architecture/0026-result-posts.md) and
+  [adding a template](docs/guides/result-post-templates.md).
 
 ## Project layout
 
