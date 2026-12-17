@@ -4,7 +4,7 @@
 // line can cancel it in Firefox/Safari).
 import type { Club, PlayerRegistration, PlayerStatus } from './types';
 
-function downloadXlsx(buf: BlobPart, filename: string) {
+export function downloadXlsx(buf: BlobPart, filename: string) {
   const blob = new Blob([buf], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });

@@ -503,6 +503,45 @@ describe('medicoach scorecard fetch', () => {
     assert.equal(await repo.getFixtureScorecard(T, SERIES, 'f1'), null);
   });
 
+  test('malformed optional detail (balls, perOver, dots) is dropped alone; the card is stored', async () => {
+    const inn = innings();
+    const sent = [
+      {
+        ...inn[0],
+        batters: [{ ...inn[0].batters[0], dots: 'many' }],
+        bowlers: [{ ...inn[0].bowlers[0], dots: 9 }],
+        perOver: [[0, 7, 0]], // over numbers are 1-based
+        // An older build: names in the batter / bowler slots.
+        balls: [[0, 1, 'A Batter', 'C Bowler', 4, '', 0, 0, 3]],
+      },
+    ];
+    cards = {
+      'pma-1': [200, { available: true, matchId: 'pma-1', matchState: 'Won', innings: sent }],
+    };
+    pages = [page('c1', [change('f1', result())])];
+    await pull();
+    const card = await repo.getFixtureScorecard(T, SERIES, 'f1');
+    assert.equal(card?.available, true);
+    const stored = card?.innings?.[0] as Record<string, unknown> & (typeof inn)[0];
+    assert.equal(stored.balls, undefined);
+    assert.equal(stored.perOver, undefined);
+    assert.equal((stored.batters[0] as Record<string, unknown>).dots, undefined);
+    // Valid detail is kept; batting and bowling intact.
+    assert.equal((stored.bowlers[0] as Record<string, unknown>).dots, 9);
+    assert.deepEqual(
+      { ...stored.batters[0], dots: undefined },
+      { ...inn[0].batters[0], dots: undefined },
+    );
+    assert.equal(stored.totalRuns, 184);
+    // One warning naming the fields and the fixture — never a player name.
+    const warn = logs.join('\n');
+    assert.match(warn, /f1/);
+    assert.match(warn, /innings\[0\]\.balls/);
+    assert.match(warn, /innings\[0\]\.perOver/);
+    assert.match(warn, /innings\[0\]\.batters\[0\]\.dots/);
+    assert.doesNotMatch(warn, /Batter|Bowler/);
+  });
+
   test('import results never fetch, in the pull or the sweep', async () => {
     cards = { 'pma-1': available('pma-1') };
     pages = [page('c1', [change('f1', result({ source: 'import' }))])];

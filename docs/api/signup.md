@@ -77,12 +77,40 @@ Behaviour:
   membership untouched (admins already see every club).
 - **Replay:** re-submitting the same club name with the same email returns
   `200 { clubId, replayed: true }` instead of an error (covers double-clicks and retries) —
-  the page routes the rep to sign-in.
+  the page routes the rep to sign-in. A replay re-ensures the account and membership, writes
+  no club and no audit row.
 - **Name collision:** the same name (or a name that slugs to the same id) submitted by a
   _different_ email is `409` with `code: "name_taken"` — the rep must choose another name;
   they are **not** sent to sign-in.
 - **Abuse:** the unguessable, admin-revocable token is the gate, backed by a per-token
   hourly rate cap. No TTL — rotation is an admin action.
+- **Link revoked mid-request:** after its writes the route checks the token again, on a first
+  signup and on a replay alike. If it was revoked meanwhile (a tenant erasure revokes it
+  first; an admin revoke or rotation does too), the request undoes what it wrote and answers
+  `410`, with no audit row:
+  - a first signup deletes the club it created; a replay leaves the club alone (an earlier
+    request created it, and the erasure deletes it);
+  - the membership change is undone by what it was. A new `USER#` record (no record existed,
+    e.g. the erasure had just deleted the chair's) is deleted along with its Cognito account.
+    A new membership on an existing record is dropped, and the user keeps their memberships
+    in other unions. A club appended to an existing rep membership in this union is taken
+    off it, and their other clubs are meant to stay. An admin's membership, or one that
+    already held the club, was not changed and is left as is.
+  - limit: `ensureSignupMembership` and the undo are unguarded read-modify-writes of the
+    `USER#` record. During a tenant erasure, a signup that reads the record in the
+    milliseconds before the erasure deletes or rewrites it can write it back, so a
+    membership can be resurrected. Rerunning the erasure removes it; this is a limit, not a
+    guarantee that other clubs or the erasure's removals always stand.
+  - if an admin rotates the link while a chair's replay is in flight, the replay is undone
+    and answers `410` like any other. When the replay was restoring the chair's missing
+    membership, that write is undone: the club stays without a rep who can sign in, and the
+    union must invite the chair (Team & Access). A chair whose membership already held the
+    club keeps it.
+- **Re-check read fails:** if the second token read itself fails (a DynamoDB error), the
+  request answers `500` and keeps what it wrote. A first signup still records its audit row
+  for the club (`club.signup`, outcome `failed`), because a retry takes the replay path,
+  which writes no audit row. A replay keeps the membership it wrote and writes no audit row
+  either (the club's trail is unchanged).
 
 ```
 201 → { clubId, clubName, email }
@@ -90,5 +118,6 @@ Behaviour:
 400 → missing/invalid fields, bad district, empty-slug name, consent not given
 404 → invalid/revoked token or erased tenant
 409 → { error, code: "name_taken" }
+410 → "this sign-up link is no longer valid": revoked while the request ran; nothing kept
 429 → too many signups this hour — retry later
 ```
