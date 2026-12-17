@@ -685,6 +685,17 @@ describe('the data page', () => {
     expect(screen.getByLabelText('Choose CSV files')).toBeInTheDocument();
   });
 
+  it('explains the franchise rule as it is read: words before the name, gender words after', async () => {
+    renderAt('/platform/tenants/acme/scouting/data');
+    const field = (await screen.findByLabelText('Franchise')).closest('.field') as HTMLElement;
+    expect(field).toHaveTextContent('Sponsor or region words may come before the name');
+    expect(field).toHaveTextContent('only Men, Women or Cricket after it');
+    expect(field).toHaveTextContent(
+      'A sides, age groups, academies and clubs never count (“Lions A”, “Lions U19”, “Western Province Cricket Club”)',
+    );
+    expect(field).not.toHaveTextContent('Western Province Pro');
+  });
+
   it('opens at the settings, the franchise field focused, from Professional team', async () => {
     renderAt('/platform/tenants/acme/scouting/data#scouting-settings');
     const franchise = await screen.findByLabelText('Franchise');

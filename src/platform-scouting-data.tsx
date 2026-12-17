@@ -967,7 +967,7 @@ function SettingsCard({
       <SettingsField
         id="sc-franchise"
         label="Franchise"
-        help="The franchise's name as it appears in pro scorecard team names, matched as whole words in any case (“Lions” matches DP World Lions; “Western Province” matches Western Province Pro). Empty: no pro squad is treated as the client's."
+        help="The franchise's name as it appears in pro scorecard team names, matched as whole words in any case. Sponsor or region words may come before the name, and only Men, Women or Cricket after it (“Lions” matches DP World Lions and Lions Women). A sides, age groups, academies and clubs never count (“Lions A”, “Lions U19”, “Western Province Cricket Club”). Empty: no pro squad is treated as the client's."
         error={errors.franchise}
         suggest={
           <Suggestions

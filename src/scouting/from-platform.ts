@@ -547,11 +547,15 @@ const hasFranchiseSide = (m: ProMatch, franchise?: string | null): franchise is 
  * (opponentIdentity: "Six Gun Grill Titans" is "Titans", "Titans Cricket Club" is "Titans"),
  * the first innings' batting side too; a marker still makes another side ("Titans A" is neither
  * the Titans nor the Warriors A). Otherwise every side is its whole name, gender and trailing
- * club words aside (sideIdentity).
+ * club words aside (sideIdentity). The loose reading leans on the first innings agreeing: when
+ * either copy has no innings, the opponent must match by its whole name (sideIdentity), so
+ * "Eastern Storm" is never "Western Storm" on a card without innings.
  */
 export const sameProGame = (a: ProMatch, b: ProMatch, franchise?: string | null) => {
   if (a.date !== b.date || a.gender !== b.gender) return false;
-  const loose = hasFranchiseSide(a, franchise) && hasFranchiseSide(b, franchise);
+  const ia = a.innings?.[0];
+  const ib = b.innings?.[0];
+  const loose = !!ia && !!ib && hasFranchiseSide(a, franchise) && hasFranchiseSide(b, franchise);
   const who = (name: string) =>
     franchise && isFranchiseSide(name, franchise)
       ? `franchise:${phraseKey(franchise)}`
@@ -560,8 +564,6 @@ export const sameProGame = (a: ProMatch, b: ProMatch, franchise?: string | null)
         : sideIdentity(name);
   const teams = (m: ProMatch) => [who(m.home), who(m.away)].sort().join(' v ');
   if (teams(a) !== teams(b)) return false;
-  const ia = a.innings?.[0];
-  const ib = b.innings?.[0];
   if (!ia || !ib) return true;
   return who(ia.bat) === who(ib.bat) && Math.abs(ia.total - ib.total) <= 6;
 };

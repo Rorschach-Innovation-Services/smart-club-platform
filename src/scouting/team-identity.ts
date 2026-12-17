@@ -5,16 +5,23 @@
  *
  * The franchise is its phrase ("Lions", "Western Province") as whole words, case, accents and
  * punctuation ignored. Words before the phrase may be anything: sponsors and regions come and go
- * ("DP World", "Hollywoodbets", "Central Gauteng"). Words after it may only be gender words or
- * "Cricket". Anything else after it ("A", "II", "Cubs", "U19", "Academy", "CC", "Club", "XI",
+ * ("DP World", "Hollywoodbets", "Central Gauteng"). Words after it may only be gender words (women's
+ * or men's) or "Cricket". Anything else after it ("A", "II", "Cubs", "U19", "Academy", "CC", "Club", "XI",
  * "Landbou"…) is another side, and an age marker anywhere makes it an age-group side. Any side
  * that isn't the franchise is its whole name (gender and trailing club words aside), never a
  * single word of it: "Lions A" and "Titans A" are two sides, not two "A"s.
  */
 import type { Gender } from './pro-scorecards';
 
-/** Gender words a franchise's own side may carry after its name ("Lions Women's", "Lions (W)"). */
-const GENDER_WORDS = new Set(['women', 'womens', 'ladies', 'female', 'w']);
+/** Women's words a franchise's own side may carry after its name ("Lions Women's", "Lions (W)"). */
+const WOMEN_WORDS = new Set(['women', 'womens', 'ladies', 'female', 'w']);
+/**
+ * Men's words a franchise's own side may carry after its name ("Lions Men", "Lions Men's"). Kept
+ * apart from the women's: they never make a game a women's game.
+ */
+const MEN_WORDS = new Set(['men', 'mens', 'male']);
+/** Gender words of either kind: dropped when reading who a side is. */
+const GENDER_WORDS = new Set([...WOMEN_WORDS, ...MEN_WORDS]);
 /** Words that may follow the phrase and leave it the franchise. */
 const TAIL_OK = new Set([...GENDER_WORDS, 'cricket']);
 /** Club words dropped from the end of a name when comparing opponents ("Titans Cricket Club"). */
@@ -91,7 +98,7 @@ const isMarker = (w: string) => MARKER_WORDS.has(w) || /^\d+$/.test(w) || /^u\d{
 /**
  * True when `name` is the side `phrase` names: the phrase as whole words, anything before it,
  * only gender words or "Cricket" after it, and no age marker anywhere. "DP World Lions", "Vitamin
- * D Lions", "Lions Women's" and "Titans Cricket" are franchises; "Lions A", "Lions U-19",
+ * D Lions", "Lions Women's", "Lions Men" and "Titans Cricket" are franchises; "Lions A", "Lions U-19",
  * "Lions Cubs", "Western Province Cricket Club" and "Boland Landbou" are not.
  */
 export function isFranchiseSide(name: string, phrase: string): boolean {
@@ -107,7 +114,10 @@ export function isFranchiseSide(name: string, phrase: string): boolean {
   return false;
 }
 
-/** The words of a name with gender words and trailing club words dropped, in their own case. */
+/**
+ * The words of a name with gender words (women's and men's) and trailing club words dropped, in
+ * their own case.
+ */
 function bareWords(name: string): string[] {
   const words = name
     .replace(/\((w)\)/gi, ' ')
@@ -165,29 +175,33 @@ export function sideIdentity(name: string, franchise?: string | null): string {
 
 /**
  * Who an opponent is, loosely, for telling whether two copies of one game are the same game once
- * the date, gender, franchise and first innings already agree: its own word when it has one
- * (candidatePhrase: "Six Gun Grill Titans" and "Titans" are "titans"; "Coastal Kestrels" is
- * "kestrels"), else its whole name less gender and trailing club words (sideIdentity: "Titans
- * Cricket Club" and "Kestrels CC" are "titans" and "kestrels"). A side ending in a marker has no
- * own word, so "Titans A" stays "titans a": never the Titans, never the Warriors A.
+ * the date, gender, franchise and first innings already agree: its own word when it has one,
+ * read from the name less gender and trailing club words (candidatePhrase: "Six Gun Grill
+ * Titans" and "Titans" are "titans"; "Coastal Kestrels" is "kestrels"; "Old Edwardians CC" and
+ * "Old Edwardians" are both "edwardians"; "Titans Men" is "titans"), else its whole name less
+ * gender and trailing club words (sideIdentity). A side ending in a marker has no own word, so
+ * "Titans A" stays "titans a": never the Titans, never the Warriors A.
  */
 export function opponentIdentity(name: string): string {
-  const phrase = candidatePhrase(name);
+  const phrase = candidatePhrase(bareWords(name).join(' '));
   return phrase ? nameWords(phrase).join(' ') : sideIdentity(name);
 }
 
-const WOMEN_TEAM = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b|\(w\)/i;
+const WOMEN_TEAM = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b|\(w\)|(?:^|\s)w\s*$/i;
+const MEN_TEAM = /\b(?:men|mens|men['’]s|male)\b/i;
 const WOMEN_COMPETITION = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b/i;
 const MEN_COMPETITION = /\b(?:men|mens|men['’]s|boys?|mixed)\b/i;
 
 /**
  * A professional game's gender, one rule for uploads and synced cards: a team name that says
- * women ("Lions Women", "Lions (W)", "Lions Girls U19") decides; otherwise a competition name
- * (series, league, division) that says women and not also men ("Women's T20" yes; "Men & Women
- * Premier League" no); otherwise men.
+ * women ("Lions Women", "Lions (W)", "Lions W", "Lions Girls U19") decides; then a team name
+ * that says men ("Lions Men") makes it men; otherwise a competition name (series, league,
+ * division) that says women and not also men ("Women's T20" yes; "Men & Women Premier League"
+ * no); otherwise men.
  */
 export function genderOfTeamOrCompetition(teams: string[], competitions: string[] = []): Gender {
   if (teams.some((t) => WOMEN_TEAM.test(t))) return 'women';
+  if (teams.some((t) => MEN_TEAM.test(t))) return 'men';
   if (competitions.some((c) => WOMEN_COMPETITION.test(c) && !MEN_COMPETITION.test(c)))
     return 'women';
   return 'men';

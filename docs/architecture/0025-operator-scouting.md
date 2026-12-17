@@ -220,10 +220,15 @@ two sides, either way round, the franchise by its phrase whatever the sponsor (a
 named like it: "Hawks CC" is not the Hawks); and, as the uploader's `sameGame`, the first
 innings by the same side within 6 runs when both have one). When both copies have the franchise
 as a side, the rest already agrees so closely that the opponent, and the first innings' batting
-side, are read loosely (`opponentIdentity`): by its own word (`candidatePhrase`), else its whole
+side, are read loosely (`opponentIdentity`): by its own word (`candidatePhrase` of the name less
+gender and trailing club words, so "Old Edwardians CC" is "Old Edwardians"), else its whole
 name less gender words and a trailing "CC" / "Club" / "Cricket Club" — "Six Gun Grill Titans" is
 "Titans", "Titans Cricket Club" is "Titans", "Kestrels CC" is "Kestrels", while a name ending in
-a marker has no own word, so "Titans A" is neither "Titans" nor "Warriors A". Otherwise every
+a marker has no own word, so "Titans A" is neither "Titans" nor "Warriors A". The loose reading
+needs the first innings: when either copy has none, the opponent matches by `sideIdentity`
+only. Gender words are women's ("Women", "(W)", a trailing "W") and men's ("Men", "Men's",
+"Male"); both may follow the franchise and are dropped when reading a side, and only the
+women's make a game a women's game. Otherwise every
 side is its whole name less gender and trailing club words (`sideIdentity`). A synced card corrected after the upload by more than 6 runs
 reads as another game; that limit is kept (two games on one day differ in their first innings)
 and the guide tells the operator to re-upload or delete the stale copy: the copy with ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and

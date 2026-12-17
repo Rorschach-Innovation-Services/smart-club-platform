@@ -20,8 +20,10 @@ import { detectSquads, isUs, opponentOf } from './pro-team';
 import { ageOf } from './pathways';
 import { focusOf, isOurFranchise } from './scouting-focus';
 import {
+  candidatePhrase,
   genderOfTeamOrCompetition,
   isFranchiseSide,
+  opponentIdentity,
   shortTeam,
   sideIdentity,
 } from './team-identity';
@@ -257,5 +259,89 @@ describe('one gender rule for uploaded and synced games', () => {
       scorecards: [SYNCED_BALL_CARD],
     });
     expect(proMatchFromSynced(d.matches[0]).gender).toBe('men');
+  });
+});
+
+describe('men’s words: a franchise’s men’s side is the franchise', () => {
+  it.each([
+    ['Lions Men', 'Lions'],
+    ['DP World Lions Men', 'Lions'],
+    ["Lions Men's", 'Lions'],
+    ['Lions Men’s', 'Lions'],
+    ['Lions Mens', 'Lions'],
+    ['Lions Male', 'Lions'],
+    ['Proteas Men', 'Proteas'],
+  ])('%s is the %s', (name, phrase) => {
+    expect(isFranchiseSide(name, phrase)).toBe(true);
+  });
+
+  it('a men’s side is known by its own word, never by "men"', () => {
+    expect(candidatePhrase('Lions Men')).toBe('Lions');
+    expect(candidatePhrase("Titans Men's")).toBe('Titans');
+    expect(shortTeam('Lions Men')).toBe('Lions');
+    expect(shortTeam('Titans Men')).toBe('Titans');
+    expect(opponentIdentity('Lions Men')).toBe('lions');
+    expect(opponentIdentity('Titans Men')).toBe('titans');
+    expect(sideIdentity('Titans Men')).toBe('titans');
+    expect(sideIdentity('Titans Men', 'Lions')).toBe(sideIdentity('Titans', 'Lions'));
+  });
+
+  it('an upload and its synced copy named with "Men" are one game', () => {
+    const up = pm('Lions', 'Titans', ['Lions', 160]);
+    const s = pm('Lions Men', 'Titans Men', ['Lions Men', 158], { id: 's', synced: true });
+    expect(sameProGame(up, s, 'Lions')).toBe(true);
+    expect(mergeProMatches([up], [s], 'Lions')).toHaveLength(1);
+  });
+
+  it('two different men’s games on one day stay two games, with or without innings', () => {
+    const a = pm('Lions Men', 'Titans Men', ['Lions Men', 160]);
+    const b = pm('Lions Men', 'Dolphins Men', ['Lions Men', 160], { id: 'b', synced: true });
+    expect(sameProGame(a, b, 'Lions')).toBe(false);
+    const bare = pm('Lions Men', 'Dolphins Men', null, { id: 'c', synced: true });
+    expect(sameProGame(a, bare, 'Lions')).toBe(false);
+    expect(mergeProMatches([a], [bare], 'Lions')).toHaveLength(2);
+  });
+
+  it('a copy without innings merges only on the opponent’s exact identity, never a loose one', () => {
+    const up = pm('Lions', 'Titans', ['Lions', 160]);
+    expect(sameProGame(up, pm('DP World Lions', 'Titans CC', null, { id: 's' }), 'Lions')).toBe(
+      true,
+    );
+    expect(sameProGame(up, pm('Lions', 'Six Gun Grill Titans', null, { id: 's' }), 'Lions')).toBe(
+      false,
+    );
+    const storm = pm('Lions', 'Western Storm', ['Lions', 160]);
+    expect(sameProGame(storm, pm('Lions', 'Eastern Storm', null, { id: 's' }), 'Lions')).toBe(
+      false,
+    );
+  });
+
+  it('settings suggest the franchise, not "Men"; unconfigured squads are never "men-men"', () => {
+    expect(candidatePhrase('Lions Men')).not.toBe('Men');
+    const squads = detectSquads(games('Lions Men', ['Titans Men', 'Dolphins Men', 'Knights Men']));
+    expect(squads.map((s) => s.id)).not.toContain('men-men');
+    expect(squads[0].id).toBe('lions-men');
+  });
+});
+
+describe('club words and a trailing W, read the same everywhere', () => {
+  it('an opponent with or without its club words is one opponent (M-1)', () => {
+    expect(opponentIdentity('Old Edwardians')).toBe(opponentIdentity('Old Edwardians CC'));
+    const up = pm('Lions', 'Old Edwardians', ['Lions', 160]);
+    const s = pm('DP World Lions', 'Old Edwardians CC', ['DP World Lions', 160], {
+      id: 's',
+      synced: true,
+    });
+    expect(sameProGame(up, s, 'Lions')).toBe(true);
+    // Without a franchise, every side by its whole name: club words still aside.
+    const plain = pm('Lions', 'Old Edwardians CC', ['Lions', 160], { id: 's', synced: true });
+    expect(sameProGame(up, plain)).toBe(true);
+  });
+
+  it('a trailing "W" or "(W)" is a women’s side for the gender rule too (M-4)', () => {
+    expect(genderOfTeamOrCompetition(['Lions W', 'Titans W'])).toBe('women');
+    expect(genderOfTeamOrCompetition(['Lions (W)', 'Titans'])).toBe('women');
+    expect(genderOfTeamOrCompetition(['West Wanderers', 'Titans'])).toBe('men');
+    expect(genderOfTeamOrCompetition(['Lions Men', 'Titans Men'], ['Women’s T20'])).toBe('men');
   });
 });
