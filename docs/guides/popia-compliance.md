@@ -148,7 +148,19 @@ deletion:
   writes, and if it is gone they undo what that request wrote (the club, the membership it
   added and, if the request created it, the `USER#` record and Cognito account; or the pending
   official) and answer `410`. A user who already had an account keeps it and every other
-  membership.
+  membership; a rep of another club in the union keeps that club; an admin's record is not
+  touched.
+- A club signup **replay** (the chair resubmitting their own club's name) re-checks the token
+  the same way. This covers a resubmit that started before the erasure deleted the chair's
+  `USER#` record and login: without the re-check it would recreate both, with a membership
+  in the erased tenant. On a revoked link the replay undoes its membership write (deleting
+  the record and Cognito account it recreated) and answers `410`; it leaves the club to the
+  erasure.
+- These paths are tested against a real table with the erasure interleaved mid-request
+  (`signup-erasure-race.int.test.ts`), and the Cognito delete is tested against a fake user
+  pool (`signup-undo-cognito.int.test.ts`). A re-check that fails to read answers `500` and
+  keeps the records already written. If an erasure had already listed the tenant, it misses
+  them: rerun the erasure, which finds them under the tenant's partitions and user markers.
 - `repo.eraseTenantData(tenant)` revokes the links again (harmless if already done), so no
   public signup can land a club while the erasure is listing what to delete. It then
   queries each of the tenant's partitions (no table Scan) and batch-deletes all clubs,

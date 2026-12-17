@@ -194,7 +194,8 @@ If the link is revoked while the request runs (a tenant erasure revokes the link
 admin revoke or rotation does too), the route removes the record it just filed and answers
 `410 { "error": "this sign-up link is no longer valid" }`: it checks the token again after
 the write, so a submission that passed the link check before an erasure listed the register
-leaves nothing behind.
+leaves nothing behind. If that second token read fails, the record stays filed, its audit entry
+(`official.signup`, outcome `failed`) is still written, and the request answers `500`.
 
 ### Stale-review guard (approve and pending-merge)
 

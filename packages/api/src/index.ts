@@ -1790,7 +1790,15 @@ app.post('/official-signup', async (c) => {
   }
   // Revoked mid-request (a tenant erasure revokes the links first and may already have
   // listed the register): remove the record this request filed. See POST /club-signup.
-  if (!(await signupLinkLive(token!, 'official-signup'))) {
+  let live: boolean;
+  try {
+    live = await signupLinkLive(token!, 'official-signup');
+  } catch (err) {
+    // The record is filed but the re-check could not be read: its entry closes as failed.
+    if (filed) auditOfficial(role, null, filed, 'create');
+    throw err;
+  }
+  if (!live) {
     if (filed && role === 'umpire') await repo.deleteUmpire(tenant, filed.id);
     else if (filed) await repo.deleteScorer(tenant, filed.id);
     throw new HttpError(410, 'this sign-up link is no longer valid');
@@ -1871,7 +1879,7 @@ app.post('/club-signup', async (c) => {
   const colliding = existing.find(
     (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
   );
-  if (colliding) return signupReplayOr409(c, tenant, colliding, email);
+  if (colliding) return signupReplayOr409(c, tenant, colliding, email, token!);
 
   const sub = await provisionInviteUser(email);
   const club = buildClubFromSpec(
@@ -1896,7 +1904,7 @@ app.post('/club-signup', async (c) => {
       // A concurrent signup won the id between our pre-check and this put — re-run
       // the replay heuristic against the club that actually landed at that id.
       const winner = await repo.getClub(tenant, club.id);
-      if (winner) return signupReplayOr409(c, tenant, winner, email);
+      if (winner) return signupReplayOr409(c, tenant, winner, email, token!);
       throw err;
     }
     throw err;
@@ -1911,8 +1919,17 @@ app.post('/club-signup', async (c) => {
   // The link may have been revoked (a tenant erasure revokes it first) after
   // resolveSignupTenant passed: the erasure may already have listed this tenant, so undo
   // what this request wrote rather than leave the rep's details behind. Checked before the
-  // audit record so a refused signup writes no audit row either.
-  if (!(await signupLinkLive(token!, 'club-signup'))) {
+  // audit record so a refused signup writes no audit row either; a re-check that cannot be
+  // read still records the club it wrote (a retry would take the replay path, which writes
+  // no club and no entry).
+  let live: boolean;
+  try {
+    live = await signupLinkLive(token!, 'club-signup');
+  } catch (err) {
+    auditClub(null, club, 'create');
+    throw err;
+  }
+  if (!live) {
     await undoClubSignup(tenant, club.id, sub, email, membership);
     throw new HttpError(410, 'this sign-up link is no longer valid');
   }
@@ -1933,9 +1950,7 @@ async function signupLinkLive(
 
 /**
  * Undo a club signup whose link was revoked mid-request: its club, and the membership it
- * added. A USER# record this request created (no record existed before) goes with its
- * Cognito account, which this request provisioned or found with no memberships; a user who
- * already had a record keeps it and every other membership, losing only this club.
+ * added (see undoSignupMembership).
  */
 async function undoClubSignup(
   tenant: string,
@@ -1945,6 +1960,23 @@ async function undoClubSignup(
   membership: SignupMembershipWrite,
 ): Promise<void> {
   await repo.deleteClubItem(tenant, clubId);
+  await undoSignupMembership(tenant, clubId, sub, email, membership);
+}
+
+/**
+ * Undo what ensureSignupMembership wrote for a signup whose link was revoked mid-request.
+ * A USER# record this request created (no record existed before) goes with its Cognito
+ * account, which this request provisioned or found with no memberships; a user who already
+ * had a record keeps it and every other membership, losing only this club; 'unchanged'
+ * (an admin, or the club already on their membership) touches nothing.
+ */
+async function undoSignupMembership(
+  tenant: string,
+  clubId: string,
+  sub: string,
+  email: string,
+  membership: SignupMembershipWrite,
+): Promise<void> {
   if (membership === 'unchanged') return;
   const profile = await repo.getUser(sub);
   if (!profile) return;
@@ -1972,18 +2004,28 @@ async function undoClubSignup(
  * carrying `code: 'name_taken'`, which the SPA branches on to show "choose a
  * different name" inline (never the sign-in route). The chair-email oracle this
  * implies is mild, token-gated, and accepted.
+ *
+ * A replay re-checks the link after its writes like a first signup does: a tenant erasure
+ * that revoked the link meanwhile may already have deleted the chair's USER# record and
+ * login, which this replay just recreated. It undoes the membership it wrote (not the club,
+ * which an earlier request created) and answers 410.
  */
 async function signupReplayOr409(
   c: Context<HonoEnv>,
   tenant: string,
   club: Club,
   email: string,
+  token: string,
 ): Promise<Response> {
   const exco = (club.exco ?? {}) as { chair?: { email?: string } };
   const chairEmail = (exco.chair?.email ?? '').trim().toLowerCase();
   if (chairEmail && chairEmail === email) {
     const sub = await provisionInviteUser(email);
-    await ensureSignupMembership(tenant, sub, email, club.id);
+    const membership = await ensureSignupMembership(tenant, sub, email, club.id);
+    if (!(await signupLinkLive(token, 'club-signup'))) {
+      await undoSignupMembership(tenant, club.id, sub, email, membership);
+      throw new HttpError(410, 'this sign-up link is no longer valid');
+    }
     return c.json({ clubId: club.id, replayed: true });
   }
   return c.json(
