@@ -72,6 +72,28 @@ export async function planMemberErasure(tenant: string): Promise<MemberErasure[]
   return out;
 }
 
+/**
+ * The real run's member step: a member whose only tenant this is loses their USER# record (and,
+ * through `deleteLogin`, their Cognito account); anyone else loses just this membership
+ * (putUser reconciles their markers). Either way this tenant's user marker is gone before
+ * repo.eraseTenantData runs, which is why the plan reports those markers apart from the
+ * table-items total.
+ */
+export async function eraseMembers(
+  members: MemberErasure[],
+  deleteLogin: (m: MemberErasure) => Promise<void>,
+): Promise<void> {
+  for (const m of members) {
+    if (m.action === 'delete-account') {
+      await repo.deleteUser(m.sub);
+      await deleteLogin(m);
+    } else if (m.profile) {
+      // Drop just this tenant's membership; putUser reconciles their markers.
+      await repo.putUser({ ...m.profile, memberships: m.remaining });
+    }
+  }
+}
+
 /** The `--dry-run` report: counts, and members by masked email. Nothing in it is changed. */
 export function formatErasurePlan(plan: repo.TenantErasurePlan, members: MemberErasure[]): string {
   const lines: string[] = [`DRY RUN: nothing was changed. Erasing "${plan.tenant}" would:`];
@@ -85,6 +107,8 @@ export function formatErasurePlan(plan: repo.TenantErasurePlan, members: MemberE
     `  members: ${members.length}`,
     `    delete USER# record + Cognito account (only this tenant): ${deleting.length}${list(deleting)}`,
     `    remove this membership only (other tenants kept): ${keeping.length}${list(keeping)}`,
+    // The real run prints "<items> items + <links> user link(s)": the same two figures.
+    `  user links removed by the member step: ${plan.userMarkers}`,
     `  table items: ${plan.items}`,
     ...plan.groups.map((g) => `    ${g.group}: ${g.items}`),
     `  upload objects named by a row: ${plan.namedObjects}`,

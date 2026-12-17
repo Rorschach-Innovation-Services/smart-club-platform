@@ -29,6 +29,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import type {
   Club,
   PlayerClearance,
@@ -57,6 +58,9 @@ const TENANT = 'scoutlions';
 const OTHER = 'scoutother';
 const FLAG_OFF = 'scoutoff';
 const ERASE = 'scouterase';
+
+/** A command as the document client's `send` receives it. */
+type SentCommand = { constructor: { name: string }; input: Record<string, unknown> };
 
 const devAuthAs = (sub: string, email: string, memberships: unknown) =>
   Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
@@ -965,7 +969,7 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
   });
 
   test('the plan counts every partition and prefix, changes nothing, and matches the erasure', async () => {
-    const { planMemberErasure, formatErasurePlan, maskEmail } =
+    const { planMemberErasure, formatErasurePlan, maskEmail, eraseMembers } =
       await import('../src/tenant-erasure.js');
     await repo.putTenantConfig(tenantConfig(PLAN, true));
     // Scouting: one saved file (manifest row + SCOUTSHA# claim), one upload never committed,
@@ -1034,7 +1038,10 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.equal(group('scouting files (SCOUTFILE)'), 2);
     assert.equal(group('scouting lists (SCOUTLIST)'), 4);
     assert.equal(group('scouting settings (SCOUTCFG)'), 1);
-    assert.equal(group('user markers'), 2);
+    // The member step removes the user markers before eraseTenantData runs, so the plan
+    // reports them apart from the table-items total (the real run prints them the same way).
+    assert.equal(plan.userMarkers, 2);
+    assert.equal(group('user markers'), undefined);
     assert.ok((group('audit trail') ?? 0) > 0, 'the saves above were audited');
     assert.equal(
       plan.groups.reduce((n, g) => n + g.items, 0),
@@ -1057,8 +1064,13 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.ok(!report.includes('only.member'), 'emails are masked');
     assert.match(report, /scouting settings \(SCOUTCFG\): 1/);
     assert.match(report, new RegExp(`scouting-pending/${PLAN}/: 1`));
+    assert.match(report, new RegExp(`table items: ${plan.items}\\n`));
+    assert.match(report, /user links removed by the member step: 2/);
 
-    // The real erasure deletes exactly what was planned.
+    // The real run, in the CLI's order: the member step, then the table. Its printed
+    // "<items> items + <links> user link(s)" equals the plan's two figures.
+    await eraseMembers(members, async () => {});
+    assert.equal(members.length, plan.userMarkers);
     assert.equal(await repo.eraseTenantData(PLAN), plan.items);
     await assert.rejects(stat(savedPath));
     await assert.rejects(stat(pendingPath));
@@ -1068,12 +1080,120 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.equal(await repo.getTenantConfig(PLAN), null);
     const afterwards = await repo.planTenantErasure(PLAN);
     assert.equal(afterwards.configFound, false);
-    // Only the config key, which every erasure names, is left in the plan.
-    assert.deepEqual(afterwards.groups, [{ group: 'tenant config', items: 1 }]);
+    // Nothing is left to erase: the config is counted only while it exists.
+    assert.equal(afterwards.items, 0);
+    assert.deepEqual(afterwards.groups, []);
     assert.deepEqual(
       afterwards.prefixes.map((p) => p.objects),
       [0, 0],
     );
+  });
+
+  test('a slug with no tenant plans nothing to erase', async () => {
+    const plan = await repo.planTenantErasure('scouternever');
+    assert.equal(plan.configFound, false);
+    assert.equal(plan.items, 0);
+    assert.deepEqual(plan.groups, []);
+    assert.equal(plan.signupTokens, 0);
+    assert.equal(await repo.eraseTenantData('scouternever'), 0);
+  });
+
+  /**
+   * Run `body` with the document client's `send` wrapped: `hook` sees every command (with the
+   * real send) and may answer it instead. Commands sent while the hook runs go straight through.
+   */
+  async function withSendHook<T>(
+    hook: (cmd: SentCommand, send: () => Promise<unknown>) => Promise<unknown>,
+    body: () => Promise<T>,
+  ): Promise<T> {
+    const proto = DynamoDBDocumentClient.prototype as unknown as {
+      send: (this: unknown, cmd: SentCommand) => Promise<unknown>;
+    };
+    const realSend = proto.send;
+    let inHook = false;
+    proto.send = async function (this: unknown, cmd: SentCommand) {
+      const send = () => realSend.call(this, cmd);
+      if (inHook) return send();
+      inHook = true;
+      try {
+        return await hook(cmd, send);
+      } finally {
+        inHook = false;
+      }
+    };
+    try {
+      return await body();
+    } finally {
+      proto.send = realSend;
+    }
+  }
+
+  test('signup links die before the erasure reads what to delete', async () => {
+    // The public club signup is gated only by the token. A signup that lands after the
+    // erasure has listed the clubs would leave its club, rep and markers behind, so the
+    // tokens must already be gone when the first listing query runs.
+    const SIGNUP = 'scoutersignup';
+    await repo.putTenantConfig(tenantConfig(SIGNUP, true));
+    const token = `erase-signup-token-${SIGNUP}`;
+    const createdAt = '2026-12-01T00:00:00.000Z';
+    await repo.putSignupToken(token, SIGNUP, createdAt);
+    await repo.updateClubSignupLink(SIGNUP, { token, createdAt });
+    assert.equal((await repo.planTenantErasure(SIGNUP)).signupTokens, 1);
+
+    let lateSignup: Response | undefined;
+    await withSendHook(
+      async (cmd, send) => {
+        const out = await send();
+        if (!lateSignup && cmd.constructor.name === 'QueryCommand')
+          lateSignup = await req(`/club-signup?t=${token}`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              clubName: 'Late Signup CC',
+              district: 'Test District',
+              repName: 'Late Chair',
+              repEmail: 'late.chair@example.test',
+            }),
+          });
+        return out;
+      },
+      () => repo.eraseTenantData(SIGNUP),
+    );
+
+    assert.ok(lateSignup, 'the erasure ran a listing query');
+    assert.equal(lateSignup.status, 404, await lateSignup.clone().text());
+    assert.equal(await repo.getToken(token), null);
+    assert.deepEqual(await repo.listClubs(SIGNUP), [], 'no club outlives the erasure');
+    assert.deepEqual(await repo.listTenantUsers(SIGNUP), []);
+  });
+
+  test('a settings row the partition query misses is still deleted', async () => {
+    const LATE = 'scouterlate';
+    await repo.putTenantConfig(tenantConfig(LATE, true));
+    const put = await req(`${base(LATE)}/settings`, {
+      method: 'PUT',
+      headers: headers(),
+      body: JSON.stringify({ franchise: 'latecomers', unions: ['Late Union'] }),
+    });
+    assert.equal(put.status, 200);
+    assert.equal((await repo.getScoutSettingsVersioned(LATE)).version, 1);
+
+    // The settings partition is read by a Query; answer it as a stale read that has not
+    // seen the row yet.
+    const { scoutSettingsKey } = await import('../src/keys.js');
+    const settingsPk = scoutSettingsKey(LATE).pk;
+    await withSendHook(
+      async (cmd, send) => {
+        const values = (cmd.input.ExpressionAttributeValues ?? {}) as Record<string, unknown>;
+        if (cmd.constructor.name === 'QueryCommand' && values[':p'] === settingsPk)
+          return { Items: [] };
+        return send();
+      },
+      () => repo.eraseTenantData(LATE),
+    );
+
+    assert.equal((await repo.getScoutSettingsVersioned(LATE)).version, 0);
+    assert.equal((await repo.getScoutSettings(LATE)).franchise, undefined);
   });
 });
 

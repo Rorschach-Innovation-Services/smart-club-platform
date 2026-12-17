@@ -10396,6 +10396,21 @@ export async function batchDelete(keys: Array<{ pk: string; sk: string }>): Prom
   }
 }
 
+/**
+ * The group the erase-tenant member step empties before eraseTenantData runs (deleteUser /
+ * putUser drop this tenant's marker), so the plan reports it apart from the table-items total.
+ */
+const MEMBER_STEP_GROUP = 'user markers';
+
+/** A tenant's club / official signup tokens (global TOKEN# items), named by its config. */
+function signupTokensOf(config: TenantConfig | null): string[] {
+  const tokens: string[] = [];
+  if (config?.clubSignupLink?.token) tokens.push(config.clubSignupLink.token);
+  for (const link of Object.values(config?.officialSignupLinks ?? {}))
+    if (link?.token) tokens.push(link.token);
+  return tokens;
+}
+
 /** One table key of a tenant erasure, with the group the plan (`--dry-run`) counts it under. */
 interface ErasureKey {
   group: string;
@@ -10420,16 +10435,14 @@ async function collectTenantErasure(tenant: string): Promise<{
 }> {
   const address = await getTenantPublicAddress(tenant);
   const config = await getTenantConfig(tenant);
-  const tokens: string[] = [];
-  if (config?.clubSignupLink?.token) tokens.push(config.clubSignupLink.token);
-  for (const link of Object.values(config?.officialSignupLinks ?? {}))
-    if (link?.token) tokens.push(link.token);
+  const tokens = signupTokensOf(config);
 
   const keys: ErasureKey[] = [];
   const add = (group: string, ...ks: Array<{ pk: string; sk: string }>) => {
     for (const key of ks) keys.push({ group, key });
   };
-  add('tenant config', tenantConfigKey(tenant));
+  // Counted only when stored, so a mistyped or already-erased slug plans nothing.
+  if (config) add('tenant config', tenantConfigKey(tenant));
   if (address) add('tenant config', tenantPublicAddressKey(tenant));
   const objectKeys: string[] = [];
   const prefixes: string[] = [];
@@ -10502,7 +10515,7 @@ async function collectTenantErasure(tenant: string): Promise<{
   // tenant's competition history in the table after erasure.
   for (const r of await listSeasonRuns(tenant)) add('season runs', seasonRunKey(tenant, r.id));
   for (const u of await listTenantUsers(tenant))
-    add('user markers', userTenantMarkerKey(u.sub, tenant));
+    add(MEMBER_STEP_GROUP, userTenantMarkerKey(u.sub, tenant));
   // Export-audit items sit at pk `TENANT#<t>` (above the `TENANT#<t>#…` prefix sweep),
   // so enumerate them explicitly like invite markers. Player-erasure audit rows, and venues,
   // share that partition and the same exposure — miss them and they survive the tenant.
@@ -10557,10 +10570,18 @@ export interface TenantErasurePlan {
   retiresPublicLabels: boolean;
   /** Club / official signup tokens to revoke. */
   signupTokens: number;
-  /** Table items to delete in all: what eraseTenantData returns. */
+  /**
+   * Table items to delete: what eraseTenantData returns once the CLI's member step has run.
+   * User markers are not in it (see `userMarkers`).
+   */
   items: number;
   /** Those items per group, in erasure order (empty groups left out). */
   groups: Array<{ group: string; items: number }>;
+  /**
+   * This tenant's user markers: the member step removes them (one per member) before
+   * eraseTenantData runs, so the real run reports them as "user link(s)", not items.
+   */
+  userMarkers: number;
   /** Upload objects named by a row (documents, ID docs, certificates). */
   namedObjects: number;
   /** Upload objects under each purged prefix, counted now. */
@@ -10574,7 +10595,11 @@ export interface TenantErasurePlan {
 export async function planTenantErasure(tenant: string): Promise<TenantErasurePlan> {
   const e = await collectTenantErasure(tenant);
   const groups = new Map<string, number>();
-  for (const { group } of e.keys) groups.set(group, (groups.get(group) ?? 0) + 1);
+  let userMarkers = 0;
+  for (const { group } of e.keys) {
+    if (group === MEMBER_STEP_GROUP) userMarkers++;
+    else groups.set(group, (groups.get(group) ?? 0) + 1);
+  }
   const prefixes: TenantErasurePlan['prefixes'] = [];
   for (const prefix of new Set(e.prefixes))
     prefixes.push({ prefix, objects: await countUploadPrefix(prefix) });
@@ -10583,8 +10608,9 @@ export async function planTenantErasure(tenant: string): Promise<TenantErasurePl
     configFound: !!e.config,
     retiresPublicLabels: !!e.address,
     signupTokens: e.tokens.length,
-    items: e.keys.length,
+    items: e.keys.length - userMarkers,
     groups: [...groups].map(([group, items]) => ({ group, items })),
+    userMarkers,
     namedObjects: new Set(e.objectKeys.filter(Boolean)).size,
     prefixes,
   };
@@ -10592,11 +10618,16 @@ export async function planTenantErasure(tenant: string): Promise<TenantErasurePl
 
 /**
  * Delete a tenant's data (collectTenantErasure lists it). Returns the count of table items
- * removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
- * they harmlessly resolve to a now-deleted club (404) after erasure. The club
- * SIGNUP token, unlike those, IS tenant-enumerable via the CONFIG pointer, and
- * left alive it would still pass the signup GET's token lookup — so it's revoked
- * here, before the CONFIG row (and with it the pointer) is deleted.
+ * it listed and removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
+ * they harmlessly resolve to a now-deleted club (404) after erasure. The club and official
+ * SIGNUP tokens, unlike those, ARE tenant-enumerable via the CONFIG pointers, and left alive
+ * they would still pass the public signup routes' token lookup — so they're revoked FIRST,
+ * before anything is listed: a signup that landed after the club listing would otherwise
+ * leave its club, rep and markers behind.
+ *
+ * The tenant config and the scouting settings row are deleted by key whatever the listing
+ * found (deleting a missing item is harmless): the SCOUTCFG partition is read by a Query, and
+ * a row written moments earlier could be missing from it. Only what was listed is counted.
  *
  * Note: this deletes only the tenant's marker for a user, not the user's META
  * record or Cognito account — a multi-union user keeps their other memberships.
@@ -10605,13 +10636,24 @@ export async function planTenantErasure(tenant: string): Promise<TenantErasurePl
  */
 export async function eraseTenantData(tenant: string): Promise<number> {
   invalidatePlayerSyncFlag(tenant);
+  // Revoke the signup links before listing anything (see above). A retry after a partial
+  // erase re-reads the config, so it still finds them while the config row stands.
+  for (const token of signupTokensOf(await getTenantConfig(tenant))) await deleteToken(token);
   const e = await collectTenantErasure(tenant);
   // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
   // addresses are never reissued. The address record is deleted below with everything else,
   // so a retry after a partial erase still finds it and re-retires (idempotently).
   if (e.address) await retireTenantLabels(tenant, e.address);
+  // Tokens named by a config written since the read above (normally none: already revoked).
   for (const token of e.tokens) await deleteToken(token);
-  await batchDelete(e.keys.map((k) => k.key));
+  const byKey = new Map<string, { pk: string; sk: string }>();
+  for (const key of [
+    ...e.keys.map((k) => k.key),
+    tenantConfigKey(tenant),
+    scoutSettingsKey(tenant),
+  ])
+    byKey.set(`${key.pk}\u0000${key.sk}`, key);
+  await batchDelete([...byKey.values()]);
   await deleteUploadObjects(e.objectKeys);
   await deleteUploadPrefixes(e.prefixes);
   clearPublicAddressCache();

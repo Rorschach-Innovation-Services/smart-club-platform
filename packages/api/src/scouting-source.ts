@@ -431,23 +431,67 @@ export function parseScoutSettings(body: unknown): ScoutSettings {
   return out;
 }
 
+/** How one ScoutSettings field is compared by {@link sameScoutSettings}. */
+type ScoutSettingsComparison =
+  /** Optional text: absent and empty are the same. */
+  | 'text'
+  /** A plain value (number, string), compared exactly. */
+  | 'value'
+  /** An ordered list. */
+  | 'list'
+  /** A keyword list: a set, so order and repeats don't count. */
+  | 'set'
+  /** A record of keyword lists, each a set. */
+  | 'sets';
+
+/**
+ * Every ScoutSettings field and how {@link sameScoutSettings} compares it. The `satisfies`
+ * makes TypeScript refuse a new ScoutSettings field until it is given a rule here. The keyword
+ * lists are sets (a competition matches when any word appears); `unions` is ordered: the first
+ * union names the client's WebSports sides.
+ */
+export const SCOUT_SETTINGS_COMPARISON = {
+  franchise: 'text',
+  unions: 'list',
+  tierKeywords: 'sets',
+  schoolCompetitions: 'set',
+  websportsMinLeagueGames: 'value',
+} as const satisfies Record<keyof ScoutSettings, ScoutSettingsComparison>;
+
+const asSet = (v: unknown) =>
+  JSON.stringify(Array.isArray(v) ? [...new Set(v.map(String))].sort() : (v ?? null));
+
+function sameField(rule: ScoutSettingsComparison, a: unknown, b: unknown): boolean {
+  switch (rule) {
+    case 'text':
+      return (a ?? '') === (b ?? '');
+    case 'set':
+      return asSet(a) === asSet(b);
+    case 'sets': {
+      const ra = (a ?? {}) as Record<string, unknown>;
+      const rb = (b ?? {}) as Record<string, unknown>;
+      const subkeys = new Set([...Object.keys(ra), ...Object.keys(rb)]);
+      return [...subkeys].every((k) => asSet(ra[k]) === asSet(rb[k]));
+    }
+    case 'value':
+    case 'list':
+      return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  }
+}
+
 /**
  * True when two settings (both normalised: `parseScoutSettings` / `toScoutSettings`) mean the
- * same thing, so saving one over the other changes nothing. The keyword lists are sets (a
- * competition matches when any word appears), so order and repeats don't count. `unions` is
- * ordered: the first union names the client's WebSports sides.
+ * same thing, so saving one over the other changes nothing (the PUT is then a 200 with no
+ * audit row). Every key either side carries is compared, by its rule in
+ * {@link SCOUT_SETTINGS_COMPARISON}; a key without a rule is compared exactly, so a field
+ * the table was never told about still counts as a change.
  */
 export function sameScoutSettings(a: ScoutSettings, b: ScoutSettings): boolean {
-  const asSet = (l: string[]) => JSON.stringify([...new Set(l)].sort());
-  const asList = (l: string[]) => JSON.stringify(l);
-  return (
-    (a.franchise ?? '') === (b.franchise ?? '') &&
-    a.websportsMinLeagueGames === b.websportsMinLeagueGames &&
-    asList(a.unions) === asList(b.unions) &&
-    asSet(a.tierKeywords.highSchool) === asSet(b.tierKeywords.highSchool) &&
-    asSet(a.tierKeywords.premier) === asSet(b.tierKeywords.premier) &&
-    asSet(a.schoolCompetitions) === asSet(b.schoolCompetitions)
-  );
+  const rules: Record<string, ScoutSettingsComparison> = SCOUT_SETTINGS_COMPARISON;
+  const ra = a as unknown as Record<string, unknown>;
+  const rb = b as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(ra), ...Object.keys(rb)]);
+  return [...keys].every((k) => sameField(rules[k] ?? 'value', ra[k], rb[k]));
 }
 
 /** Validate a commit body's `summary` (numbers, date strings; unknown fields dropped). */

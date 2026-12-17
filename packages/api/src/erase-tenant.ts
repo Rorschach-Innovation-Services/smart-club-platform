@@ -22,7 +22,12 @@ import {
 } from '@aws-sdk/client-cognito-identity-provider';
 import * as repo from './repo.js';
 import { userPoolId } from './env.js';
-import { formatErasurePlan, parseEraseArgs, planMemberErasure } from './tenant-erasure.js';
+import {
+  eraseMembers,
+  formatErasurePlan,
+  parseEraseArgs,
+  planMemberErasure,
+} from './tenant-erasure.js';
 
 async function main(): Promise<void> {
   const args = parseEraseArgs(process.argv.slice(2));
@@ -40,21 +45,15 @@ async function main(): Promise<void> {
   }
 
   const cognito = new CognitoIdentityProviderClient({});
-  for (const m of members) {
-    if (m.action === 'delete-account') {
-      await repo.deleteUser(m.sub);
-      try {
-        await cognito.send(
-          new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
-        );
-      } catch (err) {
-        console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
-      }
-    } else if (m.profile) {
-      // Drop just this tenant's membership; putUser reconciles their markers.
-      await repo.putUser({ ...m.profile, memberships: m.remaining });
+  await eraseMembers(members, async (m) => {
+    try {
+      await cognito.send(
+        new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
+      );
+    } catch (err) {
+      console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
     }
-  }
+  });
 
   const deleted = await repo.eraseTenantData(tenant);
   console.log(
