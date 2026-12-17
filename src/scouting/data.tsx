@@ -405,9 +405,17 @@ export function ScoutingDataProvider({
           const who = change.key.split('|')[0];
           if (latest.current.get(entryKey) === mine) {
             // Back to what the server last confirmed (not to an earlier optimistic state).
-            put(serverEntry());
+            const restored = serverEntry();
+            put(restored);
+            // "Undone" only when the rollback changes what's on show. A refused remove of an
+            // entry the server never held (or a refused add of one it already holds, same
+            // status) leaves the screen as the operator expected, so say what's shown instead.
+            const undone =
+              change.op === 'remove'
+                ? restored !== null
+                : restored === null || (!!change.status && restored.status !== change.status);
             setListError(
-              `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${listFailure(e)}. The change was undone; try again.`,
+              `Couldn’t ${change.op === 'add' ? 'save' : 'remove'} “${who}” ${change.op === 'add' ? 'to' : 'from'} the shared ${LIST_LABEL[list]} — ${listFailure(e)}. ${undone ? 'The change was undone; try again.' : 'The list shows what was last saved.'}`,
             );
           } else {
             // A later change to this entry is on show and nothing was undone; the lists are

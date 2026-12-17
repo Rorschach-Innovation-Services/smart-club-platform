@@ -210,7 +210,9 @@ Pyramid & leagues) and tracking in Professional team → Call-ups are the client
 every operator working on it. Anyone's change shows for everyone on their next load. A change
 shows at once; if the server refuses it, it is undone (back to what the server last
 confirmed) and the page says, for example, "Couldn’t save “<name>” to the shared watch list —
-<reason>. The change was undone; try again." (**Dismiss** clears it). If an earlier click on
+<reason>. The change was undone; try again." (**Dismiss** clears it). When going back to what
+the server holds changes nothing on screen (removing someone the server never had listed),
+the message ends "The list shows what was last saved." instead. If an earlier click on
 the same entry fails while a later one is on show, nothing is undone and the page says "A
 change to “<name>” couldn’t be saved — the lists will reload."; they are read again once
 every change has settled. When another operator changed the same entry at the same

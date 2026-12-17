@@ -254,6 +254,13 @@ describe('shared lists: rollback and refresh', () => {
     await waitFor(() => expect(loaders.calls.filter((c) => c === 'lists')).toHaveLength(2));
     expect(p.items('Watch list')).toEqual([]);
     expect(lists.entries).toEqual([]);
+    // The refused remove leaves Ann off the list, as the server holds it: nothing was undone on
+    // screen, so the message mustn't say so.
+    const alert = p.scope.getByRole('alert');
+    expect(alert).toHaveTextContent(
+      'Couldn’t remove “Ann Owl” from the shared watch list — the server is unavailable. The list shows what was last saved.',
+    );
+    expect(alert.textContent).not.toMatch(/undone/);
   });
 
   it('an earlier change that fails while a later one is on show isn’t called undone', async () => {
