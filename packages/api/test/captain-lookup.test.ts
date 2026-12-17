@@ -19,7 +19,7 @@ const report = (o: Partial<CaptainsReport>): CaptainsReport =>
     competition: 'Premier League',
     umpiresSnapshot: [],
     recipient: { kind: 'chair' },
-    captainName: 'Sbusiso Phewa',
+    captainName: 'Sylvan Chimeron',
     umpires: [],
     general: '',
     submittedAt: '2026-10-12T10:00:00Z',
@@ -28,10 +28,10 @@ const report = (o: Partial<CaptainsReport>): CaptainsReport =>
 
 const player = (o: Partial<PlayerRegistration>): PlayerRegistration =>
   ({
-    naturalKey: `k-${o.firstName ?? 'Sbusiso'}-${Math.random()}`,
+    naturalKey: `k-${o.firstName ?? 'Sylvan'}-${Math.random()}`,
     clubId: 'c1',
-    firstName: 'Sbusiso',
-    lastName: 'Phewa',
+    firstName: 'Sylvan',
+    lastName: 'Chimeron',
     dob: '1995-01-01',
     email: 'sp@example.com',
     isMinor: false,
@@ -147,13 +147,13 @@ describe('resolveClubCaptain', () => {
   test('exact roster match', async () => {
     const p = player({ cell: '0821234567' });
     const r = await resolveClubCaptain(
-      { reports: [report({ captainName: 'sbusiso  PHEWA' })], roster: [p] },
+      { reports: [report({ captainName: 'sylvan  CHIMERON' })], roster: [p] },
       't',
       'c1',
     );
     assert.equal(r.reason, undefined);
     assert.deepEqual(r.match, {
-      name: 'Sbusiso Phewa',
+      name: 'Sylvan Chimeron',
       playerKey: p.naturalKey,
       email: 'sp@example.com',
       cell: '0821234567',
@@ -167,16 +167,16 @@ describe('resolveClubCaptain', () => {
       't',
       'c1',
     );
-    assert.equal(r.match?.name, 'Sbusiso Phewa');
+    assert.equal(r.match?.name, 'Sylvan Chimeron');
   });
 
   test('initial-form match flagged initialOnly', async () => {
     const r = await resolveClubCaptain(
-      { reports: [report({ captainName: 'S. Phewa' })], roster: [player({})] },
+      { reports: [report({ captainName: 'S. Chimeron' })], roster: [player({})] },
       't',
       'c1',
     );
-    assert.equal(r.match?.name, 'Sbusiso Phewa');
+    assert.equal(r.match?.name, 'Sylvan Chimeron');
     assert.equal(r.initialOnly, true);
   });
 
@@ -240,23 +240,25 @@ describe('resolveClubCaptain', () => {
     });
 
     test('true when batting for the club', async () => {
-      const sc = [card([{ team: 'Westville CC 1st XI', batters: ['Sbusiso Phewa'] }])];
+      const sc = [card([{ team: 'Westville CC 1st XI', batters: ['Sylvan Chimeron'] }])];
       assert.equal((await resolveClubCaptain(deps(sc), 't', 'c1')).playedBefore, true);
     });
 
     test('true when bowling for the club (opponent batting)', async () => {
-      const sc = [card([{ team: 'Westville' }, { team: 'Crusaders', bowlers: ['Sbusiso Phewa'] }])];
+      const sc = [
+        card([{ team: 'Westville' }, { team: 'Crusaders', bowlers: ['Sylvan Chimeron'] }]),
+      ];
       assert.equal((await resolveClubCaptain(deps(sc), 't', 'c1')).playedBefore, true);
     });
 
     test('true via an alias passed in opts', async () => {
-      const sc = [card([{ team: 'WCC', fow: ['Sbusiso Phewa'] }])];
+      const sc = [card([{ team: 'WCC', fow: ['Sylvan Chimeron'] }])];
       const r = await resolveClubCaptain(deps(sc), 't', 'c1', { clubNames: ['Westville', 'WCC'] });
       assert.equal(r.playedBefore, true);
     });
 
     test('false when the name only appears for another club', async () => {
-      const sc = [card([{ team: 'Crusaders', batters: ['Sbusiso Phewa'] }])];
+      const sc = [card([{ team: 'Crusaders', batters: ['Sylvan Chimeron'] }])];
       assert.equal((await resolveClubCaptain(deps(sc), 't', 'c1')).playedBefore, false);
     });
   });

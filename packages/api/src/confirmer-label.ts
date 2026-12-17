@@ -1,5 +1,5 @@
 /**
- * Who confirmed a result, for display (ADR 0025, erasure). `RESULTCONF#.confirmedBy` and
+ * Who confirmed a result, for display (ADR 0027, erasure). `RESULTCONF#.confirmedBy` and
  * `RESULTCORR#.correctedBy` hold the admin's opaque id (Cognito `sub`), never an email; it is
  * labelled on read by the profile's sign-in email, as ADR 0023 labels audit actors (never the
  * self-reported `displayName`). No imports: shared by the API, the

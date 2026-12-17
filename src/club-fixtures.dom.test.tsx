@@ -11,7 +11,7 @@
  * A `.dom.` suite because `club.tsx` imports leaflet, which reads `window` at module
  * load — the same reason `club-seasons.dom.test.tsx` carries the suffix.
  */
-import { describe, it, expect, onTestFinished, vi } from 'vitest';
+import { describe, it, expect, onTestFinished, vi, beforeEach, afterEach } from 'vitest';
 import { within } from '@testing-library/react';
 import { renderWithProviders } from './test-utils';
 import { ClubFixturesView } from './club';
@@ -190,6 +190,14 @@ function orderOf(el: HTMLElement, needle: string) {
 }
 
 describe('ClubFixturesView — the fixture matchup', () => {
+  // The first test needs its 2026-12-15 fixture to still be ahead for the Next Match hero
+  // to render; pin "today" before it. Only Date is faked; timers stay real.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-01T08:00:00Z'));
+  });
+  afterEach(() => vi.useRealTimers());
+
   it('reads home-first with the own side bold; no Side column', () => {
     // An AWAY fixture (Away CC is the home team) with a future date so the Next Match hero
     // renders — it demonstrates the opponent coming first, then our own side. The clock is
@@ -207,7 +215,8 @@ describe('ClubFixturesView — the fixture matchup', () => {
             home: 'away-club',
             away: 'home-club',
             round: 1,
-            date: '2026-12-15',
+            // Always a week ahead: a fixed date here expired once the calendar passed it.
+            date: new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10),
             time: '09:00',
             venueName: 'Kingsmead Stadium',
             venueLat: -29.83,

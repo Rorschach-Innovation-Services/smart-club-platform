@@ -5,7 +5,8 @@
  *
  *   sst shell --stage <stage> -- npx tsx packages/api/scripts/import-csa-scorecards.ts \
  *     --stage=<stage> [--tenant=dolphins] --file="<xlsx>" [--date=2026-10-18] \
- *     [--series=<id>,<id>] [--fill-summaries] [--backup-dir=<dir>] [--confirm]
+ *     [--series=<id>,<id>] [--fill-summaries] [--overwrite-results=<csa match id>,…] \
+ *     [--backup-dir=<dir>] [--confirm]
  *
  * The workbook (Matches / Innings / Batting / Bowling sheets) is parsed and every innings is
  * validated against InningsScorecardWireSchema before anything is looked up. Fixtures are
@@ -17,11 +18,27 @@
  * premier fixture with no workbook row is only a warning (bye / washout).
  *
  * Dry run (default) prints the plan and writes ONLY the JSON backup (existing FIXSCORECARD
- * rows + the fixtures' captain's-report statuses / result summaries). `--confirm` stores each
- * card (`available`, `terminal`, `medicoachMatchId: csa-<match id>`, `sourceUrl` = the CSA
- * link) — a plain replace, so a re-run is idempotent; an unchanged card keeps its original
- * `fetchedAt` so submitted scorecard answers never turn stale. `--fill-summaries` also sets
- * `resultSummary` on each side's report, only while it is pending AND has none.
+ * rows + FIXRESULT rows + the fixtures' captain's-report statuses / result summaries).
+ * `--confirm` stores each card (`available`, `terminal`, `medicoachMatchId: csa-<match id>`,
+ * `sourceUrl` = the CSA link) — a plain replace, so a re-run is idempotent; an unchanged card
+ * keeps its original `fetchedAt` so submitted scorecard answers never turn stale.
+ * `--fill-summaries` also sets `resultSummary` on each side's report, only while it is
+ * pending AND has none.
+ *
+ * Results: every matched match whose workbook Result reads as a win / tie / no result also
+ * gets a FIXRESULT (`resultSource: 'import'`, scores in the medicoach display format
+ * "194/4 (20)", all out "131/10 (16.1)"), so premier fixtures read as played everywhere
+ * (fixtures, standings, results posts). Rules:
+ *   - no stored result (or a cleared tombstone) → stored;
+ *   - an earlier `import` result → replaced only when its content differs; unchanged content
+ *     is left alone, so `recordedAt` (and an office confirmation of it) survives a re-run;
+ *   - a medicoach (`live` / `manual`) result → KEPT, unless its CSA match id is named in
+ *     `--overwrite-results` (e.g. a mislinked medicoach duplicate); a later medicoach change
+ *     recorded after the import replaces it again through the normal sync.
+ * The import NEVER calls the sync's `onResultStored` hook: no REPORTOPEN# marker, no captain's
+ * report opened, no notice sent (the contract's `import` source means exactly that). Because
+ * a stored result stops a deferred league's Monday 18:00 card-less fallback from opening the
+ * reports, a fixture with NO report open yet is skipped (WARN) until that fallback has passed.
  *
  * Exit status: 1 for a bad flag, a stage mismatch or any hard stop; else 0.
  */
@@ -30,7 +47,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import ExcelJS from 'exceljs';
-import type { Club, Series, StoredFixtureScorecard } from '../src/types.js';
+import type { Club, Series, StoredFixtureResult, StoredFixtureScorecard } from '../src/types.js';
+import { fixtureSyncRef } from '../src/fixture-identity.js';
 import {
   InningsScorecardWireSchema,
   type InningsScorecardWire,
@@ -41,7 +59,8 @@ const DEFAULT_BACKUP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..'
 
 const USAGE =
   'usage: import-csa-scorecards --stage=<stage> [--tenant=<id>] --file=<xlsx> ' +
-  '[--date=YYYY-MM-DD] [--series=<id>,…] [--fill-summaries] [--backup-dir=<dir>] [--confirm]';
+  '[--date=YYYY-MM-DD] [--series=<id>,…] [--fill-summaries] [--overwrite-results=<id>,…] ' +
+  '[--backup-dir=<dir>] [--confirm]';
 
 const PREMIER_LEAGUES = { men: 'premier', women: 'premierWomen' } as const;
 
@@ -67,6 +86,8 @@ export interface ImportArgs {
   fillSummaries: boolean;
   /** Workbook match ids whose reports' resultSummary may be REPLACED (pending-only). */
   overwriteSummaries?: string[];
+  /** Workbook match ids whose stored medicoach (`live` / `manual`) result may be REPLACED. */
+  overwriteResults?: string[];
   backupDir?: string;
   confirm: boolean;
 }
@@ -99,6 +120,7 @@ export function parseImportArgs(argv: string[]): ImportArgs {
       out.date = value;
     } else if (flag === '--series' && value) out.seriesIds = list(value);
     else if (flag === '--overwrite-summaries' && value) out.overwriteSummaries = list(value);
+    else if (flag === '--overwrite-results' && value) out.overwriteResults = list(value);
     else if (flag === '--backup-dir' && value) out.backupDir = value;
     else throw new Error(`unknown or empty flag "${arg}"`);
   }
@@ -684,6 +706,133 @@ export const resultSummaryOf = (result: string) =>
     (_, n, u) => `won by ${n} ${u.toLowerCase()}`,
   );
 
+/**
+ * CSA overs → the display overs medicoach uses: "20.0" → "20", "17.1" → "17.1", and the CSA
+ * site's completed-over ".6" rolled into the next over ("8.6" → "9"), which `parseScore`
+ * would otherwise reject. Pure.
+ */
+export function displayOvers(overs: string): string {
+  const [whole, part = '0'] = overs.split('.');
+  const balls = Number(part);
+  if (balls >= 6) return String(Number(whole) + 1);
+  return balls ? `${Number(whole)}.${balls}` : String(Number(whole));
+}
+
+/** One innings in the medicoach display format: "194/4 (20)", all out "131/10 (16.1)". Pure. */
+export const displayScore = (i: Pick<WorkbookInnings, 'runs' | 'wickets' | 'overs'>) =>
+  `${i.runs}/${i.wickets} (${displayOvers(i.overs)})`;
+
+/** The result fields the import owns; equal content ⇒ a re-run writes nothing. */
+export interface ImportedResult {
+  homeScore: string | null;
+  awayScore: string | null;
+  summary: string;
+  winner: 'home' | 'away' | 'tie' | 'none';
+  method: 'normal' | 'dls' | 'tie' | 'no-result' | 'abandoned';
+  noResult: boolean;
+  medicoachMatchUrl: string;
+  medicoachMatchId: string;
+  medicoachTournamentId: string;
+}
+
+/**
+ * The FIXRESULT content for a matched workbook match, mapped onto the FIXTURE's home/away
+ * (`swapped` honoured), or why none can be built. Each innings' batting team and the
+ * Result's winner are matched to the workbook's two teams with `normaliseTeam` + aliases.
+ * A win whose winner scored fewer runs than the loser is refused (a misread Result). Pure.
+ */
+export function importedResultOf(
+  fm: FixtureMatch,
+  aliases: Record<string, string> = TEAM_ALIASES,
+): { result: ImportedResult } | { skip: string } {
+  const m = fm.match;
+  const text = m.result.trim();
+  if (!text) return { skip: 'no Result on the workbook row' };
+  const key = (n: string) => aliased(normaliseTeam(n), aliases);
+  const homeKey = key(m.home);
+  const awayKey = key(m.away);
+  // Workbook side → fixture side.
+  const sideOf = (name: string): 'home' | 'away' | null => {
+    const k = key(name);
+    const wb =
+      k === homeKey && k !== awayKey ? 'home' : k === awayKey && k !== homeKey ? 'away' : null;
+    if (!wb) return null;
+    return fm.swapped ? (wb === 'home' ? 'away' : 'home') : wb;
+  };
+  const scores: { home: string | null; away: string | null } = { home: null, away: null };
+  const runs: { home?: number; away?: number } = {};
+  for (const i of m.innings) {
+    const side = sideOf(i.battingTeam);
+    if (!side)
+      return { skip: `innings ${i.number} batting team "${i.battingTeam}" is neither side` };
+    if (scores[side]) return { skip: `both innings are "${i.battingTeam}"'s` };
+    scores[side] = displayScore(i);
+    runs[side] = i.runs;
+  }
+  const base = {
+    homeScore: scores.home,
+    awayScore: scores.away,
+    summary: resultSummaryOf(text),
+    medicoachMatchUrl: m.link,
+    medicoachMatchId: `csa-${m.matchId}`,
+    medicoachTournamentId: `csa-${m.tournamentId}`,
+  };
+  const won = /^(.*?)\s+won\s+by\b/i.exec(text);
+  if (won) {
+    const winner = sideOf(won[1]);
+    if (!winner) return { skip: `winner "${won[1]}" in "${text}" is neither side` };
+    const loser = winner === 'home' ? 'away' : 'home';
+    const w = runs[winner];
+    const l = runs[loser];
+    if (w !== undefined && l !== undefined && w <= l)
+      return { skip: `"${text}" but the winner scored ${w} v ${l}` };
+    const dls = /\b(dls|d\/l|duckworth)\b/i.test(text);
+    return {
+      result: { ...base, winner, method: dls ? 'dls' : 'normal', noResult: false },
+    };
+  }
+  if (/\btied?\b/i.test(text))
+    return { result: { ...base, winner: 'tie', method: 'tie', noResult: false } };
+  if (/\babandon/i.test(text))
+    return { result: { ...base, winner: 'none', method: 'abandoned', noResult: true } };
+  if (/\bno result\b/i.test(text))
+    return { result: { ...base, winner: 'none', method: 'no-result', noResult: true } };
+  return { skip: `Result "${text}" is not a win, tie or no result` };
+}
+
+const RESULT_FIELDS = [
+  'homeScore',
+  'awayScore',
+  'summary',
+  'winner',
+  'method',
+  'noResult',
+  'medicoachMatchUrl',
+  'medicoachMatchId',
+  'medicoachTournamentId',
+] as const satisfies ReadonlyArray<keyof ImportedResult & keyof StoredFixtureResult>;
+
+/** Whether a stored result already holds exactly this content. Pure. */
+export const sameResultContent = (stored: StoredFixtureResult, r: ImportedResult) =>
+  RESULT_FIELDS.every((f) => (stored[f] ?? null) === (r[f] ?? null));
+
+type ResultAction = 'store' | 'update' | 'overwrite-live' | 'unchanged' | 'keep-live';
+
+/**
+ * What to do with an imported result given the stored one: the overwrite rules in the
+ * header. `named` = its CSA match id is in `--overwrite-results`. Pure.
+ */
+export function resultActionOf(
+  stored: StoredFixtureResult | null,
+  r: ImportedResult,
+  named: boolean,
+): ResultAction {
+  if (!stored || stored.cleared) return 'store';
+  if (stored.resultSource === 'import')
+    return sameResultContent(stored, r) ? 'unchanged' : 'update';
+  return named ? 'overwrite-live' : 'keep-live';
+}
+
 const lineOf = (i: InningsScorecardWire) =>
   `${i.battingTeamName} ${i.totalRuns}/${i.wickets} (${i.overs} ov)`;
 
@@ -782,25 +931,71 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
       `${args.fillSummaries ? ' --fill-summaries' : ''}`,
   );
   for (const w of outcome.warnings) log(`WARN ${w}`);
+  // A mistyped --overwrite-results id would silently keep the wrong result: a hard stop.
+  const matchedIds = new Set(outcome.matched.map((fm) => fm.match.matchId));
+  for (const id of args.overwriteResults ?? [])
+    if (!matchedIds.has(id))
+      outcome.errors.push(`--overwrite-results ${id}: not a matched workbook match id`);
   if (outcome.errors.length) {
     for (const e of outcome.errors) log(`ERROR ${e}`);
     log('nothing written');
     return 1;
   }
+  const { deferredFallbackAt } = await import('../src/captains-reports.js');
+  const fixtureOf = new Map(
+    premier.flatMap(({ series: s }) =>
+      (s.fixtures as FixtureLike[])
+        .filter((f) => f?.id)
+        .map((f) => [`${s.id}/${f.id}`, f] as const),
+    ),
+  );
 
   const plan: Array<{
     fm: FixtureMatch;
     innings: InningsScorecardWire[];
     existing: StoredFixtureScorecard | null;
     reports: Awaited<ReturnType<RepoModule['listCaptainsReportsForFixture']>>;
+    storedResult: StoredFixtureResult | null;
+    /** The result to store, or null (skipped / kept / unchanged — see `resultLine`). */
+    result: { content: ImportedResult; action: ResultAction } | null;
   }> = [];
   for (const fm of outcome.matched) {
-    const [existing, reports] = await Promise.all([
+    const [existing, reports, storedResult] = await Promise.all([
       repo.getFixtureScorecard(args.tenant, fm.seriesId, fm.fixtureId),
       repo.listCaptainsReportsForFixture(args.tenant, fm.seriesId, fm.fixtureId),
+      repo.getFixtureResult(args.tenant, fm.seriesId, fm.fixtureId),
     ]);
     const innings = wire.get(fm.match.matchId)!;
-    plan.push({ fm, innings, existing: existing ?? null, reports });
+    const built = importedResultOf(fm);
+    let result: (typeof plan)[number]['result'] = null;
+    let resultLine: string;
+    if ('skip' in built) resultLine = `SKIPPED — ${built.skip}`;
+    else if (!reports.length && now().getTime() < deferredFallbackAt(fm.match.date))
+      // A stored result stops a deferred league's Mon 18:00 card-less fallback from opening
+      // the reports, and the import never opens them itself: wait for the fallback.
+      resultLine =
+        "SKIPPED — no captain's report is open yet and the Monday 18:00 fallback has not " +
+        'passed; re-run after it';
+    else {
+      const action = resultActionOf(
+        storedResult,
+        built.result,
+        args.overwriteResults?.includes(fm.match.matchId) ?? false,
+      );
+      const r = built.result;
+      const what = `${r.homeScore ?? '-'} v ${r.awayScore ?? '-'} winner=${r.winner} "${r.summary}"`;
+      resultLine =
+        action === 'keep-live'
+          ? `KEPT stored ${storedResult!.resultSource ?? 'manual'} result ` +
+            `${storedResult!.homeScore ?? '-'} v ${storedResult!.awayScore ?? '-'} ` +
+            `(CSA: ${what}) — name ${fm.match.matchId} in --overwrite-results to replace it`
+          : action === 'unchanged'
+            ? `unchanged (import, recordedAt ${storedResult!.recordedAt} kept)`
+            : `${action === 'overwrite-live' ? `OVERWRITE ${storedResult!.resultSource ?? 'manual'} result with` : action} ${what}`;
+      if (action === 'store' || action === 'update' || action === 'overwrite-live')
+        result = { content: r, action };
+    }
+    plan.push({ fm, innings, existing: existing ?? null, reports, storedResult, result });
     const m = fm.match;
     log(
       `  match ${m.matchId} → ${fm.seriesId}/${fm.fixtureId} ${fm.homeName} v ${fm.awayName}` +
@@ -811,6 +1006,7 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
         `    ${lineOf(i)} — ${i.batters.length} batters, ${i.bowlers.length} bowlers, ${i.fallOfWickets.length} FOW`,
       );
     log(`    result: ${m.result || '(none)'}  link: ${m.link}`);
+    log(`    FIXRESULT: ${resultLine}`);
     log(
       `    stored card: ${
         existing
@@ -843,6 +1039,7 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
           fixtureId: p.fm.fixtureId,
           csaMatchId: p.fm.match.matchId,
           scorecard: p.existing,
+          result: p.storedResult,
           reports: p.reports.map((r) => ({
             id: r.id,
             status: r.status,
@@ -857,7 +1054,10 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
   log(`backup: ${file}`);
 
   if (!args.confirm) {
-    log(`DRY RUN done: ${plan.length} card(s) would be stored. Re-run with --confirm to write.`);
+    log(
+      `DRY RUN done: ${plan.length} card(s) and ${plan.filter((p) => p.result).length} ` +
+        'result(s) would be stored. Re-run with --confirm to write.',
+    );
     return 0;
   }
 
@@ -867,10 +1067,14 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
   let stored = 0;
   let unchanged = 0;
   let filled = 0;
-  for (const { fm, innings, existing, reports } of plan) {
+  let results = 0;
+  /** Dates of fixtures whose card or result this run changed (results posts re-check them). */
+  const changedDates = new Set<string>();
+  for (const { fm, innings, existing, reports, result } of plan) {
     // Deep equality, not stringify: a DynamoDB roundtrip may reorder object keys.
     const same = !!existing?.available && isDeepStrictEqual(existing.innings ?? null, innings);
     if (same) unchanged++;
+    else changedDates.add(fm.match.date);
     const card: StoredFixtureScorecard = {
       seriesId: fm.seriesId,
       fixtureId: fm.fixtureId,
@@ -891,6 +1095,56 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
       `  stored ${fm.seriesId}/${fm.fixtureId} (csa ${fm.match.matchId})` +
         `${same ? ' — content unchanged, fetchedAt kept' : ''}`,
     );
+    // The plan's "never overwrite live" verdict was made against the result read at plan time;
+    // the cron may have stored a live result since. Re-read and re-decide just before writing.
+    const storedResult = result
+      ? await repo.getFixtureResult(args.tenant, fm.seriesId, fm.fixtureId)
+      : null;
+    const freshAction = result
+      ? resultActionOf(
+          storedResult,
+          result.content,
+          args.overwriteResults?.includes(fm.match.matchId) ?? false,
+        )
+      : null;
+    if (
+      result &&
+      freshAction !== 'store' &&
+      freshAction !== 'update' &&
+      freshAction !== 'overwrite-live'
+    )
+      log(
+        `  result NOT stored ${fm.seriesId}/${fm.fixtureId}: the stored result changed meanwhile ` +
+          `(${freshAction === 'keep-live' ? `now a ${storedResult?.resultSource ?? 'manual'} result, kept` : 'now the same as the import'})`,
+      );
+    else if (result) {
+      // Stored directly — NOT through the sync's onResultStored hook (no report opened, no
+      // notice). orderAt must beat the stored item's for the conditional put.
+      const prior = storedResult ? Date.parse(storedResult.orderAt) : NaN;
+      const orderAt = new Date(
+        Number.isFinite(prior) ? Math.max(Date.parse(fetchedAt), prior + 1) : Date.parse(fetchedAt),
+      ).toISOString();
+      const fixture = fixtureOf.get(`${fm.seriesId}/${fm.fixtureId}`) ?? { id: fm.fixtureId };
+      const item: StoredFixtureResult = {
+        seriesId: fm.seriesId,
+        fixtureId: fm.fixtureId,
+        ref: storedResult?.ref ?? fixtureSyncRef(args.tenant, fm.seriesId, fixture),
+        orderAt,
+        ...result.content,
+        resultSource: 'import',
+        recordedAt: orderAt,
+        scoringSide: null,
+        storedAt: fetchedAt,
+      };
+      if (await repo.putFixtureResultIfNewer(args.tenant, item)) {
+        results++;
+        changedDates.add(fm.match.date);
+        log(`  result ${result.action} ${fm.seriesId}/${fm.fixtureId}: ${item.summary}`);
+      } else
+        log(
+          `  result NOT stored ${fm.seriesId}/${fm.fixtureId}: a newer result appeared meanwhile`,
+        );
+    }
     if (!raw || !fm.match.result) continue;
     const summary = resultSummaryOf(fm.match.result);
     // --overwrite-summaries: named matches replace a WRONG existing summary (still pending-only)
@@ -926,11 +1180,38 @@ export async function runImport(args: ImportArgs, deps: ImportDeps): Promise<num
       }
     }
   }
+  const flagged = await flagResultPostsForRecheck(repo, args.tenant, changedDates, now());
+  for (const from of flagged)
+    log(`  results posts for the weekend of ${from}: flagged for the next sync's change check`);
   log(
-    `done: stored=${stored} (unchanged=${unchanged})` +
+    `done: stored=${stored} (unchanged=${unchanged}) results=${results}` +
       `${args.fillSummaries ? ` summaries filled=${filled}` : ''}`,
   );
   return 0;
+}
+
+/**
+ * The import writes straight to the table (no sync run, no confirmation), so on its own it
+ * would never trigger the results-posts change check: admins who downloaded a Premier weekend
+ * would not hear about a corrected CSA result. Flag every still-watched download whose window
+ * holds a date this run changed (`checkDue`, as a "Sync now" that ran out of time does); the
+ * next cron run (≤ 15 minutes) re-diffs it and alerts. Returns the weekends flagged.
+ */
+export async function flagResultPostsForRecheck(
+  repo: Pick<RepoModule, 'listWatchedResultPosts' | 'markResultPostsCheckDue'>,
+  tenant: string,
+  dates: Set<string>,
+  at: Date,
+): Promise<string[]> {
+  if (!dates.size) return [];
+  const flagged: string[] = [];
+  for (const w of await repo.listWatchedResultPosts(tenant, at.toISOString()))
+    if (
+      [...dates].some((d) => w.from <= d && d <= w.to) &&
+      (await repo.markResultPostsCheckDue(tenant, w.from, w.downloadedAt, at.toISOString()))
+    )
+      flagged.push(w.from);
+  return flagged;
 }
 
 export async function main(argv: string[]): Promise<number> {

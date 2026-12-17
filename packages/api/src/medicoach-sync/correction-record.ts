@@ -1,5 +1,5 @@
 /**
- * Smart club's bookkeeping for a correction medicoach APPLIED (contract §9, ADR 0025), shared
+ * Smart club's bookkeeping for a correction medicoach APPLIED (contract §9, ADR 0027), shared
  * by the correction route (`POST …/result/correction`: the first answer or a replay) and the
  * sync's reconcile sweep (`correction-sweep.ts`: an answer that never arrived). Both run
  * exactly this, so a correction is recorded the same way whoever learns of it:

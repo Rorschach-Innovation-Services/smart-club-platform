@@ -12,6 +12,7 @@ import {
   apiHeaders,
   operatorAuth,
   operatorIdentity,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -30,7 +31,6 @@ import {
  * on the shared tenant), restores the tenant's features, then closes the stub.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const SERIES_ID = `s-e2e-mcconn-${RUN}`;
 const SERIES_NAME = `Match Centre carry E2E ${RUN}`;

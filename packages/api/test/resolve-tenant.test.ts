@@ -14,9 +14,9 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Context } from 'hono';
 import type { TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4901;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'ResolveTenantTest';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.STAGE = 'prod';

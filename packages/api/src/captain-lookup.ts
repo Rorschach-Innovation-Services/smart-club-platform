@@ -75,7 +75,7 @@ export interface CaptainLookupOpts extends SourceReportOpts {
 
 const fullName = (p: PlayerRegistration) => normalizeName(`${p.firstName} ${p.lastName}`);
 
-/** Roster players whose name equals `name`; `initialOnly` when only "S Phewa" form matched. */
+/** Roster players whose name equals `name`; `initialOnly` when only "S Chimeron" form matched. */
 function nameMatches(name: string, roster: PlayerRegistration[]) {
   const target = normalizeName(name);
   const exact = roster.filter((p) => fullName(p) === target);

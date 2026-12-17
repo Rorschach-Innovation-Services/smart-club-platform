@@ -1,5 +1,5 @@
 /**
- * One-off backfill (ADR 0025, erasure): result confirmations and pending corrections stop
+ * One-off backfill (ADR 0027, erasure): result confirmations and pending corrections stop
  * storing emails. `RESULTCONF#.confirmedBy` and `RESULTCORR#.correctedBy` written before the
  * change hold the admin's email; this rewrites each to the admin's opaque id (Cognito `sub`).
  *

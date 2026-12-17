@@ -1,6 +1,6 @@
 /**
  * Reconcile result corrections whose outcome smart club never learned (contract §9 reconcile,
- * ADR 0025). A submit can time out or fail AFTER medicoach applied it; if the admin then closes
+ * ADR 0027). A submit can time out or fail AFTER medicoach applied it; if the admin then closes
  * the dialog without retrying, nobody would record it. Every intent snapshot therefore writes
  * an open-index row (`correctionOpenKey`), deleted once the correction is claimed (audited) or
  * definitively refused. This sweep, run by the sync Lambda for each tenant (the 15-minute cron

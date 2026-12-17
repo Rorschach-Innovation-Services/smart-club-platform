@@ -32,8 +32,9 @@
 import { test, before, after, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
-const DDB_PORT = 4691;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubTest';
 const TENANT = 'dolphins';
 process.env.TABLE_NAME = TABLE;
@@ -156,7 +157,7 @@ const adminEmailsSent = () =>
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');
   const admin = new DynamoDBClient({

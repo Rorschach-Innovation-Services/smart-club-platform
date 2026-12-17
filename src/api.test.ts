@@ -15,13 +15,17 @@
  *
  * Only the fetch boundary is stubbed; the real request() pipeline runs.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   ApiError,
   ReleasedOverwriteError,
   generateStage,
   getMe,
+  getResultPosts,
+  getResultPostsAlerts,
   getTenant,
+  medicoachSyncNow,
+  putResultPostsEdit,
   platformGetTenant,
   setAuthLostHandler,
   setTokenProvider,
@@ -175,5 +179,94 @@ describe('generateStage', () => {
     expect(err).not.toBeInstanceOf(ReleasedOverwriteError);
     expect(err.code).toBe('venue_clash');
     expect(err.details?.clashes).toEqual(clashes);
+  });
+});
+
+describe('request timeout', () => {
+  /** A fetch that never answers on its own: it settles only when its signal aborts. */
+  const hangingFetch = () =>
+    vi.fn(
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError')),
+          );
+        }),
+    );
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('an ordinary call has no timeout: it is never abandoned', async () => {
+    globalThis.fetch = hangingFetch() as unknown as typeof fetch;
+    let settled = false;
+    void getMe().finally(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(settled).toBe(false);
+    const [, init] = (fetch as any).mock.calls[0];
+    expect(init.signal).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('an ordinary mutation has no timeout either', async () => {
+    globalThis.fetch = hangingFetch() as unknown as typeof fetch;
+    let settled = false;
+    void putResultPostsEdit({ from: '2026-10-17', slideId: 's1', patch: { hidden: true } }).finally(
+      () => (settled = true),
+    );
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(settled).toBe(false);
+    expect((fetch as any).mock.calls[0][1].signal).toBeUndefined();
+  });
+
+  it('the result-posts reads give up after 20 s with a plain ApiError coded "timeout"', async () => {
+    for (const call of [
+      () => getResultPosts({ from: '2026-10-17', to: '2026-10-18' }),
+      () => getResultPostsAlerts(),
+    ]) {
+      globalThis.fetch = hangingFetch() as unknown as typeof fetch;
+      const pending = call().catch((e) => e);
+      await vi.advanceTimersByTimeAsync(19_999);
+      let settled = false;
+      void pending.then(() => (settled = true));
+      await Promise.resolve();
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      const err = await pending;
+      expect(err).toBeInstanceOf(ApiError);
+      expect(err.code).toBe('timeout');
+      expect(err.message).toBe(
+        'Smart Club took too long to answer. Check your connection and try again.',
+      );
+    }
+    expect(onAuthLost).not.toHaveBeenCalled();
+  });
+
+  it('"Sync now" waits 32 s, sends its weekend, and warns it may still have gone through', async () => {
+    globalThis.fetch = hangingFetch() as unknown as typeof fetch;
+    const pending = medicoachSyncNow({ from: '2026-10-17', to: '2026-10-18' }).catch((e) => e);
+    await vi.advanceTimersByTimeAsync(31_999);
+    const [, init] = (fetch as any).mock.calls[0];
+    expect(init.signal.aborted).toBe(false);
+    expect(JSON.parse(init.body)).toEqual({ from: '2026-10-17', to: '2026-10-18' });
+    await vi.advanceTimersByTimeAsync(1);
+    const err = await pending;
+    expect(err.code).toBe('timeout');
+    expect(err.message).toContain('It may still have gone through — refresh before trying again.');
+  });
+
+  it('a request that answers in time is unaffected, and its timer is cleared', async () => {
+    globalThis.fetch = vi.fn(async () => okResponse({ sub: 'u1' })) as unknown as typeof fetch;
+    await expect(getResultPostsAlerts()).resolves.toEqual({ sub: 'u1' });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a network failure is not reported as a timeout', async () => {
+    globalThis.fetch = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+    const err = await getResultPostsAlerts().catch((e) => e);
+    expect(err).toBeInstanceOf(TypeError);
+    expect(err.code).toBeUndefined();
   });
 });

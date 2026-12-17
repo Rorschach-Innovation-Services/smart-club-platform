@@ -13,8 +13,19 @@ import { isSport, SPORTS } from './vertical.js';
  */
 export const TENANT_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
 
-/** Names a tenant may never claim ('*' is the PLATFORM_TENANT sentinel). */
-export const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', '*'] as const;
+/**
+ * Names a tenant may never claim ('*' is the PLATFORM_TENANT sentinel). `scouting-pending` is
+ * the Uploads bucket's top-level staging prefix for scouting CSVs, which a lifecycle rule
+ * expires after a day: a tenant of that name would have its own objects under the rule.
+ */
+export const RESERVED_TENANT_SLUGS = [
+  'www',
+  'api',
+  'platform',
+  'admin',
+  'scouting-pending',
+  '*',
+] as const;
 
 /**
  * Validate a candidate tenant slug. Returns null when valid, else a

@@ -1,4 +1,4 @@
-# ADR 0025 — Result corrections from smart club, written through medicoach
+# ADR 0027 — Result corrections from smart club, written through medicoach
 
 **Status:** Proposed (December 2026). Built on `feat/result-correction` (smart club) and
 `feat/sc-result-correction` (medicoach), not yet deployed. Contract:

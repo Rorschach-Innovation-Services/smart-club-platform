@@ -116,7 +116,7 @@ and "nothing to migrate" is itself worth confirming with the dry-run if you're e
 ## 1. Local walkthrough (do this first)
 
 ```bash
-npm run dev:local:demo     # API :3333, vite :3201
+npm run dev:local:demo     # API :3333, vite :3201 (LOCAL_API_PORT / VITE_PORT move them)
 ```
 
 **Restart the local API after any `packages/api` change — there is no backend hot reload,

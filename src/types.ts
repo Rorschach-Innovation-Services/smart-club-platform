@@ -302,6 +302,16 @@ export interface UserProfile {
   lastLoginAt?: string;
   /** The name they go by (≤ 80 chars): the actor medicoach shows for a result correction. */
   displayName?: string;
+  /**
+   * The user's own cell (`+27821234567`), set via PUT /me/cell; only on their own GET /me.
+   * Used only for the results-posts change alerts on WhatsApp.
+   */
+  cell?: string;
+  /**
+   * The user's own display name, set via PUT /me/name. Shown to other admins (who downloaded or
+   * edited results posts) and used to greet them in alerts.
+   */
+  name?: string;
 }
 
 /** A short how-to-use-the-app tutorial video, surfaced on the public /tutorials page. */
@@ -423,6 +433,8 @@ export interface TenantConfig {
   seasonLabel?: string;
   /** Per-tenant feature flags (e.g. whatsappInvites). Absent key ⇒ caller default. */
   features?: Record<string, boolean>;
+  /** Results posts (operator-only): the template key, e.g. 'dolphins-pipeline'. */
+  resultPosts?: { template: string };
   /** Third-party integrations (operator-only). `medicoach.playerSync`: ADR 0019. */
   integrations?: { medicoach?: { goLiveDate?: string; playerSync?: boolean } };
   submissionDeadline: string;

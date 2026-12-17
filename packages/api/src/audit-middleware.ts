@@ -7,7 +7,9 @@
  *   - mutating method (or an audited GET) and 5xx → `failed`;
  *   - anything a handler recorded (auditSet action/counts, auditTarget, auditMention) → written
  *     whatever the method/status (4xx ⇒ `failed`), e.g. a 409 thrown after a committed write;
- *   - a plain 4xx with nothing recorded → nothing; a `skip` route → only if recorded.
+ *   - a plain 4xx with nothing recorded → nothing; a `skip` route → only if recorded;
+ *   - a request the handler marked unchanged (audit.auditNoChange) with nothing recorded →
+ *     nothing (e.g. a settings save equal to what is stored).
  *
  * `auditStartedMiddleware` (registered AFTER the auth prefix middleware, so the caller is
  * known) writes a "started" headline for `bulk` routes before the handler runs; the final entry
@@ -238,6 +240,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
 
   let write: boolean;
   if (scope.recorded || st.started) write = true;
+  else if (scope.unchanged) write = false;
   else if (!auditedRequest) write = false;
   else write = status < 400 || status >= 500;
   if (!write) return;

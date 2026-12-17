@@ -10,7 +10,15 @@
  */
 import type { CompetitionMeta } from '../packages/engine/src/competition';
 import { isSlotRef, slotRefLabel } from '../packages/engine/src/formats';
-import { computeStandings, type StandingRow } from '../packages/engine/src/standings';
+import {
+  DEFAULT_CRICKET_POINTS,
+  computeStandings,
+  maxOversOf,
+  resolvePoints,
+  samePointsRules,
+  type PointsRules,
+  type StandingRow,
+} from '../packages/engine/src/standings';
 import { seriesOrigin } from './season-run';
 import type { Series } from './types';
 
@@ -219,8 +227,84 @@ export function sideName(
   return names.get(id) ?? id;
 }
 
-/** The league table of one series, from its joined results. */
-export function seriesStandings(s: CmpSeries, names: Map<string, string>): StandingRow[] {
+/** A league as the tables read it: its key and (optional) points rule. */
+export interface CmpLeague {
+  key: string;
+  points?: PointsRules;
+}
+
+/**
+ * The points a series' tables use — the engine's `resolvePoints` (the same rule the API's
+ * standings, knockout seeding and the results posts use): the competition's own points when
+ * the admin chose them, else its league's (`leagueKey`, or its season run's), else the cricket
+ * default.
+ */
+export function seriesPoints(
+  s: CmpSeries,
+  leagues: CmpLeague[] = [],
+  runs: Array<Pick<CmpRun, 'id' | 'leagueKey'>> = [],
+): PointsRules {
+  const own = typeof s.leagueKey === 'string' && s.leagueKey ? s.leagueKey : undefined;
+  const key = own ?? runs.find((r) => r.id === s.seasonRunId)?.leagueKey;
+  return resolvePoints(s, (key && leagues.find((l) => l.key === key)) || null);
+}
+
+/**
+ * Whether a create/regenerate/settings save should send `points`. Sending them marks them the
+ * admin's choice (`pointsExplicit`), which overrides the league's points in every table — so
+ * they go only when the admin changed them from what the form opened with, or when the
+ * competition already had its own (`resolvePoints` reads a pre-marker non-default stamp as
+ * chosen) and a regenerate must keep them.
+ */
+export function shouldSendPoints(
+  meta: Pick<CompetitionMeta, 'points' | 'pointsExplicit'> | undefined,
+  pts: PointsRules,
+  initial: PointsRules,
+): boolean {
+  const chosenBefore =
+    !!meta &&
+    (meta.pointsExplicit === true ||
+      (meta.pointsExplicit === undefined && !samePointsRules(meta.points, DEFAULT_CRICKET_POINTS)));
+  return chosenBefore || !samePointsRules(pts, initial);
+}
+
+/** Where the points in force come from: the competition's own, its league's, or the default. */
+export type PointsSource = 'competition' | 'league' | 'default';
+
+/**
+ * The points a competition's tables use now (`seriesPoints` of its first series — every
+ * series of a competition shares its meta and league) and where they come from. The settings
+ * form opens with these, so saving it unchanged sends nothing, and an edit starts from the
+ * league's rule (bonus included) rather than the default stamp in `meta.points`.
+ */
+export function competitionPoints(
+  group: Pick<CompetitionGroup, 'meta' | 'series'>,
+  leagues: CmpLeague[] = [],
+  runs: Array<Pick<CmpRun, 'id' | 'leagueKey'>> = [],
+): { points: PointsRules; source: PointsSource } {
+  const first = group.series[0];
+  const points = first
+    ? seriesPoints(first, leagues, runs)
+    : (group.meta?.points ?? DEFAULT_CRICKET_POINTS);
+  const meta = group.meta;
+  const own =
+    !!meta?.points &&
+    (meta.pointsExplicit === true ||
+      (meta.pointsExplicit === undefined && !samePointsRules(meta.points, DEFAULT_CRICKET_POINTS)));
+  if (own) return { points, source: 'competition' };
+  const key =
+    (typeof first?.leagueKey === 'string' && first.leagueKey) ||
+    runs.find((r) => r.id === first?.seasonRunId)?.leagueKey;
+  const league = key ? leagues.find((l) => l.key === key) : undefined;
+  return { points, source: league?.points ? 'league' : 'default' };
+}
+
+/** The league table of one series, from its joined results, by `points` (seriesPoints). */
+export function seriesStandings(
+  s: CmpSeries,
+  names: Map<string, string>,
+  points: PointsRules = seriesPoints(s),
+): StandingRow[] {
   const fixtures = [...fxOf(s)].sort(
     (a, b) => (a.round ?? 0) - (b.round ?? 0) || (a.date ?? '').localeCompare(b.date ?? ''),
   );
@@ -230,8 +314,8 @@ export function seriesStandings(s: CmpSeries, names: Map<string, string>): Stand
   return computeStandings({
     teams,
     fixtures: fixtures.map((f) => ({ ...f, id: f.id, result: f.result ?? null })),
-    points: s.competition?.points,
-    maxOvers: typeof s.maxOvers === 'number' ? s.maxOvers : undefined,
+    points,
+    maxOvers: maxOversOf(s),
   });
 }
 

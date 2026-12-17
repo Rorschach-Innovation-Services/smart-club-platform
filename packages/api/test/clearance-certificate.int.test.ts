@@ -21,9 +21,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PDFDocument } from 'pdf-lib';
 import type { Club, PlayerClearance, PlayerRegistration, CertificateMeta } from '../src/types.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
-const DDB_PORT = 4651;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCertificateTest';
 const TENANT = 'certs';
 process.env.TABLE_NAME = TABLE;
@@ -152,7 +153,7 @@ before(async () => {
   process.env.LOCAL_UPLOADS_DIR = uploadsDir;
 
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
 
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');

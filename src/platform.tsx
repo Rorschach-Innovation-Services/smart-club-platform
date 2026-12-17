@@ -9,7 +9,7 @@
  * setup hand-off) → a create-client wizard. All writes go through the
  * /platform/* client in api.ts.
  */
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useId, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode, CSSProperties } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom';
@@ -36,8 +36,10 @@ import { RequiredDocsCard } from './platform-required-docs';
 import { FixtureRemindersCard } from './platform-fixture-reminders';
 import { NoticesCard } from './platform-notices';
 import { PlayerSyncCard } from './platform-player-sync';
+import { ResultPostsCard } from './platform-result-posts';
 import { MedicoachConnectionCard } from './platform-medicoach';
 import { MedicoachConsolePage } from './platform-medicoach-console';
+import { ScoutingPage } from './platform-scouting';
 import { CaptainsReportScorecardsPage } from './platform-captains-report-scorecards';
 import { TransferWindowCard } from './platform-transfer-windows';
 import { DocIntakeWizard } from './platform-intake';
@@ -73,13 +75,17 @@ import {
   fontStack,
 } from './platform-theme';
 
+/** The scouting data page (uploads, settings): lazy, so its CSV parsers stay out of the main bundle. */
+const ScoutingDataPage = lazy(() => import('./platform-scouting-data'));
+
 /* ─── Contract mirrors (keep in sync with the API) ─── */
 
 // Mirrors packages/api/src/tenant-validation.ts so the wizard (and the web-address change)
 // rejects a bad label before the round-trip; the server remains authoritative (409/400
 // handled inline). Same rule for a new slug and a public address label (ADR 0024).
 const TENANT_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
-const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', '*'];
+// Mirrors the API's reserved slugs; 'scouting-pending' is the scouting uploads' staging prefix.
+const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', 'scouting-pending', '*'];
 function labelProblem(label: string, noun: 'slug' | 'address'): string | null {
   if (!TENANT_SLUG_RE.test(label))
     return `${noun} must be 2–32 chars: a lowercase letter, then lowercase letters, digits or hyphens, ending in a letter or digit`;
@@ -179,6 +185,12 @@ const KNOWN_FLAGS = [
     key: 'selfServeBranding',
     label: 'Self-serve branding',
     hint: 'Tenant admins may edit their own branding.',
+    def: false,
+  },
+  {
+    key: 'scouting',
+    label: 'Scouting & Talent ID',
+    hint: "Operator-only scouting dashboards from this client's scorecards and uploads.",
     def: false,
   },
   // Module flags: absent ⇒ the tenant's sport default (cricket on, football off) — the
@@ -289,6 +301,81 @@ function FlagToggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => v
     </button>
   );
 }
+
+/**
+ * A known flag's three states: Default — absent from `features`, so the platform's default
+ * applies (named, e.g. "Default (off)") — or On / Off, stored. Native radios: Tab reaches the
+ * group, arrow keys move between the states.
+ */
+function FlagChoice({
+  label,
+  value,
+  def,
+  onChange,
+}: {
+  label: string;
+  /** The stored value; undefined = not stored (the default). */
+  value: boolean | undefined;
+  def: boolean;
+  onChange: (v: boolean | undefined) => void;
+}) {
+  const name = useId();
+  const options: [string, boolean | undefined][] = [
+    [`Default (${def ? 'on' : 'off'})`, undefined],
+    ['On', true],
+    ['Off', false],
+  ];
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      style={{
+        display: 'inline-flex',
+        gap: 2,
+        padding: 2,
+        border: '1px solid var(--line)',
+        borderRadius: 999,
+      }}
+    >
+      {options.map(([text, v]) => {
+        const checked = value === v;
+        return (
+          <label
+            key={text}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '3px 10px',
+              borderRadius: 999,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fontFamily: "'Montserrat',sans-serif",
+              whiteSpace: 'nowrap',
+              cursor: 'pointer',
+              background: checked ? (v === true ? 'var(--green-pale)' : 'var(--line2)') : 'none',
+              color: checked ? (v === true ? 'var(--green)' : 'var(--ink)') : 'var(--muted-2)',
+            }}
+          >
+            <input
+              type="radio"
+              name={name}
+              checked={checked}
+              onChange={() => onChange(v)}
+              style={{ margin: 0, accentColor: 'var(--green)' }}
+            />
+            {text}
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Same flags, whatever the key order (a key removed and set again moves to the end). */
+const sameFlags = (a: Record<string, boolean>, b: Record<string, boolean>) =>
+  Object.keys(a).length === Object.keys(b).length &&
+  Object.keys(a).every((k) => k in b && a[k] === b[k]);
 
 /** Read-only setup-status chip (D6): "Live" once an operator marks setup complete, else "In setup". */
 function SetupChip({ complete }: { complete: boolean }) {
@@ -591,6 +678,20 @@ export function PlatformPortal({
                 path="/platform/tenants/:slug/medicoach"
                 element={<MedicoachConsolePage toast={toastShow} />}
               />
+              <Route
+                path="/platform/tenants/:slug/scouting"
+                element={<ScoutingPage userEmail={userEmail} />}
+              />
+              <Route
+                path="/platform/tenants/:slug/scouting/data"
+                element={
+                  <Suspense
+                    fallback={<p style={{ color: 'var(--muted)', fontSize: 13 }}>Loading…</p>}
+                  >
+                    <ScoutingDataPage toast={toastShow} />
+                  </Suspense>
+                }
+              />
               <Route path="/platform/tenants/:slug/overview" element={<TenantOverviewPage />} />
               <Route path="/platform/tenants/:slug/activity" element={<TenantActivityPage />} />
               <Route path="/platform/activity" element={<PlatformActivityPage />} />
@@ -876,7 +977,13 @@ function TenantEditPage({ toast }: { toast: Toast }) {
    * helpers below spread the latest cached value before overriding.
    */
   async function save(patch: Partial<TenantConfig>): Promise<TenantConfig> {
+    const scoutingWas = latest().features?.scouting === true;
     const next = await api.platformUpdateTenant(slug, patch);
+    // The Scouting pages gate on the client's `scouting` flag through their own (5-minute)
+    // queries: when the flag changes, drop them all, so a page opened again — Back included —
+    // asks the API afresh instead of showing what it had cached under the old flag.
+    if ((next.features?.scouting === true) !== scoutingWas)
+      queryClient.removeQueries({ queryKey: qk.platformScouting(slug) });
     // Informational only (ADR 0008 phase 1 gap 4) — a calendar block edit landed on
     // dates a series already schedules against; the save still succeeded. Shared by
     // every save path (calendars/structures/league setups all funnel through here).
@@ -989,6 +1096,13 @@ function TenantEditPage({ toast }: { toast: Toast }) {
           toast={toast}
         />
         <MedicoachConnectionCard key={`mc-${config.tenant}`} slug={slug} />
+        <ResultPostsCard
+          key={`rp-${config.tenant}`}
+          slug={slug}
+          config={config}
+          save={save}
+          toast={toast}
+        />
         <CopyCard
           key={`cp-${config.tenant}`}
           config={config}
@@ -1023,6 +1137,22 @@ function TenantEditPage({ toast }: { toast: Toast }) {
             </Btn>
           }
         />
+        {config.features?.scouting === true && (
+          <Card
+            title="Scouting"
+            sub="Scouting & Talent ID for this client: player scouting, schools, the professional team and pathways, from its scorecards and the CSVs uploaded here. Operators only."
+            action={
+              <Btn
+                tone="outline"
+                size="sm"
+                icon={Icon.Chart}
+                onClick={() => navigate(`/platform/tenants/${slug}/scouting`)}
+              >
+                Open scouting
+              </Btn>
+            }
+          />
+        )}
         <Card
           title="Activity"
           sub="Who changed what for this client, and when: the union's own changes and those made here."
@@ -2098,7 +2228,7 @@ function FeaturesCard({
   const [newKey, setNewKey] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const dirty = JSON.stringify(flags) !== JSON.stringify(config.features ?? {});
+  const dirty = !sameFlags(flags, config.features ?? {});
   const customKeys = Object.keys(flags).filter((k) => !KNOWN_FLAGS.some((f) => f.key === k));
 
   function addKey() {
@@ -2139,7 +2269,10 @@ function FeaturesCard({
   };
 
   return (
-    <Panel title="Features" sub="Per-tenant flags — absent keys fall back to the platform default.">
+    <Panel
+      title="Features"
+      sub="Per-tenant flags — Default leaves a flag unset, so the platform default applies."
+    >
       {KNOWN_FLAGS.map((f) => (
         <div key={f.key} style={row}>
           <div>
@@ -2149,25 +2282,18 @@ function FeaturesCard({
               {f.key}
             </div>
           </div>
-          <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-            {!(f.key in flags) && (
-              <span
-                style={{
-                  fontSize: 10.5,
-                  color: 'var(--muted-2)',
-                  border: '1px solid var(--line2)',
-                  borderRadius: 999,
-                  padding: '1px 7px',
-                }}
-              >
-                default
-              </span>
-            )}
-            <FlagToggle
-              on={flags[f.key] ?? flagDefault(f, config)}
-              onChange={(v) => setFlags({ ...flags, [f.key]: v })}
-            />
-          </div>
+          {/* Default removes the key on save: the API replaces `features` wholesale. */}
+          <FlagChoice
+            label={f.label}
+            value={f.key in flags ? flags[f.key] : undefined}
+            def={flagDefault(f, config)}
+            onChange={(v) => {
+              const next = { ...flags };
+              if (v === undefined) delete next[f.key];
+              else next[f.key] = v;
+              setFlags(next);
+            }}
+          />
         </div>
       ))}
       {customKeys.map((k) => (

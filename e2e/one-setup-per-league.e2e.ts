@@ -137,7 +137,12 @@ test('operator sets a league up; admin starts, the calendar follows live until g
   await op.getByRole('button', { name: /^Create season/ }).click();
   await op.getByRole('button', { name: 'Done' }).click();
 
-  const leagueRow = op.getByRole('row').filter({ hasText: LEAGUE_LABEL }).first();
+  // The league's setup row (the page also lists each league's points and category in rows).
+  const leagueRow = op
+    .getByRole('row')
+    .filter({ hasText: LEAGUE_LABEL })
+    .filter({ has: op.getByRole('button', { name: 'Change setup' }) })
+    .first();
   await expect(leagueRow).toContainText(`Flat round robin · ${SEASON}`);
   await expect(leagueRow.getByRole('button', { name: 'Change setup' })).toBeVisible();
 

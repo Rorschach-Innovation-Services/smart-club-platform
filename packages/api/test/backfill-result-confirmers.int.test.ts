@@ -1,5 +1,5 @@
 /**
- * The confirmer backfill (ADR 0025, erasure) against in-process dynalite: confirmations and
+ * The confirmer backfill (ADR 0027, erasure) against in-process dynalite: confirmations and
  * pending corrections holding an email are rewritten to the account's opaque id (`sub`), an
  * unmappable email to `former-staff`; dry run by default; per-series Queries only (never a
  * scan); re-runs are no-ops; a row changed meanwhile is left alone.

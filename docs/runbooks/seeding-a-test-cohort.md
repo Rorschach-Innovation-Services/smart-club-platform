@@ -59,6 +59,7 @@ Costs nothing, touches no AWS, and catches shape errors before they reach a real
 
 ```bash
 npm run dev:local        # dynalite on :4567, API on :3333, SPA on :3201
+                         # (LOCAL_DDB_PORT, LOCAL_API_PORT, VITE_PORT move them)
 
 TABLE_NAME=SmartClubLocal DYNAMO_ENDPOINT=http://localhost:4567 LOCAL_AUTH=1 \
 AWS_REGION=localhost AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local \

@@ -15,6 +15,8 @@ import {
   repAuthHeader,
   setReportNoticeWindow,
   signInAsAdmin,
+  DDB_ENDPOINT,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -33,7 +35,6 @@ import {
  * other team learns a last captain.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const LINK_SECRET = 'local-dev-captains-report-link-secret'; // env.ts LOCAL_AUTH fallback
 // medicoach-sync/squads.ts SQUAD_PUSH_MAX_ATTEMPTS (importing it drags the API module graph in).
@@ -158,7 +159,7 @@ function ddbModule() {
 function ddbClient() {
   const { DynamoDBClient } = ddbModule();
   return new DynamoDBClient({
-    endpoint: 'http://localhost:4567',
+    endpoint: DDB_ENDPOINT,
     region: 'localhost',
     credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
   });

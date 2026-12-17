@@ -40,7 +40,7 @@ AuditActor {
   email?: string;              // snapshot at the time; never stored as ''
   role?: string;               // the membership role in that union ('admin', 'club', …)
   operator?: true;             // holds the platform operator membership
-  via: string;                 // 'console' | 'platform' | 'reconcile' (ADR 0025 sweep) | the link kind
+  via: string;                 // 'console' | 'platform' | 'reconcile' (ADR 0027 sweep) | the link kind
   recipientKind?: string;      // link actors: 'chair' | 'captain' | 'player' …
   recipientId?: string;        // link actors: the recipient's opaque member id
 }
@@ -50,7 +50,8 @@ AuditTargetHead {
                   // veterans-affiliation, veterans-request, postponement, series, fixture,
                   // season-run, fixture-result, scorecard, fixture-officials, captains-report,
                   // squad-request, doc-request, umpire, scorer, user, tenant-config, venue,
-                  // competition, signup-link, tenant
+                  // competition, signup-link, tenant, scouting-file, scouting-settings,
+                  // scouting-list
   id: string;     // the record id; '' once an erasure blanked it (a player's natural key)
   label?: string;
   op: string;     // 'update', 'merge', 'copy', 'submit' …
@@ -238,7 +239,9 @@ before → after (`packages/api/src/audit-records.ts`, `membershipChanges`). Fie
 (on an invite of a new account, and the correction), `role`, and `clubIds` — **one change per
 club** added (`to`) or removed (`from`), the club's name as the value and a `ref` to the club.
 The `ref` puts the change in that club's history (`GET …/audit/entity/club/:id`) and gives the
-entry a club pointer, so deleting the club strips the name. Nothing is masked here.
+entry a club pointer, so deleting the club strips the name. Nothing is masked here except a
+user's own cell (`user.cell.update`), which is always masked. A user's own display name
+(`user.name.update`) is recorded as is.
 
 | Action                                    | Target (`op`)       | Changes                                                                                                              |
 | ----------------------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------- |
@@ -249,6 +252,8 @@ entry a club pointer, so deleting the club strips the name. Nothing is masked he
 | `user.invite-resend`                      | `invite-resend`     | none; `counts: { sent, failed, skipped }`                                                                            |
 | `user.invite-rep` (operator portal)       | `create`            | as `user.invite` (`role: rep`); operator-only                                                                        |
 | `user.invite-admin` (operator portal)     | `create`            | `email` (new account only), `role` → `admin`, any rep clubs removed; operator-only                                   |
+| `user.cell.update` (`PUT /me/cell`)       | `update` (self)     | `cell`, **masked** (set, changed or removed; never the number). In the request's union, else the platform log        |
+| `user.name.update` (`PUT /me/name`)       | `update` (self)     | `name` before → after, not masked (a display name). In the request's union, else the platform log                    |
 
 Staff emails stay a documented residual (see "Retention and erasure").
 
@@ -570,6 +575,14 @@ player (the 40-changes-per-target cap applies; the rest are counted in `truncate
 | `squad-request.void` (admin)                                     | `void`            | `status` → void, `voidReason`                                                                                                        |
 | `club.team-captain.set` (`PUT /clubs/:id/teams/:teamId/captain`) | `set` (the club)  | `captain.<teamId>.<scope>` old → new: the names, `ref` the new captain and `fromRef` the old (natural keys); a clear has `from` only |
 
+## Results posts (live)
+
+| Action                                                           | Target | Changes                                                                                        |
+| ---------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------- |
+| `result-posts.download` (`POST /admin/result-posts/downloads`)   | none   | none: the headline records who downloaded; the weekend lives on the RESULTPOSTS# item itself   |
+| `result-posts.mark-handled` (`POST /admin/result-posts/handled`) | none   | none                                                                                           |
+| `result-posts.edit` (`PUT /admin/result-posts/edits`)            | none   | none; `counts: { slides }` (edited slides after the write). The edits live on RESULTPOSTEDITS# |
+
 ## Document requests (live)
 
 | Action                                          | Target (`op`)                                                                                       | Changes                                                                                                                                             |
@@ -598,15 +611,19 @@ pushes or opens is not recorded, exactly as for the cron.
 
 All operator-only (`visibility: 'operator'`), tenant from `:slug`.
 
-| Action                       | Targets                                                            | Changes / counts                                                                                                                                                        |
-| ---------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `doc-intake.commit`          | each club written (first 25; `update`)                             | the club's document fields as in "Club documents" (object keys, file names masked); `counts: { items, clubs, clubsFailed }`                                             |
-| `roster-intake.commit`       | the first 25 players created                                       | as in "Players and registration"; `counts: { created, alreadyPresent, crossClubConflicts, clubs }`                                                                      |
-| `structure-intake.commit`    | `tenant-config` (`leagues` added) and each club written (first 25) | `leagues` (items added); the club's `leagues`, `leagueTeams`, `teamRosters`, `teams`, `women`, `juniors`, `ground.*`; `counts: { leaguesAppended, clubs, clubsFailed }` |
-| `fixture-amendments.confirm` | each series written and its fixtures (first 25 targets)            | as in "Series and fixtures"; `counts: { fixturesAmended, draftMoves, clashesOverridden, fixturesChanged, … }`                                                           |
-| `medicoach.reconcile`        | none                                                               | `counts: { checkedRefs, unmapped, unreachable }`                                                                                                                        |
-| `club.create`                | the club (`create`)                                                | as in "Clubs"                                                                                                                                                           |
-| `tutorial.upload`            | `tenant-config` (`upload`)                                         | none (the object key is not stored); `counts: { parts }`                                                                                                                |
+| Action                       | Targets                                                                              | Changes / counts                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `doc-intake.commit`          | each club written (first 25; `update`)                                               | the club's document fields as in "Club documents" (object keys, file names masked); `counts: { items, clubs, clubsFailed }`                                                                                                                                                                                                                             |
+| `roster-intake.commit`       | the first 25 players created                                                         | as in "Players and registration"; `counts: { created, alreadyPresent, crossClubConflicts, clubs }`                                                                                                                                                                                                                                                      |
+| `structure-intake.commit`    | `tenant-config` (`leagues` added) and each club written (first 25)                   | `leagues` (items added); the club's `leagues`, `leagueTeams`, `teamRosters`, `teams`, `women`, `juniors`, `ground.*`; `counts: { leaguesAppended, clubs, clubsFailed }`                                                                                                                                                                                 |
+| `fixture-amendments.confirm` | each series written and its fixtures (first 25 targets)                              | as in "Series and fixtures"; `counts: { fixturesAmended, draftMoves, clashesOverridden, fixturesChanged, … }`                                                                                                                                                                                                                                           |
+| `medicoach.reconcile`        | none                                                                                 | `counts: { checkedRefs, unmapped, unreachable }`                                                                                                                                                                                                                                                                                                        |
+| `club.create`                | the club (`create`)                                                                  | as in "Clubs"                                                                                                                                                                                                                                                                                                                                           |
+| `tutorial.upload`            | `tenant-config` (`upload`)                                                           | none (the object key is not stored); `counts: { parts }`                                                                                                                                                                                                                                                                                                |
+| `scouting.file-upload`       | `scouting-file` (`create`; id: the fileId, label: the file name)                     | `name`, `kind` ("Professional", "Results" or "WebSports"), `summary.matches` / `summary.rows` / `summary.withBalls`, `summary.from` / `summary.to` (new values only; never the contents, hash or object key) (`POST /platform/tenants/:slug/scouting/files`, the commit; presign is not audited; a repeat commit of a stored fileId records no target)  |
+| `scouting.file-delete`       | `scouting-file` (`delete`; label: the file name)                                     | the deleted file's `name`, `kind` and summary counts as old values (`DELETE /platform/tenants/:slug/scouting/files/:fileId`)                                                                                                                                                                                                                            |
+| `scouting.settings-update`   | `scouting-settings` (`update`; id: the client slug, label: the client's name)        | `franchise`, `unions`, `tierKeywords.highSchool`, `tierKeywords.premier`, `schoolCompetitions`, `websportsMinLeagueGames` old → new, changed fields only (word lists whole up to 20 entries, otherwise the entries removed / added) (`PUT /platform/tenants/:slug/scouting/settings`)                                                                   |
+| `scouting.list-change`       | `scouting-list` (`create` / `update` / `delete`; id: `<list>:<key>`, label: the key) | tracking entries: `status` old → new (`Tracking`, `Called up`); watchlist and shortlist entries: none (`POST /platform/tenants/:slug/scouting/lists/:list`; an add that changes nothing, a remove of a missing key and a `409` record no target). Player erasure blanks the label and id of entries whose key names the person and drops their pointers |
 
 ## Visibility (live)
 

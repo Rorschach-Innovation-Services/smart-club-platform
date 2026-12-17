@@ -17,6 +17,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { captureNotice, templateStatusOverride } from '../local-harness.js';
 import { WHATSAPP_TEMPLATES, type WhatsAppTemplateDefinition } from './whatsapp-templates.js';
 
 const TOKEN = process.env.WHATSAPP_ACCESS_TOKEN;
@@ -174,6 +175,17 @@ async function sendTemplate(
     },
   };
 
+  // The offline stack's e2e capture (local-harness.ts): never on in a deployed stage.
+  if (
+    captureNotice({
+      channel: 'whatsapp',
+      to,
+      label: dryRunLabel,
+      template: templateName,
+      params: params.map((p) => p.text),
+    })
+  )
+    return { messageId: `captured-${randomUUID()}` };
   if (WHATSAPP_DRY_RUN) {
     console.log(`[notify:whatsapp dry-run] would send ${dryRunLabel} to ${to}`);
     return { messageId: `dry-run-${randomUUID()}` };
@@ -706,6 +718,62 @@ export async function sendCaptainsReportOpsDigestWhatsApp(
     lang,
     captainsReportOpsDigestParams(input),
     "captain's report ops digest",
+  );
+}
+
+// ── Results posts changed (plan Task 11: result-posts-watch.ts) ──
+
+export interface ResultPostsChangedWhatsAppInput {
+  /** E.164 cell. */
+  to: string;
+  recipientName: string;
+  orgName: string;
+  /** "Sat 17 – Sun 18 Oct" */
+  weekendText: string;
+  count: number;
+  /** `/admin/result_posts?from=…` on the tenant's canonical origin (required: no link, no send). */
+  link: string;
+}
+
+/**
+ * Build the five body params for `result_posts_changed_v1`, in order: {{1}} recipient name
+ * (fallback 'there'), {{2}} union name, {{3}} weekend, {{4}} the change count, {{5}} the link
+ * (not truncated: a cut link is a broken link).
+ */
+export function resultPostsChangedParams(
+  input: Pick<
+    ResultPostsChangedWhatsAppInput,
+    'recipientName' | 'orgName' | 'weekendText' | 'count' | 'link'
+  >,
+): TemplateParam[] {
+  return [
+    { type: 'text', text: cleanParam(input.recipientName || 'there') },
+    { type: 'text', text: cleanParam(input.orgName) },
+    { type: 'text', text: cleanParam(input.weekendText) },
+    { type: 'text', text: String(input.count) },
+    { type: 'text', text: cleanParam(input.link, 500) },
+  ];
+}
+
+/**
+ * Tell an admin the results posts they downloaded have changed (body-only, link in the body).
+ * Throws `WhatsAppTemplatePendingError` while the registry entry is not `registered`.
+ */
+export async function sendResultPostsChangedWhatsApp(
+  input: ResultPostsChangedWhatsAppInput,
+): Promise<{ messageId: string }> {
+  const def = WHATSAPP_TEMPLATES.resultPostsChanged;
+  // Widened: the `as const` literal would make the gate a type error while it is 'pending'.
+  // The local stack's e2e suite may override it (local-harness.ts; never set when deployed).
+  const status: WhatsAppTemplateDefinition['status'] =
+    templateStatusOverride(def.name) ?? def.status;
+  if (status !== 'registered') throw new WhatsAppTemplatePendingError(def.name);
+  return sendTemplate(
+    input.to,
+    def.name,
+    def.lang,
+    resultPostsChangedParams(input),
+    'results-posts change notice',
   );
 }
 

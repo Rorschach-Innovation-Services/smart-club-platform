@@ -1,5 +1,5 @@
 /**
- * The result-correction window (contract §9, ADR 0025): from 00:00 on the fixture's day until
+ * The result-correction window (contract §9, ADR 0027): from 00:00 on the fixture's day until
  * 00:00 eight days later, in the union's wall-clock time (`TENANT_UTC_OFFSET_MINUTES`), so
  * "until 7 days after the match". Medicoach is the authority; smart club pre-checks the same
  * rule so a hidden button and a 409 agree.

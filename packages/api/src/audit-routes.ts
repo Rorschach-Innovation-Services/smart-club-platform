@@ -40,6 +40,9 @@ export const AUDIT_ENTITY_TYPES = [
   'competition',
   'signup-link',
   'tenant',
+  'scouting-file',
+  'scouting-settings',
+  'scouting-list',
 ] as const;
 export type AuditEntityType = (typeof AUDIT_ENTITY_TYPES)[number];
 
@@ -107,6 +110,8 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /club-signup': { action: 'club.signup', tenant: 'handler' },
   'POST /integrations/whatsapp/status': { skip: 'machine webhook (delivery statuses)' },
   'PATCH /me': { skip: "the caller's own onboarding flags" },
+  'PUT /me/cell': { action: 'user.cell.update' },
+  'PUT /me/name': { action: 'user.name.update' },
 
   // ── Clubs, players, rosters ──
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
@@ -355,6 +360,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'link.copy',
     entity: { type: 'squad-request', param: 'id' },
   },
+  // Results posts: a download stores a fingerprint (no player names) to watch for changes.
+  'POST /admin/result-posts/downloads': { action: 'result-posts.download' },
+  'POST /admin/result-posts/handled': { action: 'result-posts.mark-handled' },
+  // Shared slide edits (headline / highlight / hidden): the same edits for every admin.
+  'PUT /admin/result-posts/edits': { action: 'result-posts.edit' },
 
   // ── Public links (the token is the capability; the resolver names tenant + actor) ──
   'POST /captains-report-link/:token/forward': { action: 'captains-report.forward', ...token },
@@ -400,6 +410,23 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
   'POST /platform/tenants/:slug/tutorial-upload/abort': {
     skip: 'aborts an unfinished multipart upload; nothing is stored',
+  },
+  'POST /platform/tenants/:slug/scouting/files/presign': { skip: PRESIGN },
+  'POST /platform/tenants/:slug/scouting/files': { action: 'scouting.file-upload', ...platform },
+  'DELETE /platform/tenants/:slug/scouting/files/:fileId': {
+    action: 'scouting.file-delete',
+    entity: { type: 'scouting-file', param: 'fileId' },
+    ...platform,
+  },
+  'PUT /platform/tenants/:slug/scouting/settings': {
+    action: 'scouting.settings-update',
+    entity: { type: 'scouting-settings', param: 'slug' },
+    ...platform,
+  },
+  // The handler names the entry (`scouting-list`, id `<list>:<key>`, op create/update/delete).
+  'POST /platform/tenants/:slug/scouting/lists/:list': {
+    action: 'scouting.list-change',
+    ...platform,
   },
   'POST /platform/tenants/:slug/doc-intake/presign': { skip: PRESIGN },
   'POST /platform/tenants/:slug/doc-intake/commit': {

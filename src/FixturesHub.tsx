@@ -42,7 +42,6 @@ import {
   HEAVY_WEEK_GAMES,
   ISSUES,
   RESTED_DAYS,
-  addDays,
   confirmerShort,
   filterRows,
   groundUsage,
@@ -55,6 +54,7 @@ import {
   type FixtureRow,
   type IssueKey,
 } from './fixture-index';
+import { WeekNav, defaultWeekend } from './WeekNav';
 
 // The correction editor carries medicoach's vendored validator: loaded only when opened. A
 // failed load is retried once (lazyWithRetry); a module without the component (`m` or its
@@ -72,10 +72,6 @@ const fmtDay = (d: string, opts: Intl.DateTimeFormatOptions) =>
 const dayHeading = (d: string) => fmtDay(d, { weekday: 'long', day: 'numeric', month: 'long' });
 const shortDay = (d?: string) =>
   d ? fmtDay(d, { weekday: 'short', day: 'numeric', month: 'short' }) : 'Date TBC';
-const weekLabel = (monday: string) => {
-  const sun = addDays(monday, 6);
-  return `${fmtDay(monday, { day: 'numeric', month: 'short' })} – ${fmtDay(sun, { day: 'numeric', month: 'short', year: 'numeric' })}`;
-};
 const stamp = (iso: string) =>
   new Date(iso).toLocaleString('en-GB', {
     day: 'numeric',
@@ -160,6 +156,8 @@ export interface HubProps {
   series: Array<{ id: string; name: string }>;
   clubs: Array<{ id: string; name: string }>;
   manage?: HubManage;
+  /** A fixture to land on (`seriesId:fixtureId`, a FixtureRow key), from `?fixture=`. */
+  focus?: string;
 }
 
 /* ─── Shared pieces ─── */
@@ -521,22 +519,6 @@ const MoreIcon = () => (
     <circle cx="13" cy="8" r="1.5" />
   </svg>
 );
-const ChevronIcon = ({ dir }: { dir: 'left' | 'right' }) => (
-  <svg
-    width="14"
-    height="14"
-    viewBox="0 0 14 14"
-    aria-hidden="true"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.8"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    style={{ display: 'block' }}
-  >
-    <path d={dir === 'left' ? 'M8.5 3 4.5 7l4 4' : 'M5.5 3l4 4-4 4'} />
-  </svg>
-);
 const ExternalIcon = () => (
   <svg
     width="12"
@@ -766,6 +748,7 @@ function FixtureLine({
   manage,
   onDialog,
   offerCorrection = false,
+  highlight,
 }: {
   r: FixtureRow;
   onOpenSeries: (id: string) => void;
@@ -774,9 +757,15 @@ function FixtureLine({
   onDialog: (d: Dialog) => void;
   /** "Result missing": offer entering the result through a correction (window permitting). */
   offerCorrection?: boolean;
+  /** Landed on from a deep link: marked briefly and focusable. */
+  highlight?: boolean;
 }) {
   return (
-    <li className={`fh-line state-${r.state}`}>
+    <li
+      className={`fh-line state-${r.state}${highlight ? ' fh-focus' : ''}`}
+      data-fixture-key={r.key}
+      tabIndex={highlight ? -1 : undefined}
+    >
       <div className="fh-when">
         {showDate && <div className="fh-date">{shortDay(r.date)}</div>}
         <div className="fh-time">{r.time ?? 'TBC'}</div>
@@ -819,55 +808,6 @@ function FixtureLine({
   );
 }
 
-function WeekNav({
-  monday,
-  today,
-  onChange,
-}: {
-  monday: string;
-  today: string;
-  onChange: (m: string) => void;
-}) {
-  const thisWeek = weekStart(today);
-  return (
-    <div className="fh-weeknav" role="group" aria-label="Week">
-      <Btn
-        tone="outline"
-        size="sm"
-        aria-label="Previous week"
-        onClick={() => onChange(addDays(monday, -7))}
-      >
-        <ChevronIcon dir="left" />
-      </Btn>
-      <div className="fh-weeklabel">
-        <strong>
-          {monday === thisWeek
-            ? 'This week'
-            : monday === addDays(thisWeek, -7)
-              ? 'Last week'
-              : monday === addDays(thisWeek, 7)
-                ? 'Next week'
-                : 'Week of'}
-        </strong>
-        <span>{weekLabel(monday)}</span>
-      </div>
-      <Btn
-        tone="outline"
-        size="sm"
-        aria-label="Next week"
-        onClick={() => onChange(addDays(monday, 7))}
-      >
-        <ChevronIcon dir="right" />
-      </Btn>
-      {monday !== thisWeek && (
-        <Btn tone="outline" size="sm" onClick={() => onChange(thisWeek)}>
-          This week
-        </Btn>
-      )}
-    </div>
-  );
-}
-
 /* ─── This week ─── */
 
 type CheckKey = 'results' | 'complete' | 'grounds' | 'umpires' | 'scorers' | 'postponed' | 'drafts';
@@ -884,15 +824,41 @@ const CHECK_ISSUES: Record<CheckKey, (r: FixtureRow) => boolean> = {
   drafts: (r) => r.issues.includes('draft'),
 };
 
-export function WeekView({ rows, today, onOpenSeries, manage }: HubProps) {
-  const [monday, setMonday] = useState(() => {
-    // Monday and Tuesday are for confirming the weekend just played; from Wednesday the
-    // week ahead is what needs work. Either way the default week holds a weekend.
-    const dow = new Date(`${today}T00:00:00Z`).getUTCDay();
-    return dow === 1 || dow === 2 ? addDays(weekStart(today), -7) : weekStart(today);
-  });
+/** How long a deep-linked fixture stays marked. */
+const FOCUS_MS = 4000;
+
+export function WeekView({ rows, today, onOpenSeries, manage, focus }: HubProps) {
+  // `?fixture=` lands on that fixture's week. Rows only arrive once series exist (the hub
+  // mounts after), so the lookup at first render is the one that counts.
+  const [focusRow] = useState(() => (focus ? rows.find((r) => r.key === focus) : undefined));
+  const [monday, setMonday] = useState(() =>
+    focusRow?.date
+      ? weekStart(focusRow.date)
+      : // Monday and Tuesday are for confirming the weekend just played; from Wednesday the
+        // week ahead is what needs work. Either way the default week holds a weekend.
+        weekStart(defaultWeekend(today)),
+  );
+  const [highlight, setHighlight] = useState<string | null>(focusRow?.date ? focusRow.key : null);
   const [check, setCheck] = useState<CheckKey | null>(null);
   const dialogs = useDialogs(rows, manage);
+  const listRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!highlight) return;
+    const li = [
+      ...(listRef.current?.querySelectorAll<HTMLElement>('[data-fixture-key]') ?? []),
+    ].find((el) => el.dataset.fixtureKey === highlight);
+    if (li) {
+      const still = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      li.scrollIntoView?.({ block: 'center', behavior: still ? 'auto' : 'smooth' });
+      // The result's confirm (or undo) button when there is one; else the row itself.
+      const confirm = li.querySelector<HTMLElement>(
+        '.fh-confirm-wrap button, .fh-confirmed button',
+      );
+      (confirm ?? li).focus({ preventScroll: true });
+    }
+    const t = setTimeout(() => setHighlight(null), FOCUS_MS);
+    return () => clearTimeout(t);
+  }, [highlight]);
   const week = rows.filter((r) => inWeek(r, monday));
   const c = weekChecks(week);
   const shown = check ? week.filter(CHECK_ISSUES[check]) : week;
@@ -920,9 +886,23 @@ export function WeekView({ rows, today, onOpenSeries, manage }: HubProps) {
   );
 
   return (
-    <div>
+    <div ref={listRef}>
+      {focus && !focusRow && (
+        <div className="fh-filtering" role="status">
+          We couldn&apos;t find that fixture. It may have been removed or moved to another series,
+          so here is the current week instead.
+        </div>
+      )}
+      {focusRow && !focusRow.date && (
+        <div className="fh-filtering" role="status">
+          {focusRow.home} v {focusRow.away} has no date yet, so it isn&apos;t in any week.{' '}
+          <button className="fh-link" onClick={() => onOpenSeries(focusRow.seriesId)}>
+            Open {focusRow.seriesName}
+          </button>
+        </div>
+      )}
       <div className="fh-toolbar">
-        <WeekNav monday={monday} today={today} onChange={(m) => (setMonday(m), setCheck(null))} />
+        <WeekNav start={monday} today={today} onChange={(m) => (setMonday(m), setCheck(null))} />
         <div className="fh-toolbar-right">
           <span className="fh-count">
             {c.games} game{c.games === 1 ? '' : 's'}
@@ -1029,6 +1009,7 @@ export function WeekView({ rows, today, onOpenSeries, manage }: HubProps) {
                     onOpenSeries={onOpenSeries}
                     manage={manage}
                     onDialog={dialogs.open}
+                    highlight={r.key === highlight}
                   />
                 ))}
               </ul>
@@ -1564,7 +1545,7 @@ export function GroundsWeek({ rows, today, onOpenSeries, manage }: HubProps) {
             pitches is flagged.
           </div>
         </div>
-        <WeekNav monday={monday} today={today} onChange={setMonday} />
+        <WeekNav start={monday} today={today} onChange={setMonday} />
       </div>
       {!grounds.length ? (
         <div className="fh-empty">No fixtures this week.</div>

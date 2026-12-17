@@ -10,6 +10,7 @@ import {
   operatorAuth,
   setReportNoticeWindow,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -26,7 +27,6 @@ import {
  * records on each report (the local stack sends nothing for real).
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const HOME = 'verulam';
 const AWAY = 'tongaat';

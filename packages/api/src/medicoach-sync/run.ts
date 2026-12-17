@@ -37,6 +37,14 @@
  * then — cron runs only — `reconcileIfDue` re-derives the awaiting-carry rows (MCAWAIT#) from
  * medicoach's check-refs at most once a day (ADR 0020; best-effort, never the run's failure).
  *
+ * Then — cron and "Sync now" alike — `checkResultPostsChanges` (result-posts-watch.ts) re-diffs
+ * the weekends whose results posts an admin downloaded, when this run stored or cleared a
+ * result or stored a scorecard, and sends any held change notice. It runs AFTER the scorecard
+ * sweep (the sweep's cards feed the BAT/BOWL lines) under the same `deadlineMs`: "Sync now"
+ * (20 s budget, 30 s gateway) checks what fits and flags the rest `checkDue`, which the next
+ * cron run checks even when it pulls nothing. Never fails the run. When the pull itself throws,
+ * this function throws before the check; the cron then runs it (`kind: 'cron'`, cron.ts).
+ *
  * After step 3, a run with captain's-report activity (reports opened, notices sent or failed)
  * sends ONE ops-digest WhatsApp to the union-admin cell (`OpsDigestCell`); a quiet run sends
  * nothing. The digest is best-effort and outside the report retry: it never fails the run.
@@ -71,6 +79,11 @@ import { sweepOpenCorrections, type CorrectionSweepSummary } from './correction-
 import { flushPlayerOutbox, playerFlushCap, type PlayerFlushSummary } from './players.js';
 import { playerSyncEnabled } from './player-placement.js';
 import { reconcileIfDue } from './reconcile.js';
+import {
+  checkResultPostsChanges,
+  type ResultPostsCheckDeps,
+  type ResultPostsCheckSummary,
+} from '../result-posts-watch.js';
 import { flushScheduleOutbox, type FlushSummary } from './schedule.js';
 import { sweepScorecards, type ScorecardSweepSummary } from './scorecard-fetch.js';
 import { flushSquadOutbox, type SquadFlushSummary } from './squads.js';
@@ -94,6 +107,8 @@ export interface TenantSyncSummary extends SyncRunSummary {
   scorecards?: ScorecardSweepSummary;
   /** The §9 reconcile sweep's counts (sync Lambda runs only). */
   corrections?: CorrectionSweepSummary;
+  /** The results-posts change check, when it did anything (checked, notified, held, failed). */
+  resultPosts?: ResultPostsCheckSummary;
   /** This run's captain's-report notice tally (pull + retry). */
   reportNotices?: { deferred: number; opened: number; notified: number; failed: number };
   /** Plain-language note for "Sync now" when reports were queued for 20:00. */
@@ -125,6 +140,14 @@ export interface TenantSyncDeps extends PullerDeps {
   reconcileCorrections?: boolean;
   /** Overrides the sweep's Sentry warning (tests). */
   warnCorrection?: (message: string, extra: Record<string, string>) => void | Promise<void>;
+  /** Overrides for the results-posts change check (tests): sender, template status, link origin. */
+  resultPosts?: Omit<ResultPostsCheckDeps, 'repo' | 'config' | 'now' | 'deadlineMs' | 'log'>;
+  /**
+   * "Sync now" from the Results posts page: the scorecard sweep fetches the cards of fixtures
+   * dated in this window first (still within its per-run cap, and stopping at `deadlineMs`).
+   * Absent ⇒ the default sweep, unchanged.
+   */
+  scorecardPriority?: { from: string; to: string };
 }
 
 interface DigestCounts {
@@ -463,6 +486,12 @@ export async function runTenantSync(
         ...(deps.log ? { log: deps.log } : {}),
       },
       tenant,
+      deps.scorecardPriority
+        ? {
+            priority: deps.scorecardPriority,
+            ...(deps.deadlineMs !== undefined ? { deadlineMs: deps.deadlineMs } : {}),
+          }
+        : {},
     );
   } catch (err) {
     // A scorecard sweep failure never fails the sync run; the next run sweeps again.
@@ -475,6 +504,27 @@ export async function runTenantSync(
       )
       .catch(() => {});
   }
+  // Results posts: re-diff downloaded weekends this run may have changed; send held notices.
+  // checkResultPostsChanges never throws (each weekend is isolated and logged).
+  const resultPosts = await checkResultPostsChanges(
+    tenant,
+    {
+      kind: 'sync',
+      summary: {
+        status: summary.status,
+        counts: summary.counts,
+        ...(scorecards ? { scorecards } : {}),
+      },
+    },
+    {
+      repo,
+      config,
+      ...(deps.now ? { now: deps.now } : {}),
+      ...(deps.deadlineMs !== undefined ? { deadlineMs: deps.deadlineMs } : {}),
+      ...(deps.log ? { log: deps.log } : {}),
+      ...(deps.resultPosts ?? {}),
+    },
+  );
   try {
     // Awaiting-carry ground truth (ADR 0020): at most once a day per tenant, cron only —
     // "Sync now" runs behind the 30 s gateway limit and has its own operator button.
@@ -521,6 +571,13 @@ export async function runTenantSync(
     ...(matchDay ? { matchDay } : {}),
     ...(scorecards ? { scorecards } : {}),
     ...(corrections ? { corrections } : {}),
+    ...(resultPosts.checked +
+    resultPosts.notified +
+    resultPosts.held +
+    resultPosts.failed +
+    resultPosts.deferred
+      ? { resultPosts }
+      : {}),
     // Only when the feature is on or the outbox/void sweep did something: summaries of
     // tenants without squad links keep their shape.
     ...(squadLinksEnabled(config) ||

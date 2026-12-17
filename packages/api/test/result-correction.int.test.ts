@@ -675,7 +675,7 @@ describe('submitting a correction', () => {
     await pull('f1', R1, 'Beta CC won by 2 runs');
     let r = (await resultOf('f1'))!;
     assert.equal(r.summary, 'Beta CC won by 2 runs');
-    // Confirmed by the admin's opaque id, never their email (ADR 0025).
+    // Confirmed by the admin's opaque id, never their email (ADR 0027).
     assert.equal(r.confirmation?.confirmedBy, 'sub-admin');
     assert.equal(r.confirmation?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
     assert.equal(r.changedSinceConfirmed, false);

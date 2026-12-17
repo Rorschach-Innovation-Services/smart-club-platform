@@ -1,5 +1,5 @@
 /**
- * The `fixture-result.correct` audit entry of a result correction (ADR 0023, ADR 0025): one
+ * The `fixture-result.correct` audit entry of a result correction (ADR 0023, ADR 0027): one
  * shape, recorded by the correction route into its request's scope, or written standalone by
  * the sync's reconcile sweep in the name of the admin who submitted it (`via: 'reconcile'`).
  */

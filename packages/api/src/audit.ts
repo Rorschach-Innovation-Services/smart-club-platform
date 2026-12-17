@@ -122,6 +122,8 @@ export interface AuditScope {
    * the final entry elsewhere (that would orphan the started rows).
    */
   pinned?: boolean;
+  /** Set by {@link auditNoChange}: the request changed nothing, so it writes no entry. */
+  unchanged?: boolean;
 }
 
 export function newAuditScope(
@@ -356,6 +358,18 @@ function addMention(s: AuditScope, m: AuditMention): void {
     id: m.id,
     ...(m.label !== undefined ? { label: capString(m.label, s.truncated) } : {}),
     ...(m.clubId ? { clubId: m.clubId } : {}),
+  });
+}
+
+/**
+ * Mark the request as having changed nothing (a save equal to what is stored), so the
+ * middleware's safety net writes no entry for it. Ignored once the handler recorded something
+ * or a "started" headline was written: those entries are always closed. No-op outside a scope.
+ */
+export function auditNoChange(): void {
+  safeAudit(() => {
+    const s = auditScope.getStore();
+    if (s) s.unchanged = true;
   });
 }
 

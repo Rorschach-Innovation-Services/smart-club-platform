@@ -69,6 +69,7 @@ import {
   Btn,
   EmptyState,
   Modal,
+  NavDot,
   ProgChip,
   ClubNameCell,
   affPill,
@@ -126,6 +127,7 @@ import { AdminCaptainsReportsView } from './AdminCaptainsReports';
 import { SquadSelectionLinkPage } from './SquadSelection';
 import { DocRequestLinkPage } from './DocRequestLinkPage';
 import { AdminSquadRequestsView } from './AdminSquadRequests';
+import { AdminResultPostsView, RESULT_POSTS_VIEW, useResultPostsNav } from './AdminResultPosts';
 import { AdminMedicoachSyncView } from './AdminMedicoachSync';
 import { erasureSummary } from './PlayerDetailModal';
 import { clearanceRemindToast } from './clearance-remind-copy';
@@ -1373,6 +1375,9 @@ function Shell({
   // Pre-match captain squad links ride the medicoach sync run (default off per tenant).
   const squadLinksFlag = useFeature('preMatchSquadLinks');
   const squadLinksOn = medicoachSyncOn && squadLinksFlag;
+  // Weekend results posts (operator-enabled per tenant): the admin "Results posts" page.
+  const resultPostsNav = useResultPostsNav(role === 'admin');
+  const resultPostsOn = resultPostsNav.length > 0;
   const clearancesOn = useModule('clearances');
 
   // ── Derive clubId from URL ──
@@ -2701,6 +2706,8 @@ function Shell({
     icon: () => ReactNode;
     num?: number | string;
     dot?: string;
+    /** Accessible name for the dot, when it means something (the results-posts `alert`). */
+    dotLabel?: string;
     /** Items waiting for review, shown as a dot beside `num` (Umpires / Scorers). */
     pending?: number;
     action?: () => void;
@@ -2843,6 +2850,7 @@ function Shell({
           },
         ]
       : []),
+    ...resultPostsNav,
     ...(squadLinksOn
       ? [
           {
@@ -3266,6 +3274,13 @@ function Shell({
           />
         );
       if (view === 'squad_requests' && squadLinksOn) return <AdminSquadRequestsView />;
+      if (view === RESULT_POSTS_VIEW && resultPostsOn)
+        return (
+          <AdminResultPostsView
+            onToast={(message, tone) => toastShow(message, tone)}
+            onNavigate={(href) => navigate(href)}
+          />
+        );
       if (view === 'captains_reports' && vertical.sport === 'cricket')
         return (
           <AdminCaptainsReportsView
@@ -3608,7 +3623,7 @@ function Shell({
               </span>
               <span className="ni-label">{n.label}</span>
               {n.num && <span className={`ni-num ${n.num === 'NEW' ? 'new' : ''}`}>{n.num}</span>}
-              {!n.num && n.dot && <span className={`ni-dot ${n.dot}`} />}
+              {!n.num && n.dot && <NavDot tone={n.dot} label={n.dotLabel} />}
               {/* Self-registrations waiting for review (Umpires / Scorers). */}
               {n.pending > 0 && (
                 <span

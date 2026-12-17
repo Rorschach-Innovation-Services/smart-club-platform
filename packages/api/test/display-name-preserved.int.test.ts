@@ -1,6 +1,6 @@
 /**
  * The profile's `displayName` (the name an admin gives in the result-correction dialog, ADR
- * 0025) survives every whole-profile write: each writer spreads the stored profile and
+ * 0027) survives every whole-profile write: each writer spreads the stored profile and
  * overrides only what it changes. Before, they rebuilt the item from a fixed field list and the
  * name silently disappeared on the next invite or grant.
  *

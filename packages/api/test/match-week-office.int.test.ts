@@ -19,9 +19,9 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Series, StoredFixtureResult, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4693; // next free odd port after medicoach-sync-ux (4689)
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubMatchWeek';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';
@@ -309,7 +309,7 @@ describe('confirming a result', () => {
     assert.equal(body.confirmedBy, 'u');
     assert.equal(body.confirmedByLabel, 'admin@test');
     const r = (await fixtureOf('s-res', 'f1'))!.result as Record<string, unknown>;
-    // Stored by opaque id, never the email (ADR 0025, erasure).
+    // Stored by opaque id, never the email (ADR 0027, erasure).
     assert.equal((r.confirmation as { confirmedBy: string }).confirmedBy, 'u');
     assert.equal((await repo.getResultConfirmation(T, 's-res', 'f1'))?.confirmedBy, 'u');
     assert.equal((r.confirmation as { note: string }).note, 'Checked with the scorer');

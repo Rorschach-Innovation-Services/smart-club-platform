@@ -17,10 +17,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Server } from 'node:http';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 import type { Club, SeasonRun, Series, Venue } from '../src/types.js';
 
-const DDB_PORT = 4691; // next free odd port after 4689
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubEmcuImportTest';
 dynaliteEnv(DDB_PORT, TABLE);
 

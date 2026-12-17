@@ -150,8 +150,9 @@ describe('Create league — preview first, then save as a draft', () => {
       ]),
       format: { kind: 'round-robin', legs: 1 },
       schedule: { startDate: '2026-10-18', everyDays: 7, times: ['10:00'], excludeDates: [] },
-      points: { win: 4, tie: 2, noResult: 2, loss: 0 },
     });
+    // Untouched points are not sent: the league's points (and bonus) then apply.
+    expect(mocked.previewCompetition.mock.calls[0][0]).not.toHaveProperty('points');
     const shown = within(dialog).getByRole('region', { name: 'Fixture preview' });
     expect(shown.textContent).toMatch(/6 fixtures over 3 playing dates/);
     expect(shown.textContent).toMatch(/Alpha CC v /);
@@ -314,6 +315,222 @@ describe('one competition', () => {
     expect(mocked.deleteCompetition).toHaveBeenCalledWith('c-sunday');
     expect(p.toast).toHaveBeenLastCalledWith('Sunday T20 deleted');
     expect(screen.getByRole('table', { name: 'Leagues and tournaments' })).toBeTruthy();
+  });
+
+  it('a rename alone leaves the points to the league (none sent)', async () => {
+    const user = userEvent.setup();
+    const league = planned().series[0] as unknown as CmpSeries;
+    window.history.replaceState(null, '', '/admin/fixtures?tab=series&series=c-sunday');
+    mocked.patchCompetition.mockResolvedValue({ id: 'c-sunday', series: [] });
+    setup([league]);
+    await user.click(screen.getByRole('tab', { name: 'Settings' }));
+    await user.type(screen.getByLabelText('Name'), ' Bash');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(mocked.patchCompetition).toHaveBeenCalledWith('c-sunday', { name: 'Sunday T20 Bash' });
+  });
+
+  describe('points in the settings form', () => {
+    const BONUS_LEAGUE = {
+      key: 'premier',
+      label: 'Premier League',
+      points: { win: 4, tie: 2, noResult: 2, loss: 0, bonus: { minRunRateRatio: 1.25, points: 1 } },
+    };
+    const open = async (series: CmpSeries) => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, '', '/admin/fixtures?tab=series&series=c-sunday');
+      mocked.patchCompetition.mockResolvedValue({ id: 'c-sunday', series: [] });
+      setup([series], { leagues: [BONUS_LEAGUE] });
+      await user.click(screen.getByRole('tab', { name: 'Settings' }));
+      return user;
+    };
+
+    it("opens with the league's points, bonus included, and says where they come from", async () => {
+      const user = await open(planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries);
+      expect(screen.getByTestId('cmp-points-source')).toHaveTextContent('Points: League rule');
+      expect(screen.getByLabelText('Win points')).toHaveValue(4);
+      expect(screen.getByRole('checkbox', { name: /Bonus point: \+1/ })).toBeChecked();
+      expect(screen.queryByRole('button', { name: 'Use the league’s points' })).toBeNull();
+      // Saving unchanged sends no points: the league's rule keeps applying.
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(mocked.patchCompetition).toHaveBeenLastCalledWith('c-sunday', { name: 'Sunday T20' });
+    });
+
+    it("an edit keeps the league's bonus unless it is unticked", async () => {
+      const user = await open(planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries);
+      await user.clear(screen.getByLabelText('Win points'));
+      await user.type(screen.getByLabelText('Win points'), '5');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(mocked.patchCompetition).toHaveBeenLastCalledWith('c-sunday', {
+        name: 'Sunday T20',
+        points: { ...BONUS_LEAGUE.points, win: 5 },
+      });
+      await user.click(screen.getByRole('checkbox', { name: /Bonus point/ }));
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(mocked.patchCompetition).toHaveBeenLastCalledWith('c-sunday', {
+        name: 'Sunday T20',
+        points: { win: 5, tie: 2, noResult: 2, loss: 0 },
+      });
+    });
+
+    it("regenerate opens with the league's points, sends none unchanged, keeps the bonus on an edit", async () => {
+      mocked.previewCompetition.mockResolvedValue(preview({ leagueKey: 'premier' }));
+      const user = await open(planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries);
+      await user.click(screen.getByRole('button', { name: 'Regenerate fixtures…' }));
+      const dialog = screen.getByRole('dialog');
+      expect(dialog).toHaveTextContent('Points: win 4 · tie 2 · no result 2 · loss 0 · bonus +1');
+
+      await user.click(within(dialog).getByRole('button', { name: 'Preview fixtures' }));
+      expect(mocked.previewCompetition.mock.lastCall![0]).not.toHaveProperty('points');
+
+      await user.clear(within(dialog).getByLabelText('Win'));
+      await user.type(within(dialog).getByLabelText('Win'), '5');
+      await user.click(within(dialog).getByRole('button', { name: 'Preview fixtures' }));
+      expect(mocked.previewCompetition.mock.lastCall![0]).toMatchObject({
+        points: { ...BONUS_LEAGUE.points, win: 5 },
+      });
+    });
+
+    it("a competition with its own points can go back to the league's", async () => {
+      const own = { win: 2, tie: 1, noResult: 1, loss: 0 };
+      const user = await open(
+        planned({ leagueKey: 'premier', points: own }).series[0] as unknown as CmpSeries,
+      );
+      expect(screen.getByTestId('cmp-points-source')).toHaveTextContent('Points: This competition');
+      expect(screen.getByLabelText('Win points')).toHaveValue(2);
+      await user.click(screen.getByRole('button', { name: 'Use the league’s points' }));
+      expect(mocked.patchCompetition).toHaveBeenLastCalledWith('c-sunday', { points: null });
+    });
+
+    it("after switching to the league's points, the form shows them and a rename sends none", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, '', '/admin/fixtures?tab=series&series=c-sunday');
+      mocked.patchCompetition.mockResolvedValue({ id: 'c-sunday', series: [] });
+      const own = { win: 2, tie: 1, noResult: 1, loss: 0 };
+      const props = (series: CmpSeries) => ({
+        allSeries: [series],
+        clubs,
+        leagues: [BONUS_LEAGUE],
+        runs: [],
+        activeId: series.id,
+        onSelectSeries: vi.fn(),
+        renderFixtures: vi.fn(() => <div data-testid="editor">fixture editor</div>),
+        onChanged: vi.fn(),
+        toast: vi.fn(),
+      });
+      const { rerender } = renderWithProviders(
+        <CompetitionsPanel
+          {...props(
+            planned({ leagueKey: 'premier', points: own }).series[0] as unknown as CmpSeries,
+          )}
+        />,
+      );
+      await user.click(screen.getByRole('tab', { name: 'Settings' }));
+      expect(screen.getByLabelText('Win points')).toHaveValue(2);
+      await user.click(screen.getByRole('button', { name: 'Use the league’s points' }));
+      // The refetch: the competition no longer has points of its own.
+      rerender(
+        <CompetitionsPanel
+          {...props(planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries)}
+        />,
+      );
+      expect(screen.getByTestId('cmp-points-source')).toHaveTextContent('Points: League rule');
+      expect(screen.getByLabelText('Win points')).toHaveValue(4);
+      expect(screen.getByRole('checkbox', { name: /Bonus point: \+1/ })).toBeChecked();
+      await user.type(screen.getByLabelText('Name'), ' Bash');
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      expect(mocked.patchCompetition).toHaveBeenLastCalledWith('c-sunday', {
+        name: 'Sunday T20 Bash',
+      });
+    });
+
+    it("keeps a typed, unsaved name when switching to the league's points", async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, '', '/admin/fixtures?tab=series&series=c-sunday');
+      mocked.patchCompetition.mockResolvedValue({ id: 'c-sunday', series: [] });
+      const own = { win: 2, tie: 1, noResult: 1, loss: 0 };
+      const props = (series: CmpSeries) => ({
+        allSeries: [series],
+        clubs,
+        leagues: [BONUS_LEAGUE],
+        runs: [],
+        activeId: series.id,
+        onSelectSeries: vi.fn(),
+        renderFixtures: vi.fn(() => <div data-testid="editor">fixture editor</div>),
+        onChanged: vi.fn(),
+        toast: vi.fn(),
+      });
+      const { rerender } = renderWithProviders(
+        <CompetitionsPanel
+          {...props(
+            planned({ leagueKey: 'premier', points: own }).series[0] as unknown as CmpSeries,
+          )}
+        />,
+      );
+      await user.click(screen.getByRole('tab', { name: 'Settings' }));
+      await user.type(screen.getByLabelText('Name'), ' Bash');
+      await user.click(screen.getByRole('button', { name: 'Use the league’s points' }));
+      rerender(
+        <CompetitionsPanel
+          {...props(planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries)}
+        />,
+      );
+      expect(screen.getByTestId('cmp-points-source')).toHaveTextContent('Points: League rule');
+      expect(screen.getByLabelText('Win points')).toHaveValue(4);
+      expect(screen.getByLabelText('Name')).toHaveValue('Sunday T20 Bash');
+    });
+  });
+
+  it("shows a BP column when the league's points carry a bonus, counted in Pts", async () => {
+    const user = userEvent.setup();
+    const league = planned({ leagueKey: 'premier' }).series[0] as unknown as CmpSeries;
+    const [f1] = league.fixtures as Array<{ home: string }>;
+    // 8 an over v 6 an over = 1.33× ⇒ bonus.
+    (league.fixtures as Array<Record<string, unknown>>)[0].result = {
+      homeScore: '160/5 (20)',
+      awayScore: '120/9 (20)',
+      winner: 'home',
+    };
+    window.history.replaceState(null, '', '/admin/fixtures?tab=series&series=c-sunday');
+    setup([league], {
+      tenant: { features: { medicoachSync: true } },
+      leagues: [
+        {
+          key: 'premier',
+          label: 'Premier League',
+          points: {
+            win: 4,
+            tie: 2,
+            noResult: 2,
+            loss: 0,
+            bonus: { minRunRateRatio: 1.25, points: 1 },
+          },
+        },
+      ],
+    });
+    await user.click(screen.getByRole('tab', { name: 'Table' }));
+    const table = screen.getByRole('table', { name: 'League table' });
+    const heads = within(table)
+      .getAllByRole('columnheader')
+      .map((h) => h.textContent);
+    expect(heads).toContain('BP');
+    const first = within(table).getAllByRole('row')[1];
+    const cells = within(first)
+      .getAllByRole('cell')
+      .map((c) => c.textContent);
+    expect(cells[1]).toBe(clubs.find((c) => c.id === f1.home)!.name);
+    expect(cells[heads.indexOf('BP')]).toBe('1');
+    expect(cells[heads.indexOf('Pts')]).toBe('5');
+    expect(screen.getByText(/bonus 1 when the winner's run rate is at least 1.25×/i)).toBeTruthy();
+  });
+
+  it('has no BP column without a bonus', async () => {
+    const user = userEvent.setup();
+    const s = planned({ leagueKey: 'premier' }).series as unknown as CmpSeries[];
+    window.history.replaceState(null, '', `/admin/fixtures?tab=series&series=${s[0].id}`);
+    setup(s, { tenant: { features: { medicoachSync: true } } });
+    await user.click(screen.getByRole('tab', { name: 'Table' }));
+    const table = screen.getByRole('table', { name: 'League table' });
+    expect(within(table).queryByRole('columnheader', { name: 'BP' })).toBeNull();
   });
 
   it('locks the draw once results are in and deletion once it is released', async () => {

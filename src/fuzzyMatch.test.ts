@@ -55,6 +55,6 @@ describe('fuzzyMatchName', () => {
 
   it('is fuzzy if any token needed a typo rescue, null if any token misses', () => {
     expect(fuzzyMatchName('sipho mbekk', 'Sipho Mbeki')).toBe('fuzzy');
-    expect(fuzzyMatchName('sipho dlamini', 'Sipho Mbeki')).toBeNull();
+    expect(fuzzyMatchName('sipho quillfeather', 'Sipho Mbeki')).toBeNull();
   });
 });

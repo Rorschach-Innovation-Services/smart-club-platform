@@ -39,6 +39,8 @@ const {
   emcuPlayerScoringParams,
   sendEmcuScorerAccountsNoticeWhatsApp,
   sendEmcuPlayerScoringWhatsApp,
+  resultPostsChangedParams,
+  sendResultPostsChangedWhatsApp,
 } = await import('../src/notify/whatsapp.js');
 const { WHATSAPP_TEMPLATES } = await import('../src/notify/whatsapp-templates.js');
 
@@ -166,6 +168,16 @@ const BUILDERS = [
   {
     key: 'emcuPlayerScoring' as const,
     params: emcuPlayerScoringParams({ firstName: 'Sipho' }),
+  },
+  {
+    key: 'resultPostsChanged' as const,
+    params: resultPostsChangedParams({
+      recipientName: 'there',
+      orgName: 'KZN Coastal',
+      weekendText: 'Sat 17 – Sun 18 Oct',
+      count: 3,
+      link: 'https://dolphins.club.example.com/admin/result_posts?from=2026-10-17',
+    }),
   },
 ];
 
@@ -628,5 +640,41 @@ describe('player document request template', () => {
       WhatsAppTemplatePendingError,
     );
     assert.doesNotThrow(() => assertTemplateSendable(def));
+  });
+});
+
+describe('result_posts_changed_v1 (pending until Meta approves it)', () => {
+  test('the sender refuses with WhatsAppTemplatePendingError while pending', async () => {
+    const def = WHATSAPP_TEMPLATES.resultPostsChanged;
+    if ((def.status as string) === 'registered') return; // approved: nothing to gate
+    await assert.rejects(
+      sendResultPostsChangedWhatsApp({
+        to: '+27825550101',
+        recipientName: 'there',
+        orgName: 'KZN Coastal',
+        weekendText: 'Sat 17 – Sun 18 Oct',
+        count: 3,
+        link: 'https://dolphins.club.example.com/admin/result_posts?from=2026-10-17',
+      }),
+      WhatsAppTemplatePendingError,
+    );
+  });
+
+  test('greets like the email: "Hi {{1}},"', () => {
+    assert.ok(WHATSAPP_TEMPLATES.resultPostsChanged.bodyText.startsWith('Hi {{1}},\n\n'));
+  });
+
+  test('the link is never truncated and the count is a plain number', () => {
+    const link = `https://dolphins.club.example.com/admin/result_posts?from=2026-10-17&x=${'a'.repeat(150)}`;
+    const p = resultPostsChangedParams({
+      recipientName: '',
+      orgName: 'KZN Coastal',
+      weekendText: 'Sat 17 – Sun 18 Oct',
+      count: 12,
+      link,
+    });
+    assert.equal(p[0].text, 'there');
+    assert.equal(p[3].text, '12');
+    assert.equal(p[4].text, link);
   });
 });

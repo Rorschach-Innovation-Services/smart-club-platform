@@ -2458,6 +2458,20 @@ function scorecardAbsentNoteFor(
 }
 
 /**
+ * A stored innings as the report's form shows it: the card alone. Medicoach scorecard v2's
+ * deliveries (`balls`, up to 350 KB a card), per-over runs and dot counts are for operator
+ * scouting; the form shows none of them, so they stay off the payload.
+ */
+export function formInnings(i: InningsScorecardWire): InningsScorecardWire {
+  const { balls: _balls, perOver: _perOver, ...rest } = i;
+  return {
+    ...rest,
+    batters: (rest.batters ?? []).map(({ dots: _dots, ...b }) => b),
+    bowlers: (rest.bowlers ?? []).map(({ dots: _dots, ...b }) => b),
+  };
+}
+
+/**
  * The scorecard context for ONE report's detail view (the `/r/` link and the portal's report
  * route — never lists): two GetItems, or one when the caller already holds the card
  * (`preloaded.card`, `null` meaning "fetched, none stored"). Empty for an unlisted match (it
@@ -2488,7 +2502,7 @@ export async function attachScorecardContext(
       ? {
           scorecard: {
             ...(card.matchState !== undefined ? { matchState: card.matchState } : {}),
-            innings: card.innings ?? [],
+            innings: (card.innings ?? []).map(formInnings),
             fetchedAt: card.fetchedAt,
           },
         }

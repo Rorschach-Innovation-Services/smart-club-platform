@@ -42,11 +42,19 @@ VITE_DEFAULT_TENANT=dolphins
 
 ```bash
 npm run dev:local        # local API + dynalite (:3333) AND the SPA (:3201), BLANK cohort
-npm run dev:local:demo   # same, but pre-loads 14 sample clubs + 2 series to click through
+npm run dev:local:demo   # same, plus 14 sample clubs, 2 series and a results-posts weekend
 ```
 
 (Starts both together and stops both on Ctrl-C. To run just the API: `npm --prefix
-packages/api run dev:local`.) Open the SPA, pick **Administrator** (or **Club rep** + club
+packages/api run dev:local`.) To run a second stack next to one already on the default ports
+(another worktree, say), move it with `LOCAL_API_PORT`, `LOCAL_DDB_PORT` and `VITE_PORT`:
+
+```bash
+LOCAL_API_PORT=3433 LOCAL_DDB_PORT=4767 VITE_PORT=3301 npm run dev:local:demo
+```
+
+The SPA follows `LOCAL_API_PORT` unless `VITE_API_URL` is set in the environment. The results-posts
+e2e suite does this itself (`e2e/result-posts/README.md`). Open the SPA, pick **Administrator** (or **Club rep** + club
 ids) — no email/OTP. Tenants start **blank** (like production) — onboard a club to begin; use
 `dev:local:demo` if you want the sample cohort. Data persists within a run and resets when you
 restart (dynalite is in-memory); uploads are stubbed (no S3).
@@ -100,15 +108,26 @@ npx sst shell --stage dev -- npm --prefix packages/api run bootstrap-operator --
   [ADR 0004](docs/architecture/0004-thin-crud-client-side-compute.md).
 - **Player registration.** Public, tokenized links (`/register/:clubId?t=…`) capture players
   (with POPIA consent for minors); club player counts derive from these.
+- **Operator scouting.** Talent-ID dashboards for one client at a time, operators only, behind
+  the `scouting` flag (off by default). Built from the client's own scorecards, fixtures and
+  register plus CSVs the operator uploads. See
+  [ADR 0025](docs/architecture/0025-operator-scouting.md) and the
+  [operator guide](docs/guides/scouting.md).
+- **Weekend results posts.** Union admins turn a weekend's results, logs and top performers
+  into ready-to-post 1080 × 1080 images (Union office → Results posts), built from the latest
+  synced data and drawn in the browser with a per-client template. See
+  [ADR 0026](docs/architecture/0026-result-posts.md) and
+  [adding a template](docs/guides/result-post-templates.md).
 
 ## Project layout
 
-| Path            | Purpose                                                                                                                                                                                                         |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/`          | React SPA. `main.jsx` (shell + routing), `admin.jsx`, `club.jsx`, `atoms.jsx`, `data.jsx` (shared catalogues + compute helpers), `api.js`, `auth.jsx`, `config.js`, `query.js`, `Login.jsx`, `RegisterPage.jsx` |
-| `packages/api/` | Hono API on Lambda: `index.ts` (routes), `repo.ts` (tenant-scoped DynamoDB), `auth.ts` (JWT + tenant middleware), `pre-token-gen.ts`, `seed.ts`, `bootstrap-admin.ts`                                           |
-| `sst.config.ts` | All AWS infra (af-south-1)                                                                                                                                                                                      |
-| `docs/`         | [architecture](docs/architecture/) (ADRs, data model), [api](docs/api/) reference, [guides](docs/guides/) (deploy, auth, tenant onboarding, POPIA)                                                              |
+| Path            | Purpose                                                                                                                                                                                                                         |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/`          | React SPA. `main.jsx` (shell + routing), `admin.jsx`, `club.jsx`, `atoms.jsx`, `data.jsx` (shared catalogues + compute helpers), `api.js`, `auth.jsx`, `config.js`, `query.js`, `Login.jsx`, `RegisterPage.jsx`                 |
+| `src/scouting/` | Operator Scouting & Talent ID (lazy-loaded): `data.tsx` (per-client data provider), `from-platform.ts` (derived data and uploads), the four areas' views and analytics. Method docs in [docs/scouting](docs/scouting/README.md) |
+| `packages/api/` | Hono API on Lambda: `index.ts` (routes), `repo.ts` (tenant-scoped DynamoDB), `auth.ts` (JWT + tenant middleware), `pre-token-gen.ts`, `seed.ts`, `bootstrap-admin.ts`                                                           |
+| `sst.config.ts` | All AWS infra (af-south-1)                                                                                                                                                                                                      |
+| `docs/`         | [architecture](docs/architecture/) (ADRs, data model), [api](docs/api/) reference, [guides](docs/guides/) (deploy, auth, tenant onboarding, POPIA, scouting), [scouting](docs/scouting/) method                                 |
 
 ## Quality
 

@@ -2,6 +2,16 @@ import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import { sentryVitePlugin } from '@sentry/vite-plugin';
 
+/**
+ * Local ports. VITE_PORT moves the dev server off 3201; LOCAL_API_PORT is the local API's port
+ * (packages/api/src/local/server.ts reads it too). When LOCAL_API_PORT is set and VITE_API_URL
+ * isn't, the SPA is pointed at that API: a value in process.env wins over .env.development.local
+ * (which says :3333). With neither set, nothing changes.
+ */
+const VITE_PORT = Number(process.env.VITE_PORT) || 3201;
+if (process.env.LOCAL_API_PORT && !process.env.VITE_API_URL)
+  process.env.VITE_API_URL = `http://localhost:${process.env.LOCAL_API_PORT}`;
+
 export default defineConfig({
   // 'hidden' emits source maps for Sentry upload without referencing them from the
   // shipped JS (no `//# sourceMappingURL`), so the maps don't leak via the browser.
@@ -25,11 +35,15 @@ export default defineConfig({
     }),
   ],
   server: {
-    port: 3201,
+    port: VITE_PORT,
+    // An explicit VITE_PORT must be that port: hopping to the next free one would leave a
+    // caller (the e2e config) waiting on the wrong address, or reach another checkout's stack.
+    strictPort: !!process.env.VITE_PORT,
     host: true,
   },
   preview: {
-    port: 3201,
+    port: VITE_PORT,
+    strictPort: !!process.env.VITE_PORT,
     host: true,
   },
   test: {

@@ -8,9 +8,9 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Club, PlayerClearance, PlayerRegistration } from '../src/types.js';
 import { playerNaturalKey } from '../src/player-identity.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
-const DDB_PORT = 4726;
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubFixPlayerName';
 dynaliteEnv(DDB_PORT, TABLE);
 

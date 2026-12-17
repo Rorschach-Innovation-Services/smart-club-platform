@@ -100,15 +100,15 @@ then work as for any series.
 Routes are in `packages/api/src/index.ts`; parsing and read-side helpers are in
 `packages/api/src/competitions.ts`.
 
-| Route                               | Does                                                                                                                                                                 | Refuses                                                                                                     |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `POST /competitions/preview`        | Plans the draw. **Writes nothing.** Returns `{ id, series, summary, warnings, clashes }`. `clashes` are ground double-bookings against everything already scheduled. | 400 `invalid_competition` (`problems[]`), 400 `unknown_team` (not one of this union's clubs), 403 for a rep |
-| `POST /competitions`                | Writes the series as **drafts** through `createSeries`. If one write fails, the series already written are removed again.                                            | 409 `competition_exists` (id or series id taken)                                                            |
-| `PATCH /competitions/:id`           | Name and/or points, applied to every member through `applySeriesPatch` (version-checked).                                                                            | 400 bad points, 404 unknown                                                                                 |
-| `POST /competitions/:id/regenerate` | A new spec or seed replaces the series whole. Officials and sync state on the old draw are deleted.                                                                  | 409 `competition_released` (recall first), 409 `has_results`                                                |
-| `DELETE /competitions/:id`          | Deletes every member series, its officials and its sync state.                                                                                                       | 409 `competition_released`                                                                                  |
-| `GET /competitions/:id/standings`   | One table per league or group series, from the stored medicoach results.                                                                                             | 404                                                                                                         |
-| `POST /competitions/:id/advance`    | Fills the knockout (see §5) and writes it as an admin edit of the knockout series.                                                                                   | 409 `no_knockout`                                                                                           |
+| Route                               | Does                                                                                                                                                                     | Refuses                                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `POST /competitions/preview`        | Plans the draw. **Writes nothing.** Returns `{ id, series, summary, warnings, clashes }`. `clashes` are ground double-bookings against everything already scheduled.     | 400 `invalid_competition` (`problems[]`), 400 `unknown_team` (not one of this union's clubs), 403 for a rep |
+| `POST /competitions`                | Writes the series as **drafts** through `createSeries`. If one write fails, the series already written are removed again.                                                | 409 `competition_exists` (id or series id taken)                                                            |
+| `PATCH /competitions/:id`           | Name and/or points, applied to every member through `applySeriesPatch` (version-checked). `points: null` ("use the league's points") drops the competition's own points. | 400 bad points, 404 unknown                                                                                 |
+| `POST /competitions/:id/regenerate` | A new spec or seed replaces the series whole. Officials and sync state on the old draw are deleted.                                                                      | 409 `competition_released` (recall first), 409 `has_results`                                                |
+| `DELETE /competitions/:id`          | Deletes every member series, its officials and its sync state.                                                                                                           | 409 `competition_released`                                                                                  |
+| `GET /competitions/:id/standings`   | One table per league or group series, from the stored medicoach results.                                                                                                 | 404                                                                                                         |
+| `POST /competitions/:id/advance`    | Fills the knockout (see §5) and writes it as an admin edit of the knockout series.                                                                                       | 409 `no_knockout`                                                                                           |
 
 **Preview is the draw that gets saved.** The client sends back the same spec, with the same
 `id` and `seed`, so the server regenerates the identical draw. The draw is pure and
@@ -235,7 +235,8 @@ and supersedes its "sync-owned side" refusal: a synced side is no longer refused
 npm run dev:local:demo
 ```
 
-This starts the SPA on :3201 and the API on :3333 against dynalite. Then seed a fictional
+This starts the SPA on :3201 and the API on :3333 against dynalite (`VITE_PORT` and
+`LOCAL_API_PORT` move them; the scripts below then need `DEMO_API`). Then seed a fictional
 match week:
 
 ```bash

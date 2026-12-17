@@ -10,6 +10,7 @@ import {
   operatorAuth,
   setReportNoticeWindow,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 
 /**
@@ -23,7 +24,6 @@ import {
  * Tenant features are restored in afterAll; the seeded series/venues stay as run-unique residue.
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const SERIES_ID = `s-e2e-mcsync-${RUN}`;
 const OVAL = `E2E Oval ${RUN}`;

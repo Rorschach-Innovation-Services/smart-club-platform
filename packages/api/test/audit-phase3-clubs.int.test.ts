@@ -20,10 +20,10 @@ import type {
   StoredFixtureResult,
   TenantConfig,
 } from '../src/types.js';
-import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 import { bindSetup, startRunBody } from './season-run-harness.js';
 
-const DDB_PORT = 4891; // unique
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubAuditPhase3ClubsTest';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';

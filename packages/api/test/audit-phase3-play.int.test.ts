@@ -15,9 +15,10 @@ import type {
   SeasonCalendar,
 } from '../src/types.js';
 import { bindSetup, startRunBody } from './season-run-harness.js';
+import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
-const DDB_PORT = 4871; // unique
+const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubAuditPhase3PlayTest';
 const TENANT = 'dolphins';
 process.env.TABLE_NAME = TABLE;
@@ -104,7 +105,7 @@ let teamKey = '';
 
 before(async () => {
   const dynalite = (await import('dynalite')).default as (opts?: unknown) => Server;
-  ddbServer = dynalite({ createTableMs: 0 });
+  ddbServer = noIdleTimeout(dynalite({ createTableMs: 0 }));
   await new Promise<void>((resolve) => ddbServer.listen(DDB_PORT, resolve));
   const { DynamoDBClient, CreateTableCommand } = await import('@aws-sdk/client-dynamodb');
   const ddbAdmin = new DynamoDBClient({

@@ -11,6 +11,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
+import { toSourceScorecard } from '../src/scouting-source.js';
+import type { StoredFixtureScorecard } from '../src/types.js';
 import {
   ChangesResponseSchema,
   FixtureSquadResponseSchema,
@@ -85,7 +87,7 @@ const schemaFor = (file: string) =>
 describe('contract examples', () => {
   const files = readdirSync(EXAMPLES).filter((f) => f.endsWith('.json'));
 
-  test('all eighteen shared examples are present', () => {
+  test('all nineteen shared examples are present', () => {
     assert.deepEqual(files.sort(), [
       'changes-knockout-reschedule.json',
       'changes-live-result.json',
@@ -104,6 +106,7 @@ describe('contract examples', () => {
       'schedule-push-create-delete-response.json',
       'schedule-push-request.json',
       'schedule-push-response.json',
+      'scorecard-ball-detail.json',
       'scorecard-live-match.json',
     ]);
   });
@@ -222,7 +225,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      '3baf0cdbeaecf5ad29a087cd138b04b8d98f604e2efb42d4fb9da17027e05a35',
+      'a2870804483098b0e4652a090505bd78ed723e2b21ccddb7b6df2377028d938c',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
@@ -240,15 +243,15 @@ describe('shared contract checksum', () => {
     'medicoach-sync-examples/fixture-squad-response-stale.json':
       '83ef5299f2368d08f0ac90f297ebda7cd05fc76147d490a86d43bf5a5f7a40c4',
     'medicoach-sync-examples/fixture-squad-upsert-request.json':
-      '4e012137514b41163c93659845764989650c8c5d9317ff1cc941c9d86a30a52a',
+      '558103069e213d345b7ceba27cd47d67df9cb707784517dc25218da16dcb66cc',
     'medicoach-sync-examples/fixture-squad-void-request.json':
       '21e96301f7fb7f84af3eefe0c68964c75addfe5ef684bfa711f8165feb08524d',
     'medicoach-sync-examples/live-day.json':
       '751b15452d9754ecfa2cb03a505664a9e32e5f6aed413008f9da1fc4bd8a7b8e',
     'medicoach-sync-examples/player-push-request.json':
-      '27effdde2b8883acd4f1e8017bf038da84c55b866b206fe78c401722c02eb01c',
+      'b17c187fe78626690aa9cc7a99ce8578071f2f8861fcfb0d597f6730df717b9e',
     'medicoach-sync-examples/player-push-response.json':
-      'b2bfb563d61e6b1f1d777e0f968968678aad5fc55cd42c5e0b154d87bf9112ad',
+      'b655644261bd34d537993ec2c821ba7cba1c1afe6889ca43631f235b7b540cfd',
     'medicoach-sync-examples/schedule-push-create-delete-request.json':
       '13f3f1d505746e8d23c49d558e34b2b6d89fd1149f03a08725310de8b04c700b',
     'medicoach-sync-examples/schedule-push-create-delete-response.json':
@@ -257,6 +260,8 @@ describe('shared contract checksum', () => {
       '449cb674ff66463c265628bedd98e7c8553a061d090950ab97db8e389e54d91f',
     'medicoach-sync-examples/schedule-push-response.json':
       '866e6f3d00ba1f2de54d7f0e56f201d53d62f1dd51d5ccf6892a3baf583713aa',
+    'medicoach-sync-examples/scorecard-ball-detail.json':
+      'e49c04793c070170b660815bdd1ad0343af5ba9d81d84150ad33890c3e06b053',
     'medicoach-sync-examples/scorecard-live-match.json':
       'a65e2ae06a10de53a59b33a441a297d568ceb51a00e81e98e00c6c2e93d311af',
   };
@@ -549,5 +554,56 @@ describe('scorecard contract', () => {
     assert.equal(verify(pathAndQuery), true);
     // Swapping the tenant breaks the signature.
     assert.equal(verify(pathAndQuery.replace('tenant=dolphins', 'tenant=titans')), false);
+  });
+});
+
+describe('ball-level detail → scouting source (orders resolved to names)', () => {
+  const raw = JSON.parse(
+    readFileSync(path.join(EXAMPLES, 'scorecard-ball-detail.json'), 'utf8'),
+  ) as { innings: NonNullable<StoredFixtureScorecard['innings']> };
+  const stored = (innings: unknown): StoredFixtureScorecard => ({
+    seriesId: 's1',
+    fixtureId: 'f1',
+    medicoachMatchId: 'pma-1',
+    medicoachTournamentId: 't1',
+    schemaVersion: 1,
+    fetchedAt: '2026-12-15T10:00:00.000Z',
+    available: true,
+    innings: innings as StoredFixtureScorecard['innings'],
+  });
+
+  /** Index of the example's non-delivery entry (bowlerOrder 0) of that kind. */
+  const k = (inn: (typeof raw.innings)[number], kind: 'pen' | 'offBall') =>
+    inn.balls!.findIndex((b) => b[3] === 0 && (kind === 'pen' ? b[5] === 'pen' : b[7] === 1));
+
+  test('every entry of the shared example resolves; non-delivery entries keep bowler empty', () => {
+    const inn = raw.innings[0];
+    const got = toSourceScorecard(stored(raw.innings))!.innings[0];
+    assert.equal(got.balls!.length, inn.balls!.length);
+    const bat = new Map(inn.batters.map((b) => [b.order, b.name]));
+    const bowl = new Map(inn.bowlers.map((b) => [b.order, b.name]));
+    got.balls!.forEach((b, k) => {
+      const w = inn.balls![k];
+      assert.deepEqual(b, [
+        w[0],
+        w[1],
+        w[2] ? bat.get(w[2]) : '',
+        w[3] ? bowl.get(w[3]) : '',
+        ...w.slice(4),
+      ]);
+    });
+    // The example's batting-side penalty and off-ball wicket (contract §3).
+    assert.deepEqual(got.balls![k(inn, 'pen')], [1, 2, '', '', 0, 'pen', 5, 0, -1]);
+    assert.deepEqual(got.balls![k(inn, 'offBall')], [1, 4, 'B. Jones', '', 0, '', 0, 1, -1]);
+  });
+
+  test("an order not in batters[] / bowlers[] drops that innings' balls (perOver kept)", () => {
+    for (const slot of [2, 3] as const) {
+      const copy = structuredClone(raw.innings);
+      copy[0].balls![0][slot] = 99;
+      const got = toSourceScorecard(stored(copy))!.innings[0];
+      assert.equal(got.balls, undefined, `slot ${slot}`);
+      assert.deepEqual(got.perOver, raw.innings[0].perOver);
+    }
   });
 });

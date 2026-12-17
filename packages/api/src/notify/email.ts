@@ -14,6 +14,7 @@
  */
 import { SESClient, SendEmailCommand } from '@aws-sdk/client-ses';
 import { randomUUID } from 'node:crypto';
+import { captureNotice } from '../local-harness.js';
 import type { RejectOutcome } from '../types.js';
 
 const SES_REGION = process.env.SES_REGION ?? 'eu-west-1';
@@ -632,6 +633,17 @@ async function sendSesEmail(
   /** `replyTo` sets the SES ReplyToAddresses (absent ⇒ MEDICOACH_SUPPORT_EMAIL). */
   opts: { replyTo?: string } = {},
 ): Promise<{ messageId: string }> {
+  // The offline stack's e2e capture (local-harness.ts): never on in a deployed stage.
+  if (
+    captureNotice({
+      channel: 'email',
+      to,
+      label: dryRunLabel,
+      subject: content.subject,
+      text: content.text,
+    })
+  )
+    return { messageId: `captured-${randomUUID()}` };
   if (EMAIL_DRY_RUN) {
     console.log(`[notify:email dry-run] would send ${dryRunLabel} to ${to}`);
     return { messageId: `dry-run-${randomUUID()}` };
@@ -1807,6 +1819,79 @@ export async function sendSyncConflictEmail(
     }),
   );
   return { messageId: res.MessageId ?? '' };
+}
+
+// ───────────────────────── Results posts changed ─────────────────────────
+
+export interface ResultPostsChangedEmailInput {
+  to: string;
+  recipientName: string;
+  orgName: string;
+  /** "Sat 17 – Sun 18 Oct" */
+  weekendText: string;
+  /** The weekend's first day (YYYY-MM-DD), for the dry-run log only. */
+  from: string;
+  /** Every change since the download (the list may be shorter). */
+  count: number;
+  /** At most 10 plain-English change lines. */
+  lines: string[];
+  /** `/admin/result_posts?from=…` on the tenant's origin; omitted when no origin resolves. */
+  link?: string;
+}
+
+/**
+ * Build the "your downloaded results posts have changed" email to an admin who downloaded
+ * them. Pure — exported so tests can assert the copy. Without a link the body says where to
+ * find the page instead.
+ */
+export function resultPostsChangedEmailContent(input: Omit<ResultPostsChangedEmailInput, 'to'>): {
+  subject: string;
+  text: string;
+  html: string;
+} {
+  const changes = input.count === 1 ? '1 change' : `${input.count} changes`;
+  const more = input.count - input.lines.length;
+  const subject = `${input.orgName} results posts for ${input.weekendText} have changed`;
+  // "Hi Sipho," (the admin's own display name, first word), else "Hi there,".
+  const greeting = `Hi ${input.recipientName || 'there'},`;
+  const intro = `The results posts you downloaded for ${input.weekendText} are out of date: ${changes} since your download.`;
+  const moreLine = more > 0 ? `…and ${more} more.` : '';
+  const action = input.link
+    ? 'Open Results posts to see what changed and download the updated slides'
+    : 'Sign in to the admin console and open Results posts to see what changed and download the updated slides.';
+  const why =
+    'You are getting this because you downloaded these posts. We watch them for changes for 7 days after the weekend.';
+  const text =
+    `${greeting}\n\n${intro}\n\n` +
+    input.lines.map((l) => `- ${l}`).join('\n') +
+    (moreLine ? `\n${moreLine}` : '') +
+    `\n\n${input.link ? `${action}: ${input.link}` : action}\n\n` +
+    `${why}\n\nThe ${input.orgName} office`;
+  const e = escapeHtml;
+  const html =
+    EMAIL_WRAP_OPEN +
+    `<p>${e(greeting)}</p>` +
+    `<p>${e(intro)}</p>` +
+    `<ul>${input.lines.map((l) => `<li>${e(l)}</li>`).join('')}</ul>` +
+    (moreLine ? `<p>${e(moreLine)}</p>` : '') +
+    (input.link
+      ? `<p>${e(action)}: <a href="${e(input.link)}">${e(input.link)}</a></p>`
+      : `<p>${e(action)}</p>`) +
+    `<p style="color:#5B6B85;font-size:13px">${e(why)}</p>` +
+    `<p>The ${e(input.orgName)} office</p>` +
+    `</div>`;
+  return { subject, text, html };
+}
+
+/** Email one admin that the results posts they downloaded have changed. */
+export async function sendResultPostsChangedEmail(
+  input: ResultPostsChangedEmailInput,
+): Promise<{ messageId: string }> {
+  return sendSesEmail(
+    input.to,
+    resultPostsChangedEmailContent(input),
+    `results-posts change notice (weekend ${input.from}, ${input.count} changes)`,
+  );
 }
 
 // ───────────────────────── Scorecard correction ─────────────────────────
