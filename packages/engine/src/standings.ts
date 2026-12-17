@@ -87,11 +87,11 @@ export function maxOversOf(series: object): number | undefined {
 export function parseScore(score: string | null | undefined, ballsPerOver = 6): ParsedScore | null {
   if (typeof score !== 'string') return null;
   const m =
-    /^\s*(\d{1,4})\s*(?:[/-]\s*(\d{1,2})|(all\s*out))?\s*(?:\(\s*(\d{1,3}(?:\.\d)?)\s*(?:ov(?:ers?)?)?\s*\))?\s*$/i.exec(
+    /^\s*(\d{1,4})\s*(?:[/-]\s*(\d{1,2})|(all\s+out))?\s*(?:\(\s*(\d{1,3}(?:\.\d)?)\s*(?:ov(?:ers?)?)?\s*\))?\s*$/i.exec(
       score,
     );
   if (!m) return null;
-  const wickets = m[2] !== undefined ? Number(m[2]) : m[3] !== undefined ? 10 : null;
+  const wickets = m[2] !== undefined ? Number(m[2]) : null;
   if (wickets !== null && wickets > 10) return null;
   return {
     runs: Number(m[1]),

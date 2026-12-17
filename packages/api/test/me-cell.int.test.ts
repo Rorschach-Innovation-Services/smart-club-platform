@@ -190,7 +190,10 @@ describe('PUT /me/cell', () => {
       const changes = detail?.targets.find((t) => t.type === 'user' && t.id === 'u-audit')?.changes;
       assert.deepEqual(changes, [{ field: 'cell', masked: true }]);
       const raw = JSON.stringify({ e, detail });
-      assert.ok(!raw.includes('777'), 'no digits of the number are stored');
+      // The whole number, in any stored form (a bare '777' can occur in a random id or a
+      // timestamp's milliseconds, so look for the number's digit runs instead).
+      for (const form of ['7776666', '777 6666', '82777', '0827776666'])
+        assert.ok(!raw.includes(form), `the number is not stored (found ${form})`);
       assert.ok(!raw.includes('+2782'), 'no number is stored');
     }
   });

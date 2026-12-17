@@ -108,8 +108,11 @@ export interface InningsTeamMap {
   totalsDisagree: boolean;
 }
 
-const scoreMatches = (inn: PerformerInnings, s: ParsedScore | null) =>
-  !!s && s.runs === inn.totalRuns && (s.wickets === null || s.wickets === inn.wickets);
+// "131 all out" gives no wicket count; for matching an innings it means 10 down.
+const scoreMatches = (inn: PerformerInnings, s: ParsedScore | null) => {
+  const wickets = s?.wickets ?? (s?.allOut ? 10 : null);
+  return !!s && s.runs === inn.totalRuns && (wickets === null || wickets === inn.wickets);
+};
 
 /**
  * Which side batted in each innings. Scores first (each innings must match exactly one side,

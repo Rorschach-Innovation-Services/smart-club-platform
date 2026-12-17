@@ -943,7 +943,7 @@ export function buildWeekendPosts(input: WeekendPostsInput): WeekendPosts {
     const notInScore: Side[] = [];
     for (const side of ['home', 'away'] as Side[]) {
       const p = parsed[side];
-      if (p?.wickets === 10) allOut[side] = true;
+      if (p?.allOut) allOut[side] = true;
       else if (p && p.wickets === null && played && inningsOf[side]?.wickets === 10) {
         allOut[side] = true;
         notInScore.push(side);
@@ -989,7 +989,7 @@ export function buildWeekendPosts(input: WeekendPostsInput): WeekendPosts {
       // is display-only.
       const faced = (side: Side) => {
         const p = parsed[side];
-        return !p ? null : p.wickets === 10 && quota ? quota : p.balls;
+        return !p ? null : p.allOut && quota ? quota : p.balls;
       };
       if (!faced('home') || !faced('away')) w('missing-overs');
       // A score with overs but no wickets, short of the quota, and nothing to say whether the

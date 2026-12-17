@@ -82,13 +82,18 @@ const fx = (
 });
 
 describe('all out', () => {
-  it('reads "all out" as 10 wickets, with or without overs', () => {
-    expect(parseScore('131 all out')).toEqual({ runs: 131, wickets: 10, balls: null });
-    expect(parseScore('131 all out (18.2)')).toEqual({ runs: 131, wickets: 10, balls: 110 });
-    expect(parseScore('87 All Out (15.3 ov)')).toEqual({ runs: 87, wickets: 10, balls: 93 });
-    expect(parseScore('131allout')).toEqual({ runs: 131, wickets: 10, balls: null });
+  it('reads "all out" as bowled out (no wicket count), with or without overs', () => {
+    const out = { wickets: null, allOut: true };
+    expect(parseScore('131 all out')).toEqual({ runs: 131, balls: null, ...out });
+    expect(parseScore('131 all out (18.2)')).toEqual({ runs: 131, balls: 110, ...out });
+    expect(parseScore('87 All Out (15.3 ov)')).toEqual({ runs: 87, balls: 93, ...out });
     // No wickets in the score: it doesn't say whether the side was bowled out.
-    expect(parseScore('120 (18.2)')).toEqual({ runs: 120, wickets: null, balls: 110 });
+    expect(parseScore('120 (18.2)')).toEqual({
+      runs: 120,
+      wickets: null,
+      allOut: false,
+      balls: 110,
+    });
   });
 
   it('bonusDecision charges an "all out" side its full overs', () => {
