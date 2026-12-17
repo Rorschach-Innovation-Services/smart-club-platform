@@ -7,10 +7,17 @@
  *   Win / tie / no result / loss  → the competition's points (cricket default 4 / 2 / 2 / 0).
  *   Net run rate                  → runs scored per over faced minus runs conceded per over
  *                                   bowled, over every game with both innings' runs and overs.
- *                                   A side bowled out is charged its FULL overs quota (the
- *                                   standard rule), so it needs the series' overs. Games with
- *                                   no overs on the scorecard, no-results and forfeits don't
- *                                   count towards it.
+ *                                   A side bowled out ("178 all out (19.2)", or 10 down) is
+ *                                   charged its FULL overs quota (the standard rule). The quota
+ *                                   is the series' overs per side (`maxOvers`): neither the
+ *                                   fixture nor medicoach's result carries a per-game quota, so
+ *                                   a rain-shortened game is charged the series' overs too.
+ *                                   With no series overs, a bowled-out side is charged the overs
+ *                                   it actually faced. A side's score with no overs on it still
+ *                                   counts when the side was bowled out and the series has
+ *                                   overs ("178 all out" is charged the quota); otherwise a game
+ *                                   missing either side's overs doesn't count. No-results and
+ *                                   forfeits never count towards it.
  * Fixtures with an unresolved side (a knockout slot such as `win:f3`) are ignored.
  */
 import { isSlotRef } from './formats.js';
@@ -27,8 +34,10 @@ export const DEFAULT_CRICKET_POINTS: PointsRules = { win: 4, tie: 2, noResult: 2
 
 export interface ParsedScore {
   runs: number;
-  /** null when the score didn't say. 10 ⇒ all out. */
+  /** null when the score didn't say ("178 all out" names no count). */
   wickets: number | null;
+  /** Bowled out: "all out" on the score, or 10 down. */
+  allOut: boolean;
   /** Balls faced, from the overs in brackets; null when the score didn't say. */
   balls: number | null;
 }
@@ -43,13 +52,14 @@ export function oversToBalls(overs: string | number, ballsPerOver = 6): number |
 }
 
 /**
- * A medicoach display score: "184/6 (20)", "184-6 (19.4 ov)", "120 (18.2)", "184/6", "120".
- * Null when there is no run total to read.
+ * A medicoach display score. Medicoach's one side formatter (`formatCricketSideScore`) writes
+ * "184/6 (20)", "178 all out (19.2)", "184/6", "178 all out" and "120"; older rows also carry
+ * "178/10 (19.2)", "184-6 (19.4 ov)" and "120 (18.2)". Null when there is no run total to read.
  */
 export function parseScore(score: string | null | undefined, ballsPerOver = 6): ParsedScore | null {
   if (typeof score !== 'string') return null;
   const m =
-    /^\s*(\d{1,4})\s*(?:[/-]\s*(\d{1,2}))?\s*(?:\(\s*(\d{1,3}(?:\.\d)?)\s*(?:ov(?:ers?)?)?\s*\))?\s*$/i.exec(
+    /^\s*(\d{1,4})\s*(?:[/-]\s*(\d{1,2})|(all\s+out))?\s*(?:\(\s*(\d{1,3}(?:\.\d)?)\s*(?:ov(?:ers?)?)?\s*\))?\s*$/i.exec(
       score,
     );
   if (!m) return null;
@@ -58,7 +68,8 @@ export function parseScore(score: string | null | undefined, ballsPerOver = 6): 
   return {
     runs: Number(m[1]),
     wickets,
-    balls: m[3] !== undefined ? oversToBalls(m[3], ballsPerOver) : null,
+    allOut: m[3] !== undefined || wickets === 10,
+    balls: m[4] !== undefined ? oversToBalls(m[4], ballsPerOver) : null,
   };
 }
 
@@ -109,7 +120,10 @@ export interface StandingsInput {
   /** In playing order (round, then date) — the form guide reads it in this order. */
   fixtures: StandingsFixture[];
   points?: PointsRules;
-  /** Overs per side: an all-out innings is charged the full quota. */
+  /**
+   * The series' overs per side: an all-out innings is charged this full quota. Absent, an
+   * all-out innings counts the overs it faced.
+   */
   maxOvers?: number;
   ballsPerOver?: number;
 }
@@ -184,8 +198,8 @@ export function computeStandings(input: StandingsInput): StandingRow[] {
     if ((f.result.method ?? '').toLowerCase() === 'forfeit') continue;
     const h = parseScore(f.result.homeScore, bpo);
     const a = parseScore(f.result.awayScore, bpo);
-    const faced = (s: ParsedScore | null) =>
-      !s ? null : s.wickets === 10 && quota ? quota : s.balls;
+    // Bowled out: the full quota, or — with no series overs — the overs actually faced.
+    const faced = (s: ParsedScore | null) => (!s ? null : s.allOut && quota ? quota : s.balls);
     const hb = faced(h);
     const ab = faced(a);
     if (!h || !a || !hb || !ab) continue;
