@@ -7,7 +7,8 @@
  *   - settings: validation + round-trip
  *   - audit: upload / delete name the file (name, kind, summary counts; no contents) and a
  *     settings save records each changed field old → new, all operator-only
- *   - eraseTenantData drops the manifest, the shared lists, the settings and the stored CSVs
+ *   - eraseTenantData drops the manifest, the shared lists, the settings and the stored CSVs;
+ *     its dry run (planTenantErasure) counts the same keys and objects and changes nothing
  *   - source: each part's allowlist projection, no forbidden fields anywhere, multi-page cursors;
  *     register lists a player moving under an open clearance at the origin club
  *   - scorecard v2 (dots / perOver / balls): stored by the fetch and projected; ball batter /
@@ -515,6 +516,33 @@ describe('scouting files', () => {
     assert.equal((await presign({ kind: 'balls', name: 'cards.csv', bytes: 10 })).status, 400);
     assert.equal((await presign({ kind: 'pro', name: 'cards.csv', bytes: 0 })).status, 400);
   });
+
+  test('the S3 presigned PUT is valid for 120 s, to the pending key, bound to the size', async () => {
+    // Outside the local sink (no LOCAL_UPLOADS_DIR) the route signs a real S3 URL; signing is
+    // offline, so the test credentials are enough.
+    const dir = process.env.LOCAL_UPLOADS_DIR;
+    delete process.env.LOCAL_UPLOADS_DIR;
+    try {
+      const res = await req(`${base()}/files/presign`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ kind: 'results', name: 'r.csv', bytes: 1234 }),
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      const { fileId, uploadUrl } = (await res.json()) as { fileId: string; uploadUrl: string };
+      const url = new URL(uploadUrl);
+      assert.equal(url.searchParams.get('X-Amz-Expires'), '120');
+      assert.ok(
+        decodeURIComponent(url.pathname).endsWith(
+          `/scouting-pending/${TENANT}/results/${fileId}.csv`,
+        ),
+        url.pathname,
+      );
+      assert.match(url.searchParams.get('X-Amz-SignedHeaders') ?? '', /content-length/);
+    } finally {
+      process.env.LOCAL_UPLOADS_DIR = dir;
+    }
+  });
 });
 
 describe('scouting gates', () => {
@@ -657,6 +685,106 @@ describe('scouting settings', () => {
 
     for (const ifVersion of [-1, 1.5, '3', null])
       assert.equal((await put({ unions: [], ifVersion })).status, 400, String(ifVersion));
+  });
+
+  describe('a save that changes nothing', () => {
+    const slug = 'scoutcfgnoop';
+    const put = (body: unknown) =>
+      req(`${base(slug)}/settings`, {
+        method: 'PUT',
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+    const read = async () =>
+      (await (await req(`${base(slug)}/settings`, { headers: headers() })).json()) as {
+        unions: string[];
+        tierKeywords: { highSchool: string[]; premier: string[] };
+        version: number;
+      };
+    /** How many settings-update audit entries the client's settings have. */
+    const audited = async () => {
+      const page = await req(
+        `/platform/tenants/${slug}/audit/entity/scouting-settings/${slug}?limit=50`,
+        { headers: headers() },
+      );
+      assert.equal(page.status, 200, await page.clone().text());
+      const { items } = (await page.json()) as { items: Array<{ action: string }> };
+      return items.filter((e) => e.action === 'scouting.settings-update').length;
+    };
+    const baseline = {
+      franchise: 'lions',
+      unions: ['Gauteng', 'Easterns'],
+      tierKeywords: { highSchool: ['johnny waite', 'petrian'], premier: ['enza'] },
+      schoolCompetitions: ['schools league', 'u19 schools'],
+      websportsMinLeagueGames: 8,
+    };
+
+    before(async () => {
+      await repo.putTenantConfig(tenantConfig(slug, true));
+      const res = await put({ ...baseline, ifVersion: 0 });
+      assert.equal(res.status, 200);
+      assert.equal(((await res.json()) as { version: number }).version, 1);
+    });
+
+    test('writes nothing and audits nothing; answers the stored settings and version', async () => {
+      const entries = await audited();
+      assert.equal(entries, 1);
+      for (const body of [
+        baseline,
+        { ...baseline, ifVersion: 1 },
+        // Normalised by validation: trimmed, whitespace-collapsed franchise, blank entries dropped.
+        { ...baseline, franchise: '  lions ', unions: ['Gauteng', ' ', 'Easterns'] },
+        // Keyword lists are matched as sets ("any of these words"): order and repeats don't count.
+        {
+          ...baseline,
+          tierKeywords: { highSchool: ['petrian', 'johnny waite', 'petrian'], premier: ['enza'] },
+          schoolCompetitions: ['u19 schools', 'schools league'],
+        },
+      ]) {
+        const res = await put(body);
+        assert.equal(res.status, 200, JSON.stringify(body));
+        assert.deepEqual(await res.json(), { ...baseline, version: 1 }, JSON.stringify(body));
+      }
+      assert.equal((await read()).version, 1);
+      assert.equal(await audited(), entries);
+    });
+
+    test('a stale ifVersion with the current values is a 200: nothing to conflict over', async () => {
+      // Someone else moves the settings on to version 2.
+      const moved = { ...baseline, websportsMinLeagueGames: 9 };
+      let res = await put({ ...moved, ifVersion: 1 });
+      assert.equal(res.status, 200);
+      assert.equal(((await res.json()) as { version: number }).version, 2);
+      const entries = await audited();
+
+      // A client still at version 1 saves exactly what is now stored: no conflict, no write.
+      res = await put({ ...moved, ifVersion: 1 });
+      assert.equal(res.status, 200, await res.clone().text());
+      assert.deepEqual(await res.json(), { ...moved, version: 2 });
+      assert.equal((await read()).version, 2);
+      assert.equal(await audited(), entries);
+
+      // …but different values at a stale version are still refused.
+      res = await put({ ...baseline, ifVersion: 1 });
+      assert.equal(res.status, 409);
+      assert.equal(((await res.json()) as { code: string }).code, 'settings_conflict');
+      assert.equal((await read()).version, 2);
+      assert.equal(await audited(), entries);
+    });
+
+    test('the union order is a change (the first union names the client)', async () => {
+      const current = await read();
+      const entries = await audited();
+      const res = await put({
+        ...baseline,
+        websportsMinLeagueGames: 9,
+        unions: ['Easterns', 'Gauteng'],
+        ifVersion: current.version,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(((await res.json()) as { version: number }).version, current.version + 1);
+      assert.equal(await audited(), entries + 1);
+    });
   });
 });
 
@@ -811,6 +939,141 @@ describe('eraseTenantData', () => {
     await stat(path.join(uploadsDir, 'scouting-pending', OTHER, 'pro', `${otherPending}.csv`));
     // Another client's files are untouched.
     assert.equal((await repo.listScoutFiles(OTHER)).length, 1);
+  });
+});
+
+describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', () => {
+  const PLAN = 'scouterplan';
+
+  test('erase-tenant flags: --dry-run or --confirm, never both, never neither', async () => {
+    const { parseEraseArgs } = await import('../src/tenant-erasure.js');
+    assert.deepEqual(parseEraseArgs(['lions', '--dry-run']), { tenant: 'lions', mode: 'dry-run' });
+    assert.deepEqual(parseEraseArgs(['--confirm', 'lions']), { tenant: 'lions', mode: 'confirm' });
+    for (const argv of [
+      ['lions'],
+      ['lions', '--dry-run', '--confirm'],
+      ['lions', '--force'],
+      [],
+      ['--dry-run'],
+      ['lions', 'titans', '--confirm'],
+    ])
+      assert.ok('error' in parseEraseArgs(argv), JSON.stringify(argv));
+    const neither = parseEraseArgs(['lions']);
+    assert.ok(
+      'error' in neither && /--confirm/.test(neither.error) && /--dry-run/.test(neither.error),
+    );
+  });
+
+  test('the plan counts every partition and prefix, changes nothing, and matches the erasure', async () => {
+    const { planMemberErasure, formatErasurePlan, maskEmail } =
+      await import('../src/tenant-erasure.js');
+    await repo.putTenantConfig(tenantConfig(PLAN, true));
+    // Scouting: one saved file (manifest row + SCOUTSHA# claim), one upload never committed,
+    // settings, and two list entries (each list also keeps a COUNT# row).
+    const saved = await upload(PLAN, 'match\n7\n', 'results', 'saved.csv');
+    assert.equal((await commit(PLAN, saved, { kind: 'results', name: 'saved.csv' })).status, 201);
+    const pending = await upload(PLAN, 'match\n8\n', 'pro', 'pending.csv');
+    const settings = await req(`${base(PLAN)}/settings`, {
+      method: 'PUT',
+      headers: headers(),
+      body: JSON.stringify({ franchise: 'planners', unions: ['Plan Union'] }),
+    });
+    assert.equal(settings.status, 200);
+    for (const [list, body] of [
+      ['watchlist', { op: 'add', key: 'Plan Watch|Hub' }],
+      ['tracking', { op: 'add', key: 'Plan Track|Club', status: 'tracked' }],
+    ] as const) {
+      const res = await req(`${base(PLAN)}/lists/${list}`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify(body),
+      });
+      assert.equal(res.status, 201);
+    }
+    // Members: one belongs to this tenant only, one to another tenant too.
+    await repo.putUser({
+      sub: 'plan-only',
+      email: 'only.member@plan.test',
+      memberships: [{ tenantId: PLAN, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    });
+    await repo.putUser({
+      sub: 'plan-multi',
+      email: 'multi.member@other.test',
+      memberships: [
+        { tenantId: PLAN, role: 'rep', clubIds: [] },
+        { tenantId: OTHER, role: 'rep', clubIds: [] },
+      ],
+      onboardingSeen: {},
+    });
+
+    const snapshot = async () => ({
+      config: await repo.getTenantConfig(PLAN),
+      files: await repo.listScoutFiles(PLAN),
+      lists: await repo.listScoutListEntries(PLAN),
+      settings: await repo.getScoutSettingsVersioned(PLAN),
+      users: [await repo.getUser('plan-only'), await repo.getUser('plan-multi')],
+      tenantUsers: await repo.listTenantUsers(PLAN),
+    });
+    const before = await snapshot();
+    const savedPath = path.join(uploadsDir, PLAN, 'scouting', 'results', `${saved}.csv`);
+    const pendingPath = path.join(uploadsDir, 'scouting-pending', PLAN, 'pro', `${pending}.csv`);
+
+    const plan = await repo.planTenantErasure(PLAN);
+    const members = await planMemberErasure(PLAN);
+
+    // Nothing changed: the rows, the users, both objects, and a second plan reads the same.
+    assert.deepEqual(await snapshot(), before);
+    await stat(savedPath);
+    await stat(pendingPath);
+    assert.deepEqual(await repo.planTenantErasure(PLAN), plan);
+
+    const group = (name: string) => plan.groups.find((g) => g.group === name)?.items;
+    assert.equal(plan.configFound, true);
+    assert.equal(group('tenant config'), 1);
+    assert.equal(group('scouting files (SCOUTFILE)'), 2);
+    assert.equal(group('scouting lists (SCOUTLIST)'), 4);
+    assert.equal(group('scouting settings (SCOUTCFG)'), 1);
+    assert.equal(group('user markers'), 2);
+    assert.ok((group('audit trail') ?? 0) > 0, 'the saves above were audited');
+    assert.equal(
+      plan.groups.reduce((n, g) => n + g.items, 0),
+      plan.items,
+    );
+    assert.deepEqual(plan.prefixes, [
+      { prefix: `${PLAN}/scouting/`, objects: 1 },
+      { prefix: `scouting-pending/${PLAN}/`, objects: 1 },
+    ]);
+    assert.deepEqual(members.map((m) => [m.sub, m.action]).sort(), [
+      ['plan-multi', 'remove-membership'],
+      ['plan-only', 'delete-account'],
+    ]);
+
+    const report = formatErasurePlan(plan, members);
+    assert.equal(maskEmail('only.member@plan.test'), 'o***@plan.test');
+    assert.match(report, /DRY RUN/);
+    assert.match(report, /o\*\*\*@plan\.test/);
+    assert.match(report, /m\*\*\*@other\.test/);
+    assert.ok(!report.includes('only.member'), 'emails are masked');
+    assert.match(report, /scouting settings \(SCOUTCFG\): 1/);
+    assert.match(report, new RegExp(`scouting-pending/${PLAN}/: 1`));
+
+    // The real erasure deletes exactly what was planned.
+    assert.equal(await repo.eraseTenantData(PLAN), plan.items);
+    await assert.rejects(stat(savedPath));
+    await assert.rejects(stat(pendingPath));
+    assert.deepEqual(await repo.listScoutFiles(PLAN), []);
+    assert.deepEqual(await repo.listScoutListEntries(PLAN), []);
+    assert.equal((await repo.getScoutSettingsVersioned(PLAN)).version, 0);
+    assert.equal(await repo.getTenantConfig(PLAN), null);
+    const afterwards = await repo.planTenantErasure(PLAN);
+    assert.equal(afterwards.configFound, false);
+    // Only the config key, which every erasure names, is left in the plan.
+    assert.deepEqual(afterwards.groups, [{ group: 'tenant config', items: 1 }]);
+    assert.deepEqual(
+      afterwards.prefixes.map((p) => p.objects),
+      [0, 0],
+    );
   });
 });
 

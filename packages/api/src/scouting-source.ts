@@ -431,6 +431,25 @@ export function parseScoutSettings(body: unknown): ScoutSettings {
   return out;
 }
 
+/**
+ * True when two settings (both normalised: `parseScoutSettings` / `toScoutSettings`) mean the
+ * same thing, so saving one over the other changes nothing. The keyword lists are sets (a
+ * competition matches when any word appears), so order and repeats don't count. `unions` is
+ * ordered: the first union names the client's WebSports sides.
+ */
+export function sameScoutSettings(a: ScoutSettings, b: ScoutSettings): boolean {
+  const asSet = (l: string[]) => JSON.stringify([...new Set(l)].sort());
+  const asList = (l: string[]) => JSON.stringify(l);
+  return (
+    (a.franchise ?? '') === (b.franchise ?? '') &&
+    a.websportsMinLeagueGames === b.websportsMinLeagueGames &&
+    asList(a.unions) === asList(b.unions) &&
+    asSet(a.tierKeywords.highSchool) === asSet(b.tierKeywords.highSchool) &&
+    asSet(a.tierKeywords.premier) === asSet(b.tierKeywords.premier) &&
+    asSet(a.schoolCompetitions) === asSet(b.schoolCompetitions)
+  );
+}
+
 /** Validate a commit body's `summary` (numbers, date strings; unknown fields dropped). */
 export function parseScoutFileSummary(v: unknown): ScoutFileSummary {
   if (v === undefined || v === null) return {};

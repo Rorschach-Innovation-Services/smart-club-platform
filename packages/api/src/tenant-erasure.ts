@@ -1,0 +1,97 @@
+/**
+ * The erase-tenant CLI's logic, kept apart from the script so it can be tested: argument
+ * parsing, what happens to each member, and the `--dry-run` report. The script
+ * (erase-tenant.ts) only wires these to Cognito and the console.
+ */
+import * as repo from './repo.js';
+import type { UserProfile } from './types.js';
+
+export type EraseMode = 'dry-run' | 'confirm';
+
+/** `<tenant> --dry-run | --confirm` (exactly one of them). An error is a message to print. */
+export function parseEraseArgs(
+  argv: string[],
+): { tenant: string; mode: EraseMode } | { error: string } {
+  const usage = 'usage: erase-tenant <tenant> --dry-run | --confirm';
+  const flags = argv.filter((a) => a.startsWith('--'));
+  const rest = argv.filter((a) => !a.startsWith('--'));
+  if (rest.length !== 1) return { error: usage };
+  const tenant = rest[0];
+  const unknown = flags.filter((f) => f !== '--dry-run' && f !== '--confirm');
+  if (unknown.length) return { error: `unknown option ${unknown.join(', ')}\n${usage}` };
+  const dryRun = flags.includes('--dry-run');
+  const confirm = flags.includes('--confirm');
+  if (dryRun && confirm)
+    return {
+      error: '--dry-run and --confirm cannot be used together: rehearse first, then erase.',
+    };
+  if (dryRun) return { tenant, mode: 'dry-run' };
+  if (confirm) return { tenant, mode: 'confirm' };
+  return {
+    error: `Refusing to erase "${tenant}" without --confirm. This is irreversible. Rehearse it with --dry-run first.`,
+  };
+}
+
+/** `a***@domain`: enough for an operator to recognise a member, without the full address. */
+export function maskEmail(email: string): string {
+  const at = email.lastIndexOf('@');
+  if (at <= 0) return '***';
+  return `${email[0]}***${email.slice(at)}`;
+}
+
+/** What erasing the tenant does to one member. */
+export interface MemberErasure {
+  sub: string;
+  email: string;
+  /**
+   * `delete-account`: this was their only membership, so their USER# record and Cognito
+   * account go. `remove-membership`: they belong to other tenants too; only this one is dropped.
+   */
+  action: 'delete-account' | 'remove-membership';
+  profile: UserProfile | null;
+  remaining: UserProfile['memberships'];
+}
+
+/**
+ * Each member of the tenant and what erasure does to them. Read-only: the dry run prints it
+ * and the real run carries it out, so both decide the same way.
+ */
+export async function planMemberErasure(tenant: string): Promise<MemberErasure[]> {
+  const out: MemberErasure[] = [];
+  for (const u of await repo.listTenantUsers(tenant)) {
+    const profile = await repo.getUser(u.sub);
+    const remaining = (profile?.memberships ?? []).filter((m) => m.tenantId !== tenant);
+    out.push({
+      sub: u.sub,
+      email: u.email,
+      action: remaining.length === 0 ? 'delete-account' : 'remove-membership',
+      profile,
+      remaining,
+    });
+  }
+  return out;
+}
+
+/** The `--dry-run` report: counts, and members by masked email. Nothing in it is changed. */
+export function formatErasurePlan(plan: repo.TenantErasurePlan, members: MemberErasure[]): string {
+  const lines: string[] = [`DRY RUN: nothing was changed. Erasing "${plan.tenant}" would:`];
+  if (!plan.configFound)
+    lines.push(`  (no tenant config found for "${plan.tenant}": check the slug)`);
+  const deleting = members.filter((m) => m.action === 'delete-account');
+  const keeping = members.filter((m) => m.action === 'remove-membership');
+  const list = (ms: MemberErasure[]) =>
+    ms.length ? `: ${ms.map((m) => maskEmail(m.email)).join(', ')}` : '';
+  lines.push(
+    `  members: ${members.length}`,
+    `    delete USER# record + Cognito account (only this tenant): ${deleting.length}${list(deleting)}`,
+    `    remove this membership only (other tenants kept): ${keeping.length}${list(keeping)}`,
+    `  table items: ${plan.items}`,
+    ...plan.groups.map((g) => `    ${g.group}: ${g.items}`),
+    `  upload objects named by a row: ${plan.namedObjects}`,
+    `  upload objects under purged prefixes:`,
+    ...plan.prefixes.map((p) => `    ${p.prefix}: ${p.objects}`),
+    `  signup tokens revoked: ${plan.signupTokens}`,
+    `  public address labels retired: ${plan.retiresPublicLabels ? 'yes' : 'no'}`,
+  );
+  return lines.join('\n');
+}

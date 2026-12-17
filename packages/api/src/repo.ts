@@ -23,7 +23,7 @@ import {
   ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   clubKey,
@@ -321,6 +321,44 @@ export const clearanceObjectPrefix = (tenant: string, fromClubId: string, cleara
   `${tenant}/${fromClubId}/clearances/${clearanceId}/`;
 
 const PREFIX_RE = /^[A-Za-z0-9._/-]+\/$/;
+const isUploadPrefix = (prefix: string) => PREFIX_RE.test(prefix) && !prefix.includes('..');
+
+/**
+ * How many objects {@link deleteUploadPrefixes} would delete under `prefix` (the same
+ * validation and the same dev:local twin): erasure's dry run. Read-only; 0 for a refused
+ * prefix or when there is no bucket, like the delete.
+ */
+export async function countUploadPrefix(prefix: string): Promise<number> {
+  if (!isUploadPrefix(prefix)) return 0;
+  const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
+  if (localDir) {
+    try {
+      const entries = await readdir(path.join(localDir, prefix), {
+        recursive: true,
+        withFileTypes: true,
+      });
+      return entries.filter((e) => e.isFile()).length;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 0;
+      throw err;
+    }
+  }
+  if (!UPLOADS_BUCKET) return 0;
+  let count = 0;
+  let token: string | undefined;
+  do {
+    const page = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: UPLOADS_BUCKET,
+        Prefix: prefix,
+        ContinuationToken: token,
+      }),
+    );
+    count += (page.Contents ?? []).filter((o) => o.Key).length;
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token);
+  return count;
+}
 
 /**
  * Best-effort delete of EVERY object under each prefix — erasure's backstop for a
@@ -331,7 +369,7 @@ const PREFIX_RE = /^[A-Za-z0-9._/-]+\/$/;
 export async function deleteUploadPrefixes(prefixes: string[]): Promise<void> {
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
   for (const prefix of new Set(prefixes)) {
-    if (!PREFIX_RE.test(prefix) || prefix.includes('..')) {
+    if (!isUploadPrefix(prefix)) {
       console.warn(`erase: refusing malformed upload prefix ${prefix}`);
       continue;
     }
@@ -2473,20 +2511,29 @@ export async function deleteScoutListEntry(
   return (await removeScoutListEntry(tenant, list, key)) ? existing : null;
 }
 
-/** Every Scouting row of a tenant (manifest + sha index, shared lists + counts, settings) — for erasure. */
-async function listScoutPartitionKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
-  const out: Array<{ pk: string; sk: string }> = [];
-  for (const pk of [scoutFilesListKey(tenant).pk, scoutListsListKey(tenant).pk]) {
-    const items = await queryAll({
-      TableName: TABLE,
-      KeyConditionExpression: 'pk = :p',
-      ExpressionAttributeValues: { ':p': pk },
-      ProjectionExpression: 'pk, sk',
-    });
-    out.push(...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })));
-  }
-  out.push(scoutSettingsKey(tenant));
-  return out;
+/**
+ * Every Scouting row of a tenant, per partition — for erasure: the manifest + sha index
+ * (SCOUTFILE), the shared lists + counts (SCOUTLIST) and the settings (SCOUTCFG, when stored).
+ */
+async function listScoutPartitionKeys(tenant: string): Promise<{
+  files: Array<{ pk: string; sk: string }>;
+  lists: Array<{ pk: string; sk: string }>;
+  settings: Array<{ pk: string; sk: string }>;
+}> {
+  const partition = async (pk: string) =>
+    (
+      await queryAll({
+        TableName: TABLE,
+        KeyConditionExpression: 'pk = :p',
+        ExpressionAttributeValues: { ':p': pk },
+        ProjectionExpression: 'pk, sk',
+      })
+    ).map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
+  return {
+    files: await partition(scoutFilesListKey(tenant).pk),
+    lists: await partition(scoutListsListKey(tenant).pk),
+    settings: await partition(scoutSettingsKey(tenant).pk),
+  };
 }
 
 /** The Uploads prefix every scouting CSV of a tenant lives under (the local sink maps it too). */
@@ -10349,43 +10396,53 @@ export async function batchDelete(keys: Array<{ pk: string; sk: string }>): Prom
   }
 }
 
-/**
- * Delete a tenant's data without a table Scan: query each known partition/index
- * (config, clubs+players, series, user markers) and batch-delete. Returns the
- * count removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
- * they harmlessly resolve to a now-deleted club (404) after erasure. The club
- * SIGNUP token, unlike those, IS tenant-enumerable via the CONFIG pointer, and
- * left alive it would still pass the signup GET's token lookup — so it's revoked
- * here, before the CONFIG row (and with it the pointer) is deleted.
- *
- * Note: this deletes only the tenant's marker for a user, not the user's META
- * record or Cognito account — a multi-union user keeps their other memberships.
- * The erase-tenant CLI removes single-tenant users' accounts separately.
- */
-export async function eraseTenantData(tenant: string): Promise<number> {
-  invalidatePlayerSyncFlag(tenant);
-  // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
-  // addresses are never reissued. The address record is deleted below with everything else,
-  // so a retry after a partial erase still finds it and re-retires (idempotently).
-  const address = await getTenantPublicAddress(tenant);
-  if (address) await retireTenantLabels(tenant, address);
-  const config = await getTenantConfig(tenant);
-  if (config?.clubSignupLink?.token) await deleteToken(config.clubSignupLink.token);
-  for (const link of Object.values(config?.officialSignupLinks ?? {}))
-    if (link?.token) await deleteToken(link.token);
+/** One table key of a tenant erasure, with the group the plan (`--dry-run`) counts it under. */
+interface ErasureKey {
+  group: string;
+  key: { pk: string; sk: string };
+}
 
-  const keys: Array<{ pk: string; sk: string }> = [tenantConfigKey(tenant)];
-  if (address) keys.push(tenantPublicAddressKey(tenant));
+/**
+ * Everything a tenant erasure removes, read but not touched: the one list both
+ * {@link planTenantErasure} (counts it) and {@link eraseTenantData} (deletes it) use, so a
+ * rehearsal cannot drift from the real thing. No table Scan: each known partition/index is
+ * queried.
+ */
+async function collectTenantErasure(tenant: string): Promise<{
+  address: TenantPublicAddress | null;
+  config: TenantConfig | null;
+  /** Club / official signup tokens (global TOKEN# items) revoked before the config goes. */
+  tokens: string[];
+  /** Unique keys; a key collected twice keeps its first group. */
+  keys: ErasureKey[];
+  objectKeys: string[];
+  prefixes: string[];
+}> {
+  const address = await getTenantPublicAddress(tenant);
+  const config = await getTenantConfig(tenant);
+  const tokens: string[] = [];
+  if (config?.clubSignupLink?.token) tokens.push(config.clubSignupLink.token);
+  for (const link of Object.values(config?.officialSignupLinks ?? {}))
+    if (link?.token) tokens.push(link.token);
+
+  const keys: ErasureKey[] = [];
+  const add = (group: string, ...ks: Array<{ pk: string; sk: string }>) => {
+    for (const key of ks) keys.push({ group, key });
+  };
+  add('tenant config', tenantConfigKey(tenant));
+  if (address) add('tenant config', tenantPublicAddressKey(tenant));
   const objectKeys: string[] = [];
   const prefixes: string[] = [];
+  /** CERT# registry items, collected by collectCertificateArtifacts. */
+  const certs: Array<{ pk: string; sk: string }> = [];
 
   const clubs = await listClubs(tenant);
   for (const club of clubs) {
-    keys.push(clubKey(tenant, club.id));
+    add('clubs', clubKey(tenant, club.id));
     objectKeys.push(...clubDocObjectKeys(club));
     const players = await listPlayers(tenant, club.id);
     for (const p of players) {
-      keys.push(playerKey(tenant, club.id, p.naturalKey));
+      add('players', playerKey(tenant, club.id, p.naturalKey));
       if (p.idDocMeta?.objectKey) objectKeys.push(p.idDocMeta.objectKey);
     }
     // Clearance items (canonical CLEARANCE# + mirror INBOUND_CLEARANCE#) live under club
@@ -10394,92 +10451,171 @@ export async function eraseTenantData(tenant: string): Promise<number> {
     // one its certificate PDF (POPIA) — read the raw canonical (the list is snapshot-stripped)
     // and collect them, plus the global CERT# registry item.
     for (const x of await listClearancesForSource(tenant, club.id)) {
-      keys.push(clearanceKey(tenant, club.id, x.id));
+      add('clearances', clearanceKey(tenant, club.id, x.id));
       if (clearanceHoldsArtifacts(x)) {
         const raw = await getClearanceRaw(tenant, club.id, x.id);
         if (raw) objectKeys.push(...clearanceDocObjectKeys(raw));
       }
-      collectCertificateArtifacts(tenant, x, keys, prefixes);
+      collectCertificateArtifacts(tenant, x, certs, prefixes);
     }
     // Mirrors carry certificateMeta too — the only handle on a certificate whose canonical sits
     // under an off-system (directory) source partition this loop never visits.
     for (const x of await listInboundForDest(tenant, club.id)) {
-      keys.push(inboundClearanceKey(tenant, club.id, x.id));
+      add('clearances', inboundClearanceKey(tenant, club.id, x.id));
       if (x.certificateMeta?.objectKey) objectKeys.push(x.certificateMeta.objectKey);
-      collectCertificateArtifacts(tenant, x, keys, prefixes);
+      collectCertificateArtifacts(tenant, x, certs, prefixes);
     }
     // Registration reviews (REGREVIEW#) also live under club pks without a gsi1/META
     // listing — enumerate per club, and purge any held (cross-club) ID doc.
     for (const r of await listReviewsForClub(tenant, club.id)) {
-      keys.push(registrationReviewKey(tenant, club.id, r.id));
+      add('registration reviews', registrationReviewKey(tenant, club.id, r.id));
       if (r.pendingPlayer?.idDocMeta?.objectKey)
         objectKeys.push(r.pendingPlayer.idDocMeta.objectKey);
     }
     // Invite markers aren't in the gsi1 listing — enumerate + delete them explicitly.
-    for (const k of await listClubInviteKeys(tenant, club.id)) keys.push(k);
+    add('invite markers', ...(await listClubInviteKeys(tenant, club.id)));
     // Veterans affiliations (VETAFFIL#) live under the veterans club's pk with no gsi1/META
     // listing (like clearances/reviews) — enumerate per club so an erased tenant strands none.
     for (const a of await listVeteransAffiliations(tenant, club.id)) {
-      keys.push(veteransAffiliationKey(tenant, club.id, a.naturalKey));
+      add('veterans', veteransAffiliationKey(tenant, club.id, a.naturalKey));
     }
     // Veterans requests (ADR 0013): canonical VETREQ# under the primary club + mirror
     // OUTBOUND_VETREQ# under the veterans club, neither in the gsi1/META listing. Every club is
     // visited here, so enumerating both prefixes per club deletes both rows of every request.
     for (const r of await listVeteransRequestsForPrimary(tenant, club.id)) {
-      keys.push(veteransRequestKey(tenant, club.id, r.id));
+      add('veterans', veteransRequestKey(tenant, club.id, r.id));
     }
     for (const r of await listOutboundVeteransRequests(tenant, club.id)) {
-      keys.push(outboundVeteransRequestKey(tenant, club.id, r.id));
+      add('veterans', outboundVeteransRequestKey(tenant, club.id, r.id));
     }
     // Postponement requests (ADR 0015): canonical POSTPONE# under the opposing club + mirror
     // OUTBOUND_POSTPONE# under the requesting club, neither in the gsi1/META listing.
     const postponements = await listPostponementsForClub(tenant, club.id);
-    for (const r of postponements.inbound) keys.push(postponementKey(tenant, club.id, r.id));
+    for (const r of postponements.inbound)
+      add('postponements', postponementKey(tenant, club.id, r.id));
     for (const r of postponements.outbound)
-      keys.push(outboundPostponementKey(tenant, club.id, r.id));
+      add('postponements', outboundPostponementKey(tenant, club.id, r.id));
   }
-  for (const s of await listSeries(tenant)) keys.push(seriesKey(tenant, s.id));
+  add('clearance certificates', ...certs);
+  for (const s of await listSeries(tenant)) add('series', seriesKey(tenant, s.id));
   // Season runs are cohort data like series; leaving them behind would strand a
   // tenant's competition history in the table after erasure.
-  for (const r of await listSeasonRuns(tenant)) keys.push(seasonRunKey(tenant, r.id));
-  for (const u of await listTenantUsers(tenant)) keys.push(userTenantMarkerKey(u.sub, tenant));
+  for (const r of await listSeasonRuns(tenant)) add('season runs', seasonRunKey(tenant, r.id));
+  for (const u of await listTenantUsers(tenant))
+    add('user markers', userTenantMarkerKey(u.sub, tenant));
   // Export-audit items sit at pk `TENANT#<t>` (above the `TENANT#<t>#…` prefix sweep),
   // so enumerate them explicitly like invite markers. Player-erasure audit rows, and venues,
   // share that partition and the same exposure — miss them and they survive the tenant.
-  for (const k of await listExportLogKeys(tenant)) keys.push(k);
-  for (const k of await listPlayerEraseLogKeys(tenant)) keys.push(k);
-  for (const k of await listOfficialEraseLogKeys(tenant)) keys.push(k);
-  for (const k of await listVenueKeys(tenant)) keys.push(k);
+  add('export / erasure logs', ...(await listExportLogKeys(tenant)));
+  add('export / erasure logs', ...(await listPlayerEraseLogKeys(tenant)));
+  add('export / erasure logs', ...(await listOfficialEraseLogKeys(tenant)));
+  add('venues', ...(await listVenueKeys(tenant)));
   // Medicoach sync (ADR 0016): results (may hold a captain's player ref — PII) and the
   // SYNC partition (cursor + audit rows) have no gsi1/META listing; enumerate them.
-  for (const k of await listFixtureResultKeys(tenant)) keys.push(k);
+  add('fixture results', ...(await listFixtureResultKeys(tenant)));
   // Scorecards (FIXSCORECARD#) carry player names and hang off the same results.
-  for (const k of await listFixtureScorecardKeys(tenant)) keys.push(k);
-  for (const k of await listSyncPartitionKeys(tenant)) keys.push(k);
+  add('scorecards', ...(await listFixtureScorecardKeys(tenant)));
+  add('medicoach sync', ...(await listSyncPartitionKeys(tenant)));
   // Umpires carry contact details; officials are per-fixture rows. Neither is in a club
   // partition or the series listing, so enumerate both explicitly.
-  for (const k of await listUmpireAndOfficialsKeys(tenant)) keys.push(k);
+  add('umpires / officials', ...(await listUmpireAndOfficialsKeys(tenant)));
   // Captain's reports carry names and ratings; the partition also holds the counters and the
   // NOTIFY# ledger. No gsi1/META listing — enumerate the partition.
-  for (const k of await listCaptainsReportPartitionKeys(tenant)) keys.push(k);
+  add("captain's reports", ...(await listCaptainsReportPartitionKeys(tenant)));
   // Player document requests (DOCREQ# rows name a player by natural key; pointers + ledger
   // share the partition). No gsi1/META listing — enumerate the partition.
-  for (const k of await listDocRequestPartitionKeys(tenant)) keys.push(k);
+  add('document requests', ...(await listDocRequestPartitionKeys(tenant)));
   // Audit trail (TENANT#<t>#AUDIT#<yyyy-mm>): one partition per month, no gsi1/META listing —
   // enumerate every month from the feature's launch.
-  for (const k of await listAuditKeys(tenant)) keys.push(k);
-  // Operator Scouting (ADR 0025): the uploaded-file manifest and settings partitions, and the
-  // raw CSVs under `<t>/scouting/` and any uncommitted upload under `scouting-pending/<t>/` (in
-  // dev:local the same prefixes resolve inside the sink dir, where the `local/…` keys are stored).
-  for (const k of await listScoutPartitionKeys(tenant)) keys.push(k);
+  add('audit trail', ...(await listAuditKeys(tenant)));
+  // Operator Scouting (ADR 0025): the uploaded-file manifest (+ SCOUTSHA# claims), the shared
+  // lists (+ COUNT# rows) and the settings partitions, and the raw CSVs under `<t>/scouting/`
+  // and any uncommitted upload under `scouting-pending/<t>/` (in dev:local the same prefixes
+  // resolve inside the sink dir, where the `local/…` keys are stored).
+  const scout = await listScoutPartitionKeys(tenant);
+  add('scouting files (SCOUTFILE)', ...scout.files);
+  add('scouting lists (SCOUTLIST)', ...scout.lists);
+  add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
 
-  const unique = uniqueKeys(keys);
-  await batchDelete(unique);
-  await deleteUploadObjects(objectKeys);
-  await deleteUploadPrefixes(prefixes);
+  const seen = new Set<string>();
+  const unique = keys.filter(({ key }) => {
+    const id = `${key.pk}\u0000${key.sk}`;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  return { address, config, tokens, keys: unique, objectKeys, prefixes };
+}
+
+/** What {@link eraseTenantData} would do for a tenant, from {@link planTenantErasure}. */
+export interface TenantErasurePlan {
+  tenant: string;
+  /** False when no tenant config is stored (wrong slug, or already erased). */
+  configFound: boolean;
+  /** Public address labels to retire as tombstones (ADR 0024). */
+  retiresPublicLabels: boolean;
+  /** Club / official signup tokens to revoke. */
+  signupTokens: number;
+  /** Table items to delete in all: what eraseTenantData returns. */
+  items: number;
+  /** Those items per group, in erasure order (empty groups left out). */
+  groups: Array<{ group: string; items: number }>;
+  /** Upload objects named by a row (documents, ID docs, certificates). */
+  namedObjects: number;
+  /** Upload objects under each purged prefix, counted now. */
+  prefixes: Array<{ prefix: string; objects: number }>;
+}
+
+/**
+ * A tenant erasure rehearsed: the same reads as {@link eraseTenantData} (one shared
+ * collector), counted, with nothing written or deleted. Run by `erase-tenant --dry-run`.
+ */
+export async function planTenantErasure(tenant: string): Promise<TenantErasurePlan> {
+  const e = await collectTenantErasure(tenant);
+  const groups = new Map<string, number>();
+  for (const { group } of e.keys) groups.set(group, (groups.get(group) ?? 0) + 1);
+  const prefixes: TenantErasurePlan['prefixes'] = [];
+  for (const prefix of new Set(e.prefixes))
+    prefixes.push({ prefix, objects: await countUploadPrefix(prefix) });
+  return {
+    tenant,
+    configFound: !!e.config,
+    retiresPublicLabels: !!e.address,
+    signupTokens: e.tokens.length,
+    items: e.keys.length,
+    groups: [...groups].map(([group, items]) => ({ group, items })),
+    namedObjects: new Set(e.objectKeys.filter(Boolean)).size,
+    prefixes,
+  };
+}
+
+/**
+ * Delete a tenant's data (collectTenantErasure lists it). Returns the count of table items
+ * removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
+ * they harmlessly resolve to a now-deleted club (404) after erasure. The club
+ * SIGNUP token, unlike those, IS tenant-enumerable via the CONFIG pointer, and
+ * left alive it would still pass the signup GET's token lookup — so it's revoked
+ * here, before the CONFIG row (and with it the pointer) is deleted.
+ *
+ * Note: this deletes only the tenant's marker for a user, not the user's META
+ * record or Cognito account — a multi-union user keeps their other memberships.
+ * The erase-tenant CLI removes single-tenant users' accounts separately.
+ * {@link planTenantErasure} counts the same list without deleting anything.
+ */
+export async function eraseTenantData(tenant: string): Promise<number> {
+  invalidatePlayerSyncFlag(tenant);
+  const e = await collectTenantErasure(tenant);
+  // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
+  // addresses are never reissued. The address record is deleted below with everything else,
+  // so a retry after a partial erase still finds it and re-retires (idempotently).
+  if (e.address) await retireTenantLabels(tenant, e.address);
+  for (const token of e.tokens) await deleteToken(token);
+  await batchDelete(e.keys.map((k) => k.key));
+  await deleteUploadObjects(e.objectKeys);
+  await deleteUploadPrefixes(e.prefixes);
   clearPublicAddressCache();
-  return unique.length;
+  return e.keys.length;
 }
 
 /**

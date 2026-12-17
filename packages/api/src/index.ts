@@ -73,6 +73,7 @@ import {
   parseScoutFileSummary,
   parseScoutListChange,
   parseScoutSettings,
+  sameScoutSettings,
   sourcePageBytes,
   toScoutFile,
   toScoutListEntry,
@@ -102,6 +103,7 @@ import {
   auditKnown,
   auditLabel,
   auditMention,
+  auditNoChange,
   auditOnlyRead,
   auditSet,
   auditTarget,
@@ -13585,7 +13587,15 @@ async function scoutFileUrl(c: Context<HonoEnv>, objectKey: string): Promise<str
 const SCOUT_FILE_SIZE_MESSAGE = `a file must be non-empty and ${SCOUT_FILE_MAX_BYTES / (1024 * 1024)} MB or smaller`;
 
 /**
- * POST …/scouting/files/presign — a 300 s presigned PUT for one CSV, to the pending key
+ * How long a scouting presigned PUT stays valid. Short, because the URL is still usable after
+ * its file is saved: a reuse would leave a stray object under the pending prefix. S3 checks the
+ * expiry when a request starts, so a slow upload that starts in time still completes; the
+ * browser PUTs straight after the presign, and a retry presigns again.
+ */
+const SCOUT_PRESIGN_SECONDS = 120;
+
+/**
+ * POST …/scouting/files/presign — a 120 s presigned PUT for one CSV, to the pending key
  * (nothing is stored yet). The declared `bytes` is signed into the URL as Content-Length, so
  * S3 refuses a body of any other size.
  */
@@ -13619,7 +13629,7 @@ app.post('/platform/tenants/:slug/scouting/files/presign', async (c) => {
           ContentType: 'text/csv',
           ContentLength: body.bytes,
         }),
-        { expiresIn: 300 },
+        { expiresIn: SCOUT_PRESIGN_SECONDS },
       );
   const res: ScoutPresignResponse = { fileId, uploadUrl };
   return c.json(res);
@@ -13733,7 +13743,11 @@ app.post('/platform/tenants/:slug/scouting/files', async (c) => {
     await deleteUploadedObject(pendingKey, 'scouting');
     return c.json(toScoutFile(stored));
   }
-  // The pending copy has served its purpose; left behind, it expires within a day.
+  // The pending copy has served its purpose; left behind, it expires within a day. This is
+  // best effort, and so is everything after it: the presigned URL stays valid until it expires
+  // (SCOUT_PRESIGN_SECONDS), so a PUT that reuses it recreates the pending object and nothing
+  // here can stop that. The bucket's 1-day lifecycle rule on `scouting-pending/` (sst.config.ts)
+  // is the backstop for such strays, on success and on `exists` alike.
   await deleteUploadedObject(pendingKey, 'scouting');
   if (!committed.ok && committed.reason === 'duplicate') {
     await deleteUploadedObject(objectKey, 'scouting');
@@ -13832,7 +13846,9 @@ const SETTINGS_CONFLICT_MESSAGE =
  * PUT …/scouting/settings — replace the settings. With `ifVersion` (the `version` a GET
  * answered) the write lands only while the stored settings are still at that version, else a
  * 409 `settings_conflict`; without it the last writer wins (older clients). Answers the stored
- * settings and their new `version`.
+ * settings and their new `version`. A save equal to what is stored (sameScoutSettings) writes
+ * and audits nothing and answers the stored settings and current `version` — also when
+ * `ifVersion` is stale, as there is nothing to conflict over.
  */
 app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
   const { slug, cfg } = await scoutingTenant(c);
@@ -13860,6 +13876,11 @@ app.put('/platform/tenants/:slug/scouting/settings', async (c) => {
   // but the audit diff is always against the row actually replaced).
   for (let attempt = 0; ; attempt++) {
     const { settings: previous, version } = await repo.getScoutSettingsVersioned(slug);
+    if (sameScoutSettings(previous, settings)) {
+      auditNoChange();
+      const res: ScoutSettingsResponse = { ...previous, version };
+      return c.json(res);
+    }
     if (ifVersion !== undefined && ifVersion !== version) throw conflict();
     const stored = await repo.putScoutSettings(
       slug,

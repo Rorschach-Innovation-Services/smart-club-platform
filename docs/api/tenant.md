@@ -484,7 +484,7 @@ Body `{ kind, name, bytes }`. `kind` is `pro` | `results` | `websports`; `name` 
 `.csv` (≤ 200 characters); `bytes` a whole number > 0 and ≤ 12 MB. Nothing is stored yet.
 
 ```
-200 → { fileId, uploadUrl }     # 300 s presigned PUT, Content-Type text/csv,
+200 → { fileId, uploadUrl }     # 120 s presigned PUT, Content-Type text/csv,
                                 # Content-Length = bytes (signed: S3 refuses any other size)
 400 → bad kind / name / size
 ```
@@ -496,6 +496,12 @@ it was written, so an upload that is never committed does not stay. The presigne
 ever write a staging object, never a committed file. The browser must send exactly `bytes`
 bytes (a `File` body does). Tenant erasure deletes both `<slug>/scouting/` and
 `scouting-pending/<slug>/`. `scouting-pending` is a reserved tenant slug.
+
+The URL is valid for 120 seconds and is not revoked when its file is saved, so a PUT that
+reuses it inside that window writes a new staging object after the commit has deleted the
+first. Nothing in the API can prevent that; the lifecycle rule removes the stray within a day.
+S3 checks the expiry when the upload starts, so a large upload that starts in time still
+completes. The web client PUTs straight after the presign, and a retry asks for a new URL.
 
 ### `POST /platform/tenants/:slug/scouting/files`
 
@@ -517,7 +523,8 @@ any size or hash the browser sends is ignored.
 Steps: HEAD the staged object (size checked before any byte is read), read it and hash it,
 copy it to `<slug>/scouting/<kind>/<fileId>.csv` (S3: `CopySourceIfMatch` on the ETag that was
 read, so the stored bytes are the hashed bytes), write the manifest row, then delete the
-staged object (best effort). If the process stops part-way, what is left is a staged object
+staged object (best effort; a PUT that reuses the presigned URL after this leaves a staging
+object that only the lifecycle rule removes). If the process stops part-way, what is left is a staged object
 (expires within a day) or a committed object with no manifest row (tenant erasure purges the
 prefix). When the manifest write throws, the staged object is kept, so the same commit can be
 retried, and the manifest row for the `fileId` is read again: with no row, the committed object
@@ -569,8 +576,16 @@ ScoutSettings {
 takes the same shape, drops unknown fields, trims entries (≤ 80 characters each) and returns
 what it stored with its new `version`. `400` with a plain message on any invalid field.
 
+A `PUT` whose settings, once validated, equal the stored ones writes nothing and records no
+audit entry: `200` with the stored settings and the current `version` (not bumped). The
+keyword lists (`tierKeywords.highSchool`, `tierKeywords.premier`, `schoolCompetitions`) are
+compared as sets, ignoring order and repeats; `unions` keeps its order (the first union names
+the client's WebSports sides), so reordering it is a change.
+
 Optimistic concurrency: send `ifVersion` (the `version` the `GET` returned) in the `PUT` body.
-If someone saved in between, nothing is written:
+If someone saved in between and the body differs from what is now stored, nothing is
+written (a stale `ifVersion` with the current values is the no-op `200` above, as there is
+nothing to conflict over):
 
 ```
 409 → { "error": …, "code": "settings_conflict", "message": … }   # reload, then save again

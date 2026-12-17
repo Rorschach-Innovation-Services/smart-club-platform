@@ -139,11 +139,35 @@ tenant membership, so one union cannot access another's personal data. See
 POPIA's right to erasure and contract-end offboarding are supported by tenant-prefixed
 deletion:
 
-- `repo.eraseTenantData(tenant)` scans the table by the `TENANT#<t>#` prefix and
+- `repo.eraseTenantData(tenant)` queries each of the tenant's partitions (no table Scan) and
   batch-deletes all clubs, series, players, and the tenant config.
 - Users (`USER#<sub>`) are not tenant-prefixed; they are enumerated for a tenant via the
   `TENANT#<t>#TYPE#USER` GSI (`repo.listTenantUsers`) and deleted, along with their Cognito
   accounts.
+
+**Running a tenant erasure.** It is irreversible, so rehearse it first with `--dry-run`,
+against the same stage:
+
+```sh
+sst shell --stage <stage> -- npx tsx packages/api/src/erase-tenant.ts <tenant> --dry-run
+sst shell --stage <stage> -- npx tsx packages/api/src/erase-tenant.ts <tenant> --confirm
+```
+
+The dry run runs the same reads as the erasure and changes nothing. It prints:
+
+- the members: how many lose their `USER#` record and Cognito account (this tenant was their
+  only membership) and how many only lose this membership, each listed as `a***@domain`;
+- the table items it would delete, in all and per partition (clubs, players, clearances, audit
+  trail, the Scouting partitions `SCOUTFILE`, `SCOUTLIST`, `SCOUTCFG`, …);
+- the upload objects named by a row, and the objects under each purged prefix (including
+  `<tenant>/scouting/` and `scouting-pending/<tenant>/`);
+- the signup tokens it would revoke and whether public address labels would be retired.
+
+The dry run and the erasure share one key list (`repo.planTenantErasure` and
+`repo.eraseTenantData` both read it from the same collector), so the `--confirm` run deletes
+what the dry run counted, plus anything written in between. Check that `no tenant config
+found` is absent (a wrong slug) and that the member split is what you expect, then run
+`--confirm`. The two flags cannot be combined, and with neither the script refuses.
 
 For an individual **player** erasure request, a union admin uses "Erase player" in the admin
 player modal, which calls `DELETE /admin/players/:nk`. It removes the person from every club in
