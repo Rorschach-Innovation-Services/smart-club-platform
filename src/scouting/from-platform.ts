@@ -235,6 +235,7 @@ function inningsFrom(inn: SourceScorecardInnings, bat: string, fld: string): Sco
       nb: inn.extras.noBalls,
       b: inn.extras.byes,
       lb: inn.extras.legByes,
+      pen: inn.extras.penalties,
     },
     batting,
     bowling,
@@ -393,12 +394,15 @@ export function eventsFromPlatform(input: {
     const matches = list
       .map((x) => x.m)
       .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+    // What the cards hold: say how many carry deliveries, else what a scorecard alone has.
+    const cards = `${matches.length} synced scorecard${matches.length === 1 ? '' : 's'}`;
+    const bbb = matches.filter((m) => (m.innings ?? []).some((i) => i.balls?.length)).length;
     const ev = eventFromMatches(
       {
         id: `platform-${seriesId}`,
         name: f0.leagueName || f0.seriesName,
         ageGroup: ageGroupOf(f0.seriesName, f0.leagueName ?? '', f0.division ?? ''),
-        source: `${input.client.name} · ${matches.length} synced scorecard${matches.length === 1 ? '' : 's'} (batting, bowling, fall of wickets)`,
+        source: `${input.client.name} · ${cards} (${bbb ? `${bbb} with ball-by-ball` : 'batting, bowling, fall of wickets'})`,
         union: input.client.slug,
         ourTeams: [...ours],
       },

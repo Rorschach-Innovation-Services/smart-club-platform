@@ -115,7 +115,9 @@ describe('reading a delivery', () => {
     expect(howOutFrom('OUT! Leg Before (1 - 2b, 0x4, 0x6)', 'Bo').out).toBe('lbw b Bo');
     expect(howOutFrom('Retired Injured', 'Bo').out).toBe('retired not out');
     // A "W" with nothing written isn't a wicket (a concussion swap, say).
-    expect(howOutFrom('', 'Bo').out).toBe('retired out');
+    // Neither is a dismissal, so neither reads as "retired out" (which is one).
+    expect(howOutFrom('', 'Bo').out).toBe('retired');
+    expect(howOutFrom('OUT! Retired', 'Bo').out).toBe('retired');
   });
 
   it('reads the dates, formats and file kinds', () => {

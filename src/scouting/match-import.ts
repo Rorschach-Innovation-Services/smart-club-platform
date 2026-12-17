@@ -235,9 +235,10 @@ export function howOutFrom(
   else if (/Run Out/i.test(c)) out = 'run out';
   else if (/Hit Wicket/i.test(c)) out = `hit wicket b ${bowler}`;
   else if (/Retired (?:Injured|Hurt|Not Out)/i.test(c)) out = 'retired not out';
-  else if (/Retired/i.test(c)) out = 'retired out';
-  // A "W" with no dismissal written (e.g. a concussion replacement) isn't counted as a wicket.
-  else if (!/OUT!/.test(c)) out = 'retired out';
+  // Retired with no kind written, or a "W" with no dismissal written (e.g. a concussion
+  // replacement): not counted as a wicket, so a bare "retired" (not out), never "retired out".
+  else if (/Retired/i.test(c)) out = 'retired';
+  else if (!/OUT!/.test(c)) out = 'retired';
   return { out, runs: stats ? Number(stats[1]) : null, balls: stats ? Number(stats[2]) : null };
 }
 

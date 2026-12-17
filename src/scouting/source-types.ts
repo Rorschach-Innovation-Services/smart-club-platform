@@ -112,7 +112,8 @@ export interface SourceScorecardInnings {
    * Names are resolved server-side from Medicoach's batter/bowler orders; '' = none.
    * An entry with bowler '' is NOT a delivery: a batting-side penalty ([o,s,'','',0,'pen',runs,0,-1])
    * or a wicket off the ball, e.g. retired out or Mankad ([o,s,batter,'',0,'',0,1,-1]). The slot
-   * is therefore not a legal-ball count. On a delivery, `wicket: 1` is not always the striker —
+   * is therefore not a legal-ball count. A `pen` WITH a bowler is a batting-side penalty on an
+   * otherwise clean (legal) ball: its runs off the bat are the batter's. On a delivery, `wicket: 1` is not always the striker —
    * the n-th `wicket: 1` entry pairs with the fallOfWickets entry whose `wicket === n` (never by
    * index: a wicket with no batter on record has no fallOfWickets entry).
    * Zone is 0–7 in Medicoach's order (third man … fine leg), -1 when no scoring shot.

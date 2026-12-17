@@ -118,6 +118,41 @@ describe('reading the sources', () => {
     expect(ben).toMatchObject({ bBalls: 40, bRuns: 40, wkts: 4, team: 'Kestrels' });
   });
 
+  it('counts retired out as out, and retired hurt or retired not out as not out', () => {
+    const m = (id: string, out: string): ScoutMatch => ({
+      id,
+      date: '2026-01-01',
+      event: 'T20',
+      stage: '',
+      overs: 20,
+      venue: '',
+      home: 'Hawks',
+      away: 'Kestrels',
+      winner: null,
+      result: '',
+      innings: [
+        {
+          bat: 'Hawks',
+          fld: 'Kestrels',
+          total: 0,
+          wkts: 0,
+          overs: '20',
+          extras: 0,
+          exb: { w: 0, nb: 0, b: 0, lb: 0 },
+          batting: [{ n: 'Ann Hawk', pos: 1, r: 10, b: 10, f4: 0, f6: 0, out }],
+          bowling: [],
+          fow: [],
+          perOver: [],
+        },
+      ],
+    });
+    const ls = linesFromMatches(
+      [m('1', 'retired out'), m('2', 'retired hurt'), m('3', 'retired not out'), m('4', 'retired')],
+      U13,
+    );
+    expect(ls.find((l) => l.name === 'Ann Hawk')).toMatchObject({ inns: 4, outs: 1 });
+  });
+
   it('reads a scouting pool as one T20 line per player', () => {
     const pool: ScoutPool = {
       id: 'p',

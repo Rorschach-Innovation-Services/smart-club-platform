@@ -2,6 +2,7 @@
 
 import type { ScoutPlayer, ScoutProfile, ScoutingEvent } from './types';
 import type { ScoutMatch, ScoutInnings, ScoutBatRow, ScoutBowlRow } from './scouting-matches';
+import { isNotOutText } from './scouting-matches';
 
 export type LeaderMetric = 'runs' | 'wkts' | 'sr' | 'econ' | 'dismissals';
 
@@ -243,7 +244,7 @@ export function bowlerOf(out: string): string | null {
   return m ? m[1].trim() : null;
 }
 
-export const isOut = (row: ScoutBatRow) => !!row.out && !/^not out|^retired/.test(row.out);
+export const isOut = (row: ScoutBatRow) => !!row.out && !isNotOutText(row.out);
 
 export interface PlayerMatchLine {
   match: ScoutMatch;
@@ -432,9 +433,10 @@ export interface Shot {
 export function shotsOf(inns: ScoutInnings[], filter: { batter?: string; bowler?: string } = {}) {
   const out: Shot[] = [];
   inns.forEach((inn) =>
-    (inn.balls ?? []).forEach(([, , batter, bowler, runs, extra, , , zone]) => {
+    (inn.balls ?? []).forEach(([, , batter, bowler, runs, , , , zone]) => {
       if (runs <= 0 || zone < 0 || zone > 7) return;
-      if (extra === 'pen' || !batter || !bowler) return;
+      // A `pen` on a delivery is a clean ball: its runs off the bat are a shot.
+      if (!batter || !bowler) return;
       if (filter.batter && batter !== filter.batter) return;
       if (filter.bowler && bowler !== filter.bowler) return;
       out.push({ runs, zone, batter, bowler });
@@ -477,7 +479,7 @@ export const DISMISSAL_KINDS: DismissalKind[] = [
 ];
 
 export function dismissalKind(out: string): DismissalKind | null {
-  if (!out || /^not out|^retired/.test(out)) return null;
+  if (!out || isNotOutText(out)) return null;
   if (/^run out/.test(out)) return 'Run out';
   if (/^lbw/.test(out)) return 'LBW';
   if (/^st /.test(out)) return 'Stumped';

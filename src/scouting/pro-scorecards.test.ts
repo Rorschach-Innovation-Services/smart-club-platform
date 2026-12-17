@@ -107,6 +107,14 @@ describe('reading the export', () => {
     expect(shortTeam('DP World Lions')).toBe('Lions');
   });
 
+  it('reads penalty runs from the extras ("5p") as their own part', () => {
+    const m = parseScorecard(
+      T20.replace('"4w, 1nb, 0b, 2lb, 0p","7"', '"4w, 1nb, 0b, 2lb, 5p","12"'),
+      'p',
+    )!;
+    expect(m.innings![0]).toMatchObject({ extras: 12, exb: { w: 4, nb: 1, b: 0, lb: 2, pen: 5 } });
+  });
+
   it('leaves a chase cut short by weather unresolved instead of guessing', () => {
     const short = T20.replace('"ACME HAWKS"', '"Acme Hawks"')
       .replace('"TOTAL","","151"', '"TOTAL","","120"')

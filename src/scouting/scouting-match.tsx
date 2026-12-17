@@ -354,6 +354,7 @@ function BattingTable({
               <td>Extras</td>
               <td className="sc-how mx-how-col">
                 w {inn.exb.w}, nb {inn.exb.nb}, b {inn.exb.b}, lb {inn.exb.lb}
+                {inn.exb.pen ? `, pen ${inn.exb.pen}` : ''}
               </td>
               <td className="num">{inn.extras}</td>
               <td colSpan={5} />
@@ -609,6 +610,8 @@ function ExtrasCard({ inn, title }: { inn: ScoutInnings; title: string }) {
     ['No-balls', inn.exb.nb],
     ['Byes', inn.exb.b],
     ['Leg-byes', inn.exb.lb],
+    // Penalty runs to the batting side: shown when there were any, so the parts add up.
+    ...(inn.exb.pen ? [['Penalty', inn.exb.pen] as [string, number]] : []),
   ];
   const max = Math.max(1, ...parts.map(([, v]) => v));
   return (

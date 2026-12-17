@@ -171,7 +171,7 @@ describe('synced scorecards as events', () => {
       profiles: [],
     });
     expect(ev.source).toMatch(/Medi Union/);
-    expect(ev.source).toMatch(/synced scorecard/);
+    expect(ev.source).toBe('Medi Union · 1 synced scorecard (batting, bowling, fall of wickets)');
     expect(derived).toMatchObject({ scorecards: 1, guessedSides: 0, from: '2026-10-04' });
   });
 
@@ -199,7 +199,7 @@ describe('synced scorecards as events', () => {
   it('keeps the scorecard’s own numbers and dismissals', () => {
     const inn = ev.matches[0].innings![0];
     expect(inn).toMatchObject({ total: 201, wkts: 7, overs: '50.0', extras: 9 });
-    expect(inn.exb).toEqual({ w: 5, nb: 1, b: 1, lb: 2 });
+    expect(inn.exb).toEqual({ w: 5, nb: 1, b: 1, lb: 2, pen: 0 });
     expect(inn.batting[0]).toMatchObject({
       n: 'Ann Medi',
       r: 80,
@@ -207,6 +207,24 @@ describe('synced scorecards as events', () => {
       out: 'c Fielder One b Bowler One',
     });
     expect(inn.fow[0]).toEqual({ wkt: 1, score: 60, batter: 'Ann Medi', over: '12.3' });
+  });
+
+  it('carries penalty runs as their own extras part, so the parts add to the total', () => {
+    // As a real Medicoach card: w 1, nb 1, b 2, lb 1 and 5 penalty runs = 10.
+    const [a, b] = MEDI_FIRST.innings;
+    const withPen = {
+      ...a,
+      extras: { byes: 2, legByes: 1, wides: 1, noBalls: 1, penalties: 5, total: 10 },
+    };
+    const inn = eventsFromPlatform({
+      client: CLIENT,
+      clubs: CLUBS,
+      fixtures: [fixture()],
+      scorecards: [scorecard([withPen, b])],
+    }).events[0].matches[0].innings![0];
+    expect(inn.exb).toEqual({ w: 1, nb: 1, b: 2, lb: 1, pen: 5 });
+    const { w, nb, b: byes, lb, pen } = inn.exb;
+    expect(w + nb + byes + lb + (pen ?? 0)).toBe(inn.extras);
   });
 
   it('stays the client’s when its settings name a union', () => {
@@ -398,6 +416,37 @@ describe('Medicoach scorecard v2: dots, overs and deliveries when the card has t
     expect(withPen.filter(([, , , bowler, , extra]) => isLegalBall(extra, bowler)).length).toBe(3);
     expect(shotsOf([inn])).toEqual([{ runs: 4, zone: 2, batter: 'Ann Medi', bowler: 'Cal River' }]);
     expect(shotsOf([inn], { batter: '' })).toEqual(shotsOf([inn]));
+  });
+
+  it('a penalty ON a delivery: a legal ball, its runs off the bat a shot, its penalty runs extras', () => {
+    // Contract: `pen` with a bowler is a batting-side penalty on an otherwise clean ball.
+    const penBall: Ball = [0, 3, 'Ann Medi', 'Cal River', 2, 'pen', 5, 0, 6];
+    const withPen = [balls1[0], penBall, balls1[1]];
+    const inn = matchOf([v2(i1, { balls: withPen }), v2(i2, { balls: balls2 })]).matches[0]
+      .innings![0];
+    // One of the over's six.
+    expect(isLegalBall('pen', 'Cal River')).toBe(true);
+    expect(withPen.filter(([, , , bowler, , extra]) => isLegalBall(extra, bowler)).length).toBe(3);
+    // The over's runs: 4 + (2 off the bat + 5 penalty), and the wicket.
+    expect(inn.perOver).toEqual([[1, 11, 1]]);
+    // The 2 off the bat are the batter's shot.
+    expect(shotsOf([inn])).toEqual([
+      { runs: 4, zone: 2, batter: 'Ann Medi', bowler: 'Cal River' },
+      { runs: 2, zone: 6, batter: 'Ann Medi', bowler: 'Cal River' },
+    ]);
+  });
+
+  it('says in the event’s source how many of its cards are ball by ball', () => {
+    const ev = eventsFromPlatform({
+      client: CLIENT,
+      clubs: CLUBS,
+      fixtures: [fixture(), fixture({ fixtureId: 'f2' })],
+      scorecards: [
+        scorecard([v2(i1, { balls: balls1 }), v2(i2, { balls: balls2 })]),
+        scorecard(MEDI_FIRST.innings, { fixtureId: 'f2' }),
+      ],
+    }).events[0];
+    expect(ev.source).toBe('Medi Union · 2 synced scorecards (1 with ball-by-ball)');
   });
 
   it('dots alone: dot figures shown, no over charts', () => {

@@ -8,7 +8,7 @@
  */
 import { useState } from 'react';
 import { partnerships } from './scouting';
-import { isLegalBall, type ScoutInnings } from './scouting-matches';
+import { isLegalBall, isNotOutText, type ScoutInnings } from './scouting-matches';
 import { oversToBalls, shortTeam, type ProMatch } from './pro-scorecards';
 import { isUs, type Baseline, type Squad } from './pro-team';
 import type { ProFormat } from './pro-scorecards';
@@ -545,7 +545,7 @@ export function ProMatchView({
                     >
                       <strong>
                         {b.r}
-                        {/^not out|^retired not/.test(b.out) ? '*' : ''}
+                        {isNotOutText(b.out) ? '*' : ''}
                       </strong>{' '}
                       <span>
                         {b.n} · {b.b} balls · {b.f4}×4 {b.f6}×6

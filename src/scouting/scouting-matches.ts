@@ -30,7 +30,12 @@ export interface ScoutInnings {
   wkts: number;
   overs: string;
   extras: number;
-  exb: { w: number; nb: number; b: number; lb: number };
+  /**
+   * The extras by kind. `pen` = penalty runs awarded to the batting side, when the source
+   * records them (a synced card's `extras.penalties`, a "5p" in an export); absent = none
+   * recorded. The parts add up to `extras`.
+   */
+  exb: { w: number; nb: number; b: number; lb: number; pen?: number };
   batting: ScoutBatRow[];
   bowling: ScoutBowlRow[];
   fow: { wkt: number; score: number; batter: string; over: string }[];
@@ -92,10 +97,19 @@ export const isDelivery = (bowler: string) => bowler !== '';
 
 /**
  * A delivery that counts as one of the over's six: one with a bowler (isDelivery) that isn't a
- * wide, a no-ball or a penalty.
+ * wide or a no-ball. A `pen` ON a delivery (it has a bowler) is a batting-side penalty on an
+ * otherwise clean ball: a legal ball, its runs off the bat the batter's, its extra runs penalty
+ * extras. A `pen` with no bowler is not a delivery at all.
  */
 export const isLegalBall = (extra: string, bowler: string) =>
-  isDelivery(bowler) && extra !== 'wd' && extra !== 'nb' && extra !== 'pen';
+  isDelivery(bowler) && extra !== 'wd' && extra !== 'nb';
+
+/**
+ * Whether a dismissal text says the batter was NOT out: "not out", "retired hurt", "retired not
+ * out" or a bare "retired" (some uploads). "retired out" IS a dismissal under the Laws, so it is
+ * out (dismissalKind 'Other').
+ */
+export const isNotOutText = (out: string) => /^(?:not out|retired(?!\s+out\b))/i.test(out.trim());
 
 /** Why an over-based chart isn't drawn. */
 export const SCORECARD_ONLY = 'n/a — scorecard only';

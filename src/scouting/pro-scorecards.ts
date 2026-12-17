@@ -7,6 +7,7 @@
  * comes from the fall of wickets (the over each wicket fell), never from guessed deliveries.
  */
 import type { ScoutBatRow, ScoutBowlRow, ScoutInnings, ScoutMatch } from './scouting-matches';
+import { isNotOutText } from './scouting-matches';
 
 export type ProFormat = 'T20' | 'One-Day' | 'Multi-day';
 export const PRO_FORMATS: ProFormat[] = ['T20', 'One-Day', 'Multi-day'];
@@ -192,7 +193,13 @@ export function parseScorecard(text: string, id: string): ProMatch | null {
       const parts = Object.fromEntries(
         [...(rows[i][1] ?? '').matchAll(/(\d+)\s*(w|nb|b|lb|p)\b/g)].map((m) => [m[2], num(m[1])]),
       ) as Record<string, number>;
-      inn.exb = { w: parts.w ?? 0, nb: parts.nb ?? 0, b: parts.b ?? 0, lb: parts.lb ?? 0 };
+      inn.exb = {
+        w: parts.w ?? 0,
+        nb: parts.nb ?? 0,
+        b: parts.b ?? 0,
+        lb: parts.lb ?? 0,
+        pen: parts.p ?? 0,
+      };
       inn.extras = num(rows[i][2]);
       i++;
     }
@@ -237,9 +244,7 @@ export function parseScorecard(text: string, id: string): ProMatch | null {
       }
     }
     inn.fow.sort((a, b) => a.wkt - b.wkt);
-    inn.wkts =
-      inn.fow.length ||
-      inn.batting.filter((b) => b.out && !/^not out|^retired not/.test(b.out)).length;
+    inn.wkts = inn.fow.length || inn.batting.filter((b) => b.out && !isNotOutText(b.out)).length;
     // Recompute the overs string from the bowlers when the Total: row is missing.
     if (inn.overs === '0' && inn.bowling.length)
       inn.overs = ballsToOvers(inn.bowling.reduce((n, b) => n + oversToBalls(b.o), 0));

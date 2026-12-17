@@ -9,7 +9,11 @@ import {
   hubLeaders,
   median,
   MIN_BALLS_FACED,
+  isOut,
+  dismissalKind,
 } from './scouting';
+import { eventFromMatches } from './scouting-build';
+import type { ScoutMatch } from './scouting-matches';
 
 const ev = SAMPLE_TOURNAMENT;
 
@@ -88,6 +92,59 @@ describe('helpers', () => {
     expect(median([3, 1, 2])).toBe(2);
     expect(median([4, 1, 3, 2])).toBe(2.5);
     expect(median([])).toBe(0);
+  });
+});
+
+describe('retirements', () => {
+  const row = (out: string) => ({ n: 'Ann Hawk', pos: 1, r: 12, b: 10, f4: 0, f6: 0, out });
+
+  it('counts "retired out" as a dismissal (Other), as the Laws do', () => {
+    expect(isOut(row('retired out'))).toBe(true);
+    expect(dismissalKind('retired out')).toBe('Other');
+  });
+
+  it('keeps retired hurt, retired not out and a bare "retired" not out', () => {
+    for (const out of ['retired hurt', 'retired not out', 'retired', 'Retired Hurt', 'not out']) {
+      expect(isOut(row(out))).toBe(false);
+      expect(dismissalKind(out)).toBeNull();
+    }
+  });
+
+  it('a player’s average and high score count a retired-out innings as out', () => {
+    const match = (id: string, r: number, out: string): ScoutMatch => ({
+      id,
+      date: '2026-01-01',
+      event: 'T20',
+      stage: '',
+      overs: 20,
+      venue: '',
+      home: 'Hawks',
+      away: 'Kestrels',
+      winner: null,
+      result: '',
+      innings: [
+        {
+          bat: 'Hawks',
+          fld: 'Kestrels',
+          total: r,
+          wkts: 1,
+          overs: '20',
+          extras: 0,
+          exb: { w: 0, nb: 0, b: 0, lb: 0 },
+          batting: [{ n: 'Ann Hawk', pos: 1, r, b: 20, f4: 0, f6: 0, out }],
+          bowling: [],
+          fow: [],
+          perOver: [],
+        },
+      ],
+    });
+    const ev = eventFromMatches({ id: 'e', name: 'E', ageGroup: 'U13', source: 'test' }, [
+      match('1', 30, 'retired out'),
+      match('2', 10, 'retired hurt'),
+    ]);
+    const ann = ev.players.find((p) => p.name === 'Ann Hawk')!;
+    expect(ann.avg).toBe(40);
+    expect(ann.hs).toBe('30');
   });
 });
 

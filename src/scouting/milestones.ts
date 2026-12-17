@@ -25,7 +25,7 @@ import type { ProFormat, ProMatch } from './pro-scorecards';
 import { shortTeam } from './pro-scorecards';
 import type { ScoutPool } from './scout-pool';
 import type { ScoutingEvent } from './types';
-import type { ScoutMatch } from './scouting-matches';
+import { isNotOutText, type ScoutMatch } from './scouting-matches';
 
 export type Disc = 'bat' | 'bowl';
 export type Gender = 'men' | 'women';
@@ -166,7 +166,7 @@ export function linesFromMatches(
         l.balls += r.b;
         l.f4 += r.f4;
         l.f6 += r.f6;
-        if (r.out && !/not out|retired not|did not bat|dnb|absent/i.test(r.out)) l.outs++;
+        if (r.out && !isNotOutText(r.out) && !/did not bat|dnb|absent/i.test(r.out)) l.outs++;
       }
       for (const r of inn.bowling) {
         const l = get(r.n, inn.fld);

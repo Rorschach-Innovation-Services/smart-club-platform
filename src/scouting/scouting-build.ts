@@ -8,7 +8,7 @@
  */
 import type { ScoutPool } from './scout-pool';
 import type { HubCode, ScoutFixture, ScoutPlayer, ScoutTeam, ScoutingEvent } from './types';
-import type { ScoutMatch } from './scouting-matches';
+import { isNotOutText, type ScoutMatch } from './scouting-matches';
 
 export interface EventMeta {
   id: string;
@@ -53,7 +53,7 @@ const ballsOf = (o: string) => {
   return (Number(a) || 0) * 6 + (Number(b) || 0);
 };
 const oversOf = (balls: number) => `${Math.floor(balls / 6)}${balls % 6 ? `.${balls % 6}` : ''}`;
-const isOut = (out: string) => !!out && !/^not out|^retired/i.test(out);
+const isOut = (out: string) => !!out && !isNotOutText(out);
 
 /** Players, teams, totals and fixtures from scorecards. Innings teams are names; they become codes. */
 export function eventFromMatches(meta: EventMeta, source: ScoutMatch[]): ScoutingEvent {
