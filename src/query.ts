@@ -110,6 +110,21 @@ export const qk = {
   platformTenantReps: (slug: string) => ['platform-tenant-reps', slug],
   platformMedicoachConnection: (slug: string) => ['platform-medicoach-connection', slug],
   platformMedicoachOverview: () => ['platform-medicoach-overview'],
+  // Scouting (ADR 0025): the same keys the lazily loaded scouting provider uses
+  // (src/scouting/data.tsx `scoutingKeys`, kept equal by platform-scouting.dom.test.tsx) —
+  // spelled out here so the main bundle never imports the scouting chunk.
+  // Invalidating platformScouting(slug) reloads every dashboard for that client.
+  platformScouting: (slug: string) => ['platform-scouting', slug],
+  platformScoutingFiles: (slug: string) => ['platform-scouting', slug, 'files'],
+  platformScoutingSettings: (slug: string) => ['platform-scouting', slug, 'settings'],
+  platformScoutingLists: (slug: string) => ['platform-scouting', slug, 'lists'],
+  platformScoutingFile: (slug: string, fileId: string, sha256: string) => [
+    'platform-scouting',
+    slug,
+    'file',
+    fileId,
+    sha256,
+  ],
   // Audit trail for a managed union (slug) or the platform partition ('*').
   platformAuditFeed: (slug: string, filters: Record<string, string | undefined>) => [
     'platform-audit',

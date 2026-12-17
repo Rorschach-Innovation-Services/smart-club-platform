@@ -185,6 +185,26 @@ export default $config({
         },
       ],
     });
+    // Same mechanism on Uploads, for Operator Scouting (ADR 0025): a presigned scouting CSV PUT
+    // lands under the top-level `scouting-pending/<slug>/…` staging prefix, and its commit
+    // copies it to `<slug>/scouting/…` and deletes it. An upload never committed (tab closed,
+    // commit refused) holds player names nobody can reach, so the rule expires it after a
+    // day, for every tenant at once. Scoped to that prefix only: nothing else in this bucket
+    // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
+    // under it). This is the only lifecycle configuration on Uploads; a second rule must be
+    // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
+    new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
+      bucket: uploads.name,
+      rules: [
+        {
+          id: 'expire-scouting-pending',
+          status: 'Enabled',
+          filter: { prefix: 'scouting-pending/' },
+          expiration: { days: 1 },
+          abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+        },
+      ],
+    });
     // Virtual-hosted-style HTTPS endpoint (af-south-1). DEFAULT_TUTORIALS builds
     // `${TUTORIALS_BASE_URL}/tutorials/<file>` from this.
     const tutorialsBaseUrl = $interpolate`https://${tutorialAssets.name}.s3.af-south-1.amazonaws.com`;

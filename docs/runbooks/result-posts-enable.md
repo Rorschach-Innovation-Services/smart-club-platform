@@ -2,7 +2,7 @@
 
 Operator steps to turn on the admin "Results posts" page for the `dolphins` tenant (KZN
 Coastal), with the `dolphins-pipeline` template and bonus points. Background:
-[ADR 0025](../architecture/0025-result-posts.md). API and config contract:
+[ADR 0026](../architecture/0026-result-posts.md). API and config contract:
 [docs/api/result-posts.md](../api/result-posts.md#config-operator-only).
 
 **Before you start:** settle the open question on tie points below with KZNCU. League points

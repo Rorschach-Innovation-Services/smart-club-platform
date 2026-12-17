@@ -3,7 +3,7 @@
 Each union's weekend results posts are drawn by a **template**: a set of React components that
 turn the engine's model into 1080 × 1080 slides. The data, rules and slide list are shared
 (`packages/engine/src/resultPosts.ts`); a template only decides how a slide looks. Why it works
-this way: [ADR 0025](../architecture/0025-result-posts.md). The model's shape:
+this way: [ADR 0026](../architecture/0026-result-posts.md). The model's shape:
 [docs/api/result-posts.md](../api/result-posts.md).
 
 The reference template is `dolphins-pipeline` (KZN Coastal). Copy it and change the look.

@@ -13,6 +13,8 @@
     "typecheck:engine": "tsc --noEmit -p packages/engine/tsconfig.json",
     "test": "vitest run",
     "test:e2e": "playwright test",
+    "test:e2e:scouting": "playwright test e2e/operator-scouting.e2e.ts e2e/operator-scouting-edge.e2e.ts",
+    "test:e2e:alt": "NODE_OPTIONS=\"--import $PWD/e2e/support/port-remap.mjs\" playwright test -c playwright.altports.config.ts",
     "test:e2e:result-posts": "playwright test -c e2e/result-posts/playwright.config.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",

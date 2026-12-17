@@ -23,7 +23,7 @@ import {
   ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import {
   clubKey,
@@ -93,6 +93,13 @@ import {
   scorersListGsi1pk,
   fixtureScorecardKey,
   fixtureScorecardsListKey,
+  scoutFileKey,
+  scoutFilesListKey,
+  scoutSettingsKey,
+  scoutListKey,
+  scoutListsListKey,
+  scoutListCountKey,
+  scoutShaKey,
   syncCursorKey,
   syncHealthKey,
   mcAwaitKey,
@@ -151,6 +158,7 @@ import {
   auditHeadlineKey,
   auditDetailKey,
   auditEntityPointerPrefix,
+  auditKeyId,
   auditClubPointerPrefix,
   auditActorPointerPrefix,
   resultPostsEditsKey,
@@ -244,6 +252,25 @@ import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { clearPublicAddressCache } from './public-address.js';
+import {
+  SCOUT_FILE_KINDS,
+  SOURCE_CLEARANCE_FIELDS,
+  SOURCE_CLUB_FIELDS,
+  SOURCE_PLAYER_FIELDS,
+  SOURCE_RESULT_FIELDS,
+  SOURCE_SCORECARD_FIELDS,
+  SOURCE_SERIES_FIELDS,
+  toScoutSettings,
+  type SourceClearanceRow,
+  type SourceClubRow,
+  type SourcePlayerRow,
+  type SourceResultRow,
+  type SourceSeriesRow,
+  type ScoutListName,
+  type ScoutSettings,
+  type StoredScoutFile,
+  type StoredScoutListEntry,
+} from './scouting-source.js';
 
 const TABLE = tableName();
 // DYNAMO_ENDPOINT points at a local DynamoDB (dynalite) for offline dev; any
@@ -301,6 +328,44 @@ export const clearanceObjectPrefix = (tenant: string, fromClubId: string, cleara
   `${tenant}/${fromClubId}/clearances/${clearanceId}/`;
 
 const PREFIX_RE = /^[A-Za-z0-9._/-]+\/$/;
+const isUploadPrefix = (prefix: string) => PREFIX_RE.test(prefix) && !prefix.includes('..');
+
+/**
+ * How many objects {@link deleteUploadPrefixes} would delete under `prefix` (the same
+ * validation and the same dev:local twin): erasure's dry run. Read-only; 0 for a refused
+ * prefix or when there is no bucket, like the delete.
+ */
+export async function countUploadPrefix(prefix: string): Promise<number> {
+  if (!isUploadPrefix(prefix)) return 0;
+  const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
+  if (localDir) {
+    try {
+      const entries = await readdir(path.join(localDir, prefix), {
+        recursive: true,
+        withFileTypes: true,
+      });
+      return entries.filter((e) => e.isFile()).length;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 0;
+      throw err;
+    }
+  }
+  if (!UPLOADS_BUCKET) return 0;
+  let count = 0;
+  let token: string | undefined;
+  do {
+    const page = await s3.send(
+      new ListObjectsV2Command({
+        Bucket: UPLOADS_BUCKET,
+        Prefix: prefix,
+        ContinuationToken: token,
+      }),
+    );
+    count += (page.Contents ?? []).filter((o) => o.Key).length;
+    token = page.IsTruncated ? page.NextContinuationToken : undefined;
+  } while (token);
+  return count;
+}
 
 /**
  * Best-effort delete of EVERY object under each prefix — erasure's backstop for a
@@ -311,7 +376,7 @@ const PREFIX_RE = /^[A-Za-z0-9._/-]+\/$/;
 export async function deleteUploadPrefixes(prefixes: string[]): Promise<void> {
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
   for (const prefix of new Set(prefixes)) {
-    if (!PREFIX_RE.test(prefix) || prefix.includes('..')) {
+    if (!isUploadPrefix(prefix)) {
       console.warn(`erase: refusing malformed upload prefix ${prefix}`);
       continue;
     }
@@ -994,6 +1059,16 @@ export async function createClub(tenant: string, club: Club): Promise<Club> {
     }),
   );
   return club;
+}
+
+/**
+ * Delete just a club's META item (no cascade). Only for undoing a {@link createClub} made
+ * moments earlier in the same request, before anything else refers to the club: the club
+ * signup route uses it when its link was revoked mid-request. To remove a real club, use
+ * {@link eraseClubData}.
+ */
+export async function deleteClubItem(tenant: string, clubId: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: clubKey(tenant, clubId) }));
 }
 
 /** Upsert a club (used by seed; overwrites, no version guard). */
@@ -1845,6 +1920,650 @@ async function listFixtureScorecardKeys(
   });
   return items.map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
 }
+
+/**
+ * One page of a tenant's AVAILABLE scorecards for the operator Scouting source, in sk order,
+ * starting AFTER `afterSk` (exclusive). The caller pages by a byte budget, so it reads small
+ * DynamoDB pages and carries the last sk in its own cursor; `nextSk` is absent once the partition
+ * is done. Projected to the fields toSourceScorecard reads (no medicoach ids), and
+ * `available = true` is filtered server-side. Both cut what crosses the wire, not the read
+ * capacity: DynamoDB bills a Query by the items it reads before filtering and projection. With
+ * the filter a page can hold fewer than `limit` items (even none) and still carry a `nextSk`.
+ */
+export async function listFixtureScorecardsPage(
+  tenant: string,
+  afterSk: string | undefined,
+  limit: number,
+): Promise<{ items: StoredFixtureScorecard[]; skOf: string[]; nextSk?: string }> {
+  const { pk, skPrefix } = fixtureScorecardsListKey(tenant);
+  const proj = projectionOf(['sk', ...SOURCE_SCORECARD_FIELDS]);
+  const res = await ddb.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      FilterExpression: '#av = :true',
+      ...proj,
+      ExpressionAttributeNames: { ...proj.ExpressionAttributeNames, '#av': 'available' },
+      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix, ':true': true },
+      Limit: limit,
+      // The pk is rebuilt here from the tenant, never taken from a cursor.
+      ...(afterSk ? { ExclusiveStartKey: { pk, sk: afterSk } } : {}),
+    }),
+  );
+  const raw = res.Items ?? [];
+  const lastSk = res.LastEvaluatedKey?.sk;
+  return {
+    items: raw.map((i) => stripKeys<StoredFixtureScorecard>(i)!),
+    skOf: raw.map((i) => String(i.sk)),
+    ...(typeof lastSk === 'string' ? { nextSk: lastSk } : {}),
+  };
+}
+
+// ── Operator Scouting (ADR 0025): projected reads for the derived source ──
+
+/**
+ * A ProjectionExpression naming exactly `fields`, every name aliased (`name`, `status` and
+ * friends are reserved words).
+ */
+function projectionOf(fields: readonly string[]): {
+  ProjectionExpression: string;
+  ExpressionAttributeNames: Record<string, string>;
+} {
+  const names: Record<string, string> = {};
+  fields.forEach((f, i) => {
+    names[`#p${i}`] = f;
+  });
+  return { ProjectionExpression: Object.keys(names).join(', '), ExpressionAttributeNames: names };
+}
+
+/** `fn` over `items` with at most `limit` in flight; results in input order. */
+async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+
+/** Every club of a tenant, projected to id + name (listClubs reads whole club items). */
+export async function listScoutClubs(tenant: string): Promise<SourceClubRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': clubsListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_CLUB_FIELDS),
+  });
+  return items as SourceClubRow[];
+}
+
+/**
+ * Every series of a tenant, projected to what toSourceFixtures reads. `fixtures` and
+ * `participants` come back whole: a ProjectionExpression can name list elements only by index.
+ */
+export async function listScoutSeries(tenant: string): Promise<SourceSeriesRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': seriesListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_SERIES_FIELDS),
+  });
+  return items as SourceSeriesRow[];
+}
+
+/** Every stored result of a tenant, projected to the score fields (no medicoach ids or refs). */
+export async function listScoutFixtureResults(tenant: string): Promise<SourceResultRow[]> {
+  const { pk, skPrefix } = fixtureResultsListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+    ...projectionOf(SOURCE_RESULT_FIELDS),
+  });
+  return items as SourceResultRow[];
+}
+
+/** Season run id → its league key (the only run fields the fixtures part reads). */
+export async function listScoutSeasonRunLeagueKeys(tenant: string): Promise<Map<string, string>> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': seasonRunsListGsi1pk(tenant) },
+    ...projectionOf(['id', 'leagueKey']),
+  });
+  return new Map(items.map((r) => [String(r.id), String(r.leagueKey)]));
+}
+
+/** Every clearance of a tenant, projected to the register / clearances fields. */
+export async function listScoutClearances(tenant: string): Promise<SourceClearanceRow[]> {
+  const items = await queryAll({
+    TableName: TABLE,
+    IndexName: 'gsi1',
+    KeyConditionExpression: 'gsi1pk = :p',
+    ExpressionAttributeValues: { ':p': clearancesListGsi1pk(tenant) },
+    ...projectionOf(SOURCE_CLEARANCE_FIELDS),
+  });
+  return items as SourceClearanceRow[];
+}
+
+/** Concurrent per-club roster reads for the register part. */
+const SCOUT_REGISTER_CONCURRENCY = 8;
+
+/**
+ * Each club's registrations projected to the register fields (name, status, placeholder,
+ * createdAt; the natural key from the sort key) — no ID number, contact, date of birth or
+ * document metadata is read. One Query per club partition, at most
+ * SCOUT_REGISTER_CONCURRENCY at a time; rosters come back in `clubIds` order.
+ */
+export async function listScoutRegisterRows(
+  tenant: string,
+  clubIds: readonly string[],
+): Promise<SourcePlayerRow[][]> {
+  return mapBounded(clubIds, SCOUT_REGISTER_CONCURRENCY, async (clubId) => {
+    const { pk, skPrefix } = playersListKey(tenant, clubId);
+    const items = await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+      ...projectionOf(['sk', ...SOURCE_PLAYER_FIELDS]),
+    });
+    return items.map((i) => {
+      const { sk, ...rest } = i;
+      return { ...rest, naturalKey: String(sk).slice(skPrefix.length) } as SourcePlayerRow;
+    });
+  });
+}
+
+// ── Operator Scouting (ADR 0025): uploaded files manifest + settings ──
+
+/** The manifest (SCOUTFILE# rows only: the partition's SCOUTSHA# index rows are not read). */
+export async function listScoutFiles(tenant: string): Promise<StoredScoutFile[]> {
+  const { pk, skPrefix } = scoutFilesListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  return items.map((i) => stripKeys<StoredScoutFile>(i)!);
+}
+
+export async function getScoutFile(
+  tenant: string,
+  kind: string,
+  fileId: string,
+): Promise<StoredScoutFile | null> {
+  // Strongly consistent: the commit's idempotency check and its post-race re-read decide on it.
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: scoutFileKey(tenant, kind, fileId),
+      ConsistentRead: true,
+    }),
+  );
+  return stripKeys<StoredScoutFile>(res.Item);
+}
+
+/**
+ * The manifest row for `fileId` whatever its kind (the delete route has no kind): one BatchGet
+ * of the SCOUT_FILE_KINDS keys instead of reading the whole manifest.
+ */
+export async function findScoutFile(
+  tenant: string,
+  fileId: string,
+): Promise<StoredScoutFile | null> {
+  let keys: Array<Record<string, unknown>> = SCOUT_FILE_KINDS.map((k) =>
+    scoutFileKey(tenant, k, fileId),
+  );
+  for (let attempt = 0; attempt < 3 && keys.length; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, (50 + Math.random() * 100) * attempt));
+    // Strongly consistent: the delete route acts on what it finds.
+    const res = await ddb.send(
+      new BatchGetCommand({ RequestItems: { [TABLE]: { Keys: keys, ConsistentRead: true } } }),
+    );
+    const hit = res.Responses?.[TABLE]?.[0];
+    if (hit) return stripKeys<StoredScoutFile>(hit);
+    keys = res.UnprocessedKeys?.[TABLE]?.Keys ?? [];
+  }
+  if (keys.length) throw new Error(`findScoutFile: ${keys.length} keys unprocessed after retries`);
+  return null;
+}
+
+/** The file already holding these bytes in a client's manifest (its SCOUTSHA# row), or null. */
+async function getScoutFileBySha(
+  tenant: string,
+  sha256: string,
+): Promise<{ fileId: string; name: string } | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutShaKey(tenant, sha256), ConsistentRead: true }),
+  );
+  return res.Item ? { fileId: String(res.Item.fileId), name: String(res.Item.name) } : null;
+}
+
+export type ScoutFileCommit =
+  | { ok: true }
+  /** This fileId is already in the manifest (an idempotent re-commit). */
+  | { ok: false; reason: 'exists' }
+  /** The same bytes are already in the manifest as another file. */
+  | { ok: false; reason: 'duplicate'; existing: { fileId: string; name: string } };
+
+/**
+ * Store a manifest row and claim its sha256 (the SCOUTSHA# row) in one TransactWriteItems,
+ * both `attribute_not_exists(pk)`: the duplicate check is one conditional write whatever the
+ * manifest's size, and of two concurrent commits of the same bytes exactly one lands. Neither
+ * row is ever overwritten. A TransactionConflict (another commit on the same rows mid-flight)
+ * is retried; the retry then sees that commit's rows.
+ *
+ * The dynalite (offline/test) path has no TransactWriteItems: it claims the sha row first
+ * (conditional Put — the same exactly-one guarantee), then writes the manifest row. A claim
+ * already naming this fileId (an earlier commit that stopped between the two writes) is ours.
+ */
+export async function commitScoutFile(
+  tenant: string,
+  file: StoredScoutFile,
+): Promise<ScoutFileCommit> {
+  const manifestPut = {
+    TableName: TABLE,
+    Item: { ...file, ...scoutFileKey(tenant, file.kind, file.fileId) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const shaPut = {
+    TableName: TABLE,
+    Item: { fileId: file.fileId, name: file.name, ...scoutShaKey(tenant, file.sha256) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const duplicate = async (): Promise<ScoutFileCommit | null> => {
+    const existing = await getScoutFileBySha(tenant, file.sha256);
+    return existing && existing.fileId !== file.fileId
+      ? { ok: false, reason: 'duplicate', existing }
+      : null;
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new PutCommand(shaPut));
+    } catch (err) {
+      if (!isCcf(err)) throw err;
+      const dup = await duplicate();
+      if (dup) return dup;
+    }
+    try {
+      await ddb.send(new PutCommand(manifestPut));
+      return { ok: true };
+    } catch (err) {
+      if (isCcf(err)) return { ok: false, reason: 'exists' };
+      throw err;
+    }
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Put: manifestPut }, { Put: shaPut }] }),
+      );
+      return { ok: true };
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return { ok: false, reason: 'exists' };
+      const context = `commitScoutFile ${tenant}/${file.kind}/${file.fileId} (cancellation: ${codes.map((c) => c ?? '-').join(', ')})`;
+      if (codes[1] === 'ConditionalCheckFailed') {
+        const dup = await duplicate();
+        if (dup) return dup;
+        // The claim names this fileId (or vanished before the read) while its manifest row is
+        // absent: not reachable through the API (delete removes the manifest row with or
+        // before the claim); refuse rather than guess.
+        throw new Error(`${context}: the sha256 claim is taken but names no other file`, {
+          cause: err,
+        });
+      }
+      if (!codes.includes('TransactionConflict') || attempt >= 2)
+        throw new Error(`${context}: transaction cancelled after ${attempt + 1} attempt(s)`, {
+          cause: err,
+        });
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
+}
+
+/**
+ * Delete a manifest row and its SCOUTSHA# claim together. The claim goes only while it still
+ * names this fileId; when it names another file (or is absent) the manifest row is deleted on
+ * its own, so a mismatched claim can never wedge a delete. A TransactionConflict is retried.
+ */
+export async function deleteScoutFile(tenant: string, file: StoredScoutFile): Promise<void> {
+  const manifestDelete = { TableName: TABLE, Key: scoutFileKey(tenant, file.kind, file.fileId) };
+  const shaDelete = {
+    TableName: TABLE,
+    Key: scoutShaKey(tenant, file.sha256),
+    ConditionExpression: 'attribute_not_exists(pk) OR fileId = :f',
+    ExpressionAttributeValues: { ':f': file.fileId },
+  };
+  if (localEndpoint) {
+    await ddb.send(new DeleteCommand(manifestDelete));
+    await swallowCcf(() => ddb.send(new DeleteCommand(shaDelete)));
+    return;
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({
+          TransactItems: [{ Delete: manifestDelete }, { Delete: shaDelete }],
+        }),
+      );
+      return;
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[1] === 'ConditionalCheckFailed') {
+        // The claim belongs to another file: leave it, remove this file's row.
+        await ddb.send(new DeleteCommand(manifestDelete));
+        return;
+      }
+      if (!codes.includes('TransactionConflict') || attempt >= 2)
+        throw new Error(
+          `deleteScoutFile ${tenant}/${file.kind}/${file.fileId} (cancellation: ${codes.map((c) => c ?? '-').join(', ')}): transaction cancelled after ${attempt + 1} attempt(s)`,
+          { cause: err },
+        );
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
+}
+
+/** The client's Scouting settings, defaults filled when none are stored. */
+export async function getScoutSettings(tenant: string): Promise<ScoutSettings> {
+  return (await getScoutSettingsVersioned(tenant)).settings;
+}
+
+/**
+ * The settings and their `version` (0 when none are stored, or for a row written before
+ * versions existed). Strongly consistent: the PUT reads it to check and to condition on.
+ */
+export async function getScoutSettingsVersioned(
+  tenant: string,
+): Promise<{ settings: ScoutSettings; version: number }> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutSettingsKey(tenant), ConsistentRead: true }),
+  );
+  const version = Number(res.Item?.version ?? 0);
+  return {
+    settings: toScoutSettings(stripKeys<Partial<ScoutSettings>>(res.Item)),
+    version: Number.isInteger(version) && version > 0 ? version : 0,
+  };
+}
+
+/**
+ * Store the settings as version `expectedVersion + 1`, only while the stored row is still at
+ * `expectedVersion` (0: no row, or a row with no version). Answers the new version, or null
+ * when another write landed first.
+ */
+export async function putScoutSettings(
+  tenant: string,
+  settings: ScoutSettings,
+  by: string,
+  expectedVersion: number,
+): Promise<number | null> {
+  const version = expectedVersion + 1;
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...toScoutSettings(settings),
+          version,
+          updatedAt: new Date().toISOString(),
+          updatedBy: by,
+          ...scoutSettingsKey(tenant),
+        },
+        ...(expectedVersion > 0
+          ? {
+              ConditionExpression: '#v = :v',
+              ExpressionAttributeNames: { '#v': 'version' },
+              ExpressionAttributeValues: { ':v': expectedVersion },
+            }
+          : {
+              ConditionExpression: 'attribute_not_exists(#v)',
+              ExpressionAttributeNames: { '#v': 'version' },
+            }),
+      }),
+    );
+    return version;
+  } catch (err) {
+    if (isCcf(err)) return null;
+    throw err;
+  }
+}
+
+// ── Shared Scouting lists (watchlist / shortlist / tracking), one item per entry ──
+//
+// Each list keeps a COUNT#<list> row ({ n }) next to its entries. Adding an entry and bumping
+// `n` (only while `n < max`) is one transaction, as is removing one and decrementing — so the
+// cap is exact under concurrency and no add ever counts the list.
+
+/** Every entry of every list of the tenant (LIST# rows only: the COUNT# rows are not read). */
+export async function listScoutListEntries(tenant: string): Promise<StoredScoutListEntry[]> {
+  const { pk, skPrefix } = scoutListsListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  return items.map((i) => stripKeys<StoredScoutListEntry>(i)!);
+}
+
+export async function getScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<StoredScoutListEntry | null> {
+  // Strongly consistent: every caller reads it to decide a conditional write.
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: scoutListKey(tenant, list, key),
+      ConsistentRead: true,
+    }),
+  );
+  return stripKeys<StoredScoutListEntry>(res.Item);
+}
+
+/** A list's stored count (0 when it has none) — for tests and checks; adds never call it. */
+export async function getScoutListCount(tenant: string, list: ScoutListName): Promise<number> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: scoutListCountKey(tenant, list) }),
+  );
+  return Number(res.Item?.n ?? 0);
+}
+
+/**
+ * Add a NEW entry to a list holding fewer than `max`: the entry Put (`attribute_not_exists`)
+ * and `ADD n :1` (only while `attribute_not_exists(n) OR n < :max`) in one transaction.
+ * `full` when the list is at `max`; `exists` when the key is already on the list (a concurrent
+ * add won — the caller re-reads). The dynalite path (no TransactWriteItems) reserves the slot
+ * first, then puts the entry, handing the slot back when the key turned out to exist.
+ */
+export async function addScoutListEntry(
+  tenant: string,
+  entry: StoredScoutListEntry,
+  max: number,
+): Promise<'added' | 'full' | 'exists'> {
+  const put = {
+    TableName: TABLE,
+    Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
+    ConditionExpression: 'attribute_not_exists(pk)',
+  };
+  const bump = {
+    TableName: TABLE,
+    Key: scoutListCountKey(tenant, entry.list),
+    UpdateExpression: 'ADD n :one',
+    ConditionExpression: 'attribute_not_exists(n) OR n < :max',
+    ExpressionAttributeValues: { ':one': 1, ':max': max },
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new UpdateCommand(bump));
+    } catch (err) {
+      if (isCcf(err)) return 'full';
+      throw err;
+    }
+    try {
+      await ddb.send(new PutCommand(put));
+      return 'added';
+    } catch (err) {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: scoutListCountKey(tenant, entry.list),
+          UpdateExpression: 'ADD n :minus',
+          ExpressionAttributeValues: { ':minus': -1 },
+        }),
+      );
+      if (isCcf(err)) return 'exists';
+      throw err;
+    }
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(new TransactWriteCommand({ TransactItems: [{ Put: put }, { Update: bump }] }));
+      return 'added';
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return 'exists';
+      if (codes[1] === 'ConditionalCheckFailed') return 'full';
+      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
+}
+
+/**
+ * Replace an entry that is ON the list (a tracking status change): a conditional Put, no
+ * count change. Answers the entry it replaced, or null when the entry is gone (removed
+ * concurrently — the caller adds it instead).
+ */
+export async function replaceScoutListEntry(
+  tenant: string,
+  entry: StoredScoutListEntry,
+): Promise<StoredScoutListEntry | null> {
+  try {
+    const res = await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...entry, ...scoutListKey(tenant, entry.list, entry.key) },
+        ConditionExpression: 'attribute_exists(pk)',
+        ReturnValues: 'ALL_OLD',
+      }),
+    );
+    return stripKeys<StoredScoutListEntry>(res.Attributes);
+  } catch (err) {
+    if (isCcf(err)) return null;
+    throw err;
+  }
+}
+
+/**
+ * Remove a known entry and decrement its list's count together (Delete `attribute_exists` +
+ * `ADD n :-1` in one transaction). False when the entry was already gone (nothing changes).
+ * The dynalite path deletes, then decrements only when a row was actually removed.
+ */
+async function removeScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<boolean> {
+  const del = {
+    TableName: TABLE,
+    Key: scoutListKey(tenant, list, key),
+    ConditionExpression: 'attribute_exists(pk)',
+  };
+  const drop = {
+    TableName: TABLE,
+    Key: scoutListCountKey(tenant, list),
+    UpdateExpression: 'ADD n :minus',
+    ExpressionAttributeValues: { ':minus': -1 },
+  };
+  if (localEndpoint) {
+    try {
+      await ddb.send(new DeleteCommand(del));
+    } catch (err) {
+      if (isCcf(err)) return false;
+      throw err;
+    }
+    await ddb.send(new UpdateCommand(drop));
+    return true;
+  }
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Delete: del }, { Update: drop }] }),
+      );
+      return true;
+    } catch (err) {
+      const codes = cancellationCodes(err);
+      if (!codes) throw err;
+      if (codes[0] === 'ConditionalCheckFailed') return false;
+      if (!codes.includes('TransactionConflict') || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+    }
+  }
+}
+
+/** Delete one entry (idempotent); answers the entry removed, or null when there was none. */
+export async function deleteScoutListEntry(
+  tenant: string,
+  list: ScoutListName,
+  key: string,
+): Promise<StoredScoutListEntry | null> {
+  const existing = await getScoutListEntry(tenant, list, key);
+  if (!existing) return null;
+  return (await removeScoutListEntry(tenant, list, key)) ? existing : null;
+}
+
+/**
+ * Every Scouting row of a tenant, per partition — for erasure: the manifest + sha index
+ * (SCOUTFILE), the shared lists + counts (SCOUTLIST) and the settings (SCOUTCFG, when stored).
+ */
+async function listScoutPartitionKeys(tenant: string): Promise<{
+  files: Array<{ pk: string; sk: string }>;
+  lists: Array<{ pk: string; sk: string }>;
+  settings: Array<{ pk: string; sk: string }>;
+}> {
+  const partition = async (pk: string) =>
+    (
+      await queryAll({
+        TableName: TABLE,
+        KeyConditionExpression: 'pk = :p',
+        ExpressionAttributeValues: { ':p': pk },
+        ProjectionExpression: 'pk, sk',
+      })
+    ).map((i) => ({ pk: i.pk as string, sk: i.sk as string }));
+  return {
+    files: await partition(scoutFilesListKey(tenant).pk),
+    lists: await partition(scoutListsListKey(tenant).pk),
+    settings: await partition(scoutSettingsKey(tenant).pk),
+  };
+}
+
+/** The Uploads prefix every scouting CSV of a tenant lives under (the local sink maps it too). */
+export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
+
+/**
+ * The Uploads prefix a tenant's presigned scouting PUTs land under before their commit
+ * (`scouting-pending/<tenant>/<kind>/<fileId>.csv`). Top-level so one bucket lifecycle rule
+ * (sst.config.ts, 1 day) expires every tenant's uncommitted uploads; the local sink maps it
+ * under its own dir. `scouting-pending` is a reserved tenant slug, so no tenant's own prefix
+ * can fall under that rule.
+ */
+export const scoutPendingPrefix = (tenant: string) => `scouting-pending/${tenant}/`;
 
 // ── Results posts: download watch (RESULTPOSTS#<from>) ──
 
@@ -10157,42 +10876,65 @@ export async function batchDelete(keys: Array<{ pk: string; sk: string }>): Prom
 }
 
 /**
- * Delete a tenant's data without a table Scan: query each known partition/index
- * (config, clubs+players, series, user markers) and batch-delete. Returns the
- * count removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
- * they harmlessly resolve to a now-deleted club (404) after erasure. The club
- * SIGNUP token, unlike those, IS tenant-enumerable via the CONFIG pointer, and
- * left alive it would still pass the signup GET's token lookup — so it's revoked
- * here, before the CONFIG row (and with it the pointer) is deleted.
- *
- * Note: this deletes only the tenant's marker for a user, not the user's META
- * record or Cognito account — a multi-union user keeps their other memberships.
- * The erase-tenant CLI removes single-tenant users' accounts separately.
+ * The group the erase-tenant member step empties before eraseTenantData runs (deleteUser /
+ * putUser drop this tenant's marker), so the plan reports it apart from the table-items total.
  */
-export async function eraseTenantData(tenant: string): Promise<number> {
-  invalidatePlayerSyncFlag(tenant);
-  // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
-  // addresses are never reissued. The address record is deleted below with everything else,
-  // so a retry after a partial erase still finds it and re-retires (idempotently).
-  const address = await getTenantPublicAddress(tenant);
-  if (address) await retireTenantLabels(tenant, address);
-  const config = await getTenantConfig(tenant);
-  if (config?.clubSignupLink?.token) await deleteToken(config.clubSignupLink.token);
-  for (const link of Object.values(config?.officialSignupLinks ?? {}))
-    if (link?.token) await deleteToken(link.token);
+const MEMBER_STEP_GROUP = 'user markers';
 
-  const keys: Array<{ pk: string; sk: string }> = [tenantConfigKey(tenant)];
-  if (address) keys.push(tenantPublicAddressKey(tenant));
+/** A tenant's club / official signup tokens (global TOKEN# items), named by its config. */
+function signupTokensOf(config: TenantConfig | null): string[] {
+  const tokens: string[] = [];
+  if (config?.clubSignupLink?.token) tokens.push(config.clubSignupLink.token);
+  for (const link of Object.values(config?.officialSignupLinks ?? {}))
+    if (link?.token) tokens.push(link.token);
+  return tokens;
+}
+
+/** One table key of a tenant erasure, with the group the plan (`--dry-run`) counts it under. */
+interface ErasureKey {
+  group: string;
+  key: { pk: string; sk: string };
+}
+
+/**
+ * Everything a tenant erasure removes, read but not touched: the one list both
+ * {@link planTenantErasure} (counts it) and {@link eraseTenantData} (deletes it) use, so a
+ * rehearsal cannot drift from the real thing. No table Scan: each known partition/index is
+ * queried.
+ */
+async function collectTenantErasure(tenant: string): Promise<{
+  address: TenantPublicAddress | null;
+  config: TenantConfig | null;
+  /** Club / official signup tokens (global TOKEN# items) revoked before the config goes. */
+  tokens: string[];
+  /** Unique keys; a key collected twice keeps its first group. */
+  keys: ErasureKey[];
+  objectKeys: string[];
+  prefixes: string[];
+}> {
+  const address = await getTenantPublicAddress(tenant);
+  const config = await getTenantConfig(tenant);
+  const tokens = signupTokensOf(config);
+
+  const keys: ErasureKey[] = [];
+  const add = (group: string, ...ks: Array<{ pk: string; sk: string }>) => {
+    for (const key of ks) keys.push({ group, key });
+  };
+  // Counted only when stored, so a mistyped or already-erased slug plans nothing.
+  if (config) add('tenant config', tenantConfigKey(tenant));
+  if (address) add('tenant config', tenantPublicAddressKey(tenant));
   const objectKeys: string[] = [];
   const prefixes: string[] = [];
+  /** CERT# registry items, collected by collectCertificateArtifacts. */
+  const certs: Array<{ pk: string; sk: string }> = [];
 
   const clubs = await listClubs(tenant);
   for (const club of clubs) {
-    keys.push(clubKey(tenant, club.id));
+    add('clubs', clubKey(tenant, club.id));
     objectKeys.push(...clubDocObjectKeys(club));
     const players = await listPlayers(tenant, club.id);
     for (const p of players) {
-      keys.push(playerKey(tenant, club.id, p.naturalKey));
+      add('players', playerKey(tenant, club.id, p.naturalKey));
       if (p.idDocMeta?.objectKey) objectKeys.push(p.idDocMeta.objectKey);
     }
     // Clearance items (canonical CLEARANCE# + mirror INBOUND_CLEARANCE#) live under club
@@ -10201,89 +10943,215 @@ export async function eraseTenantData(tenant: string): Promise<number> {
     // one its certificate PDF (POPIA) — read the raw canonical (the list is snapshot-stripped)
     // and collect them, plus the global CERT# registry item.
     for (const x of await listClearancesForSource(tenant, club.id)) {
-      keys.push(clearanceKey(tenant, club.id, x.id));
+      add('clearances', clearanceKey(tenant, club.id, x.id));
       if (clearanceHoldsArtifacts(x)) {
         const raw = await getClearanceRaw(tenant, club.id, x.id);
         if (raw) objectKeys.push(...clearanceDocObjectKeys(raw));
       }
-      collectCertificateArtifacts(tenant, x, keys, prefixes);
+      collectCertificateArtifacts(tenant, x, certs, prefixes);
     }
     // Mirrors carry certificateMeta too — the only handle on a certificate whose canonical sits
     // under an off-system (directory) source partition this loop never visits.
     for (const x of await listInboundForDest(tenant, club.id)) {
-      keys.push(inboundClearanceKey(tenant, club.id, x.id));
+      add('clearances', inboundClearanceKey(tenant, club.id, x.id));
       if (x.certificateMeta?.objectKey) objectKeys.push(x.certificateMeta.objectKey);
-      collectCertificateArtifacts(tenant, x, keys, prefixes);
+      collectCertificateArtifacts(tenant, x, certs, prefixes);
     }
     // Registration reviews (REGREVIEW#) also live under club pks without a gsi1/META
     // listing — enumerate per club, and purge any held (cross-club) ID doc.
     for (const r of await listReviewsForClub(tenant, club.id)) {
-      keys.push(registrationReviewKey(tenant, club.id, r.id));
+      add('registration reviews', registrationReviewKey(tenant, club.id, r.id));
       if (r.pendingPlayer?.idDocMeta?.objectKey)
         objectKeys.push(r.pendingPlayer.idDocMeta.objectKey);
     }
     // Invite markers aren't in the gsi1 listing — enumerate + delete them explicitly.
-    for (const k of await listClubInviteKeys(tenant, club.id)) keys.push(k);
+    add('invite markers', ...(await listClubInviteKeys(tenant, club.id)));
     // Veterans affiliations (VETAFFIL#) live under the veterans club's pk with no gsi1/META
     // listing (like clearances/reviews) — enumerate per club so an erased tenant strands none.
     for (const a of await listVeteransAffiliations(tenant, club.id)) {
-      keys.push(veteransAffiliationKey(tenant, club.id, a.naturalKey));
+      add('veterans', veteransAffiliationKey(tenant, club.id, a.naturalKey));
     }
     // Veterans requests (ADR 0013): canonical VETREQ# under the primary club + mirror
     // OUTBOUND_VETREQ# under the veterans club, neither in the gsi1/META listing. Every club is
     // visited here, so enumerating both prefixes per club deletes both rows of every request.
     for (const r of await listVeteransRequestsForPrimary(tenant, club.id)) {
-      keys.push(veteransRequestKey(tenant, club.id, r.id));
+      add('veterans', veteransRequestKey(tenant, club.id, r.id));
     }
     for (const r of await listOutboundVeteransRequests(tenant, club.id)) {
-      keys.push(outboundVeteransRequestKey(tenant, club.id, r.id));
+      add('veterans', outboundVeteransRequestKey(tenant, club.id, r.id));
     }
     // Postponement requests (ADR 0015): canonical POSTPONE# under the opposing club + mirror
     // OUTBOUND_POSTPONE# under the requesting club, neither in the gsi1/META listing.
     const postponements = await listPostponementsForClub(tenant, club.id);
-    for (const r of postponements.inbound) keys.push(postponementKey(tenant, club.id, r.id));
+    for (const r of postponements.inbound)
+      add('postponements', postponementKey(tenant, club.id, r.id));
     for (const r of postponements.outbound)
-      keys.push(outboundPostponementKey(tenant, club.id, r.id));
+      add('postponements', outboundPostponementKey(tenant, club.id, r.id));
   }
-  for (const s of await listSeries(tenant)) keys.push(seriesKey(tenant, s.id));
+  add('clearance certificates', ...certs);
+  for (const s of await listSeries(tenant)) add('series', seriesKey(tenant, s.id));
   // Season runs are cohort data like series; leaving them behind would strand a
   // tenant's competition history in the table after erasure.
-  for (const r of await listSeasonRuns(tenant)) keys.push(seasonRunKey(tenant, r.id));
-  for (const u of await listTenantUsers(tenant)) keys.push(userTenantMarkerKey(u.sub, tenant));
+  for (const r of await listSeasonRuns(tenant)) add('season runs', seasonRunKey(tenant, r.id));
+  for (const u of await listTenantUsers(tenant))
+    add(MEMBER_STEP_GROUP, userTenantMarkerKey(u.sub, tenant));
   // Export-audit items sit at pk `TENANT#<t>` (above the `TENANT#<t>#…` prefix sweep),
   // so enumerate them explicitly like invite markers. Player-erasure audit rows, and venues,
   // share that partition and the same exposure — miss them and they survive the tenant.
-  for (const k of await listExportLogKeys(tenant)) keys.push(k);
-  for (const k of await listPlayerEraseLogKeys(tenant)) keys.push(k);
-  for (const k of await listOfficialEraseLogKeys(tenant)) keys.push(k);
-  for (const k of await listVenueKeys(tenant)) keys.push(k);
+  add('export / erasure logs', ...(await listExportLogKeys(tenant)));
+  add('export / erasure logs', ...(await listPlayerEraseLogKeys(tenant)));
+  add('export / erasure logs', ...(await listOfficialEraseLogKeys(tenant)));
+  add('venues', ...(await listVenueKeys(tenant)));
   // Medicoach sync (ADR 0016): results (may hold a captain's player ref — PII) and the
   // SYNC partition (cursor + audit rows) have no gsi1/META listing; enumerate them.
-  for (const k of await listFixtureResultKeys(tenant)) keys.push(k);
+  add('fixture results', ...(await listFixtureResultKeys(tenant)));
   // Scorecards (FIXSCORECARD#) carry player names and hang off the same results.
-  for (const k of await listFixtureScorecardKeys(tenant)) keys.push(k);
-  for (const k of await listSyncPartitionKeys(tenant)) keys.push(k);
-  // Results-posts download watches (RESULTPOSTS#) hold downloader user ids and emails.
-  for (const k of await listResultPostsKeys(tenant)) keys.push(k);
+  add('scorecards', ...(await listFixtureScorecardKeys(tenant)));
+  add('medicoach sync', ...(await listSyncPartitionKeys(tenant)));
+  // Results-posts download watches and shared edits (RESULTPOSTS#, RESULTPOSTEDITS#) hold
+  // downloader user ids, emails and names.
+  add('results posts', ...(await listResultPostsKeys(tenant)));
   // Umpires carry contact details; officials are per-fixture rows. Neither is in a club
   // partition or the series listing, so enumerate both explicitly.
-  for (const k of await listUmpireAndOfficialsKeys(tenant)) keys.push(k);
+  add('umpires / officials', ...(await listUmpireAndOfficialsKeys(tenant)));
   // Captain's reports carry names and ratings; the partition also holds the counters and the
   // NOTIFY# ledger. No gsi1/META listing — enumerate the partition.
-  for (const k of await listCaptainsReportPartitionKeys(tenant)) keys.push(k);
+  add("captain's reports", ...(await listCaptainsReportPartitionKeys(tenant)));
   // Player document requests (DOCREQ# rows name a player by natural key; pointers + ledger
   // share the partition). No gsi1/META listing — enumerate the partition.
-  for (const k of await listDocRequestPartitionKeys(tenant)) keys.push(k);
+  add('document requests', ...(await listDocRequestPartitionKeys(tenant)));
   // Audit trail (TENANT#<t>#AUDIT#<yyyy-mm>): one partition per month, no gsi1/META listing —
   // enumerate every month from the feature's launch.
-  for (const k of await listAuditKeys(tenant)) keys.push(k);
+  add('audit trail', ...(await listAuditKeys(tenant)));
+  // Operator Scouting (ADR 0025): the uploaded-file manifest (+ SCOUTSHA# claims), the shared
+  // lists (+ COUNT# rows) and the settings partitions, and the raw CSVs under `<t>/scouting/`
+  // and any uncommitted upload under `scouting-pending/<t>/` (in dev:local the same prefixes
+  // resolve inside the sink dir, where the `local/…` keys are stored).
+  const scout = await listScoutPartitionKeys(tenant);
+  add('scouting files (SCOUTFILE)', ...scout.files);
+  add('scouting lists (SCOUTLIST)', ...scout.lists);
+  add('scouting settings (SCOUTCFG)', ...scout.settings);
+  prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
 
-  const unique = uniqueKeys(keys);
-  await batchDelete(unique);
-  await deleteUploadObjects(objectKeys);
-  await deleteUploadPrefixes(prefixes);
+  const seen = new Set<string>();
+  const unique = keys.filter(({ key }) => {
+    const id = `${key.pk}\u0000${key.sk}`;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  return { address, config, tokens, keys: unique, objectKeys, prefixes };
+}
+
+/** What {@link eraseTenantData} would do for a tenant, from {@link planTenantErasure}. */
+export interface TenantErasurePlan {
+  tenant: string;
+  /** False when no tenant config is stored (wrong slug, or already erased). */
+  configFound: boolean;
+  /** Public address labels to retire as tombstones (ADR 0024). */
+  retiresPublicLabels: boolean;
+  /** Club / official signup tokens to revoke. */
+  signupTokens: number;
+  /**
+   * Table items to delete: what eraseTenantData returns once the CLI's member step has run.
+   * User markers are not in it (see `userMarkers`).
+   */
+  items: number;
+  /** Those items per group, in erasure order (empty groups left out). */
+  groups: Array<{ group: string; items: number }>;
+  /**
+   * This tenant's user markers: the member step removes them (one per member) before
+   * eraseTenantData runs, so the real run reports them as "user link(s)", not items.
+   */
+  userMarkers: number;
+  /** Upload objects named by a row (documents, ID docs, certificates). */
+  namedObjects: number;
+  /** Upload objects under each purged prefix, counted now. */
+  prefixes: Array<{ prefix: string; objects: number }>;
+}
+
+/**
+ * A tenant erasure rehearsed: the same reads as {@link eraseTenantData} (one shared
+ * collector), counted, with nothing written or deleted. Run by `erase-tenant --dry-run`.
+ */
+export async function planTenantErasure(tenant: string): Promise<TenantErasurePlan> {
+  const e = await collectTenantErasure(tenant);
+  const groups = new Map<string, number>();
+  let userMarkers = 0;
+  for (const { group } of e.keys) {
+    if (group === MEMBER_STEP_GROUP) userMarkers++;
+    else groups.set(group, (groups.get(group) ?? 0) + 1);
+  }
+  const prefixes: TenantErasurePlan['prefixes'] = [];
+  for (const prefix of new Set(e.prefixes))
+    prefixes.push({ prefix, objects: await countUploadPrefix(prefix) });
+  return {
+    tenant,
+    configFound: !!e.config,
+    retiresPublicLabels: !!e.address,
+    signupTokens: e.tokens.length,
+    items: e.keys.length - userMarkers,
+    groups: [...groups].map(([group, items]) => ({ group, items })),
+    userMarkers,
+    namedObjects: new Set(e.objectKeys.filter(Boolean)).size,
+    prefixes,
+  };
+}
+
+/**
+ * Revoke a tenant's club and official signup links: delete the TOKEN# items its config
+ * names, so the public signup routes 404 from now on. The config pointers stay (the config
+ * row goes with the rest of the tenant). Idempotent: deleting a missing token is harmless,
+ * and a retry after a partial erase re-reads the config, so it still finds them while the
+ * config row stands. The erase-tenant CLI calls this before it reads the members, and
+ * {@link eraseTenantData} calls it again before it lists anything.
+ */
+export async function revokeSignupLinks(tenant: string): Promise<void> {
+  for (const token of signupTokensOf(await getTenantConfig(tenant))) await deleteToken(token);
+}
+
+/**
+ * Delete a tenant's data (collectTenantErasure lists it). Returns the count of table items
+ * it listed and removed. Player reg-link TOKEN# items are global and not tenant-enumerable —
+ * they harmlessly resolve to a now-deleted club (404) after erasure. The club and official
+ * SIGNUP tokens, unlike those, ARE tenant-enumerable via the CONFIG pointers, and left alive
+ * they would still pass the public signup routes' token lookup — so they're revoked FIRST,
+ * before anything is listed: a signup that landed after the club listing would otherwise
+ * leave its club, rep and markers behind.
+ *
+ * The tenant config and the scouting settings row are deleted by key whatever the listing
+ * found (deleting a missing item is harmless): the SCOUTCFG partition is read by a Query, and
+ * a row written moments earlier could be missing from it. Only what was listed is counted.
+ *
+ * Note: this deletes only the tenant's marker for a user, not the user's META
+ * record or Cognito account — a multi-union user keeps their other memberships.
+ * The erase-tenant CLI removes single-tenant users' accounts separately.
+ * {@link planTenantErasure} counts the same list without deleting anything.
+ */
+export async function eraseTenantData(tenant: string): Promise<number> {
+  invalidatePlayerSyncFlag(tenant);
+  // Revoke the signup links before listing anything (see above). The erase-tenant CLI has
+  // already done this before its member step; repeating it is harmless.
+  await revokeSignupLinks(tenant);
+  const e = await collectTenantErasure(tenant);
+  // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
+  // addresses are never reissued. The address record is deleted below with everything else,
+  // so a retry after a partial erase still finds it and re-retires (idempotently).
+  if (e.address) await retireTenantLabels(tenant, e.address);
+  // Tokens named by a config written since the read above (normally none: already revoked).
+  for (const token of e.tokens) await deleteToken(token);
+  const byKey = new Map<string, { pk: string; sk: string }>();
+  for (const key of [
+    ...e.keys.map((k) => k.key),
+    tenantConfigKey(tenant),
+    scoutSettingsKey(tenant),
+  ])
+    byKey.set(`${key.pk}\u0000${key.sk}`, key);
+  await batchDelete([...byKey.values()]);
+  await deleteUploadObjects(e.objectKeys);
+  await deleteUploadPrefixes(e.prefixes);
   clearPublicAddressCache();
-  return unique.length;
+  return e.keys.length;
 }
 
 /**
@@ -10796,7 +11664,10 @@ const normCell = (s: string | undefined | null) => {
 
 /**
  * A copy of `card` with every batter / bowler / fall-of-wicket name matching `hit` replaced by
- * {@link ERASED_NAME}, or null when no name matched (nothing to write).
+ * {@link ERASED_NAME}, or null when no name matched (nothing to write). Scorecard v2 `balls`
+ * name nobody: batter / bowler are `order` numbers into the innings' batters[] / bowlers[], so
+ * a scrubbed player's order resolves to ERASED_NAME and the numbers are left as they are. A
+ * string in those slots (rows stored before the order shape, dev only) is scrubbed like a name.
  */
 function scrubScorecardNames(
   card: StoredFixtureScorecard,
@@ -10809,13 +11680,110 @@ function scrubScorecardNames(
     changed = true;
     return ERASED_NAME;
   };
+  const swapLegacy = (v: unknown) => (typeof v === 'string' ? swap(v) : v);
   const innings = card.innings.map((inn) => ({
     ...inn,
     batters: inn.batters.map((b) => ({ ...b, name: swap(b.name) })),
     bowlers: inn.bowlers.map((b) => ({ ...b, name: swap(b.name) })),
     fallOfWickets: inn.fallOfWickets.map((f) => ({ ...f, batterName: swap(f.batterName) })),
+    ...(inn.balls
+      ? {
+          balls: inn.balls.map(
+            (b) =>
+              [
+                b[0],
+                b[1],
+                swapLegacy(b[2]),
+                swapLegacy(b[3]),
+                ...b.slice(4),
+              ] as unknown as typeof b,
+          ),
+        }
+      : {}),
   }));
   return changed ? { ...card, innings } : null;
+}
+
+/** Shared Scouting lists whose keys lead with a player's name (shortlist keys name clubs). */
+const SCOUT_PERSON_LISTS: ReadonlySet<string> = new Set<ScoutListName>(['watchlist', 'tracking']);
+
+/**
+ * Whether a watchlist / tracking key names the person. Keys are `<name>|<qualifier>` (Player
+ * scouting's watchKey `<name>|<hub>`, the pro page's `<name>|<club>`); every `|` segment is
+ * compared whole (trimmed, case- and space-insensitive), so either segment order matches and a
+ * name never matches inside a longer one.
+ */
+const scoutKeyNamesPerson = (key: string, nameHit: (s: string) => boolean) =>
+  key.split('|').some((seg) => nameHit(seg));
+
+/** A `scouting-list` audit id (`<list>:<key>`) whose key names the person. */
+function scoutListAuditIdNamesPerson(id: string, nameHit: (s: string) => boolean): boolean {
+  const i = id.indexOf(':');
+  if (i < 0 || !SCOUT_PERSON_LISTS.has(id.slice(0, i))) return false;
+  return scoutKeyNamesPerson(id.slice(i + 1), nameHit);
+}
+
+/**
+ * Player erasure, Scouting lists: delete every watchlist / tracking entry whose key names the
+ * person, then scrub the `scouting-list` audit entries whose target id (`<list>:<key>`) does —
+ * including entries for keys already removed from the list. Their pointers are found by type
+ * (`E#scouting-list#…`); an id kept verbatim in the sort key is decoded and matched there, a
+ * hashed (long) one by reading the entry. Matched targets lose label and id; matched pointers
+ * are dropped (their sort key carries the name). Idempotent: a re-run finds nothing left.
+ */
+async function eraseScoutListsNaming(
+  tenant: string,
+  nameHit: (s: string) => boolean,
+): Promise<{ entries: number; auditEntries: number; auditEntryKeys: string[] }> {
+  const hits = (await listScoutListEntries(tenant)).filter(
+    (e) => SCOUT_PERSON_LISTS.has(e.list) && scoutKeyNamesPerson(e.key, nameHit),
+  );
+  // One by one, each with its list's count (a batch delete would leave the counts high and the
+  // list refusing adds below its cap). Hits are the few entries naming one person.
+  let removed = 0;
+  for (const e of hits) if (await removeScoutListEntry(tenant, e.list, e.key)) removed++;
+
+  const typePrefix = `E#${auditKeyId('scouting-list')}#`;
+  const pointers = await auditPointersWithPrefixes(tenant, [typePrefix], new Date());
+  // The sort key's id: verbatim, or (over 200 bytes) its first 150 bytes + `%h<hash>` — the
+  // name leads the key, so a head still names the person; the rest needs the entry itself.
+  const skHit: Record<string, unknown>[] = [];
+  const hashed: Record<string, unknown>[] = [];
+  for (const p of pointers) {
+    const enc = String(p.sk).slice(typePrefix.length).split('#')[0];
+    const h = enc.indexOf('%h');
+    const id = (h < 0 ? enc : enc.slice(0, h)).replace(/%(23|25)/g, (m) =>
+      m === '%23' ? '#' : '%',
+    );
+    if (scoutListAuditIdNamesPerson(id, nameHit)) skHit.push(p);
+    else if (h >= 0) hashed.push(p);
+  }
+  const candidates = [...skHit, ...hashed];
+  if (!candidates.length) return { entries: removed, auditEntries: 0, auditEntryKeys: [] };
+  const matched = new Set<string>();
+  const { changed, changedKeys } = await rewriteAuditEntries(
+    tenant,
+    candidates,
+    (entry, detail) => {
+      const ids = new Set<string>();
+      for (const t of [...entry.targets, ...(detail?.targets ?? [])])
+        if (t.type === 'scouting-list' && t.id && scoutListAuditIdNamesPerson(t.id, nameHit))
+          ids.add(t.id);
+      if (!ids.size) return { entry, detail, changed: false };
+      for (const id of ids) matched.add(id);
+      return scrubAuditEntity(entry, detail, 'scouting-list', ids, {
+        placeholder: ERASED_NAME,
+        blankIds: true,
+      });
+    },
+  );
+  const matchedPrefixes = [...matched].map((id) => auditEntityPointerPrefix('scouting-list', id));
+  const drop = [
+    ...skHit,
+    ...hashed.filter((p) => matchedPrefixes.some((pre) => String(p.sk).startsWith(pre))),
+  ];
+  if (drop.length) await batchDelete(drop.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
+  return { entries: removed, auditEntries: changed, auditEntryKeys: changedKeys };
 }
 
 /**
@@ -11169,6 +12137,10 @@ export async function erasePlayerData(
     at,
   );
 
+  // ── Shared Scouting lists: watchlist / tracking entries keyed by the person's name, and the
+  // audit entries that recorded them (ids carry the key). Before the PLAYER# rows (re-run anchor).
+  const scoutLists = await eraseScoutListsNaming(tenant, nameHit);
+
   // ── Audit trail: names, values and the natural key itself (derived from the ID number) out
   // of every entry naming the person; their pointers go too. Before the PLAYER# rows, so a
   // re-run still finds the person.
@@ -11176,6 +12148,9 @@ export async function erasePlayerData(
     placeholder: ERASED_NAME,
     dropPointers: true,
   });
+  // Distinct entries: one that names the person both as a player and in a scouting-list target
+  // is scrubbed by both passes but counted once.
+  const auditEntries = new Set([...audit.entryKeys, ...scoutLists.auditEntryKeys]).size;
 
   // ── PLAYER# rows last (the re-run anchor) ──
   for (const p of rows) await deletePlayer(tenant, p);
@@ -11202,7 +12177,8 @@ export async function erasePlayerData(
       : {}),
     ...(squads.squadsRepushed ? { squadsRepushed: squads.squadsRepushed } : {}),
     ...(docRequests.length ? { docRequests: docRequests.length } : {}),
-    ...(audit.entries ? { auditEntries: audit.entries } : {}),
+    ...(scoutLists.entries ? { scoutListEntries: scoutLists.entries } : {}),
+    ...(auditEntries ? { auditEntries } : {}),
   };
   await putPlayerEraseLog(tenant, {
     id: randomUUID(),
@@ -12987,7 +13963,7 @@ async function rewriteAuditEntries(
   tenant: string,
   pointers: Record<string, unknown>[],
   fn: (entry: AuditEntry, detail: AuditDetail | null) => ScrubResult,
-): Promise<{ entries: number; changed: number }> {
+): Promise<{ entries: number; changed: number; changedKeys: string[]; foundKeys: string[] }> {
   const entries = new Map<string, { at: string; id: string }>();
   for (const p of pointers) {
     const at = p.at as string;
@@ -13002,16 +13978,22 @@ async function rewriteAuditEntries(
     ]),
   );
   const jobs: Array<() => Promise<void>> = [];
-  let found = 0;
+  // `<at>\u0000<id>` of each entry found / rewritten, so callers that scrub one erasure in
+  // several passes can count an entry once.
+  const foundKeys: string[] = [];
+  const changedKeys: string[] = [];
   for (const { at, id } of list) {
     const head = rows.get(auditRowRef(auditHeadlineKey(tenant, at, id)));
     const det = rows.get(auditRowRef(auditDetailKey(tenant, at, id)));
-    if (head || det) found++;
+    if (head || det) foundKeys.push(`${at}\u0000${id}`);
     const job = auditRewriteJob(tenant, at, id, head, det, fn);
-    if (job) jobs.push(job);
+    if (job) {
+      jobs.push(job);
+      changedKeys.push(`${at}\u0000${id}`);
+    }
   }
   await runBounded(jobs, AUDIT_REWRITE_CONCURRENCY);
-  return { entries: found, changed: jobs.length };
+  return { entries: foundKeys.length, changed: jobs.length, changedKeys, foundKeys };
 }
 
 /** The conditional puts that rewrite one entry, or null when `fn` changes nothing. */
@@ -13076,9 +14058,9 @@ export async function scrubAuditForEntity(
 }
 
 /**
- * {@link scrubAuditForEntity} with its counts: `entries` the pointers named (and that still
- * exist), `changed` the entries rewritten, `pointers` the pointer rows found (dropped with
- * `dropPointers`).
+ * {@link scrubAuditForEntity} with its counts: `entries` the distinct entries the pointers
+ * named (and that still exist; their keys in `entryKeys`), `changed` the entries rewritten,
+ * `pointers` the pointer rows found (dropped with `dropPointers`).
  *
  * Records are done {@link AUDIT_SCRUB_STEP} at a time — pointers read, entries rewritten,
  * pointers dropped — so work finished before a failure is not repeated by a re-run. With a
@@ -13091,9 +14073,9 @@ async function scrubAuditForEntityCounted(
   type: string,
   ids: Iterable<string>,
   opts: { placeholder: string; dropPointers?: boolean; now?: Date; deadline?: number },
-): Promise<{ entries: number; changed: number; pointers: number }> {
+): Promise<{ entries: number; changed: number; pointers: number; entryKeys: Set<string> }> {
   const all = [...new Set([...ids].filter(Boolean))];
-  const total = { entries: 0, changed: 0, pointers: 0 };
+  const total = { entries: 0, changed: 0, pointers: 0, entryKeys: new Set<string>() };
   const now = opts.now ?? new Date();
   for (let i = 0; i < all.length; i += AUDIT_SCRUB_STEP) {
     if (i > 0 && opts.deadline !== undefined && Date.now() > opts.deadline)
@@ -13106,7 +14088,7 @@ async function scrubAuditForEntityCounted(
       [...idSet].map((id) => auditEntityPointerPrefix(type, id)),
       now,
     );
-    const { entries, changed } = await rewriteAuditEntries(tenant, pointers, (entry, detail) =>
+    const { changed, foundKeys } = await rewriteAuditEntries(tenant, pointers, (entry, detail) =>
       scrubAuditEntity(entry, detail, type, idSet, {
         placeholder: opts.placeholder,
         blankIds: opts.dropPointers === true,
@@ -13114,10 +14096,12 @@ async function scrubAuditForEntityCounted(
     );
     if (opts.dropPointers && pointers.length)
       await batchDelete(pointers.map((p) => ({ pk: p.pk as string, sk: p.sk as string })));
-    total.entries += entries;
+    for (const k of foundKeys) total.entryKeys.add(k);
     total.changed += changed;
     total.pointers += pointers.length;
   }
+  // Unique entries: one naming ids from two steps is found by both.
+  total.entries = total.entryKeys.size;
   return total;
 }
 

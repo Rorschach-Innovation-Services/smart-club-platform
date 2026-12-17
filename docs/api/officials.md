@@ -190,6 +190,13 @@ same cell, so a link holder who knows someone's number cannot overwrite their re
 Every accepted submission answers
 `200 { "ok": true }`, whether or not the person is already on the register.
 
+If the link is revoked while the request runs (a tenant erasure revokes the links first; an
+admin revoke or rotation does too), the route removes the record it just filed and answers
+`410 { "error": "this sign-up link is no longer valid" }`: it checks the token again after
+the write, so a submission that passed the link check before an erasure listed the register
+leaves nothing behind. If that second token read fails, the record stays filed, its audit entry
+(`official.signup`, outcome `failed`) is still written, and the request answers `500`.
+
 ### Stale-review guard (approve and pending-merge)
 
 Both calls below must echo the record's `submittedAt` as read: missing is `400 "submittedAt is

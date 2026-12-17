@@ -230,6 +230,92 @@ Response 200 — otherwise (example: `scorecard-live-match.json`):
 - Players are NAMES ONLY: no player ids, emails or refs ever appear. A player with no usable name on
   record (blank, or an email in the name slot) reads `"Unknown"`.
 
+### Ball-level detail (2026-12-15, additive)
+Changelog: added 2026-12-15; the per-ball batter and bowler became `order` numbers (were names)
+before release. Neither repo had shipped the earlier shape, so the contract stays v1.
+
+Four OPTIONAL fields, sent only when the match was scored ball by ball (example:
+`scorecard-ball-detail.json`). A match recorded as a summary scorecard has no deliveries, so they are
+ABSENT (never `0`, never `null`, never `[]`). Absent always means unknown. A receiver that does not
+know them ignores them.
+```ts
+batters[].dots?: number   // legal balls faced with 0 runs off the bat (a bye / leg-bye off a legal
+                          // ball is a dot to the batter; a wide or no-ball never is)
+bowlers[].dots?: number   // legal balls with 0 runs charged to the bowler (byes / leg-byes are not
+                          // charged, so they are dots; a wicket ball with 0 off it is a dot)
+innings[].perOver?: Array<[overNumber: number,   // 1-based (NOT the same base as balls[].over)
+                           runs: number,         // every run added to the total in the over: off the
+                                                 // bat, extras, batting-side penalties
+                           wickets: number]>     // every wicket of the over, on a delivery or not
+innings[].balls?: Array<[over: number,           // 0-based: perOver's over n holds the entries whose
+                                                 // over is n - 1
+                         ballInOver: number,     // 1-based position in the over, counting EVERY
+                                                 // entry (wides, no-balls and the non-delivery
+                                                 // entries below included)
+                         batterOrder: number,    // batters[].order of the striker; 0 = none
+                         bowlerOrder: number,    // bowlers[].order of the bowler; 0 = not a delivery
+                         runsOffBat: number,
+                         extraType: "" | "wd" | "nb" | "b" | "lb" | "pen",
+                         extraRuns: number,      // all non-bat runs of the entry (a wide's or
+                                                 // no-ball's own run included)
+                         wicket: 0 | 1,
+                         zone: number]>          // 0–7, or -1 (below)
+```
+- Numbering: `perOver` over numbers are 1-based and `balls[].over` is 0-based, so the entries of
+  `perOver[k]` (over number `k + 1`) are the `balls` entries whose `over` is `k`. `ballInOver` is
+  1-based.
+- `balls` is in over order and, within an over, in the order the scorer recorded it. `perOver` and
+  `balls` are sent together or not at all. `perOver` lists exactly the overs with at least one delivery: the card's complete overs, plus
+  one for an over in progress (even one that so far holds only wides or no-balls, while `overs`
+  still reads e.g. `"1.0"`).
+- Players are identified by their `order` in the SAME innings' `batters[]` / `bowlers[]` (1-based,
+  unique within the innings), never by name, so two players with the same name (or two `"Unknown"`)
+  stay distinct. Every batter who faced a delivery (a wide included) is listed in `batters[]`, and
+  every bowler of a delivery in `bowlers[]`.
+- Not every entry is a delivery. A delivery always has a bowler, so `bowlerOrder` is 0 exactly when
+  the entry is NOT a delivery: it is no legal ball, nobody faced it, and it never counts towards
+  balls faced, dots or the bowler's figures. There are two kinds:
+  - a penalty awarded to the batting side between deliveries:
+    `[over, ballInOver, 0, 0, 0, "pen", runs, 0, -1]` (batter 0 as well);
+  - a wicket that fell off the ball (retired out, or a Mankad: the non-striker run out before the
+    ball is bowled): `[over, ballInOver, batterOrder, 0, 0, "", 0, 1, -1]`, where `batterOrder` is the
+    DISMISSED batter (0 if not on record).
+  Each takes the next `ballInOver` of its over. A penalty is in the over Medicoach's over log puts it
+  in, so `perOver` runs match the over-by-over totals Medicoach shows: one recorded between overs
+  is the NEXT over's (ahead of its first delivery), unless an umpire's extra ball then reopens the
+  previous over, which takes the penalty back with it. Only a penalty after the innings' last
+  delivery (no delivery follows it in that over) sits in the over of the delivery before it, so it
+  never opens an over of its own. A wicket off the ball sits in the over of the delivery recorded
+  before it (in over 1, before its first delivery, when none came before), matching its
+  `fallOfWickets[].overs` (`"5.0"` is over 5's). A fielding-side award is the other innings' runs
+  and never appears.
+- `wicket: 1` on a delivery means a wicket fell to it. The dismissed batter is not necessarily the
+  striker (a run out at the non-striker's end): take the batter from `fallOfWickets`. Pairing rule:
+  the n-th `wicket: 1` entry of `balls` (counting from 1, in `balls` order) pairs with the
+  `fallOfWickets` entry whose `wicket === n`. `fallOfWickets[].wicket` counts EVERY wicket of the
+  innings, but a wicket with no dismissed batter on record (e.g. a legacy marker with no
+  `batsmanOutId`) has no `fallOfWickets` entry, so its number is skipped. Such a wicket is a
+  non-delivery entry with `batterOrder` 0, or a delivery whose `batterOrder` is the striker. Never
+  pair by array index.
+- Medicoach checks before sending: the `perOver` runs add up to `totalRuns` less any penalty runs
+  carried in from the other innings (a fielding-side penalty awarded during the OTHER innings is
+  added to this innings' `totalRuns` and `extras.penalties` but belongs to no over, so
+  `totalRuns - sum(perOver runs)` is that carried-in amount), and the `perOver` wickets add up to
+  `wickets`. Each `perOver` row is the sum of its `balls` entries (`runsOffBat + extraRuns`, and
+  `wicket`). If an innings fails a check, or a delivery has no striker or bowler on record, its
+  `perOver` and `balls` are left out (Medicoach reports it) and its `dots` are still sent. They are
+  also left out while nothing has been bowled in the innings (a penalty or a wicket off the ball
+  before the first delivery has no over yet); they appear with the first delivery.
+- `extraType`, when a delivery has more than one kind of extra, is the first of `wd`, `nb`, `b`,
+  `lb`, `pen` that applies (a no-ball run as byes is `nb`, with `extraRuns` = 1 + the byes).
+  `pen` on a delivery (`bowlerOrder` > 0) is a batting-side penalty on an otherwise clean ball.
+- `zone`, for a ball scored off the bat with a recorded shot position: 0 third man and slips, 1 gully
+  and point, 2 cover, 3 extra cover and mid-off, 4 mid-on and long-on, 5 mid-wicket, 6 square leg,
+  7 fine leg and leg slip. These are 45° sectors measured from the keeper round the batter's off side,
+  relative to the batter's recorded hand (right-handed when none is recorded). -1 when no runs came
+  off the bat, or the shot position is unknown. That includes an old-style shot recorded only as one of
+  Medicoach's legacy 8 sections, which are centred on these sector boundaries.
+
 ## 4. POST /integrations/smartclub/players
 Desired-state player push: each entry carries the player's FULL current desired placement
 (details + the smart-club-mapped teams they should be on), or asks for removal/erasure.
@@ -328,8 +414,14 @@ Medicoach rules:
   untouched.
 - `erase`: soft-remove mapped memberships; anonymise the player (name → "Erased player"; clear
   dob/gender/race/nationality/contact/guardian/idNumber/email); release identity claims; delete BOTH ref rows. Stats stay
-  on the anonymised id. An erase whose ref is already gone is `erased` (idempotent no-op), never
-  a matcher run.
+  on the anonymised id. On the athlete's last ref, Medicoach also renames the player on every
+  roster copy it can reach (X-35b): tournament rosters the player's clubs host or take part in,
+  league rosters (other tenants' leagues included) and their competition projections, §8 squad
+  rows, memberships. Each entry keeps its id, shirt number, position and squad tick; only the name
+  becomes "Erased player". If that rename fails the entry answers `error`; a retry is then
+  `erased` (the tombstone), and Medicoach finishes the rename itself from a pending marker on the
+  player (an Administrator resume). An erase whose ref is already gone is `erased` (idempotent
+  no-op), never a matcher run.
 - `stale`, `unchanged`, `removed`, `erased` are success outcomes for the caller (drop from outbox);
   `needs-review` drops to the caller's review queue; `unmapped-team` parks; `error` = retry later.
 - A `changedAt` more than 5 minutes ahead of medicoach's clock is refused with `error`.
@@ -668,8 +760,13 @@ Rules:
 - Refs are never logged, stored on the squad row, or served to browsers: medicoach stores and
   serves medicoach player ids + names only.
 - **Player erasure**: smart club re-pushes a rebuilt upsert (fresh `submittedAt`, the erased
-  player absent) for a submitted squad whose match is still ahead; historical squad rows are
-  covered by the §4 player-record erase.
+  player absent) for a submitted squad whose match is still ahead. Stored squad rows, historical
+  ones included, are covered on the Medicoach side: the §4 `erase` (and every Medicoach-side
+  player erasure) renames the player's entry on them to "Erased player", keeping the `playerId`,
+  conditioned on the stored `submittedAt` so a newer submission is never overwritten. A push that
+  maps a ref to a player Medicoach has erased stores that entry as "Erased player" too, never the
+  name sent. If Medicoach cannot check who is erased, the push answers 503 (retryable) and writes
+  nothing.
 - Interplay with §7: a prefilled squad means fewer players are added with "add player" after
   scoring begins, so `addedDuringMatch` shrinks for these fixtures — that is the point.
 - 400 for a body that does not match the schema (field paths only), an invalid `submittedAt`, or a

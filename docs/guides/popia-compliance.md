@@ -152,11 +152,67 @@ tenant membership, so one union cannot access another's personal data. See
 POPIA's right to erasure and contract-end offboarding are supported by tenant-prefixed
 deletion:
 
-- `repo.eraseTenantData(tenant)` scans the table by the `TENANT#<t>#` prefix and
-  batch-deletes all clubs, series, players, and the tenant config.
+- The signup links go first. The erase-tenant CLI's real run (`--confirm`) revokes the
+  tenant's club and official signup links (`repo.revokeSignupLinks`) before it reads the
+  members, so no public signup can create a rep's `USER#` record or Cognito account while
+  members are being removed (`--dry-run` revokes nothing).
+- A signup that passed its link check just before the revocation is caught by the route
+  itself: `POST /club-signup` and `POST /official-signup` check the token again after their
+  writes, and if it is gone they undo what that request wrote (the club, the membership it
+  added and, if the request created it, the `USER#` record and Cognito account; or the pending
+  official) and answer `410`. A user who already had an account keeps it and every other
+  membership; a rep of another club in the union is meant to keep that club; an admin's
+  record is not touched. This is a limit, not a guarantee: the membership write and its undo
+  are unguarded read-modify-writes of the `USER#` record (`ensureSignupMembership`), so in a
+  window of milliseconds during the erasure a signup can write back a membership the erasure
+  had just removed. Rerunning the erasure removes it, so rerun it if a signup was in flight.
+- A club signup **replay** (the chair resubmitting their own club's name) re-checks the token
+  the same way. This covers a resubmit that started before the erasure deleted the chair's
+  `USER#` record and login: without the re-check it would recreate both, with a membership
+  in the erased tenant. On a revoked link the replay undoes its membership write (deleting
+  the record and Cognito account it recreated) and answers `410`; it leaves the club to the
+  erasure.
+- These paths are tested against a real table with the erasure interleaved mid-request
+  (`signup-erasure-race.int.test.ts`), and the Cognito delete is tested against a fake user
+  pool (`signup-undo-cognito.int.test.ts`). A re-check that fails to read answers `500` and
+  keeps the records already written. If an erasure had already listed the tenant, it misses
+  them: rerun the erasure, which finds them under the tenant's partitions and user markers.
+- `repo.eraseTenantData(tenant)` revokes the links again (harmless if already done), so no
+  public signup can land a club while the erasure is listing what to delete. It then
+  queries each of the tenant's partitions (no table Scan) and batch-deletes all clubs,
+  series, players, and the tenant config. The config and the Scouting settings row
+  (`SCOUTCFG`) are deleted by key even if the listing missed them.
 - Users (`USER#<sub>`) are not tenant-prefixed; they are enumerated for a tenant via the
   `TENANT#<t>#TYPE#USER` GSI (`repo.listTenantUsers`) and deleted, along with their Cognito
   accounts.
+
+**Running a tenant erasure.** It is irreversible, so rehearse it first with `--dry-run`,
+against the same stage:
+
+```sh
+sst shell --stage <stage> -- npx tsx packages/api/src/erase-tenant.ts <tenant> --dry-run
+sst shell --stage <stage> -- npx tsx packages/api/src/erase-tenant.ts <tenant> --confirm
+```
+
+The dry run runs the same reads as the erasure and changes nothing. It prints:
+
+- the members: how many lose their `USER#` record and Cognito account (this tenant was their
+  only membership) and how many only lose this membership, each listed as `a***@domain`;
+- the user links (this tenant's user markers) the member step removes, one per member;
+- the table items it would delete after that, in all and per partition (clubs, players,
+  clearances, audit trail, the Scouting partitions `SCOUTFILE`, `SCOUTLIST`, `SCOUTCFG`, …).
+  The tenant config is counted only if it exists, so a wrong slug shows 0;
+- the upload objects named by a row, and the objects under each purged prefix (including
+  `<tenant>/scouting/` and `scouting-pending/<tenant>/`);
+- the signup tokens it would revoke and whether public address labels would be retired.
+
+The dry run and the erasure share one key list (`repo.planTenantErasure` and
+`repo.eraseTenantData` both read it from the same collector), so the `--confirm` run deletes
+what the dry run counted, plus anything written in between. The `--confirm` run prints
+`<items> items + <links> user link(s) removed`: the dry run's `table items` and `user links`
+figures. Check that `no tenant config
+found` is absent (a wrong slug) and that the member split is what you expect, then run
+`--confirm`. The two flags cannot be combined, and with neither the script refuses.
 
 For an individual **player** erasure request, a union admin uses "Erase player" in the admin
 player modal, which calls `DELETE /admin/players/:nk`. It removes the person from every club in
@@ -166,6 +222,94 @@ veterans requests; it scrubs captain's reports that name them and the `captainRe
 [API reference](../api/clearances.md#player-erasure) for the contract and what it does **not**
 cover (past comm-log entries, `INVITE#` markers, data already exported to Medicoach). For an
 official, delete the `USER#` record + Cognito user.
+
+## Scouting and talent ID {#scouting}
+
+Operator Scouting ([ADR 0025](../architecture/0025-operator-scouting.md), operator guide
+[scouting.md](scouting.md)) rates players against each other and flags who to promote,
+watch or call up. That is **profiling** of identifiable players, and it includes **juniors**
+(school and age-group cricket from U9 up).
+
+**Who sees it.** Platform operators only, one client at a time, behind the `scouting` flag
+(off by default). Union admins and club reps cannot open it; the API answers `403` to them.
+Nothing uploaded for one client is readable under another.
+
+**Lawful basis: open question.** This guide does not settle it. Before turning the flag on
+for a client, the client contract (or a data processing addendum) should say that the
+platform profiles the client's players, juniors included, for talent identification, on the
+client's instruction. Questions for the client and its information officer:
+
+- the POPIA ground for profiling (and, for children, the s35 ground or guardian consent the
+  client relies on);
+- whether players and guardians are told, at registration or otherwise;
+- who at the client may receive the outputs, and how long uploaded files are kept.
+
+**What is held, and where.** All in af-south-1.
+
+| Data                                    | Where                                                                                      | Personal information                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Uploaded CSVs (pro, results, WebSports) | Uploads bucket (private), `<slug>/scouting/<kind>/<fileId>.csv`                            | Player names in pro scorecards, ball-by-ball and WebSports files; results exports hold team names only |
+| Uploads not yet committed               | Uploads bucket (private), `scouting-pending/<slug>/<kind>/<fileId>.csv`                    | As above; deleted by a bucket lifecycle rule within a day of upload                                    |
+| File manifest                           | DynamoDB, `TENANT#<slug>#SCOUTFILE`                                                        | File name, size, sha256, parse counts, uploader's email                                                |
+| Settings                                | DynamoDB, `TENANT#<slug>#SCOUTCFG`                                                         | None (franchise, union names, keywords), plus the editor's email                                       |
+| Shared lists                            | DynamoDB, `TENANT#<slug>#SCOUTLIST` (one item per entry)                                   | Player names (watch list, pro tracking) and club or school names (shortlist), plus who added each      |
+| Derived data                            | Not stored. Read from the client's own items on each load and projected through allowlists | See below                                                                                              |
+
+The derived projections send only: client slug and name; club id and name; fixtures (series,
+league, division, date, venue, side labels, club ids, overs, result); scorecards (batting team
+name, batters' and bowlers' names and figures, fall of wickets, and from Medicoach's newer
+cards dot balls, runs per over and each delivery's batter and bowler names, resolved on each
+load from the scorecard's batter and bowler lists); register entries
+(player name, club name, registration date, and the destination club of an open clearance);
+clearances (player name, from and to club, date, status). No ID numbers, dates of birth, contact details, player refs or Medicoach ids
+(`packages/api/src/scouting-source.ts`; tests check the forbidden fields are absent).
+
+All analysis runs in the operator's browser. Nothing computed (ratings, signals) is stored on
+the server; the shared lists store only the names an operator chose to add.
+
+**Erasure.**
+
+- **Tenant erasure** (`eraseTenantData`) removes the manifest, the settings and every object
+  under `<slug>/scouting/` and `scouting-pending/<slug>/`.
+- **Tenant erasure** also removes every shared-list entry (`TENANT#<slug>#SCOUTLIST`).
+- **Player erasure** (`DELETE /admin/players/:nk`) removes the player from derived data: the
+  register and clearances are erased at source, synced scorecards are scrubbed (the stored
+  deliveries name players by batting / bowling order, not by name, so they show the scrubbed
+  name), and Scouting re-reads them on every load. It
+  also removes the player's shared-list entries and scrubs the audit records of those
+  entries.
+
+**Residuals.**
+
+- **Names inside uploaded CSVs.** Player erasure cannot reach them. The operator deletes the
+  file (or replaces it with a copy without the player) from the client's Scouting data page.
+  The erase request should be passed to the operator for any client with Scouting on.
+- **Exports and printouts.** Excel exports and printed or saved PDFs are files operators
+  hold, outside the platform: no erasure reaches them. Each is marked "Confidential — selection
+  use" (the workbook's About sheet, the printed footer) and names the client, the sources and
+  who exported it. Operators keep them to the people selecting and delete them when a player
+  is erased or a client leaves.
+- **Old browser lists (mostly gone).** Before the lists were shared, they lived in each
+  operator's browser `localStorage` (`smartclub.<slug>.*`). The scouting page offers to move
+  any such entries to the shared lists or discard them, and clears them either way; nothing
+  new is written to the browser. Until an operator opens the page on that browser, the old
+  entries stay there.
+- Uploaded files keep the uploader's email in the manifest until the file or the client is
+  deleted.
+- **List entries naming people who are not the client's players.** The watch list and pro
+  tracking hold names typed or picked from uploaded pro and WebSports CSVs, and each change is
+  recorded in the audit trail (`scouting.list-change`, target id `<list>:<key>`). When that
+  person is not a registered player of the client, no player erasure matches them: there is
+  no player record to erase. The operator removes the entry by hand from the Scouting page;
+  the audit records of it stay until the client is erased.
+- **Spelling.** Player erasure matches list entries by name: a key segment equal to one of
+  the person's names as the platform holds them (trimmed, case- and space-insensitive). A key
+  that spells the person differently (a nickname, initials, a typo) is not matched, and
+  neither are its audit records. The operator checks the lists for such variants when passing
+  on an erase request.
+- **Uploads never committed.** A file uploaded but not committed (the tab closed mid-upload,
+  or the commit refused it) sits under `scouting-pending/<slug>/` until a bucket lifecycle
+  rule deletes it, within a day. Nothing lists it and no one can download it in that time.
 
 ## Umpire and scorer registers {#officials}
 

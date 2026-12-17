@@ -464,6 +464,257 @@ the manual invite form for an unparseable file.
 404 → no file on record for this document
 ```
 
+## Operator scouting (operator only)
+
+Nine routes under `/platform/tenants/:slug/scouting/`, behind the platform gate, backing the
+operator's Scouting area. Design: [ADR 0025](../architecture/0025-operator-scouting.md).
+Wire types: `packages/api/src/scouting-source.ts`, mirrored in `src/scouting/source-types.ts`
+(keep the two in step).
+
+Every route checks, in order:
+
+| Status | When                                                                                                                  |
+| ------ | --------------------------------------------------------------------------------------------------------------------- |
+| `403`  | not a platform operator (union admins and reps included)                                                              |
+| `404`  | `{ "error": "tenant not found" }`: unknown slug                                                                       |
+| `403`  | `{ "error": "scouting not enabled for this client", "code": "scouting_disabled" }`: flag `scouting` off (the default) |
+
+Commit, delete, settings and shared-list writes are audited (`scouting.file-upload`,
+`scouting.file-delete`, `scouting.settings-update`, `scouting.list-change`, operator
+visibility). Presign is not.
+
+### `POST /platform/tenants/:slug/scouting/files/presign`
+
+Body `{ kind, name, bytes }`. `kind` is `pro` | `results` | `websports`; `name` must end in
+`.csv` (≤ 200 characters); `bytes` a whole number > 0 and ≤ 12 MB. Nothing is stored yet.
+
+```
+200 → { fileId, uploadUrl }     # 120 s presigned PUT, Content-Type text/csv,
+                                # Content-Length = bytes (signed: S3 refuses any other size)
+400 → bad kind / name / size
+```
+
+The URL uploads to a staging key, `scouting-pending/<slug>/<kind>/<fileId>.csv`
+(`dev:local`: `local/scouting-pending/<slug>/…`, and `uploadUrl` points at the local sink).
+A bucket lifecycle rule (sst.config.ts) deletes anything under `scouting-pending/` a day after
+it was written, so an upload that is never committed does not stay. The presigned URL can only
+ever write a staging object, never a committed file. The browser must send exactly `bytes`
+bytes (a `File` body does). Tenant erasure deletes both `<slug>/scouting/` and
+`scouting-pending/<slug>/`. `scouting-pending` is a reserved tenant slug.
+
+The URL is valid for 120 seconds and is not revoked when its file is saved, so a PUT that
+reuses it inside that window writes a new staging object after the commit has deleted the
+first. Nothing in the API can prevent that; the lifecycle rule removes the stray within a day.
+S3 checks the expiry when the upload starts, so a large upload that starts in time still
+completes. The web client PUTs straight after the presign, and a retry asks for a new URL.
+
+### `POST /platform/tenants/:slug/scouting/files`
+
+Commit an uploaded file. Body `{ fileId, kind, name, summary }`; `summary` is
+`{ matches?, rows?, withBalls?, from?, to? }` (whole numbers; `YYYY-MM-DD` dates), counted by
+the browser's parse. The server reads the staged object and sets `bytes` and `sha256` from it;
+any size or hash the browser sends is ignored.
+
+```
+201 → ScoutFile { fileId, kind, name, bytes, sha256, summary, uploadedAt, uploadedBy }
+200 → ScoutFile                 # already committed (retry; the stored file, as first committed)
+400 → malformed fileId / kind / name / summary; no uploaded object; empty or > 12 MB
+409 → { "error": "this file is already uploaded as \"<name>\"", "code": "duplicate",
+        "existing": { fileId, name } }
+409 → { "error": …, "code": "upload_changed", "message": … }    # re-uploaded mid-commit
+409 → { "error": …, "code": "commit_conflict", "message": … }   # lost a race (see below)
+```
+
+Steps: HEAD the staged object (size checked before any byte is read), read it and hash it,
+copy it to `<slug>/scouting/<kind>/<fileId>.csv` (S3: `CopySourceIfMatch` on the ETag that was
+read, so the stored bytes are the hashed bytes), write the manifest row, then delete the
+staged object (best effort; a PUT that reuses the presigned URL after this leaves a staging
+object that only the lifecycle rule removes). If the process stops part-way, what is left is a staged object
+(expires within a day) or a committed object with no manifest row (tenant erasure purges the
+prefix). When the manifest write throws, the staged object is kept, so the same commit can be
+retried, and the manifest row for the `fileId` is read again: with no row, the committed object
+is deleted and the error is answered (500); with a row for the same bytes (the write landed
+after all), the stored file is answered (200); with a row for other bytes, the error is
+answered and the object is kept.
+
+A `409 duplicate` means the same bytes are already in this client's manifest. The check is
+exact: a `SCOUTSHA#<sha256>` row is written in the same DynamoDB transaction as the manifest
+row, so two commits of the same bytes racing each other can't both land. The new object is
+deleted. An empty or oversized object is deleted too. `upload_changed`: the staged object was
+replaced between the read and the copy (upload again). `commit_conflict`: a concurrent commit
+of the same `fileId` landed and the file was deleted again before this one could answer it;
+nothing was stored and nothing is audited (reload the file list).
+
+### `GET /platform/tenants/:slug/scouting/files`
+
+```
+200 → { files: [ ScoutFile & { url } ] }   # oldest first; url is a 300 s presigned GET
+```
+
+### `DELETE /platform/tenants/:slug/scouting/files/:fileId`
+
+Deletes the stored object, then its manifest row. `200 → { ok: true }`; `404` when the file is
+not in this client's manifest (another client's `fileId` included).
+
+```
+503 → { "error": …, "code": "storage_unavailable", "message": … }
+```
+
+The object must go first: if storage refuses the delete, the manifest row is kept (the file is
+still listed, so nothing is orphaned) and the answer is a `503`. Retry the delete. An object
+already gone counts as deleted, so the retry removes the row.
+
+### `GET` / `PUT /platform/tenants/:slug/scouting/settings`
+
+```
+ScoutSettings {
+  franchise?: string,                 # a phrase, 2–60 characters (see below)
+  unions: string[],                   # ≤ 20
+  tierKeywords: { highSchool: string[], premier: string[] },   # ≤ 30 each
+  schoolCompetitions: string[],       # ≤ 30
+  websportsMinLeagueGames: number     # whole number 1–100, default 10
+}
+```
+
+`GET` returns the stored settings with defaults filled (an unset client gets empty lists and
+`10`), plus `version`: a whole number, `0` until the first save, one higher after each. `PUT`
+takes the same shape, drops unknown fields, trims entries (≤ 80 characters each) and returns
+what it stored with its new `version`. `400` with a plain message on any invalid field.
+
+A `PUT` whose settings, once validated, equal the stored ones writes nothing and records no
+audit entry: `200` with the stored settings and the current `version` (not bumped). The
+keyword lists (`tierKeywords.highSchool`, `tierKeywords.premier`, `schoolCompetitions`) are
+compared as sets, ignoring order and repeats; `unions` keeps its order (the first union names
+the client's WebSports sides), so reordering it is a change.
+
+Optimistic concurrency: send `ifVersion` (the `version` the `GET` returned) in the `PUT` body.
+If someone saved in between and the body differs from what is now stored, nothing is
+written (a stale `ifVersion` with the current values is the no-op `200` above, as there is
+nothing to conflict over):
+
+```
+409 → { "error": …, "code": "settings_conflict", "message": … }   # reload, then save again
+400 → ifVersion not a whole number ≥ 0
+```
+
+Without `ifVersion` the last writer wins (kept for older clients).
+
+`franchise` names the client's franchise as it appears in pro scorecard team names ("Lions",
+"Western Province", "DP World Lions"). It is trimmed and its inner whitespace collapsed, then
+must match `/^[\p{L}\p{N}][\p{L}\p{N} '\-.]{1,59}$/u`: 2–60 characters, letters, digits,
+spaces, apostrophes, hyphens and full stops, starting with a letter or digit. Empty or blank
+clears it. Values stored under the old one-word rule (`lions`) stay valid.
+
+### `GET /platform/tenants/:slug/scouting/lists`
+
+The client's shared lists, which every operator sees (they used to live in one browser's
+`localStorage`): `watchlist` (Player scouting player keys), `shortlist` (Schools / Pyramid club
+keys) and `tracking` (pro player keys with a status).
+
+```
+200 → ScoutLists { entries: [ ScoutListEntry { list, key, status?, at, by } ] }
+        # status is tracking only: tracked | called-up; at = ISO instant added or last changed;
+        # by = the operator's email
+```
+
+### `POST /platform/tenants/:slug/scouting/lists/:list`
+
+One change to one list. `:list` is `watchlist` | `shortlist` | `tracking`. Each entry is its
+own item, so two operators changing the same list at once never overwrite each other.
+
+```
+Body ScoutListChange { op: 'add' | 'remove', key, status? }
+  key: non-empty, ≤ 200 characters, stored exactly as sent
+  status: required for tracking (tracked | called-up); refused on watchlist / shortlist
+
+201 → ScoutListEntry            # added
+200 → ScoutListEntry            # tracking status changed, or already there unchanged
+200 → { removed: key }          # remove; idempotent (also when the key was not there)
+400 → unknown list, bad op / key / status
+409 → { "error": "this list is full (2000 entries)", "code": "list_full" }
+409 → { "error": "The list changed at the same time — reload and try again.",
+        "code": "list_conflict", "message": … }
+```
+
+`list_conflict`: another operator added and removed (or changed and removed) the same key
+while this add ran, twice in a row. Nothing was written and nothing is audited.
+
+A list holds at most 2,000 entries. The cap applies to new keys only: a status change or a
+remove on a full list still works. The cap is exact: each list keeps a count row that is
+updated in the same DynamoDB transaction as the entry, so two adds racing at the limit can't
+both land (the second gets the 409).
+
+Audit: `scouting.list-change`, one target `{ type: 'scouting-list', id: '<list>:<key>',
+label: key, op: create | update | delete }`. A tracking entry records `status` old → new in the
+pro page's words (`Tracking`, `Called up`); watchlist and shortlist entries record no fields.
+An add that changes nothing and a remove of a missing key name no target.
+
+Erasure: tenant erasure deletes every list. Player erasure (`DELETE /admin/players/:nk`)
+deletes the watchlist and tracking entries whose key has a `|`-separated segment equal to one
+of the person's names (trimmed, case- and space-insensitive; the same names the scorecard scrub
+uses), and scrubs the `scouting-list` audit entries for such keys, including keys removed
+earlier. The count is `scoutListEntries` on the erasure result. Shortlist keys name clubs and
+are left alone. A key that spells the person differently from every row the platform holds
+(a nickname, initials) is not matched.
+
+### `GET /platform/tenants/:slug/scouting/source?part=<part>&cursor=<c>`
+
+The client's own platform data, projected through allowlists (no player refs, ID numbers,
+contact details, dates of birth or Medicoach ids).
+
+```
+200 → { part, items: [...], next? }   # follow `next` until it is absent
+400 → unknown part / invalid cursor
+```
+
+| `part`       | Item                                                                                                                                                                                                                                           |
+| ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client`     | `{ slug, name }`                                                                                                                                                                                                                               |
+| `clubs`      | `{ id, name, short? }`                                                                                                                                                                                                                         |
+| `fixtures`   | `{ seriesId, seriesName, leagueName?, division?, fixtureId, date, venue?, homeClubId?, awayClubId?, homeName, awayName, maxOvers?, result: { homeScore, awayScore, summary, winner, method, noResult } \| null }`; cancelled fixtures left out |
+| `scorecards` | `{ seriesId, fixtureId, fetchedAt, sourceUrl?, innings: [{ battingTeamName, totalRuns, wickets, overs, extras, batters[], bowlers[], fallOfWickets[], perOver?, balls? }] }`; available cards only. Batters and bowlers may carry `dots?`      |
+| `register`   | `{ name, club, since?, status?, pendingTo? }`; active registrations, plus players moving under an open clearance (see below)                                                                                                                   |
+| `clearances` | `{ name, from, to, date, status }`                                                                                                                                                                                                             |
+
+Pages are cut by serialized size (3.5 MB by default, under the Lambda response cap). The
+cursor is opaque; scorecards page through DynamoDB, the other parts by offset. A scorecards
+cursor holds the sort key of the last row handled, and the next page resumes strictly after
+it, so a DynamoDB page cut short by the budget is read again only from the first card not
+sent. A cursor whose key is not a scorecard key is a `400`.
+
+**Scorecard v2 fields.** Medicoach scorecard v2 adds optional detail; absent means unknown,
+never zero:
+
+- `batters[].dots`, `bowlers[].dots`: dot balls faced / bowled.
+- `perOver`: `[over (1-based), runs, wickets]` for every over bowled.
+- `balls`: every ball-by-ball entry, in order: `[over (0-based), ball in over (1-based, every
+entry counted), batter, bowler, runs off the bat, extra type ('' | 'wd' | 'nb' | 'b' | 'lb' |
+'pen'), extra runs, wicket 0 | 1, zone (0–7, -1 for no scoring shot)]`.
+
+Medicoach sends the batter and bowler as `order` numbers into the same innings' `batters[]` /
+`bowlers[]` (contract §3). The server resolves them to those names before sending; order 0
+becomes `''`. If any order in an innings matches no batter or bowler, or matches two, that
+innings' `balls` is left out (`perOver` and `dots` are kept). The server never guesses a name.
+
+An entry with bowler `''` is not a delivery. It is no legal ball, nobody faced it, and it never
+counts towards balls faced, dots or bowling figures. There are two kinds:
+
+- a penalty to the batting side: `[o, s, '', '', 0, 'pen', runs, 0, -1]`;
+- a wicket that fell off the ball (retired out, a Mankad): `[o, s, dismissedBatter, '', 0, '',
+0, 1, -1]`, where `dismissedBatter` is `''` when not on record. It is not the bowler's wicket.
+
+The projection checks each value. A bad `dots` is left out. A `perOver` or `balls` list with any
+malformed element is left out whole, so a list with gaps never passes as complete. A card that
+would weigh more than 350 KB with its deliveries is stored without `balls` (DynamoDB's item
+limit is 400 KB); `dots` and `perOver` are kept.
+
+**Register: moving players.** A player whose registration is `clearance-pending` because an
+open (pending) clearance leaves this club is still registered here. The item carries
+`status: 'clearance-pending'` and `pendingTo` (the destination club's name). The pending
+arrival row at the destination is not listed, and neither is a `clearance-pending` row with
+no open clearance from its club. Inactive, rejected and placeholder rows are never listed.
+Absent `status` means active.
+
 ## `GET /me` — current user (authenticated)
 
 Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`, and

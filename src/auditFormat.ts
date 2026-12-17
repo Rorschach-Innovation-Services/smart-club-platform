@@ -41,11 +41,22 @@ const AUDIT_TYPE_LABELS: Record<string, string> = {
   competition: 'Competition',
   'signup-link': 'Registration link',
   tenant: 'Client',
+  'scouting-file': 'Scouting file',
+  'scouting-settings': 'Scouting settings',
+  'scouting-list': 'Scouting list',
 };
+
+/** Operator-only record types: never in an admin's entries, so not a filter choice. */
+const OPERATOR_ONLY_TYPES: ReadonlySet<string> = new Set([
+  'tenant',
+  'scouting-file',
+  'scouting-settings',
+  'scouting-list',
+]);
 
 /** Record types an admin can filter by, in display order. */
 export const AUDIT_FILTER_TYPES = Object.keys(AUDIT_TYPE_LABELS)
-  .filter((t) => t !== 'tenant')
+  .filter((t) => !OPERATOR_ONLY_TYPES.has(t))
   .sort((a, b) => AUDIT_TYPE_LABELS[a].localeCompare(AUDIT_TYPE_LABELS[b]));
 
 /** `fixture-officials` → "Fixture officials"; unknown types are humanised from the slug. */
@@ -192,6 +203,11 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'medicoach.players.retry': 'Retried Match Centre players',
   'medicoach.player-review.resolve': 'Resolved a Match Centre player',
   'medicoach.reconcile': 'Reconciled with Match Centre',
+  // Scouting (operator portal)
+  'scouting.file-upload': 'Uploaded a scouting file',
+  'scouting.file-delete': 'Deleted a scouting file',
+  'scouting.settings-update': 'Edited scouting settings',
+  'scouting.list-change': 'Changed a scouting list',
   // Officials
   'umpire.create': 'Added umpire',
   'umpire.update': 'Edited umpire',
@@ -682,6 +698,18 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   review: 'Player review',
   playerId: 'Match Centre player',
   candidatesAcknowledged: 'Candidates shown',
+  // Operator scouting (files and settings)
+  'summary.matches': 'Matches',
+  'summary.rows': 'Result rows',
+  'summary.withBalls': 'Matches with ball by ball',
+  'summary.from': 'First match',
+  'summary.to': 'Last match',
+  franchise: 'Franchise',
+  unions: 'Union names',
+  'tierKeywords.highSchool': 'High-school competition words',
+  'tierKeywords.premier': 'Premier league words',
+  schoolCompetitions: 'School competition words',
+  websportsMinLeagueGames: 'WebSports: minimum league games',
 };
 
 /** A captain's report umpire card: `umpires.2.ratings` → "Umpire 2 › Ratings". */

@@ -769,6 +769,11 @@ export interface PlayerErasureCounts {
   /** Document requests (DOCREQ# + pointer + ledger) deleted. Absent when none. */
   docRequests?: number;
   /**
+   * Shared Scouting list entries (watchlist / tracking, SCOUTLIST#) whose key named the person,
+   * deleted. Absent when none. (Their audit entries count in `auditEntries`.)
+   */
+  scoutListEntries?: number;
+  /**
    * Audit-trail entries that named the person: names, values and the natural key scrubbed, the
    * person's pointers dropped. Absent when none.
    */

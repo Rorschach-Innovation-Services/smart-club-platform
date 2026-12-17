@@ -28,7 +28,7 @@ tenant-scoped CRUD (see [ADR 0004](../architecture/0004-thin-crud-client-side-co
 
 | File                               | Routes                                                                                                                                                                                                  |
 | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [tenant.md](tenant.md)             | `GET /tenant`, `PUT /tenant/config`, `GET/PATCH /me`, `PUT /me/cell`                                                                                                                                    |
+| [tenant.md](tenant.md)             | `GET /tenant`, `PUT /tenant/config`, `GET/PATCH /me`, `PUT /me/cell`; operator `/platform/tenants/:slug/*` (address, intake, scouting)                                                                  |
 | [clubs.md](clubs.md)               | `GET /clubs`, `/clubs/:id` and sub-resources (incl. veterans squad selection)                                                                                                                           |
 | [signup.md](signup.md)             | public `GET/POST /club-signup`, `/admin/club-signup-link`                                                                                                                                               |
 | [series.md](series.md)             | `GET/POST /series`, `/series/:id`, duplicate                                                                                                                                                            |

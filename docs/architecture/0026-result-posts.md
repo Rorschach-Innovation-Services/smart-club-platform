@@ -1,4 +1,4 @@
-# ADR 0025 — Weekend results posts: built from synced data, drawn in the browser
+# ADR 0026 — Weekend results posts: built from synced data, drawn in the browser
 
 **Status:** Proposed (December 2026). Built in the `smart-club-result-posts` worktree, not yet
 reviewed or deployed. Contract: `docs/api/result-posts.md`. Operator steps:

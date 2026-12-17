@@ -1,5 +1,5 @@
 /**
- * Operator console: switching on Results posts for a client (ADR 0025), in place of the
+ * Operator console: switching on Results posts for a client (ADR 0026), in place of the
  * curl/jq steps in docs/runbooks/result-posts-enable.md. Three settings on
  * PUT /platform/tenants/:slug:
  *  - `features.resultPosts` (the admin "Results posts" page);

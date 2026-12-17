@@ -579,6 +579,67 @@ export const fixtureScorecardsListKey = (tenant: string) => ({
 });
 
 /**
+ * One operator-uploaded scouting CSV (ADR 0025): the manifest row for a raw file kept in the
+ * Uploads bucket under `<slug>/scouting/<kind>/<fileId>.csv`. Its own partition so the
+ * Scouting area lists a client's files with one Query and erasure drops it whole.
+ */
+export const scoutFileKey = (tenant: string, kind: string, fileId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  sk: `SCOUTFILE#${kind}#${fileId}`,
+});
+
+/** pk + sk-prefix to query every scouting file in a tenant. */
+export const scoutFilesListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  skPrefix: 'SCOUTFILE#',
+});
+
+/**
+ * The content index of a client's scouting files: one item per sha256 in the manifest partition
+ * (`{ fileId, name }`), written in the same transaction as the manifest row with
+ * `attribute_not_exists(pk)` — so a duplicate upload is one conditional write, not a manifest
+ * read, and two concurrent commits of the same bytes cannot both land. Its sk prefix is not
+ * `SCOUTFILE#`, so listing the manifest never reads it.
+ */
+export const scoutShaKey = (tenant: string, sha256: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTFILE`,
+  sk: `SCOUTSHA#${sha256}`,
+});
+
+/** The client's Scouting settings (focus, union names, tier keywords). One item. */
+export const scoutSettingsKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTCFG`,
+  sk: 'SCOUTCFG',
+});
+
+/**
+ * One entry of a client's shared Scouting list (watchlist / shortlist / tracking, ADR 0025).
+ * The key is free text the browser builds (a player or club name plus a qualifier), so the sk
+ * carries its SHA-1 (hex: fixed length, no separator characters) and the raw key is stored as
+ * an attribute. Its own partition: one Query lists every list, erasure drops it whole.
+ */
+export const scoutListKey = (tenant: string, list: string, key: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  sk: `LIST#${list}#${createHash('sha1').update(key).digest('hex')}`,
+});
+
+/**
+ * How many entries one shared list holds (`{ n }`), kept by the same transaction that adds or
+ * removes an entry, so the cap is one conditional update rather than a COUNT query. Its sk
+ * prefix is not `LIST#`, so listing the entries never reads it.
+ */
+export const scoutListCountKey = (tenant: string, list: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  sk: `COUNT#${list}`,
+});
+
+/** pk + sk-prefix to query every shared-list entry in a tenant (add `<list>#` for one list). */
+export const scoutListsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SCOUTLIST`,
+  skPrefix: 'LIST#',
+});
+
+/**
  * Results-posts download watch (docs/api/result-posts.md, change tracking): one item per tenant
  * and weekend, keyed by the weekend's first day. Holds the download fingerprint (scores and
  * hashes, never player names), who downloaded (user ids, the latest downloader's email and
