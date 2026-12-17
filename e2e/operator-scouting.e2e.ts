@@ -1,13 +1,6 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import { hawksPair } from '../src/scouting/__fixtures__/pro-csv-fixtures';
-import {
-  API_BASE,
-  TENANT,
-  apiHeaders,
-  operatorAuth,
-  operatorIdentity,
-  tenantAdminAuth,
-} from './helpers';
+import { API_BASE, RUN, operatorAuth, operatorIdentity, tenantAdminAuth } from './helpers';
 
 /**
  * Operator Scouting & Talent ID (ADR 0025) end to end, on the real local stack:
@@ -22,6 +15,11 @@ import {
  *    provenance bar names the uploaded files.
  * 5. A tenant admin (no operator membership) gets 403 from the scouting API.
  *
+ * The client is one this spec creates (beforeAll), not a seeded one: the seeded clients pick
+ * up synced scorecards and demo results from other specs and the demo seed, so only a new
+ * client's empty state is empty whatever ran first. There is no API to delete a client; the
+ * stack's in-memory DB drops it on the next boot.
+ *
  * afterAll deletes every scouting file this spec uploaded, resets the settings and restores
  * the client's features.
  */
@@ -30,7 +28,14 @@ const PAIR = hawksPair();
 const SCORECARDS = [PAIR.scorecard, ...PAIR.more];
 const ALL_FILES = [...SCORECARDS, PAIR.ballByBall];
 
-const operator = () => apiHeaders(operatorAuth());
+/** A client of this run alone: no fixtures, results or scorecards until this spec adds them. */
+const TENANT = `scout-${RUN}`;
+const headers = (auth: string) => ({
+  'content-type': 'application/json',
+  'x-tenant': TENANT,
+  'x-dev-auth': auth,
+});
+const operator = () => headers(operatorAuth([TENANT]));
 const scouting = `${API_BASE}/platform/tenants/${TENANT}/scouting`;
 
 let priorFeatures: Record<string, boolean> | undefined;
@@ -76,6 +81,15 @@ const card = (page: Page, title: string) =>
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async ({ request }) => {
+  const created = await request.post(`${API_BASE}/platform/tenants`, {
+    headers: operator(),
+    data: {
+      slug: TENANT,
+      branding: { name: `Scouting Union ${RUN}` },
+      submissionDeadline: '2027-03-01',
+    },
+  });
+  expect(created.status(), `POST tenant → ${await created.text()}`).toBe(201);
   const cfg = await request.get(`${API_BASE}/platform/tenants/${TENANT}`, { headers: operator() });
   expect(cfg.ok()).toBeTruthy();
   priorFeatures = ((await cfg.json()) as { features?: Record<string, boolean> }).features ?? {};
@@ -185,7 +199,7 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
 });
 
 test('a tenant admin cannot reach the scouting API', async ({ request }) => {
-  const admin = apiHeaders(tenantAdminAuth(TENANT));
+  const admin = headers(tenantAdminAuth(TENANT));
   for (const path of ['settings', 'files', 'source?part=client']) {
     const res = await request.get(`${scouting}/${path}`, { headers: admin });
     expect(res.status(), `GET ${path} as tenant admin`).toBe(403);

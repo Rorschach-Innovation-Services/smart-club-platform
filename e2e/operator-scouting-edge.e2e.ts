@@ -15,6 +15,7 @@ import { possessive } from '../src/scouting/possessive';
 import {
   API_BASE,
   RUN,
+  STUB_PORT,
   encodeDevAuth,
   operatorIdentity,
   tenantAdminAuth,
@@ -26,11 +27,10 @@ import {
  * it turns on what it needs and afterEach deletes every scouting file, resets the scouting
  * settings and restores each client's features and integrations as they were.
  *
- *  - Derived path: a STUB medicoach (in this worker, :4799 — the stack's MEDICOACH_SYNC_URL)
- *    serves two results with their scorecards; "Sync now" pulls them for LIONS (dolphins stays
- *    free of scorecards: operator-scouting.e2e.ts asserts its empty state), and Player scouting
- *    shows one event per series with the scorecards' player names, scorecard-only metrics as
- *    n/a, never zeros.
+ *  - Derived path: a STUB medicoach (in this worker, on STUB_PORT — the stack's
+ *    MEDICOACH_SYNC_URL) serves two results with their scorecards; "Sync now" pulls them for
+ *    LIONS, and Player scouting shows one event per series with the scorecards' player names,
+ *    scorecard-only metrics as n/a, never zeros.
  *  - Malformed and mixed uploads on the data page: each bad file refused in the preview and
  *    never presigned.
  *  - Volume: 250 generated franchise scorecards (+ 25 ball-by-ball) uploaded in batches, then
@@ -39,7 +39,9 @@ import {
  *    leaving the dashboards, and a tenant admin kept out of the page and the API.
  *  - Setting up and sharing: the settings first with names suggested from the uploads, a count
  *    on each area's tab, a shortlist one operator makes seen by another after a reload, and its
- *    Excel export (About sheet naming the client), plus the print view. With SCOUTING_SHOTS set
+ *    Excel export (About sheet naming the client), plus the print view. The empty state and
+ *    the tab counts are checked on FRESH, a client this spec creates: the seeded clients pick
+ *    up synced scorecards and demo results from other specs and the demo seed. With SCOUTING_SHOTS set
  *    to a folder, these tests also save screenshots (and a print PDF) there.
  *
  * Every team and player name below is invented, for these tests only.
@@ -47,7 +49,9 @@ import {
 
 const DOLPHINS = 'dolphins';
 const LIONS = 'lions';
-const TENANTS = [DOLPHINS, LIONS] as const;
+/** A client of this run alone (created in beforeAll): no fixtures, results or scorecards. */
+const FRESH = `scout-edge-${RUN}` as const;
+const TENANTS = [DOLPHINS, LIONS, FRESH] as const;
 type Tenant = (typeof TENANTS)[number];
 
 const OPERATOR: DevIdentity = operatorIdentity([...TENANTS]);
@@ -129,6 +133,16 @@ async function wipeScouting(request: APIRequestContext, tenant: Tenant) {
 }
 
 test.beforeAll(async ({ request }) => {
+  // There is no API to delete a client; the stack's in-memory DB drops it on the next boot.
+  const created = await request.post(`${API_BASE}/platform/tenants`, {
+    headers: opHeaders(FRESH),
+    data: {
+      slug: FRESH,
+      branding: { name: `Scouting Union ${RUN}` },
+      submissionDeadline: '2027-03-01',
+    },
+  });
+  expect(created.status(), `POST tenant → ${await created.text()}`).toBe(201);
   for (const t of TENANTS) {
     const cfg = await getTenant(request, t);
     prior.set(t, {
@@ -336,7 +350,6 @@ function resultsExport(): { name: string; text: string } {
 
 /* ─── a. Derived path: synced scorecards through a stub medicoach ─── */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 
 test('synced scorecards become one event per series with real names and honest gaps', async ({
@@ -1036,12 +1049,12 @@ test('settings come first and suggest names from the uploads; each area’s tab 
   request,
 }) => {
   test.setTimeout(120_000);
-  const name = prior.get(DOLPHINS)!.name;
-  await setScouting(request, DOLPHINS, true);
+  const name = prior.get(FRESH)!.name;
+  await setScouting(request, FRESH, true);
   await signIn(page);
 
   // Nothing yet: the empty card, and a muted 0 on every area.
-  await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}`);
+  await page.goto(`/platform/tenants/${FRESH}/scouting?tenant=${FRESH}`);
   await expect(
     page.getByRole('heading', { name: `No scorecards or uploads for ${name} yet` }),
   ).toBeVisible({ timeout: 30_000 });
@@ -1054,13 +1067,13 @@ test('settings come first and suggest names from the uploads; each area’s tab 
   // Uploads, no franchise yet.
   const pair = hawksPair();
   for (const f of [pair.scorecard, ...pair.more])
-    await apiUpload(request, DOLPHINS, f, 'pro', { matches: 1, withBalls: 0 });
-  await apiUpload(request, DOLPHINS, pair.ballByBall, 'pro', { matches: 1, withBalls: 1 });
+    await apiUpload(request, FRESH, f, 'pro', { matches: 1, withBalls: 0 });
+  await apiUpload(request, FRESH, pair.ballByBall, 'pro', { matches: 1, withBalls: 1 });
   const results = resultsExport();
-  await apiUpload(request, DOLPHINS, results, 'results', { rows: 18 });
+  await apiUpload(request, FRESH, results, 'results', { rows: 18 });
 
   // Professional team says to set the franchise, and takes you to it.
-  await page.goto(`/platform/tenants/${DOLPHINS}/scouting?tenant=${DOLPHINS}&view=pro`);
+  await page.goto(`/platform/tenants/${FRESH}/scouting?tenant=${FRESH}&view=pro`);
   const cta = page.getByRole('region', { name: 'Set the franchise' });
   await expect(cta).toContainText(`Set ${possessive(name)} franchise first.`, { timeout: 30_000 });
   await cta.getByRole('button', { name: 'Set the franchise' }).click();
