@@ -503,6 +503,63 @@ export default $config({
         : `https://${primaryVanity.webHost}`
       : web.url;
 
+    // ── Medicoach sync puller (ADR 0016) ── One cron, every 15 minutes, all day (user
+    // decision: worst-case 15 min delay at ~672 runs a week). It pulls changed fixtures for
+    // every tenant with `features.medicoachSync`; a quiet run is a handful of small reads.
+    // Dry-runs (logs only) while the MedicoachSync* secrets are empty.
+    // Fixed quarter-hour marks (not a drifting rate) so one run lands at 18:00 UTC = 20:00
+    // SAST, when queued captain's report notices are released (REPORT_NOTICE_HOUR).
+    // Declared before the API route: the API invokes this function asynchronously for one
+    // tenant after a result correction (contract §9; packages/api/src/medicoach-sync/sync-trigger.ts).
+    const medicoachSyncPuller = new sst.aws.Cron('MedicoachSyncPuller', {
+      schedule: 'cron(0/15 * * * ? *)',
+      function: {
+        handler: 'packages/api/src/medicoach-sync/cron.handler',
+        link: [
+          table,
+          medicoachSyncUrl,
+          medicoachSyncSecret,
+          fromEmail,
+          whatsappAccessToken,
+          whatsappPhoneNumberId,
+          opsDigestCell,
+          captainsReportLinkSecret,
+        ],
+        // A stored result opens captain's reports and emails the link (SES, eu-west-1).
+        permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
+        timeout: '5 minutes',
+        environment: {
+          TABLE_NAME: table.name,
+          STAGE: $app.stage,
+          SENTRY_DSN: sentryDsnApi.value,
+          SENTRY_RELEASE: sentryRelease,
+          MEDICOACH_SYNC_URL: medicoachSyncUrl.value,
+          MEDICOACH_SYNC_SECRET: medicoachSyncSecret.value,
+          // Player push rows per POST (deploy env; '' ⇒ the contract cap, 50). Clamped 1..50.
+          MEDICOACH_SYNC_BATCH_SIZE: process.env.MEDICOACH_SYNC_BATCH_SIZE ?? '',
+          // Captain's-report notices (same dry-run rules as the API: empty secrets ⇒ log only).
+          SES_REGION: 'eu-west-1',
+          FROM_EMAIL: fromEmail.value,
+          WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
+          WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
+          // Captain's-report ops digest recipient — '' ⇒ off.
+          OPS_DIGEST_CELL: opsDigestCell.value,
+          NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
+          CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
+          CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
+        },
+      },
+    });
+
+    // The API's async invoke after a correction must not be retried by Lambda: a failed run is
+    // picked up by the next 15-minute run anyway, and a retry would only repeat the pull. This
+    // applies to every async invoke of the function, the schedule's included (it runs again in
+    // 15 minutes regardless).
+    new aws.lambda.FunctionEventInvokeConfig('MedicoachSyncPullerAsyncConfig', {
+      functionName: medicoachSyncPuller.nodes.function.name,
+      maximumRetryAttempts: 0,
+    });
+
     // Declared AFTER the web StaticSite: non-prod VERIFY_BASE_URL is `web.url`. No cycle — the
     // site depends only on the gateway's url, never on this route's function.
     api.route('$default', {
@@ -535,6 +592,11 @@ export default $config({
       permissions: [
         { actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] },
         { actions: ['kms:Sign', 'kms:GetPublicKey'], resources: [certSigningKey.arn] },
+        // A result correction queues a one-tenant sync run (async invoke, never awaited).
+        {
+          actions: ['lambda:InvokeFunction'],
+          resources: [medicoachSyncPuller.nodes.function.arn],
+        },
       ],
       // Two external calls (SES + Meta), each with up to 3 backoff retries, can run long
       // on a bad day; give the handler headroom over the worst case.
@@ -546,6 +608,8 @@ export default $config({
         TABLE_NAME: table.name,
         // STAGE gates the dev-only x-tenant header (prod resolves tenant by host).
         STAGE: $app.stage,
+        // The sync cron Lambda, invoked with `{ tenant, reason }` after a result correction.
+        MEDICOACH_SYNC_FUNCTION_NAME: medicoachSyncPuller.nodes.function.name,
         // Sentry (errors only). Empty DSN → instrument.ts init is a no-op. STAGE is
         // reused as the Sentry `environment`; SENTRY_RELEASE matches the web build.
         SENTRY_DSN: sentryDsnApi.value,
@@ -710,52 +774,6 @@ export default $config({
           WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
           WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
-        },
-      },
-    });
-
-    // ── Medicoach sync puller (ADR 0016) ── One cron, every 15 minutes, all day (user
-    // decision: worst-case 15 min delay at ~672 runs a week). It pulls changed fixtures for
-    // every tenant with `features.medicoachSync`; a quiet run is a handful of small reads.
-    // Dry-runs (logs only) while the MedicoachSync* secrets are empty.
-    // Fixed quarter-hour marks (not a drifting rate) so one run lands at 18:00 UTC = 20:00
-    // SAST, when queued captain's report notices are released (REPORT_NOTICE_HOUR).
-    new sst.aws.Cron('MedicoachSyncPuller', {
-      schedule: 'cron(0/15 * * * ? *)',
-      function: {
-        handler: 'packages/api/src/medicoach-sync/cron.handler',
-        link: [
-          table,
-          medicoachSyncUrl,
-          medicoachSyncSecret,
-          fromEmail,
-          whatsappAccessToken,
-          whatsappPhoneNumberId,
-          opsDigestCell,
-          captainsReportLinkSecret,
-        ],
-        // A stored result opens captain's reports and emails the link (SES, eu-west-1).
-        permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
-        timeout: '5 minutes',
-        environment: {
-          TABLE_NAME: table.name,
-          STAGE: $app.stage,
-          SENTRY_DSN: sentryDsnApi.value,
-          SENTRY_RELEASE: sentryRelease,
-          MEDICOACH_SYNC_URL: medicoachSyncUrl.value,
-          MEDICOACH_SYNC_SECRET: medicoachSyncSecret.value,
-          // Player push rows per POST (deploy env; '' ⇒ the contract cap, 50). Clamped 1..50.
-          MEDICOACH_SYNC_BATCH_SIZE: process.env.MEDICOACH_SYNC_BATCH_SIZE ?? '',
-          // Captain's-report notices (same dry-run rules as the API: empty secrets ⇒ log only).
-          SES_REGION: 'eu-west-1',
-          FROM_EMAIL: fromEmail.value,
-          WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
-          WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
-          // Captain's-report ops digest recipient — '' ⇒ off.
-          OPS_DIGEST_CELL: opsDigestCell.value,
-          NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
-          CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
-          CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
         },
       },
     });

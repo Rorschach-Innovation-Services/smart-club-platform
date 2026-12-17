@@ -82,6 +82,16 @@ export function medicoachResolveTimeoutMs(fallback: number): number {
   return Number.isFinite(v) && v > 0 ? v : fallback;
 }
 
+/**
+ * `MEDICOACH_CORRECTION_TIMEOUT_MS`: overrides the result-correction calls' timeouts (prefill
+ * and submit, contract §9). Unset in every deployed stage, where their built-in defaults apply;
+ * the integration tests set it to exercise a timed-out submit quickly.
+ */
+export function medicoachCorrectionTimeoutMs(): number | undefined {
+  const v = Number(process.env.MEDICOACH_CORRECTION_TIMEOUT_MS);
+  return Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
 export function medicoachSyncSecret(): string {
   return process.env.MEDICOACH_SYNC_SECRET ?? fromSstResource('MedicoachSyncSecret', 'value') ?? '';
 }

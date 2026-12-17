@@ -76,6 +76,7 @@ import {
   type SyncResult,
 } from '../medicoach-sync-contract.js';
 import type { Series, StoredFixtureResult, SyncLogEntry, TenantConfig } from '../types.js';
+import { applyPendingCorrectionConfirmation } from './correction-confirm.js';
 import { explainSyncError } from './explain.js';
 import {
   fetchAndStoreScorecard,
@@ -499,12 +500,25 @@ export async function runMedicoachSync(
           // A result stored before refs left the result item: scrub the old copy.
           if (prior && 'captainRef' in prior)
             await repo.removeFixtureResultCaptainRef(tenant, seriesId, fixtureId);
-          const stored = await repo.putFixtureResultIfNewer(
-            tenant,
-            resultItem(seriesId, fixtureId, change.ref, change.result, now().toISOString()),
+          const item = resultItem(
+            seriesId,
+            fixtureId,
+            change.ref,
+            change.result,
+            now().toISOString(),
           );
+          const stored = await repo.putFixtureResultIfNewer(tenant, item);
           if (stored) {
             counts.resultsStored++;
+            // A result corrected from smart club (§9) is confirmed for the correcting admin
+            // when it lands. Best-effort: never fails the run (the office can still confirm).
+            try {
+              await applyPendingCorrectionConfirmation(repo, tenant, item, now());
+            } catch (err) {
+              log(
+                `[medicoach-sync] ${tenant}: correction confirmation for ${seriesId}/${fixtureId} failed — ${err instanceof Error ? err.message : 'error'}`,
+              );
+            }
             // An abandoned match sends nothing (its pending reports are voided), so the notice
             // gate does not apply: the hook runs now and the marker is deleted, not queued.
             if (

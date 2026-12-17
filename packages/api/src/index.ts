@@ -151,12 +151,33 @@ import {
 } from './audit-records.js';
 import { PLATFORM_TENANT } from './types.js';
 import {
+  FORMER_STAFF_LABEL,
+  UNRESOLVED_CONFIRMER_LABEL,
+  confirmerIds,
+  confirmerLabel,
   joinFixtureResults,
   seriesIsSyncMapped,
   stripResponseOnlyFixtureFields,
   toResultView,
 } from './medicoach-sync/series-results.js';
 import { MedicoachSyncError } from './medicoach-sync/puller.js';
+import {
+  correctionWindow,
+  getCorrectionPrefill,
+  MedicoachCorrectionAuthError,
+  MedicoachCorrectionError,
+  MedicoachCorrectionUnavailableError,
+  submitCorrection,
+} from './medicoach-sync/summary-correction.js';
+import { CORRECTION_AUDIT_ACTION } from './medicoach-sync/correction-audit.js';
+import { recordAppliedCorrection } from './medicoach-sync/correction-record.js';
+import { queueTenantSync } from './medicoach-sync/sync-trigger.js';
+import type {
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from './result-correction-types.js';
 import { runTenantSync } from './medicoach-sync/run.js';
 import {
   buildMatchMonitor,
@@ -173,7 +194,7 @@ import {
 import { enrichPlayerReview, rowLoader } from './medicoach-sync/player-review-detail.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
 import { explainSyncError } from './medicoach-sync/explain.js';
-import { carrySyncOwnedFields, fixtureSyncRef } from './fixture-identity.js';
+import { carrySyncOwnedFields, fixtureSyncRef, type IdentityFixture } from './fixture-identity.js';
 import {
   buildInboundFixture,
   deleteSeriesWithSync as deleteSeriesWithSyncFor,
@@ -201,6 +222,7 @@ import {
   medicoachSyncDryRun,
   medicoachSyncSecret,
   medicoachSyncUrl,
+  medicoachCorrectionTimeoutMs,
 } from './env.js';
 import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
@@ -434,6 +456,7 @@ import type {
   Scorer,
   FixtureResultView,
 } from './types.js';
+import { displayNameProblem, normalizeDisplayName } from './display-name.js';
 import { teamIdsForClub, resolveTeam } from './teams.js';
 import { applySetSide, orphanSides, parseSetSide } from './set-side.js';
 import { orgCopy } from './branding.js';
@@ -506,6 +529,7 @@ import { isCaptainScope } from './captain-scope.js';
 import { flushSquadOutbox } from './medicoach-sync/squads.js';
 import { applyWhatsAppStatuses, parseStatuses } from './notify/whatsapp-status.js';
 import {
+  CorrectionIdempotencyKeySchema,
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
@@ -2103,13 +2127,12 @@ async function ensureSignupMembership(
         invitedBy: 'self-signup',
       };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email: existing?.email ?? email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
-    ...(existing?.cell ? { cell: existing.cell } : {}),
-    ...(existing?.name ? { name: existing.name } : {}),
   };
   await writeUserGuarded(tenant, next, 0);
   if (!existing) return 'created-user';
@@ -5510,6 +5533,15 @@ app.get('/series', async (c) => {
         results,
         (s) => mapped.has(s.id),
         confirmations,
+        // Confirmers are stored by opaque id (ADR 0027): labelled by their profiles' emails,
+        // one BatchGet of the USER# rows (never a scan). If that read fails the results still
+        // load, each id labelled with the neutral "Admin" (null).
+        await repo.getUserDisplays(confirmerIds(confirmations)).catch((err: unknown) => {
+          console.warn(
+            `[series] confirmer labels unavailable: ${err instanceof Error ? err.name : 'error'}`,
+          );
+          return null;
+        }),
       ),
     );
   }
@@ -9249,6 +9281,10 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     throw new HttpError(400, 'recordedAt (the result you checked) is required');
   if (body.note !== undefined && (typeof body.note !== 'string' || body.note.length > 500))
     throw new HttpError(400, 'note must be text of at most 500 characters');
+  // Who confirmed it is stored by opaque id: a token without one cannot be recorded.
+  const confirmer = ra.sub?.trim() ?? '';
+  if (!confirmer)
+    throw new HttpError(400, 'your sign-in has no user id, so the confirmation cannot be recorded');
   const config = await repo.getTenantConfig(ra.tenant);
   if (!hasFeature(config, 'medicoachSync'))
     throw new HttpError(409, 'results come from the medicoach sync, which is off for this union');
@@ -9271,15 +9307,33 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     fixtureId,
     recordedAt: view.recordedAt,
     confirmedAt: now(),
-    confirmedBy: ra.email ?? 'unknown',
+    // The confirmer's opaque id, never their email (ADR 0027): named on read from the profile.
+    confirmedBy: confirmer,
     ...(typeof body.note === 'string' && body.note.trim() ? { note: body.note.trim() } : {}),
   });
+  // Stored already: the label is display only. If the profile read fails, or there is no
+  // profile (a dev identity), the token's own email labels it; with no email either, a failed
+  // read is the neutral "Admin" (as GET /series shows it), never "Former staff member".
+  const users = await repo.getUserDisplays([confirmer]).catch((err: unknown) => {
+    console.warn(
+      `[result-confirm] confirmer label unavailable: ${err instanceof Error ? err.name : 'error'}`,
+    );
+    return null;
+  });
+  const label = users ? confirmerLabel(confirmer, users) : UNRESOLVED_CONFIRMER_LABEL;
+  const confirmation = {
+    ...conf,
+    confirmedByLabel:
+      (label === FORMER_STAFF_LABEL || label === UNRESOLVED_CONFIRMER_LABEL) && ra.email
+        ? ra.email
+        : label,
+  };
   auditResultConfirmation(series, fixtureId, view.confirmation ? view : null, {
     ...view,
-    confirmation: conf,
+    confirmation,
   });
   await resultPostsAfterConfirmation(ra.tenant, seriesId, fixtureId, { config, series });
-  return c.json(conf);
+  return c.json(confirmation);
 });
 
 /** Withdraw a confirmation (confirmed by mistake). Idempotent. */
@@ -9310,6 +9364,311 @@ app.delete('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async
   });
   return c.json({ ok: true });
 });
+
+/**
+ * Result corrections (contract §9, plan "correct a fixture result"). A union admin corrects a
+ * recent fixture's result with medicoach's summary scorecard; medicoach stays the owner of the
+ * result (ADR 0016) and the corrected result comes back through the normal pull.
+ *
+ * Both routes need: an admin, the union's medicoach sync on (409 `medicoach_sync_off`), a
+ * fixture whose result medicoach owns (409 `fixture_not_synced`) and a configured medicoach
+ * connection (409 `medicoach_not_configured`). Medicoach's own refusals pass through with
+ * their HTTP status and `code` (plus `problems` / `reconcile` / `rev` / `window`); medicoach
+ * unreachable or off-contract is 502 `medicoach_unreachable`; medicoach refusing smart club's
+ * signature (401/403: a wrong shared secret) is 502 `medicoach_auth_failed`, reported to Sentry.
+ */
+async function correctionTarget(tenant: string, seriesId: string, fixtureId: string) {
+  const config = await repo.getTenantConfig(tenant);
+  if (!hasFeature(config, 'medicoachSync'))
+    throw new HttpError(409, 'results come from the medicoach sync, which is off for this union', {
+      code: 'medicoach_sync_off',
+    });
+  const series = await repo.getSeries(tenant, seriesId);
+  if (!series) throw new HttpError(404, 'series not found');
+  const fixture = (
+    (series.fixtures ?? []) as Array<IdentityFixture & { id?: unknown; dateTbc?: boolean }>
+  ).find((f) => f?.id === fixtureId);
+  if (!fixture) throw new HttpError(404, 'fixture not found');
+  if (!seriesIsSyncMapped(tenant, series, config))
+    throw new HttpError(409, "medicoach doesn't keep this fixture's result", {
+      code: 'fixture_not_synced',
+    });
+  const timeoutMs = medicoachCorrectionTimeoutMs();
+  const deps = {
+    url: medicoachSyncUrl(),
+    secret: medicoachSyncSecret(),
+    ...(timeoutMs ? { timeoutMs } : {}),
+  };
+  if (!deps.url || !deps.secret)
+    throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+      code: 'medicoach_not_configured',
+    });
+  return { series, fixture, ref: fixtureSyncRef(tenant, seriesId, fixture), deps };
+}
+
+/**
+ * The fixture's stored result, narrowly: `{ recordedAt, summary }`, or null when there is none
+ * (or it was cleared). What the Results tab polls after a correction, instead of refetching
+ * every series: one GetItem on this tenant's FIXRESULT# row. Admins only, like the correction.
+ */
+app.get('/series/:id/fixtures/:fixtureId/result', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const stored = await repo.getFixtureResult(
+    ra.tenant,
+    c.req.param('id'),
+    c.req.param('fixtureId'),
+  );
+  const view = stored ? toResultView(stored) : null;
+  return c.json(view ? { recordedAt: view.recordedAt, summary: view.summary } : null);
+});
+
+/** Medicoach's refusal → the same status and code; anything else → 502. */
+function correctionHttpError(err: unknown): never {
+  if (err instanceof MedicoachCorrectionAuthError) {
+    // Never the admin's doing, and every correction fails until the secret is fixed: page us.
+    Sentry.captureException(err, {
+      level: 'error',
+      tags: { feature: 'result-correction', medicoachStatus: String(err.status) },
+    });
+    throw new HttpError(502, "medicoach refused smart club's credentials — nothing was changed", {
+      code: 'medicoach_auth_failed',
+    });
+  }
+  if (err instanceof MedicoachCorrectionError)
+    throw new HttpError(err.status, err.message, { ...err.extra, code: err.code });
+  if (err instanceof MedicoachCorrectionUnavailableError)
+    throw new HttpError(502, "medicoach couldn't be reached — try again in a minute", {
+      code: 'medicoach_unreachable',
+      technical: err.message,
+    });
+  throw err;
+}
+
+/** The prefill: what medicoach knows about the fixture's result, for the editor. */
+app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const { ref, deps, fixture } = await correctionTarget(
+    ra.tenant,
+    c.req.param('id'),
+    c.req.param('fixtureId'),
+  );
+  try {
+    const res = await getCorrectionPrefill(ra.tenant, ref, deps);
+    if (res.status === 'dry-run')
+      throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+        code: 'medicoach_not_configured',
+      });
+    // A fixture whose date is still TBC has no match day here, whatever placeholder date
+    // medicoach holds: smart club's window is closed (the submit refuses it too), so the editor
+    // opens read only, saying why.
+    const data: ResultCorrectionPrefill = fixture.dateTbc
+      ? { ...res.data, window: correctionWindow(fixture.date, new Date(), true) }
+      : res.data;
+    return c.json(data);
+  } catch (err) {
+    return correctionHttpError(err);
+  }
+});
+
+/**
+ * Submit a correction. Smart club pre-checks the window (fixture day → day + 8, SAST; 409
+ * `correction_window_closed`), then forwards the draft with the client's idempotency key and
+ * the admin as the actor. On success it audits the change (from medicoach's answer), arms the
+ * "confirmed for the admin" of the corrected result (`correction-confirm.ts`) and queues a
+ * sync run for the union in the sync Lambda — never a pull inside this request.
+ */
+app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
+  const ra = c.get('requestAuth')!;
+  const seriesId = c.req.param('id');
+  const fixtureId = c.req.param('fixtureId');
+  const body = (await c.req.json().catch(() => null)) as Partial<
+    Record<keyof ResultCorrectionSubmitBody, unknown>
+  > | null;
+  if (!body || typeof body.draft !== 'object' || body.draft === null || Array.isArray(body.draft))
+    throw new HttpError(400, 'draft (the summary scorecard) is required');
+  if (typeof body.rev !== 'number' || !Number.isInteger(body.rev) || body.rev < 0)
+    throw new HttpError(400, "rev must be the prefill's rev");
+  // A UUID, as medicoach requires (it would refuse anything else with BAD_REQUEST).
+  if (
+    typeof body.idempotencyKey !== 'string' ||
+    !CorrectionIdempotencyKeySchema.safeParse(body.idempotencyKey).success
+  )
+    throw new HttpError(400, 'idempotencyKey must be a UUID');
+  if (body.overwriteScorerDraft !== undefined && typeof body.overwriteScorerDraft !== 'boolean')
+    throw new HttpError(400, 'overwriteScorerDraft must be true or false');
+  if (
+    body.replaceUnfinishedLiveBook !== undefined &&
+    typeof body.replaceUnfinishedLiveBook !== 'boolean'
+  )
+    throw new HttpError(400, 'replaceUnfinishedLiveBook must be true or false');
+  if (
+    body.liveRev !== undefined &&
+    body.liveRev !== null &&
+    !(typeof body.liveRev === 'number' && Number.isInteger(body.liveRev) && body.liveRev >= 0)
+  )
+    throw new HttpError(400, "liveRev must be the prefill's liveRev");
+  if (body.actorName !== undefined && typeof body.actorName !== 'string')
+    throw new HttpError(400, 'actorName must be text');
+  const actorName = typeof body.actorName === 'string' ? normalizeDisplayName(body.actorName) : '';
+  // The name is self-typed: it must never pose as an identity (an email, markup, a link) in
+  // medicoach's records, smart club's Activity view or the saved profile.
+  const nameProblem = actorName ? displayNameProblem(actorName) : null;
+  if (nameProblem) throw new HttpError(400, nameProblem, { code: 'invalid_actor_name' });
+  // Medicoach records who corrected it (by email), and the confirmation names them (by their
+  // opaque id): never 'unknown'.
+  const email = ra.email?.trim() ?? '';
+  if (!email)
+    throw new HttpError(
+      400,
+      'your sign-in has no email address, so the correction cannot be recorded',
+    );
+  if (!ra.sub?.trim())
+    throw new HttpError(400, 'your sign-in has no user id, so the correction cannot be recorded');
+  const { series, fixture, ref, deps } = await correctionTarget(ra.tenant, seriesId, fixtureId);
+  const window = correctionWindow(fixture.date, new Date(), fixture.dateTbc === true);
+  if (!window.open)
+    throw new HttpError(
+      409,
+      window.closesAt
+        ? 'results can be corrected from the match day until 7 days after it'
+        : "this fixture has no confirmed date, so its result can't be corrected here",
+      { code: 'correction_window_closed', window },
+    );
+  // The audit's "before": the result smart club holds now, snapshotted per idempotency key
+  // BEFORE medicoach is asked. A retry with the same key keeps the first snapshot, so a lost
+  // answer followed by the cron storing the corrected result cannot turn "before" into "after".
+  // Back-to-back corrections: while the previous correction (another key) has not synced yet,
+  // what medicoach holds — and what this one replaces — is THAT correction's result, not the
+  // stale one smart club still stores. Its pending row carries it.
+  const [held, previous] = await Promise.all([
+    repo.getFixtureResult(ra.tenant, seriesId, fixtureId),
+    repo.getPendingCorrection(ra.tenant, seriesId, fixtureId),
+  ]);
+  const unsynced =
+    previous &&
+    !previous.appliedAt &&
+    previous.result &&
+    previous.idempotencyKey !== body.idempotencyKey &&
+    !(held?.recordedAt && isoInstant(held.recordedAt) >= previous.expectedRecordedAt)
+      ? previous
+      : null;
+  const intent = await repo.putCorrectionIntent(ra.tenant, {
+    seriesId,
+    fixtureId,
+    idempotencyKey: body.idempotencyKey,
+    before: unsynced?.result
+      ? { ...unsynced.result, recordedAt: unsynced.expectedRecordedAt }
+      : held
+        ? {
+            homeScore: held.homeScore ?? null,
+            awayScore: held.awayScore ?? null,
+            winner: held.winner ?? null,
+            method: held.method ?? null,
+            summary: held.summary ?? null,
+            recordedAt: held.recordedAt ?? null,
+          }
+        : null,
+    at: now(),
+    // Who sent it: if the answer is lost and nobody retries, the sync's reconcile sweep records
+    // the correction in their name. The email expires with the snapshot (30 days).
+    actor: {
+      sub: ra.sub,
+      email,
+      ...(actorName ? { name: actorName } : {}),
+      role: ra.membership.role,
+      ...((c.get('auth')?.memberships ?? []).some(
+        (m) => m.tenantId === PLATFORM_TENANT && m.role === 'operator',
+      )
+        ? { operator: true }
+        : {}),
+    },
+  });
+  let outcome: ResultCorrectionOutcome;
+  try {
+    const res = await submitCorrection(
+      ref,
+      {
+        tenant: ra.tenant,
+        rev: body.rev,
+        // The live book's revision the admin saw: medicoach refuses if balls came in since.
+        ...(body.liveRev !== undefined ? { liveRev: body.liveRev as number | null } : {}),
+        idempotencyKey: body.idempotencyKey,
+        ...(body.overwriteScorerDraft !== undefined
+          ? { overwriteScorerDraft: body.overwriteScorerDraft }
+          : {}),
+        ...(body.replaceUnfinishedLiveBook !== undefined
+          ? { replaceUnfinishedLiveBook: body.replaceUnfinishedLiveBook }
+          : {}),
+        draft: body.draft,
+        // The name the admin gave in the dialog; the email when they gave none.
+        actor: { name: actorName || email, email },
+      },
+      deps,
+    );
+    if (res.status === 'dry-run')
+      throw new HttpError(409, 'the medicoach connection is not configured here (dry run)', {
+        code: 'medicoach_not_configured',
+      });
+    outcome = res.data;
+  } catch (err) {
+    // A definite refusal changed nothing in medicoach, and the dialog may resend the same key
+    // with an edited card: drop the snapshot so that attempt reads "before" afresh. Kept when
+    // the outcome is unknown (5xx, unreachable) or the key is already bound to an applied
+    // correction (IDEMPOTENCY_KEY_REUSED): a retry of that one still needs the original.
+    if (err instanceof MedicoachCorrectionError && err.code !== 'IDEMPOTENCY_KEY_REUSED')
+      await repo
+        .deleteCorrectionIntent(ra.tenant, seriesId, fixtureId, body.idempotencyKey, intent.at)
+        .catch((e: unknown) => Sentry.captureException(e));
+    return correctionHttpError(err);
+  }
+  if (actorName) await rememberDisplayName(ra.sub, ra.email, actorName);
+  // The same bookkeeping the sync's reconcile sweep runs for an answer that never arrived
+  // (`recordAppliedCorrection`): the pending "confirmed for the admin" naming the EXACT result
+  // medicoach stamped (`result.recordedAt`), the once-only audit entry, the intent's open-index
+  // row cleared, and the confirmation applied at once if the cron already stored the result.
+  // A retry arms nothing new but finishes what the first attempt may not have; a replay, a
+  // retry or a refusal never records a second entry. The route is a `skip` in the registry, so
+  // the entry recorded here is the ONLY one the request writes.
+  await recordAppliedCorrection(
+    repo,
+    { tenant: ra.tenant, series, fixtureId, intent, outcome, correctedBy: ra.sub },
+    (record) => {
+      // The name given in the dialog rides along as self-reported: Activity labels the entry
+      // by the signed-in email and shows the name only as a secondary "Name given" line.
+      auditSet({ action: CORRECTION_AUDIT_ACTION, ...(actorName ? { actorName } : {}) });
+      record();
+    },
+  );
+  const syncQueued = await queueTenantSync(ra.tenant, 'result-correction');
+  return c.json({ ok: true, corrected: outcome, syncQueued } satisfies ResultCorrectionResponse);
+});
+
+/**
+ * Keep the name an admin gave in the correction dialog on their profile (`displayName`), so the
+ * next correction prefills it (GET /me). Best effort, after medicoach accepted the correction: a
+ * failure only means the name is asked for again. Written only when it differs.
+ *
+ * A missing profile is created (membership-less, holding the name) ONLY on the offline stack
+ * (`LOCAL_AUTH=1`), whose dev-auth identities no invite ever wrote. Anywhere else a missing
+ * profile means the user was offboarded while their token was still valid: nothing is created,
+ * and only a breadcrumb (no name, no email) records the skip. Exported for its tests.
+ */
+export async function rememberDisplayName(sub: string, email: string, displayName: string) {
+  try {
+    const user = await repo.getUser(sub);
+    if (user?.displayName === displayName) return;
+    const createAs = process.env.LOCAL_AUTH === '1' ? { email } : undefined;
+    const saved = await repo.setUserDisplayName(sub, displayName, createAs);
+    if (!saved)
+      Sentry.addBreadcrumb({
+        category: 'result-correction',
+        message: 'display name not saved: no profile (offboarded)',
+        level: 'info',
+      });
+  } catch (err) {
+    Sentry.captureException(err);
+  }
+}
 
 /**
  * Audit a result confirmation (target `fixture-result`, id `<seriesId>#<fixtureId>`, labelled
@@ -16336,13 +16695,12 @@ app.post('/platform/tenants/:slug/reps', async (c) => {
     invitedBy: prior?.invitedBy ?? auth.email,
   };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
-    ...(existing?.cell ? { cell: existing.cell } : {}),
-    ...(existing?.name ? { name: existing.name } : {}),
   };
   // adminCount delta is always 0 — a rep invite never touches the admin tier (the
   // admin-membership 409 above is what stops a silent demote, not a delta of -1 here).
@@ -17019,13 +17377,12 @@ app.post('/admin/users', async (c) => {
     invitedBy: prior?.invitedBy ?? ra.email,
   };
   const next: UserProfile = {
+    // The rest of the profile (displayName, lastLoginAt …) is kept as it was.
+    ...existing,
     sub,
     email,
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
-    ...(existing?.lastLoginAt ? { lastLoginAt: existing.lastLoginAt } : {}),
-    ...(existing?.cell ? { cell: existing.cell } : {}),
-    ...(existing?.name ? { name: existing.name } : {}),
   };
 
   // adminCount delta = the admin-tier transition for this tenant: +1 when becoming an
@@ -18909,7 +19266,9 @@ app.onError((err, c) => {
   // Unexpected (non-HttpError) → report. Tenant/user/role were tagged in authenticate.
   // No-op when Sentry was not initialised (no DSN). 4xx HttpErrors are intentionally
   // excluded above so expected validation/auth failures don't create noise.
-  Sentry.captureException(err);
+  // A 500 is our failure: always error level (the web app's unexplained-code reports are the
+  // warnings).
+  Sentry.captureException(err, { level: 'error' });
   console.error('unhandled error', err);
   return c.json({ error: 'internal error' }, 500);
 });

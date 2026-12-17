@@ -830,3 +830,171 @@ export const FixtureSquadResponseSchema = z.object({
   reason: z.enum(['stale', 'fixture-unmapped', 'scoring-started']).optional(),
 });
 export type FixtureSquadResponse = z.infer<typeof FixtureSquadResponseSchema>;
+
+/* ─────────────────────────── §9 result corrections ─────────────────────────── */
+
+/**
+ * §9: a union admin corrects a fixture's result in smart club with medicoach's summary
+ * scorecard. Medicoach stays the owner: it validates the card, stores it as the confirmed
+ * summary and the corrected result reaches smart club through the normal pull. Same HMAC
+ * signing as every other endpoint.
+ *
+ *   GET  `${SUMMARY_CORRECTION_PATH_PREFIX}/<externalRef>/summary-correction?tenant=<t>` → prefill
+ *   POST `${SUMMARY_CORRECTION_PATH_PREFIX}/<externalRef>/summary-correction`             → submit
+ */
+export const SUMMARY_CORRECTION_PATH_PREFIX = '/integrations/smartclub/fixtures';
+
+/** The exact path (no query) of a §9 request for one fixture ref (URL-encoded). */
+export function summaryCorrectionPath(externalRef: string): string {
+  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${encodeURIComponent(externalRef)}/summary-correction`;
+}
+
+/**
+ * The exact path of the §9 reconcile POST for one fixture ref: asks whether a correction sent
+ * with an idempotency key was applied. It never applies anything.
+ */
+export function summaryCorrectionReconcilePath(externalRef: string): string {
+  return `${summaryCorrectionPath(externalRef)}/reconcile`;
+}
+
+/** The exact path + query of a §9 GET (signed as sent). */
+export function summaryCorrectionPathAndQuery(externalRef: string, tenant: string): string {
+  return `${summaryCorrectionPath(externalRef)}?${new URLSearchParams({ tenant }).toString()}`;
+}
+
+export type {
+  CorrectedResult,
+  CorrectionOrigin,
+  CorrectionWindow,
+  MedicoachCorrectionErrorCode,
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+} from './result-correction-types.js';
+
+const CorrectionWindowSchema = z.object({
+  opensAt: z.string().nullable(),
+  closesAt: z.string().nullable(),
+  open: z.boolean(),
+});
+
+/** §9 GET `data`. The draft is medicoach's `SummaryDraftCard`, opaque to smart club. */
+export const CorrectionPrefillSchema = z.object({
+  externalRef: z.string(),
+  fixture: z.object({
+    date: z.string().nullable(),
+    homeName: z.string(),
+    awayName: z.string(),
+    competitionName: z.string().nullable(),
+  }),
+  window: CorrectionWindowSchema,
+  scoringSide: z.enum(['home', 'away']),
+  sides: z.object({ us: z.string(), them: z.string() }),
+  competitionOversPerSide: z.number().int().positive().nullable(),
+  roster: z.array(z.object({ id: z.string(), name: z.string() })),
+  draft: z.unknown(),
+  rev: z.number().int().nonnegative(),
+  /** The live book's revision at read time; null when the fixture has no ball-by-ball book. */
+  liveRev: z.number().int().nonnegative().nullable(),
+  origin: z.enum(['summary', 'live', 'manual', 'none']),
+  openScorerDraft: z.boolean(),
+  overridden: z.boolean(),
+  /**
+   * The office's ruling in force, or null. Additive (§9): an older medicoach leaves it out, read
+   * as null.
+   */
+  override: z
+    .object({
+      summary: z.string().nullable(),
+      note: z.string().nullable(),
+      at: z.string(),
+      by: z.string().nullable(),
+    })
+    .nullable()
+    .default(null),
+  /** Locked without a ruling: confirming unlocks it. Additive (§9): absent ⇒ false. */
+  staleLock: z.boolean().default(false),
+  /** A scorer is still scoring the live book (server clock). Additive (§9): absent ⇒ false. */
+  liveInProgress: z.boolean().default(false),
+  /** When medicoach last saved the live book (ISO). Additive (§9): absent ⇒ null. */
+  lastBallAt: z.string().nullable().default(null),
+  /**
+   * The live book was never finished and is idle (not `liveInProgress`): replacing it needs
+   * `replaceUnfinishedLiveBook`. Additive (§9): absent ⇒ false.
+   */
+  liveUnfinished: z.boolean().default(false),
+  currentResult: z
+    .object({
+      summary: z.string(),
+      winner: z.enum(['home', 'away', 'tie', 'none']),
+      method: z.string(),
+    })
+    .nullable(),
+  validatorSha: z.string(),
+});
+
+/** §9 POST body. */
+export interface CorrectionSubmitRequest {
+  tenant: string;
+  rev: number;
+  /** The prefill's `liveRev`, echoed (balls scored since ⇒ 409 CRICKET_SUMMARY_REV_CONFLICT). */
+  liveRev?: number | null;
+  idempotencyKey: string;
+  overwriteScorerDraft?: boolean;
+  /** The admin consented to replacing an unfinished live book (else 409 LIVE_BOOK_UNFINISHED). */
+  replaceUnfinishedLiveBook?: boolean;
+  draft: unknown;
+  actor: { name: string; email: string };
+}
+
+/**
+ * A §9 idempotency key: a UUID, exactly as medicoach validates it (`z.string().uuid()`). The
+ * dialog mints one per opening with `crypto.randomUUID`.
+ */
+export const CorrectionIdempotencyKeySchema = z.string().uuid();
+
+/** §9 reconcile POST body. */
+export interface CorrectionReconcileRequest {
+  tenant: string;
+  idempotencyKey: string;
+}
+
+/** §9 POST `data`. */
+export const CorrectionOutcomeSchema = z.object({
+  confirmed: z.unknown(),
+  rev: z.number().int().nonnegative(),
+  resultText: z.string(),
+  previousResultText: z.string().nullable(),
+  result: z
+    .object({
+      recordedAt: z.string().datetime({ offset: true }),
+      homeScore: z.string().nullable(),
+      awayScore: z.string().nullable(),
+      winner: z.enum(['home', 'away', 'tie', 'none']).nullable(),
+      method: z.string().nullable(),
+      summary: z.string(),
+    })
+    .nullable(),
+  replay: z.boolean(),
+  /** Replay only, when the card has since been replaced: its rev now. Absent ⇒ null. */
+  currentRev: z.number().int().nonnegative().nullable().default(null),
+});
+
+/**
+ * §9 reconcile `data`: `applied: false` (nothing was applied with this key), or `applied: true`
+ * with exactly the POST's 200 data (a replay: `replay: true`). Medicoach has no in-flight state;
+ * `inFlight` is read defensively (default false).
+ */
+export const CorrectionReconcileSchema = z.union([
+  CorrectionOutcomeSchema.extend({ applied: z.literal(true) }),
+  z.object({ applied: z.literal(false), inFlight: z.boolean().default(false) }),
+]);
+
+/** Every §9 success is wrapped in `{ data }`. */
+export const CorrectionPrefillResponseSchema = z.object({ data: CorrectionPrefillSchema });
+export const CorrectionOutcomeResponseSchema = z.object({ data: CorrectionOutcomeSchema });
+export const CorrectionReconcileResponseSchema = z.object({ data: CorrectionReconcileSchema });
+
+/** A §9 error body: `{ error, code, ...extra }` (extras kept as sent). */
+export const CorrectionErrorSchema = z
+  .object({ error: z.string(), code: z.string() })
+  .passthrough();

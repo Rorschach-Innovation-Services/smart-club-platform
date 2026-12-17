@@ -102,6 +102,9 @@ import type {
   PostponementRequest,
   AuditPage,
   AuditEntryWithDetail,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
 } from './types';
 
 /**
@@ -1191,7 +1194,7 @@ export const confirmResult = (
   recordedAt: string,
   note?: string,
 ) =>
-  request<{ confirmedAt: string; confirmedBy: string }>(
+  request<{ confirmedAt: string; confirmedBy: string; confirmedByLabel: string }>(
     `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/confirm`,
     { method: 'POST', body: { recordedAt, ...(note ? { note } : {}) } },
   );
@@ -1200,6 +1203,29 @@ export const unconfirmResult = (seriesId: string, fixtureId: string) =>
     `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/confirm`,
     { method: 'DELETE' },
   );
+
+// ── Result correction (contract §9) ── the office corrects a recent result with medicoach's
+// summary scorecard. GET: medicoach's prefill; POST: the confirmed card (medicoach's refusals
+// pass through as ApiError with their code: CRICKET_SUMMARY_UNBALANCED carries `reconcile`,
+// CRICKET_SUMMARY_INVALID `problems`, CRICKET_SUMMARY_REV_CONFLICT `rev`/`liveRev`).
+const correctionPath = (seriesId: string, fixtureId: string) =>
+  `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result/correction`;
+/** The fixture's stored result, narrowly (null when none): what a correction's poll reads. */
+export const getFixtureResultStamp = (seriesId: string, fixtureId: string) =>
+  request<{ recordedAt: string; summary: string | null } | null>(
+    `/series/${encodeURIComponent(seriesId)}/fixtures/${encodeURIComponent(fixtureId)}/result`,
+  );
+export const getResultCorrection = (seriesId: string, fixtureId: string) =>
+  request<ResultCorrectionPrefill>(correctionPath(seriesId, fixtureId));
+export const submitResultCorrection = (
+  seriesId: string,
+  fixtureId: string,
+  body: ResultCorrectionSubmitBody,
+) =>
+  request<ResultCorrectionResponse>(correctionPath(seriesId, fixtureId), {
+    method: 'POST',
+    body,
+  });
 
 // ── Leagues & tournaments (ADR 0022) ── generated server-side; drafts via the series path.
 export type CompetitionSpecBody = Omit<CompetitionSpec, 'id'> & { id?: string };

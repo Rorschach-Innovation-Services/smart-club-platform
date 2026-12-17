@@ -912,6 +912,7 @@ export function Modal({
   dismissable = true,
   closeLabel = 'Close',
   confirmClose = false,
+  closeDisabled = false,
 }: {
   eyebrow?: ReactNode;
   title: ReactNode;
@@ -929,6 +930,11 @@ export function Modal({
   closeLabel?: string;
   /** True ⇒ the dialog holds unsaved input: closing asks before discarding it. */
   confirmClose?: boolean;
+  /**
+   * True ⇒ the dialog cannot be closed right now (a request it started is in flight): Escape,
+   * the backdrop and a `ModalCancelBtn` do nothing, and the × is disabled.
+   */
+  closeDisabled?: boolean;
 }) {
   const guardRef = useRef<(() => boolean) | null>(null);
   const [asking, setAsking] = useState(false);
@@ -942,6 +948,7 @@ export function Modal({
     if (back instanceof HTMLElement && back.isConnected) back.focus();
   };
   const requestClose = (viaEscape = false) => {
+    if (closeDisabled) return;
     if (guardRef.current?.()) return;
     if (!confirmClose) return onClose();
     if (viaEscape && askingNow) return stopAsking();
@@ -998,7 +1005,12 @@ export function Modal({
               {title}
             </div>
           </div>
-          <button className="task-modal-close" onClick={() => requestClose()} title={closeLabel}>
+          <button
+            className="task-modal-close"
+            onClick={() => requestClose()}
+            title={closeLabel}
+            disabled={closeDisabled}
+          >
             <Icon.X />
           </button>
         </div>

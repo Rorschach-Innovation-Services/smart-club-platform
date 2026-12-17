@@ -112,6 +112,11 @@ export interface UserProfile {
    */
   lastLoginAt?: string;
   /**
+   * The name the user goes by, as they typed it (trimmed, ≤ 80 chars, no control characters):
+   * sent to medicoach as the actor of a result correction. Absent until they give one.
+   */
+  displayName?: string;
+  /**
    * The user's own South African cell number (`+27821234567`), set and cleared only by the
    * user themself through `PUT /me/cell` and returned only on their own `GET /me`. Personal
    * data: used ONLY for the results-posts change alerts' WhatsApp leg (result-posts-watch.ts);
@@ -1513,8 +1518,105 @@ export interface ResultConfirmation {
   /** The `recordedAt` of the result that was checked. */
   recordedAt: string;
   confirmedAt: string;
+  /**
+   * Who confirmed it: the user's opaque id (their Cognito `sub`), never an email (ADR 0027,
+   * erasure). Shown through `confirmedByLabel`, resolved on read from the user's profile.
+   * Rows written before that hold an email (detected by `@`); `former-staff` marks one the
+   * backfill could not map to an account.
+   */
   confirmedBy: string;
   note?: string;
+}
+
+/**
+ * A result correction smart club sent to medicoach (contract §9), waiting to confirm the
+ * corrected result for the admin once the sync brings it in (RESULTCORR#). One per fixture;
+ * the newest correction replaces it. See `medicoach-sync/correction-confirm.ts`.
+ */
+export interface PendingCorrectionConfirmation {
+  seriesId: string;
+  fixtureId: string;
+  /** The correction's idempotency key: a retry of the same correction is recognised by it. */
+  idempotencyKey: string;
+  /** When medicoach accepted the correction (smart club's clock). */
+  correctedAt: string;
+  /**
+   * When this row was written (smart club's clock). The garbage-collection age is counted from
+   * it, not from `correctedAt`: the reconcile sweep can write a row long after the correction
+   * (it passes the intent's `at`). Absent on rows written before it existed (`correctedAt` then).
+   */
+  writtenAt?: string;
+  /**
+   * The admin who corrected it: their opaque id (Cognito `sub`), the confirmation's
+   * `confirmedBy`. Rows written before ADR 0027's erasure decision hold an email.
+   */
+  correctedBy: string;
+  /**
+   * The `recordedAt` medicoach stamped on the corrected result (its §9 answer's
+   * `result.recordedAt`, canonical spelling). ONLY a stored result with exactly this stamp is
+   * confirmed for the admin; any other result (a scorer's, say) stays unconfirmed.
+   */
+  expectedRecordedAt: string;
+  /** Medicoach's result text for the corrected card. */
+  resultText: string;
+  /**
+   * The corrected result as medicoach answered it (scores, winner, method, line). While the row
+   * is unapplied (the sync has not stored it yet), the NEXT correction's audit "before" is this,
+   * not the stale result smart club still holds. Absent on rows written before it was stored.
+   */
+  result?: {
+    homeScore: string | null;
+    awayScore: string | null;
+    winner: string | null;
+    method: string | null;
+    summary: string | null;
+  };
+  /** Set once the corrected result landed and was confirmed (the item is kept as the marker). */
+  appliedAt?: string;
+  /** `recordedAt` of the result it confirmed. */
+  appliedRecordedAt?: string;
+  /** Set once the correction route audited it: a retry audits only while this is unset. */
+  auditedAt?: string;
+}
+
+/**
+ * The result smart club held before a correction was sent to medicoach (contract §9), stored
+ * per idempotency key BEFORE the call. A retry with the same key reuses it, so the audit's
+ * "before" is the original result even when the cron stored the corrected one in between.
+ * Garbage-collected by DynamoDB TTL (`expiresAt`, 30 days: medicoach's idempotency binding).
+ */
+export interface CorrectionIntent {
+  seriesId: string;
+  fixtureId: string;
+  idempotencyKey: string;
+  /** null: smart club held no result for the fixture. */
+  before: {
+    homeScore: string | null;
+    awayScore: string | null;
+    winner: string | null;
+    method: string | null;
+    summary: string | null;
+    recordedAt: string | null;
+  } | null;
+  /** When the snapshot was taken (ISO). */
+  at: string;
+  /**
+   * The admin who sent it, for the reconcile sweep (`correction-sweep.ts`): when the answer
+   * was lost and nobody retried, the sweep records the correction in THEIR name. Holds an
+   * email (personal data): it expires with the snapshot (30 days, DynamoDB TTL). Absent on
+   * snapshots written before the sweep existed; those are never reconciled.
+   */
+  actor?: CorrectionIntentActor;
+}
+
+/** Who sent a correction, as its intent snapshot keeps it (see `CorrectionIntent.actor`). */
+export interface CorrectionIntentActor {
+  sub: string;
+  email: string;
+  /** The name they gave in the dialog (self-reported), if any. */
+  name?: string;
+  role?: string;
+  operator?: boolean;
 }
 
 /**
@@ -1662,7 +1764,17 @@ export interface FixtureResultView {
   medicoachMatchUrl: string | null;
   play: ResultPlay | null;
   /** The office's confirmation of THIS result, or null (none, or it confirmed an older one). */
-  confirmation: { confirmedAt: string; confirmedBy: string; note?: string } | null;
+  confirmation: {
+    confirmedAt: string;
+    /** The confirmer's opaque id (an email on rows written before ADR 0027's decision). */
+    confirmedBy: string;
+    /**
+     * Who confirmed it, for display: their profile's `displayName`, else their email;
+     * "Former staff member" when no profile is left. Resolved on read (GET /series).
+     */
+    confirmedByLabel: string;
+    note?: string;
+  } | null;
   /** True when the office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed: boolean;
 }
@@ -2330,6 +2442,8 @@ export interface AuditActor {
   key: string;
   sub?: string;
   email?: string;
+  /** The name the person gave for this change (a result correction's "Your name"), if any. */
+  name?: string;
   role?: string;
   /** True when the signed-in user holds the platform operator membership. */
   operator?: boolean;

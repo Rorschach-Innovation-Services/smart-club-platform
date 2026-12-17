@@ -82,6 +82,20 @@ export type {
   Scorer,
   ScorerRef,
 } from '../packages/engine/src/umpires';
+// Result corrections (contract §9): the API's own import-free type module, shared as-is.
+export type {
+  CorrectedResult,
+  CorrectionOrigin,
+  CorrectionOverride,
+  CorrectionWindow,
+  MedicoachCorrectionErrorCode,
+  ResultCorrectionErrorBody,
+  ResultCorrectionOutcome,
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+  SmartClubCorrectionErrorCode,
+} from '../packages/api/src/result-correction-types';
 // Captain's reports — the rating rules/shapes live in the engine; the stored report view is
 // what the API's club/admin/link routes return (recipient's opaque id stripped, late derived).
 export type { ReportUmpireEntry, AppointedUmpire } from '../packages/engine/src/captainsReport';
@@ -286,6 +300,8 @@ export interface UserProfile {
   onboardingSeen: Record<string, boolean>;
   /** First-ever sign-in (ISO). Absent ⇒ invited but never signed in ('pending'). */
   lastLoginAt?: string;
+  /** The name they go by (≤ 80 chars): the actor medicoach shows for a result correction. */
+  displayName?: string;
   /**
    * The user's own cell (`+27821234567`), set via PUT /me/cell; only on their own GET /me.
    * Used only for the results-posts change alerts on WhatsApp.
@@ -1820,6 +1836,8 @@ export interface AuditActor {
   sub?: string;
   /** Snapshot at the time of the change. */
   email?: string;
+  /** The name the person gave for this change (a result correction's "Your name"), if any. */
+  name?: string;
   role?: string;
   /** Held the platform operator membership. */
   operator?: boolean;

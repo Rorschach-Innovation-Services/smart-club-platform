@@ -6,3 +6,5 @@ public
 # Shared with the medicoach repo byte-for-byte (sync contract v1) — never reformat.
 docs/integrations/medicoach-sync-examples
 docs/integrations/medicoach-sync-contract.md
+# Generated: medicoach summary validator (npm run vendor:mc-summary) — never reformat.
+src/vendor

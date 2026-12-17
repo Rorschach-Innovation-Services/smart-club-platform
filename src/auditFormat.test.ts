@@ -84,6 +84,34 @@ describe('auditActionSentence', () => {
 });
 
 describe('auditActorDisplay', () => {
+  it('a typed name never leads: the signed-in email is the label, the name a self-reported line', () => {
+    const who = auditActorDisplay({
+      kind: 'user',
+      key: 's1',
+      email: 'office@union.test',
+      name: 'Thandi Mokoena',
+      via: 'console',
+    });
+    expect(who.label).toBe('office@union.test');
+    expect(who.nameGiven).toBe('Name given: “Thandi Mokoena”');
+    // A name posing as someone else stays in the self-reported line, under the real email.
+    const spoof = auditActorDisplay({
+      kind: 'user',
+      key: 's1',
+      email: 'office@union.test',
+      name: 'ceo@club.org (ceo@club.org)',
+      via: 'console',
+    });
+    expect(spoof.label).toBe('office@union.test');
+    expect(spoof.nameGiven).toBe('Name given: “ceo@club.org (ceo@club.org)”');
+  });
+
+  it('a name without an email is never shown', () => {
+    const who = auditActorDisplay({ kind: 'user', key: 's1', name: 'Thandi', via: 'console' });
+    expect(who.label).toBe('Unknown person');
+    expect(who.nameGiven).toBeUndefined();
+  });
+
   it('shows a signed-in person by email, flagging operators', () => {
     expect(
       auditActorDisplay({ kind: 'user', key: 's1', email: 'ann@x.org', via: 'console' }),
@@ -100,6 +128,16 @@ describe('auditActorDisplay', () => {
     expect(auditActorDisplay({ kind: 'user', key: 's3', via: 'console' }).label).toBe(
       'Unknown person',
     );
+  });
+
+  it('a correction the sync recorded later is still the admin, with a note saying so', () => {
+    expect(
+      auditActorDisplay({ kind: 'user', key: 's1', email: 'ann@x.org', via: 'reconcile' }),
+    ).toEqual({
+      label: 'ann@x.org',
+      operator: false,
+      detail: 'Recorded later by the Medicoach sync',
+    });
   });
 
   it('describes a link actor by who the link was for', () => {

@@ -13,6 +13,7 @@ import { isExcludedLeagueKey } from '../medicoach-export-build.js';
 import { isRecipeKnockoutSeries } from '../medicoach-bundle.js';
 import { httpUrlOrNull } from '../medicoach-sync-contract.js';
 import { recipesForTenant } from '../medicoach-recipes/index.js';
+import { confirmerLabel, type ConfirmerDisplays } from '../confirmer-label.js';
 import type {
   FixtureResultView,
   ResultConfirmation,
@@ -24,14 +25,26 @@ import type {
 /** Fixture keys GET /series adds that are never stored on the series item. */
 export const RESPONSE_ONLY_FIXTURE_KEYS = ['result', 'syncMapped'] as const;
 
+export {
+  FORMER_STAFF,
+  FORMER_STAFF_LABEL,
+  UNRESOLVED_CONFIRMER_LABEL,
+  confirmerIds,
+  confirmerLabel,
+  type ConfirmerDisplays,
+} from '../confirmer-label.js';
+
 /**
  * The public view of a stored result: scores, the medicoach link, ground time/balls and the
  * office's confirmation — nothing personal. A confirmation counts only for the exact result
  * it checked (same `recordedAt`); one for an earlier result reads as `changedSinceConfirmed`.
+ * `users` labels the confirmer (`confirmedByLabel`, the profile's email); an id with no profile
+ * reads "Former staff member", and `null` (the profiles could not be read) reads "Admin".
  */
 export function toResultView(
   r: StoredFixtureResult,
   conf?: ResultConfirmation | null,
+  users?: ConfirmerDisplays | null,
 ): FixtureResultView | null {
   if (r.cleared || !r.recordedAt) return null;
   const current = !!conf && conf.recordedAt === r.recordedAt;
@@ -50,6 +63,7 @@ export function toResultView(
       ? {
           confirmedAt: conf!.confirmedAt,
           confirmedBy: conf!.confirmedBy,
+          confirmedByLabel: confirmerLabel(conf!.confirmedBy, users),
           ...(conf!.note ? { note: conf!.note } : {}),
         }
       : null,
@@ -84,11 +98,12 @@ export function joinFixtureResults(
   results: StoredFixtureResult[],
   mapped?: (s: Series) => boolean,
   confirmations: ResultConfirmation[] = [],
+  users?: ConfirmerDisplays | null,
 ): Series[] {
   const confs = new Map(confirmations.map((c) => [`${c.seriesId}#${c.fixtureId}`, c]));
   const byKey = new Map<string, FixtureResultView>();
   for (const r of results) {
-    const view = toResultView(r, confs.get(`${r.seriesId}#${r.fixtureId}`));
+    const view = toResultView(r, confs.get(`${r.seriesId}#${r.fixtureId}`), users);
     if (view) byKey.set(`${r.seriesId}#${r.fixtureId}`, view);
   }
   if (!byKey.size && !mapped) return series;

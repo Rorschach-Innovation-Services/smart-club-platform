@@ -11,9 +11,22 @@
  * scorers, confirm the result — through the same server paths as the series editor
  * (FixtureManage.tsx). Seasons, stages, allocation and release stay in Leagues & tournaments.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ApiError, type OfficialsNotifyStatusRow } from './api';
-import { Btn } from './atoms';
+import type {
+  ResultCorrectionPrefill,
+  ResultCorrectionResponse,
+  ResultCorrectionSubmitBody,
+} from './types';
+import { ErrorBoundary } from 'react-error-boundary';
+import { correctionWindowOpen } from './result-correction/window';
+import { resultReached } from './result-correction/poll';
+import { isChunkLoadError, lazyWithRetry, pageReload } from './lazy-retry';
+// Types only: the dialog's code stays in its lazy chunk.
+import type { CorrectResultDialogProps } from './result-correction/CorrectResultDialog';
+import type { SummaryDraftCard } from './vendor/medicoach-cricket-summary';
+import { Btn, Modal } from './atoms';
+import { Sentry } from './sentry';
 import {
   FixtureEditDialog,
   OfficialsDialog,
@@ -29,6 +42,7 @@ import {
   HEAVY_WEEK_GAMES,
   ISSUES,
   RESTED_DAYS,
+  confirmerShort,
   filterRows,
   groundUsage,
   inWeek,
@@ -41,6 +55,17 @@ import {
   type IssueKey,
 } from './fixture-index';
 import { WeekNav, defaultWeekend } from './WeekNav';
+
+// The correction editor carries medicoach's vendored validator: loaded only when opened. A
+// failed load is retried once (lazyWithRetry); a module without the component (`m` or its
+// export undefined) is a chunk error too, never a TypeError.
+const CorrectResultDialog = lazyWithRetry<CorrectResultDialogProps>(() =>
+  import('./result-correction/CorrectResultDialog').then(
+    (m: Partial<typeof import('./result-correction/CorrectResultDialog')> | undefined) => ({
+      default: m?.CorrectResultDialog,
+    }),
+  ),
+);
 
 const fmtDay = (d: string, opts: Intl.DateTimeFormatOptions) =>
   new Date(`${d}T00:00:00Z`).toLocaleDateString('en-GB', { ...opts, timeZone: 'UTC' });
@@ -85,6 +110,42 @@ export interface HubManage {
   toast?: (message: string, tone?: string) => void;
   /** The series' appointment-notice ledger (badges on the officials dialog's chips). */
   loadNotifyStatus?: (seriesId: string) => Promise<{ rows: OfficialsNotifyStatusRow[] }>;
+  /**
+   * Result correction with medicoach's summary scorecard (contract §9). Union admins only:
+   * absent ⇒ no "Correct result" anywhere.
+   */
+  onLoadCorrection?: (seriesId: string, fixtureId: string) => Promise<ResultCorrectionPrefill>;
+  onSubmitCorrection?: (
+    seriesId: string,
+    fixtureId: string,
+    body: ResultCorrectionSubmitBody,
+  ) => Promise<ResultCorrectionResponse>;
+  /** The signed-in admin's saved display name: prefills the correction's "Your name". */
+  myDisplayName?: string;
+  /**
+   * Corrections medicoach confirmed whose result had not reached smart club when the Results
+   * tab stopped polling: `<seriesId>:<fixtureId>` → the `recordedAt` medicoach stamped. The card
+   * says so (with "Sync now") until a result with that stamp is shown.
+   */
+  correctionsAwaitingSync?: Record<string, string>;
+  /** Pull from medicoach now (the medicoach page's "Sync now"); admins only. */
+  onSyncNow?: () => Promise<unknown>;
+}
+
+/**
+ * "Correct result" is offered for a fixture medicoach keeps the result of, from its match day
+ * until 7 days after (SAST) — the same window the API and medicoach enforce. Decided from the
+ * row alone: nothing is fetched per card.
+ */
+export function canCorrectResult(r: FixtureRow, manage?: HubManage, now: number = Date.now()) {
+  return (
+    !!manage?.onLoadCorrection &&
+    !!manage.onSubmitCorrection &&
+    r.syncMapped &&
+    r.state !== 'postponed' &&
+    r.state !== 'cancelled' &&
+    correctionWindowOpen(r.date, now, r.dateTbc === true)
+  );
 }
 
 export interface HubProps {
@@ -159,12 +220,100 @@ type Dialog =
   | { kind: 'add'; seriesId?: string }
   | { kind: 'edit'; row: FixtureRow }
   | { kind: 'remove'; row: FixtureRow }
-  | { kind: 'umpires' | 'scorers'; row: FixtureRow };
+  | { kind: 'umpires' | 'scorers'; row: FixtureRow }
+  /** `enter`: the row has no result yet ("Result missing"); `correct`: it has one. */
+  | { kind: 'correct-result'; row: FixtureRow; mode: 'enter' | 'correct' };
+
+/**
+ * Shown in place of the correction dialog when it crashed, or when its code could not be loaded
+ * even after a retry (`chunk`): the Results view stays up and nothing was sent. A crash offers
+ * "Try again" (reopens the dialog with the figures entered). A chunk that still won't load means
+ * Smart Club was updated under the open page: "Reload page" (the user's choice, never automatic).
+ */
+function CorrectionCrashed({
+  title,
+  eyebrow,
+  kept,
+  chunk = false,
+  onClose,
+  onRetry,
+}: {
+  title: string;
+  eyebrow?: string;
+  kept: boolean;
+  chunk?: boolean;
+  onClose: () => void;
+  onRetry: () => void;
+}) {
+  return (
+    <Modal eyebrow={eyebrow ?? 'Results'} title={title} maxWidth={560} onClose={onClose}>
+      <div className="insights-callout alert" role="alert" data-testid="rc-crashed">
+        {chunk
+          ? 'Smart Club was updated — reload the page to continue. Nothing was sent to Medicoach.'
+          : `Something went wrong in the correction editor. Nothing was sent to Medicoach${
+              kept ? ', and the figures you entered are kept — Try again reopens them' : ''
+            }.`}
+      </div>
+      <div className="fm-actions">
+        <Btn tone="outline" type="button" onClick={onClose}>
+          Close
+        </Btn>
+        {chunk ? (
+          <Btn tone="ink" type="button" onClick={() => pageReload.reload()}>
+            Reload page
+          </Btn>
+        ) : (
+          <Btn tone="ink" type="button" onClick={onRetry}>
+            Try again
+          </Btn>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** "Saved in Medicoach" on a card whose correction has not synced back yet, with Sync now. */
+function CorrectionAwaitingSync({ onSyncNow }: { onSyncNow?: () => Promise<unknown> }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  return (
+    <div className="fh-changed fh-awaiting" role="status" data-testid="rc-awaiting-sync">
+      <span>Saved in Medicoach — Smart Club will show it within a few minutes.</span>
+      {onSyncNow && (
+        <button
+          type="button"
+          className="fh-link"
+          disabled={busy}
+          onClick={async () => {
+            setBusy(true);
+            setFailed(false);
+            try {
+              await onSyncNow();
+            } catch {
+              setFailed(true);
+            } finally {
+              setBusy(false);
+            }
+          }}
+        >
+          {busy ? 'Syncing…' : 'Sync now'}
+        </button>
+      )}
+      {failed && <span> The sync didn&rsquo;t finish — try again in a minute.</span>}
+    </div>
+  );
+}
 
 /** The dialogs a hub view opens, and the one that's open. */
 function useDialogs(rows: FixtureRow[], manage?: HubManage) {
   const [open, setOpen] = useState<Dialog | null>(null);
-  const close = () => setOpen(null);
+  // The correction draft as last edited: survives a crash of the dialog (see CorrectionCrashed).
+  const correctionStash = useRef<SummaryDraftCard | null>(null);
+  const [correctionTry, setCorrectionTry] = useState(0);
+  const close = () => {
+    correctionStash.current = null;
+    setOpen(null);
+  };
   const saved = (m: string) => manage?.toast?.(m);
   let node: ReactNode = null;
   if (open && manage) {
@@ -182,7 +331,85 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           onSaved={saved}
         />
       );
-    else if (open.kind === 'remove')
+    else if (
+      open.kind === 'correct-result' &&
+      manage.onLoadCorrection &&
+      manage.onSubmitCorrection
+    ) {
+      const title = `${open.mode === 'enter' ? 'Enter result' : 'Correct result'} · ${open.row.home} v ${open.row.away}`;
+      node = (
+        // A crash in the editor must never take the Results view down with it.
+        <ErrorBoundary
+          key={correctionTry}
+          onError={(e) =>
+            Sentry.captureException(e, {
+              tags: {
+                feature: 'result-correction',
+                // A chunk that failed to load (a network blip, a deploy) is not a code crash.
+                crash: isChunkLoadError(e) ? 'chunk-load' : 'dialog',
+              },
+            })
+          }
+          fallbackRender={({ error }) => (
+            <CorrectionCrashed
+              title={title}
+              eyebrow={open.row.seriesName}
+              kept={!!correctionStash.current}
+              chunk={isChunkLoadError(error)}
+              onClose={() => {
+                // Opening it again later imports the editor afresh.
+                CorrectResultDialog.retry();
+                close();
+              }}
+              onRetry={() => {
+                // A chunk that failed to load is imported afresh by the remount.
+                CorrectResultDialog.retry();
+                setCorrectionTry((n) => n + 1);
+              }}
+            />
+          )}
+        >
+          <Suspense
+            fallback={
+              // The editor's code is still loading: the dialog's shell, not a blank screen.
+              <Modal
+                eyebrow={open.row.seriesName ?? 'Results'}
+                title={title}
+                maxWidth={560}
+                onClose={close}
+              >
+                <p className="fm-lead" role="status" data-testid="rc-chunk-loading">
+                  Loading…
+                </p>
+              </Modal>
+            }
+          >
+            <CorrectResultDialog
+              mode={open.mode}
+              seriesId={open.row.seriesId}
+              fixtureId={open.row.fixtureId}
+              matchLabel={`${open.row.home} v ${open.row.away}`}
+              seriesName={open.row.seriesName}
+              load={manage.onLoadCorrection}
+              submit={manage.onSubmitCorrection}
+              onClose={close}
+              // The line medicoach stores (the dialog's summaryWireResult); its own answer if none.
+              onCorrected={(res, summary) =>
+                saved(
+                  `Result corrected — ${summary ?? res.corrected.resultText}` +
+                    // A replay whose card a scorer has since replaced (§9 currentRev).
+                    (res.corrected.currentRev != null
+                      ? '. A newer version has since been saved in Medicoach'
+                      : ''),
+                )
+              }
+              defaultActorName={manage.myDisplayName}
+              stash={correctionStash}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      );
+    } else if (open.kind === 'remove')
       node = (
         <RemoveFixtureDialog
           row={open.row}
@@ -191,7 +418,7 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
           onSaved={saved}
         />
       );
-    else {
+    else if (open.kind === 'umpires' || open.kind === 'scorers') {
       const r = open.row;
       const isUmp = open.kind === 'umpires';
       const sameDay = rows.filter((x) => x.date === r.date && x.key !== r.key);
@@ -230,7 +457,7 @@ function ConfirmControl({ r, manage }: { r: FixtureRow; manage?: HubManage }) {
   if (conf)
     return (
       <span className="fh-confirmed" title={conf.note ?? undefined}>
-        ✓ Confirmed by {conf.confirmedBy.split('@')[0]} · {stamp(conf.confirmedAt)}
+        ✓ Confirmed by {confirmerShort(conf)} · {stamp(conf.confirmedAt)}
         {manage.onUnconfirmResult && (
           <button
             className="fh-link"
@@ -318,6 +545,7 @@ function MoreMenu({
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent | KeyboardEvent) => {
@@ -336,6 +564,7 @@ function MoreMenu({
   return (
     <span className="fh-more-menu" ref={ref}>
       <button
+        ref={trigger}
         className="fh-icon-btn"
         aria-haspopup="menu"
         aria-expanded={open}
@@ -352,6 +581,9 @@ function MoreMenu({
               role="menuitem"
               className={tone ?? ''}
               onClick={() => {
+                // The item goes with the menu: the "⋯" button holds focus while an action's
+                // dialog is open, so the dialog hands focus back to it when it closes.
+                trigger.current?.focus();
                 setOpen(false);
                 run();
               }}
@@ -371,11 +603,14 @@ function RowActions({
   onOpenSeries,
   manage,
   onDialog,
+  correctable = false,
 }: {
   r: FixtureRow;
   onOpenSeries: (id: string) => void;
   manage?: HubManage;
   onDialog: (d: Dialog) => void;
+  /** Offer "Correct result" in the menu (Results cards inside the correction window). */
+  correctable?: boolean;
 }) {
   const label = `${r.home} v ${r.away}`;
   if (!manage)
@@ -402,6 +637,14 @@ function RowActions({
       <MoreMenu
         label={`More for ${label}`}
         items={[
+          ...(correctable
+            ? ([
+                [
+                  'Correct result',
+                  () => onDialog({ kind: 'correct-result', row: r, mode: 'correct' }),
+                ],
+              ] as Array<[string, () => void]>)
+            : []),
           [`Open ${r.seriesName}`, () => onOpenSeries(r.seriesId)],
           [`Remove ${label}`, () => onDialog({ kind: 'remove', row: r }), 'danger'],
         ]}
@@ -504,6 +747,7 @@ function FixtureLine({
   showDate,
   manage,
   onDialog,
+  offerCorrection = false,
   highlight,
 }: {
   r: FixtureRow;
@@ -511,6 +755,8 @@ function FixtureLine({
   showDate?: boolean;
   manage?: HubManage;
   onDialog: (d: Dialog) => void;
+  /** "Result missing": offer entering the result through a correction (window permitting). */
+  offerCorrection?: boolean;
   /** Landed on from a deep link: marked briefly and focusable. */
   highlight?: boolean;
 }) {
@@ -547,6 +793,16 @@ function FixtureLine({
           )}
         />
         <ConfirmControl r={r} manage={manage} />
+        {offerCorrection && canCorrectResult(r, manage) && (
+          <Btn
+            tone="outline"
+            size="sm"
+            aria-label={`Enter the result of ${r.home} v ${r.away}`}
+            onClick={() => onDialog({ kind: 'correct-result', row: r, mode: 'enter' })}
+          >
+            Enter result
+          </Btn>
+        )}
       </div>
     </li>
   );
@@ -978,8 +1234,10 @@ export function AllFixturesView({ rows, today, onOpenSeries, series, clubs, mana
 
 /* ─── Results ─── */
 
+// `live` is any result scored in medicoach's scorer (ball by ball or a summary card), not
+// the live feed: say where it was scored, not how.
 const SOURCE: Record<string, string> = {
-  live: 'Live scored',
+  live: 'Scored in Medicoach',
   manual: 'Entered',
   import: 'Imported',
 };
@@ -996,6 +1254,7 @@ function ResultCard({
   onDialog: (d: Dialog) => void;
 }) {
   const p = r.result?.play;
+  const awaitingStamp = manage?.correctionsAwaitingSync?.[`${r.seriesId}:${r.fixtureId}`];
   const mins =
     p?.startedAt && p.endedAt
       ? Math.round((Date.parse(p.endedAt) - Date.parse(p.startedAt)) / 60_000)
@@ -1023,7 +1282,16 @@ function ResultCard({
             Medicoach changed this result after it was confirmed — check it again.
           </div>
         )}
-        <RowActions r={r} onOpenSeries={onOpenSeries} manage={manage} onDialog={onDialog} />
+        {awaitingStamp && !resultReached(r.result?.recordedAt, awaitingStamp) && (
+          <CorrectionAwaitingSync onSyncNow={manage?.onSyncNow} />
+        )}
+        <RowActions
+          r={r}
+          onOpenSeries={onOpenSeries}
+          manage={manage}
+          onDialog={onDialog}
+          correctable={canCorrectResult(r, manage)}
+        />
       </div>
       <div className="fh-result-side">
         <ConfirmControl r={r} manage={manage} />
@@ -1089,6 +1357,7 @@ export function ResultsView({ rows, onOpenSeries, series, manage }: HubProps) {
                   showDate
                   manage={manage}
                   onDialog={dialogs.open}
+                  offerCorrection
                 />
               ))}
             </ul>

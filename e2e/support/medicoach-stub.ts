@@ -3,8 +3,10 @@ import {
   CHANGES_PATH,
   LIVE_PATH,
   MATCHES_PATH,
+  SUMMARY_CORRECTION_PATH_PREFIX,
   verifySignature,
   type FixtureChange,
+  type SyncResult,
 } from '../../packages/api/src/medicoach-sync-contract';
 import type { InningsScorecardWire } from '../../packages/api/src/medicoach-sync-contract';
 
@@ -17,6 +19,10 @@ import type { InningsScorecardWire } from '../../packages/api/src/medicoach-sync
  *   GET /integrations/smartclub/changes?tenant=&since=&limit=   an incremental, paged feed
  *   GET /integrations/smartclub/matches/:id/scorecard?…         one match's scorecard (or 404)
  *   GET /integrations/smartclub/live?tenant=&date=              no live matches
+ *   GET  …/fixtures/:ref/summary-correction?tenant=            §9 prefill (when one is set)
+ *   POST …/fixtures/:ref/summary-correction                    §9 submit: answers the set
+ *        result and publishes it on the feed, as medicoach's own confirm would
+ *   POST …/fixtures/:ref/summary-correction/reconcile          §9 reconcile: `applied: false`
  *
  * Its state is changed while it runs through an unsigned control API on the same port
  * (`/__stub/…`, loopback only), so specs in Playwright workers can drive it while the server
@@ -29,6 +35,9 @@ import type { InningsScorecardWire } from '../../packages/api/src/medicoach-sync
  *   POST /__stub/delay        { changesMs?, scorecardMs? }
  *   POST /__stub/page-size    { size | null }            cap a /changes page (forces paging)
  *   GET  /__stub/requests                    what the API asked for, and whether it was signed
+ *   PUT  /__stub/correction   { ref, prefill, result }   arm §9 for a fixture: the GET's `data`
+ *        and the corrected result (scores, winner, method, summary) the POST applies
+ *   GET  /__stub/corrections                 the §9 POST bodies received
  *
  * The feed is incremental like medicoach's: every publish gets the next sequence number; the
  * cursor is `stub-<seq>` and a pull returns the changes after it. Sequence numbers start at the
@@ -54,6 +63,15 @@ export interface StubRequestLog {
   status: number;
 }
 
+/** A §9 correction armed for one fixture ref (PUT /__stub/correction). */
+export interface StubCorrection {
+  ref: string;
+  /** The GET's `data` (a ResultCorrectionPrefill). */
+  prefill: Record<string, unknown>;
+  /** What the POST applies: §1's result fields for the corrected card. */
+  result: Pick<SyncResult, 'homeScore' | 'awayScore' | 'winner' | 'method' | 'summary'>;
+}
+
 export interface MedicoachStub {
   url: string;
   close: () => Promise<void>;
@@ -76,6 +94,8 @@ export function startMedicoachStub(opts: {
   let delay = { changesMs: 0, scorecardMs: 0 };
   let pageSize: number | null = null;
   let log: StubRequestLog[] = [];
+  let corrections = new Map<string, StubCorrection>();
+  let correctionPosts: Array<{ ref: string; body: Record<string, unknown> }> = [];
 
   const reset = () => {
     feed = new Map();
@@ -84,6 +104,8 @@ export function startMedicoachStub(opts: {
     delay = { changesMs: 0, scorecardMs: 0 };
     pageSize = null;
     log = [];
+    corrections = new Map();
+    correctionPosts = [];
   };
 
   const control = async (req: IncomingMessage, res: ServerResponse, raw: string, path: string) => {
@@ -123,6 +145,14 @@ export function startMedicoachStub(opts: {
       return json(res, 200, { pageSize });
     }
     if (route === 'GET /__stub/requests') return json(res, 200, log);
+    if (route === 'PUT /__stub/correction') {
+      const c = body as unknown as StubCorrection;
+      if (!c?.ref || !c.prefill || !c.result)
+        return json(res, 400, { error: 'a correction with ref, prefill and result' });
+      corrections.set(c.ref, c);
+      return json(res, 200, { ok: true });
+    }
+    if (route === 'GET /__stub/corrections') return json(res, 200, correctionPosts);
     return json(res, 404, { error: `no stub control route ${route}` });
   };
 
@@ -169,6 +199,59 @@ export function startMedicoachStub(opts: {
       const matchId = decodeURIComponent(url.pathname.split('/')[4] ?? '');
       const card = cards.get(matchId);
       return card ? answer(200, card) : answer(404, { error: 'no scorecard for this match' });
+    }
+    const corr = new RegExp(
+      `^${SUMMARY_CORRECTION_PATH_PREFIX}/([^/]+)/summary-correction(/reconcile)?$`,
+    ).exec(url.pathname);
+    if (corr) {
+      if (corr[2]) return answer(200, { data: { applied: false } });
+      const ref = decodeURIComponent(corr[1]);
+      const armed = corrections.get(ref);
+      if (!armed) return answer(404, { error: 'not found', code: 'FIXTURE_NOT_FOUND' });
+      if (req.method === 'GET') return answer(200, { data: armed.prefill });
+      const sent = JSON.parse(raw) as Record<string, unknown>;
+      correctionPosts.push({ ref, body: sent });
+      // The corrected result goes on the feed, newer than anything stored (§9: byte for byte
+      // what the POST answers), so the next pull brings it back.
+      const recordedAt = new Date().toISOString();
+      seq += 1;
+      const previous = feed.get(ref)?.change;
+      const change: FixtureChange = {
+        ref,
+        syncStamp: recordedAt,
+        schedule: previous?.schedule ?? {
+          scheduledTime: null,
+          timeTbc: false,
+          dateTbc: false,
+          venue: null,
+          postponed: false,
+          cancelled: false,
+          changedAt: '2026-01-01T00:00:00.000Z',
+        },
+        teams: previous?.teams ?? { homeRef: null, awayRef: null },
+        result: {
+          ...armed.result,
+          noResult: false,
+          source: 'live',
+          recordedAt,
+          scoringSide: 'home',
+          captainRef: null,
+          medicoachMatchUrl: null,
+        },
+        resultClearedAt: null,
+      };
+      feed.set(ref, { seq, change });
+      const prev = armed.prefill.currentResult as { summary?: string } | null | undefined;
+      return answer(200, {
+        data: {
+          confirmed: sent.draft,
+          rev: Number(armed.prefill.rev ?? 0) + 1,
+          resultText: armed.result.summary,
+          previousResultText: prev?.summary ?? null,
+          result: { recordedAt, ...armed.result },
+          replay: false,
+        },
+      });
     }
     if (req.method === 'GET' && url.pathname === LIVE_PATH)
       return answer(200, {

@@ -1,8 +1,9 @@
 /**
  * Cron entry point for the medicoach sync (ADR 0016): one `sst.aws.Cron` at
  * `cron(0/15 * * * ? *)` (on the quarter hour, so a run lands at 20:00 SAST), all day. For every tenant with `features.medicoachSync`, one after
- * another: flush the schedule outbox, pull, retry pending captain's reports (`runTenantSync`,
- * which also runs the results-posts change check). Then, for every tenant with
+ * another: flush the schedule outbox, reconcile result corrections whose outcome is unknown
+ * (§9), pull, retry pending captain's reports (`runTenantSync`, which also runs the
+ * results-posts change check after the pull). Then, for every tenant with
  * `features.resultPosts` but WITHOUT the medicoach sync, the results-posts check on its own
  * (`kind: 'cron'`): held notices, and weekends flagged `checkDue` by a confirmation or a CSA
  * import. A sync tenant whose run throws (Medicoach down) gets that same `kind: 'cron'` check
@@ -12,6 +13,10 @@
  *
  * With the `MedicoachSyncUrl`/`MedicoachSyncSecret` secrets empty every run is a dry run
  * (it logs the request it would make). That is the planned first prod weekend.
+ *
+ * The same Lambda is also invoked asynchronously by the API with `{ tenant, reason }` (see
+ * `sync-trigger.ts`) to run ONE tenant at once, e.g. right after a result correction (§9).
+ * That run uses the `manual` trigger, like the admin's "Sync now".
  */
 import '../instrument.js'; // MUST be first — inits Sentry before any client is built
 import { Sentry } from '../instrument.js';
@@ -20,6 +25,7 @@ import { hasFeature } from '../features.js';
 import { medicoachSyncSecret, medicoachSyncUrl } from '../env.js';
 import type { SyncRunSummary } from './puller.js';
 import { runTenantSync } from './run.js';
+import type { TenantSyncEvent } from './sync-trigger.js';
 import { checkResultPostsChanges } from '../result-posts-watch.js';
 
 /** The cron Lambda runs up to 5 minutes; the report drain stops after about 4. */
@@ -37,7 +43,13 @@ export async function runAllTenants(): Promise<SyncRunSummary[]> {
   const failures: string[] = [];
   for (const t of tenants) {
     try {
-      const summary = await runTenantSync(t.tenant, 'cron', { repo, url, secret, deadlineMs });
+      const summary = await runTenantSync(t.tenant, 'cron', {
+        repo,
+        url,
+        secret,
+        deadlineMs,
+        reconcileCorrections: true,
+      });
       out.push(summary);
       console.log(
         `[medicoach-sync] ${t.tenant}: ${summary.status} pages=${summary.pages} fixtures=${summary.fixtures} ${JSON.stringify(summary.counts)}`,
@@ -66,6 +78,36 @@ export async function runAllTenants(): Promise<SyncRunSummary[]> {
   return out;
 }
 
-export const handler = Sentry.wrapHandler(async () => {
+/** Run one tenant (an API-queued run). A tenant with the sync off is skipped. */
+export async function runOneTenant(event: TenantSyncEvent): Promise<SyncRunSummary | null> {
+  const config = await repo.getTenantConfig(event.tenant);
+  if (!config || !hasFeature(config, 'medicoachSync')) {
+    console.log(`[medicoach-sync] ${event.tenant}: ${event.reason} run skipped — sync is off`);
+    return null;
+  }
+  const summary = await runTenantSync(event.tenant, 'manual', {
+    repo,
+    url: medicoachSyncUrl(),
+    secret: medicoachSyncSecret(),
+    deadlineMs: Date.now() + CRON_REPORT_BUDGET_MS,
+    reconcileCorrections: true,
+  });
+  console.log(
+    `[medicoach-sync] ${event.tenant} (${event.reason}): ${summary.status} pages=${summary.pages} fixtures=${summary.fixtures} ${JSON.stringify(summary.counts)}`,
+  );
+  return summary;
+}
+
+/** An API-queued one-tenant event (the schedule's own EventBridge event never matches). */
+export function isTenantSyncEvent(event: unknown): event is TenantSyncEvent {
+  const e = event as Partial<TenantSyncEvent> | null;
+  return !!e && typeof e.tenant === 'string' && e.tenant !== '' && e.reason === 'result-correction';
+}
+
+export const handler = Sentry.wrapHandler(async (event: unknown) => {
+  if (isTenantSyncEvent(event)) {
+    await runOneTenant(event);
+    return;
+  }
   await runAllTenants();
 });

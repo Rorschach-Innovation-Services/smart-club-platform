@@ -557,6 +557,56 @@ export const resultConfirmationKey = (tenant: string, seriesId: string, fixtureI
   sk: `RESULTCONF#${seriesId}#${fixtureId}`,
 });
 
+/**
+ * A pending "confirm for the admin" of a result correction (contract §9): kept beside the
+ * result and its confirmation, in the same partition, so tenant erasure takes it with them.
+ */
+export const pendingCorrectionKey = (tenant: string, seriesId: string, fixtureId: string) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORR#${seriesId}#${fixtureId}`,
+});
+
+/**
+ * A correction's intent snapshot (contract §9): the result smart club held BEFORE asking
+ * medicoach, one item per idempotency key, written before the call so a retry with the same
+ * key audits against the original "before". Same partition (tenant erasure takes it); the
+ * `RESULTCORRINTENT#` prefix never matches a `RESULTCORR#<series>#` query.
+ */
+export const correctionIntentKey = (
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORRINTENT#${seriesId}#${fixtureId}#${idempotencyKey}`,
+});
+
+/**
+ * The open index of correction intents whose outcome smart club has not learned yet (contract
+ * §9 reconcile): one row per intent snapshot, written with it and deleted once the correction
+ * is claimed (audited) or definitively refused. Sorted by the snapshot's instant first, so the
+ * sync's sweep reads only the intents older than its cutoff with ONE Query. Same partition as
+ * the results (tenant erasure, cohort clear and a series delete take it); the
+ * `RESULTCORROPEN#` prefix never matches a `RESULTCORR#` query.
+ */
+export const correctionOpenKey = (
+  tenant: string,
+  at: string,
+  seriesId: string,
+  fixtureId: string,
+  idempotencyKey: string,
+) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  sk: `RESULTCORROPEN#${at}#${seriesId}#${fixtureId}#${idempotencyKey}`,
+});
+
+/** pk + sk-prefix of a tenant's open correction intents. */
+export const correctionOpenListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#FIXRESULT`,
+  skPrefix: 'RESULTCORROPEN#',
+});
+
 export const resultConfirmationsListKey = (tenant: string) => ({
   pk: `${tenantPrefix(tenant)}#FIXRESULT`,
   skPrefix: 'RESULTCONF#',

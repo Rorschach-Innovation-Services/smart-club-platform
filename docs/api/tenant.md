@@ -718,9 +718,11 @@ Absent `status` means active.
 ## `GET /me` — current user (authenticated)
 
 Returns the caller's `UserProfile` (`sub`, `email`, `memberships`, `onboardingSeen`, and
-`lastLoginAt` / `cell` when set), falling back to token-derived values if no `USER#` record
-exists yet. `cell` is returned only here, to the user themself: no admin listing
-(`GET /admin/users`, the operator portal) includes it.
+`lastLoginAt` / `cell` / `displayName` when set), falling back to token-derived values if no
+`USER#` record exists yet. `cell` is returned only here, to the user themself: no admin listing
+(`GET /admin/users`, the operator portal) includes it. `displayName` is the name an admin types
+when correcting a result (ADR 0027): the correction route saves it, and the dialog prefills it
+from here.
 
 ## `PATCH /me` — update onboarding-seen (authenticated)
 

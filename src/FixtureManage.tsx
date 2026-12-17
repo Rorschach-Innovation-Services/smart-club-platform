@@ -89,15 +89,15 @@ export function explainWriteError(err: unknown): {
   return { text: 'Could not save — check your connection and try again.' };
 }
 
-function ErrorBox({ err }: { err: ReturnType<typeof explainWriteError> | null }) {
+export function ErrorBox({ err }: { err: ReturnType<typeof explainWriteError> | null }) {
   if (!err) return null;
   return (
     <div className="insights-callout alert fm-error" role="alert">
       <div>{err.text}</div>
       {err.clashes && (
         <ul>
-          {err.clashes.map((c) => (
-            <li key={c}>{c}</li>
+          {err.clashes.map((c, i) => (
+            <li key={`${i}:${c}`}>{c}</li>
           ))}
         </ul>
       )}

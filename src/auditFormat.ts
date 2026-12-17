@@ -96,6 +96,12 @@ export interface ActorDisplay {
   operator: boolean;
   /** A second, quieter line (e.g. "Operator portal"); absent when nothing adds to it. */
   detail?: string;
+  /**
+   * A name the person typed for the change (a result correction's "Your name"), marked as
+   * self-reported (`Name given: "Thandi"`). Never the label: the authenticated email is, so a
+   * typed name cannot pose as someone else. Absent unless there is also an email to lead.
+   */
+  nameGiven?: string;
 }
 
 /** Who made the change, as the feed shows it. */
@@ -109,10 +115,18 @@ export function auditActorDisplay(actor: AuditActor | undefined): ActorDisplay {
       : (SHARED_LINK_LABELS[actor.via] ?? 'Someone');
     return { label: `${who} via ${via}`, operator: false };
   }
+  // The authenticated email is ALWAYS the label. A name typed for the change (a result
+  // correction's "Your name") is only a secondary, self-reported line, and never shown without
+  // the email: on its own it proves nothing about who made the change.
+  const name = actor.name?.trim();
   return {
     label: actor.email || 'Unknown person',
+    ...(name && actor.email ? { nameGiven: `Name given: “${name}”` } : {}),
     operator: !!actor.operator,
     ...(actor.via === 'platform' ? { detail: 'Operator portal' } : {}),
+    // A result correction whose answer never reached the dialog: the sync found it in
+    // Medicoach later and recorded it in the name of the admin who sent it.
+    ...(actor.via === 'reconcile' ? { detail: 'Recorded later by the Medicoach sync' } : {}),
   };
 }
 
@@ -173,6 +187,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'fixture-officials.set': 'Set fixture officials',
   'fixture-result.confirm': 'Confirmed a result',
   'fixture-result.unconfirm': 'Reopened a result',
+  'fixture-result.correct': 'Corrected a result',
   'competition.create': 'Added competition',
   'competition.update': 'Edited competition',
   'competition.regenerate': 'Regenerated competition fixtures',
@@ -624,6 +639,8 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   homeScore: 'Home score',
   awayScore: 'Away score',
   winner: 'Winner',
+  method: 'How it was decided',
+  summary: 'Result',
   confirmed: 'Confirmed',
   recordedAt: 'Result recorded',
   // Competitions

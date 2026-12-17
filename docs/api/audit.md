@@ -40,7 +40,7 @@ AuditActor {
   email?: string;              // snapshot at the time; never stored as ''
   role?: string;               // the membership role in that union ('admin', 'club', …)
   operator?: true;             // holds the platform operator membership
-  via: string;                 // 'console' | 'platform' | the link kind
+  via: string;                 // 'console' | 'platform' | 'reconcile' (ADR 0027 sweep) | the link kind
   recipientKind?: string;      // link actors: 'chair' | 'captain' | 'player' …
   recipientId?: string;        // link actors: the recipient's opaque member id
 }
