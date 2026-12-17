@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 
 import { ProTeamPage } from './pro-team-page';
 import { SAMPLE_POOL, SAMPLE_PRO_MATCHES } from './__fixtures__/pro-sample';
+import { SYNCED_BALL_CARD, SYNCED_BALL_FIXTURE } from './__fixtures__/synced-ball-card';
 import { listStore, renderScouting, type FakeSource } from './__fixtures__/scouting-test-kit';
 import type { ProMatch } from './pro-scorecards';
 
@@ -313,5 +314,104 @@ describe('the client’s franchise', () => {
     });
     expect(screen.queryByRole('tablist', { name: 'Squad' })).toBeNull();
     expect(screen.getByText(/None of the squads in the uploaded scorecards/)).toBeTruthy();
+  });
+});
+
+describe('Professional team: the franchise’s synced scorecards', () => {
+  // A real Medicoach v2 card (every delivery) on three of the client's fixtures.
+  const fixtures = ['2026-12-06', '2026-12-13', '2026-12-20'].map((date, k) => ({
+    ...SYNCED_BALL_FIXTURE,
+    fixtureId: `f${k + 1}`,
+    date,
+  }));
+  const cards = fixtures.map((f) => ({ ...SYNCED_BALL_CARD, fixtureId: f.fixtureId }));
+  const synced = (settings: FakeSource['settings']): FakeSource => ({
+    fixtures,
+    scorecards: cards,
+    settings,
+  });
+
+  it('shows them as the franchise’s squad, says where they came from, and opens one', async () => {
+    await renderPage(
+      '&ptab=matches&pmatch=fx-s-e2e-ball-f2',
+      synced({ franchise: 'Clares', unions: [] }),
+    );
+    const tabs = within(screen.getByRole('tablist', { name: 'Squad' })).getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent)).toEqual(['ClaresMen']);
+    expect(screen.getByText('Synced scorecards · 3 matches, 3 ball by ball')).toBeTruthy();
+    // The match, from the synced card: its innings with their dot balls.
+    const inn = screen.getByRole('region', { name: 'Clares 1st innings' });
+    expect(inn).toHaveTextContent('34/3 in 3.0 overs');
+    expect(inn).toHaveTextContent('9 dot balls (50%)');
+  });
+
+  it('says how many came from synced scorecards and how many from uploads', async () => {
+    const hawks = (k: number) => ({
+      ...SYNCED_BALL_FIXTURE,
+      seriesId: 's-pro',
+      fixtureId: `h${k}`,
+      date: `2027-01-0${k}`,
+      homeName: 'Highveld Hawks',
+      awayName: 'Coastal Kestrels',
+    });
+    await renderPage('', {
+      ...SOURCE,
+      fixtures: [hawks(1), hawks(2)],
+      scorecards: [1, 2].map((k) => ({
+        ...SYNCED_BALL_CARD,
+        seriesId: 's-pro',
+        fixtureId: `h${k}`,
+      })),
+    });
+    const n = SAMPLE_PRO_MATCHES.length + 2;
+    expect(
+      screen.getByText(new RegExp(`^Scorecards · ${n} matches \\(2 synced, ${n - 2} uploaded\\)`)),
+    ).toBeTruthy();
+  });
+
+  it('a card without deliveries: dot balls unknown, never 0', async () => {
+    const plain = cards.map((c) => ({
+      ...c,
+      innings: c.innings.map((i) => ({
+        ...i,
+        bowlers: i.bowlers.map(({ dots: _d, ...b }) => b),
+        perOver: undefined,
+        balls: undefined,
+      })),
+    }));
+    await renderPage('&ptab=matches&pmatch=fx-s-e2e-ball-f2', {
+      fixtures,
+      scorecards: plain,
+      settings: { franchise: 'Clares', unions: [] },
+    });
+    expect(screen.getByText('Synced scorecards · 3 matches')).toBeTruthy();
+    const inn = screen.getByRole('region', { name: 'Clares 1st innings' });
+    expect(inn).toHaveTextContent('dot balls n/a — scorecard only');
+    expect(inn).not.toHaveTextContent(/\b0 dot balls/);
+  });
+
+  it('with no franchise set: says so and links to the settings', async () => {
+    const openData = vi.fn();
+    await renderScouting(<ProTeamPage />, {
+      source: synced({ unions: [] }),
+      route: '/platform/tenants/testclub/scouting?view=pro',
+      onOpenData: openData,
+    });
+    expect(screen.getByText('No professional-team scorecards for Test Club yet.')).toBeTruthy();
+    const cta = screen.getByRole('region', { name: 'Set the franchise' });
+    expect(cta).toHaveTextContent('Set Test Club’s franchise to include synced matches');
+    await userEvent.setup().click(within(cta).getByRole('button', { name: 'Set the franchise' }));
+    expect(openData).toHaveBeenCalledWith('settings');
+  });
+
+  it('with a franchise no synced side matches: says the synced scorecards were checked', async () => {
+    await renderPage('', synced({ franchise: 'Lions', unions: [] }));
+    expect(screen.getByText('No professional-team scorecards for Test Club yet.')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Synced scorecards were checked too: none of the 3 has a side named “Lions”.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole('region', { name: 'Set the franchise' })).toBeNull();
   });
 });

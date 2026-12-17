@@ -9,7 +9,7 @@
  * setup hand-off) → a create-client wizard. All writes go through the
  * /platform/* client in api.ts.
  */
-import { useState, useRef, useEffect, lazy, Suspense } from 'react';
+import { useState, useRef, useEffect, useId, lazy, Suspense } from 'react';
 import { createPortal } from 'react-dom';
 import type { ReactNode, CSSProperties } from 'react';
 import { Routes, Route, Navigate, useNavigate, useLocation, useParams } from 'react-router-dom';
@@ -300,6 +300,81 @@ function FlagToggle({ on, onChange }: { on: boolean; onChange: (v: boolean) => v
     </button>
   );
 }
+
+/**
+ * A known flag's three states: Default — absent from `features`, so the platform's default
+ * applies (named, e.g. "Default (off)") — or On / Off, stored. Native radios: Tab reaches the
+ * group, arrow keys move between the states.
+ */
+function FlagChoice({
+  label,
+  value,
+  def,
+  onChange,
+}: {
+  label: string;
+  /** The stored value; undefined = not stored (the default). */
+  value: boolean | undefined;
+  def: boolean;
+  onChange: (v: boolean | undefined) => void;
+}) {
+  const name = useId();
+  const options: [string, boolean | undefined][] = [
+    [`Default (${def ? 'on' : 'off'})`, undefined],
+    ['On', true],
+    ['Off', false],
+  ];
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      style={{
+        display: 'inline-flex',
+        gap: 2,
+        padding: 2,
+        border: '1px solid var(--line)',
+        borderRadius: 999,
+      }}
+    >
+      {options.map(([text, v]) => {
+        const checked = value === v;
+        return (
+          <label
+            key={text}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '3px 10px',
+              borderRadius: 999,
+              fontSize: 11.5,
+              fontWeight: 700,
+              fontFamily: "'Montserrat',sans-serif",
+              whiteSpace: 'nowrap',
+              cursor: 'pointer',
+              background: checked ? (v === true ? 'var(--green-pale)' : 'var(--line2)') : 'none',
+              color: checked ? (v === true ? 'var(--green)' : 'var(--ink)') : 'var(--muted-2)',
+            }}
+          >
+            <input
+              type="radio"
+              name={name}
+              checked={checked}
+              onChange={() => onChange(v)}
+              style={{ margin: 0, accentColor: 'var(--green)' }}
+            />
+            {text}
+          </label>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Same flags, whatever the key order (a key removed and set again moves to the end). */
+const sameFlags = (a: Record<string, boolean>, b: Record<string, boolean>) =>
+  Object.keys(a).length === Object.keys(b).length &&
+  Object.keys(a).every((k) => k in b && a[k] === b[k]);
 
 /** Read-only setup-status chip (D6): "Live" once an operator marks setup complete, else "In setup". */
 function SetupChip({ complete }: { complete: boolean }) {
@@ -2145,7 +2220,7 @@ function FeaturesCard({
   const [newKey, setNewKey] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const dirty = JSON.stringify(flags) !== JSON.stringify(config.features ?? {});
+  const dirty = !sameFlags(flags, config.features ?? {});
   const customKeys = Object.keys(flags).filter((k) => !KNOWN_FLAGS.some((f) => f.key === k));
 
   function addKey() {
@@ -2186,7 +2261,10 @@ function FeaturesCard({
   };
 
   return (
-    <Panel title="Features" sub="Per-tenant flags — absent keys fall back to the platform default.">
+    <Panel
+      title="Features"
+      sub="Per-tenant flags — Default leaves a flag unset, so the platform default applies."
+    >
       {KNOWN_FLAGS.map((f) => (
         <div key={f.key} style={row}>
           <div>
@@ -2196,25 +2274,18 @@ function FeaturesCard({
               {f.key}
             </div>
           </div>
-          <div style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
-            {!(f.key in flags) && (
-              <span
-                style={{
-                  fontSize: 10.5,
-                  color: 'var(--muted-2)',
-                  border: '1px solid var(--line2)',
-                  borderRadius: 999,
-                  padding: '1px 7px',
-                }}
-              >
-                default
-              </span>
-            )}
-            <FlagToggle
-              on={flags[f.key] ?? flagDefault(f, config)}
-              onChange={(v) => setFlags({ ...flags, [f.key]: v })}
-            />
-          </div>
+          {/* Default removes the key on save: the API replaces `features` wholesale. */}
+          <FlagChoice
+            label={f.label}
+            value={f.key in flags ? flags[f.key] : undefined}
+            def={flagDefault(f, config)}
+            onChange={(v) => {
+              const next = { ...flags };
+              if (v === undefined) delete next[f.key];
+              else next[f.key] = v;
+              setFlags(next);
+            }}
+          />
         </div>
       ))}
       {customKeys.map((k) => (

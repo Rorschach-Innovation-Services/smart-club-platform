@@ -22,9 +22,11 @@
  *                                      match settings.schoolCompetitions)
  *  Schools: player glance, player     journeys (player-journey records,    "Needs player-journey records —
  *   leaderboards, school roster        not supported yet)                   not yet supported for <client>"
- *  Professional team: every tab       proMatches (pro uploads) +           "No professional-team scorecards
- *                                      settings.franchise                   for <client> yet" / "No franchise
- *                                                                          set for <client>…"
+ *  Professional team: every tab       proMatches (pro uploads + synced     "No professional-team scorecards
+ *                                      scorecards with a franchise side) +  for <client> yet" + "set the
+ *                                      settings.franchise                   franchise to include synced
+ *                                                                          matches" / "synced scorecards
+ *                                                                          were checked too"
  *  Professional team → Call-ups       watch-list candidates (events) +     pool section: "needs a scouting
  *                                      pools                                report"; watch list stays
  *  Professional team → Exits          proMatches, register, clearances,    pool sightings: "needs a scouting
@@ -56,8 +58,10 @@ import {
   detectedNames,
   eventsFromPlatform,
   mergePathMatches,
+  mergeProMatches,
   parseFiles,
   pathMatchesFromFixtures,
+  syncedProMatches,
   withDefaults,
   type DetectedNames,
   type LoadedFile,
@@ -537,6 +541,17 @@ export function ScoutingDataProvider({
       }),
     };
   }, [fileList, textData, textErrors, sources, settings]);
+  // The professional team: the uploads, plus the client's synced franchise games (a side named
+  // by settings.franchise), each game once. Its own memo: consumers keep theirs.
+  const franchise = focusOf(slug, sources.client.name, settings).franchise;
+  const proMatches = useMemo(
+    () =>
+      mergeProMatches(
+        files.parsed.proMatches,
+        syncedProMatches(sources.derived.matches, franchise),
+      ),
+    [files.parsed.proMatches, sources.derived.matches, franchise],
+  );
   // Its own memo on its inputs (not on loadedAt): consumers memoised on `events` keep theirs.
   const events = useMemo(
     () => [...sources.derived.events, ...files.parsed.events],
@@ -586,7 +601,6 @@ export function ScoutingDataProvider({
       );
 
     const pathMatches = files.pathMatches;
-    const proMatches = parsed.proMatches;
     const provenance: Provenance = {
       clientName: client.name,
       scorecards: derived.scorecards,
@@ -635,6 +649,7 @@ export function ScoutingDataProvider({
     settings,
     fileList,
     events,
+    proMatches,
     loadedAt,
     loading,
     onOpenData,

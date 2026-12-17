@@ -10,6 +10,7 @@ import { Icon, Pill } from '../atoms';
 import type { ScoutPool } from './scout-pool';
 import { focusEvents, focusPools, isOurFranchise } from './scouting-focus';
 import { useScoutingData } from './data';
+import { SCORECARD_ONLY } from './scouting-matches';
 import { possessive } from './possessive';
 import type { ScoutTrackStatus } from './source-types';
 import { AddDataLink, NeedsReport } from './notices';
@@ -311,7 +312,20 @@ function watchedCandidates(keys: string[], events: ScoutingEvent[]): Candidate[]
 
 /* ── The page ── */
 
-/** Every franchise match the client's uploads hold (other franchises' games set the averages). */
+/**
+ * Where the matches came from: "Uploaded scorecards · 3 matches", "Synced scorecards · 2
+ * matches", or both: "Scorecards · 5 matches (2 synced, 3 uploaded)".
+ */
+export function sourceLabel(total: number, synced: number): string {
+  if (!synced) return `Uploaded scorecards · ${total} matches`;
+  if (synced === total) return `Synced scorecards · ${total} matches`;
+  return `Scorecards · ${total} matches (${synced} synced, ${total - synced} uploaded)`;
+}
+
+/**
+ * Every professional match: the client's uploads (other franchises' games set the averages) and
+ * its synced franchise games.
+ */
 const useAllProMatches = () => useScoutingData().proMatches;
 
 export function ProTeamPage() {
@@ -337,14 +351,15 @@ function ProTeamView() {
     () => allSquads.filter((s) => isOurFranchise(focus, s.name)),
     [allSquads, focus],
   );
-  // Uploaded matches naming the franchise: a squad needs MIN_SQUAD_MATCHES (detectSquads).
-  const franchiseMatches = useMemo(
-    () =>
-      focus.franchise
-        ? all.filter((m) => isOurFranchise(focus, m.home) || isOurFranchise(focus, m.away)).length
-        : 0,
-    [all, focus],
-  );
+  // Matches naming the franchise (uploaded and synced): a squad needs MIN_SQUAD_MATCHES
+  // (detectSquads).
+  const franchiseMatches = useMemo(() => {
+    const ms = focus.franchise
+      ? all.filter((m) => isOurFranchise(focus, m.home) || isOurFranchise(focus, m.away))
+      : [];
+    return { total: ms.length, synced: ms.filter((m) => m.synced).length };
+  }, [all, focus]);
+  const synced = useMemo(() => all.filter((m) => m.synced).length, [all]);
   // The teams the uploaded matches name ("Hawks and Kestrels"), for the set-the-franchise note:
   // detectSquads needs MIN_SQUAD_MATCHES, so a squad count alone can read 0 beside a real upload.
   const uploadedTeams = useMemo(() => {
@@ -412,28 +427,57 @@ function ProTeamView() {
     return (
       <div className="ss-empty">
         {!all.length ? (
-          <p>No professional-team scorecards for {data.client.name} yet.</p>
+          !focus.franchise ? (
+            <div className="sc-cta" role="region" aria-label="Set the franchise">
+              <p>No professional-team scorecards for {data.client.name} yet.</p>
+              <p>
+                Set {possessive(data.client.name)} franchise to include synced matches: the Scouting
+                settings name it as it appears in team names (e.g. “Lions” for DP World Lions), and
+                the synced scorecards with a side of that name show here.
+              </p>
+              <AddDataLink section="settings" label="Set the franchise" tone="teal" />
+            </div>
+          ) : (
+            <>
+              <p>No professional-team scorecards for {data.client.name} yet.</p>
+              <p>
+                {data.provenance.scorecards
+                  ? `Synced scorecards were checked too: none of the ${data.provenance.scorecards} has a side named “${focus.franchise}”.`
+                  : `Synced scorecards were checked too: ${data.client.name} has none yet.`}
+              </p>
+            </>
+          )
         ) : !focus.franchise ? (
           <div className="sc-cta" role="region" aria-label="Set the franchise">
             <p>
               <strong>Set {possessive(data.client.name)} franchise first.</strong> The uploads name{' '}
               {uploadedTeams}, but none is shown as {possessive(data.client.name)} until the
               Scouting settings name the franchise as it appears in team names (e.g. “Lions” for DP
-              World Lions).
+              World Lions). Synced scorecards with a side of that name are included then too.
               {!allSquads.length && ` A squad needs at least ${MIN_SQUAD_MATCHES} matches.`}
             </p>
             <AddDataLink section="settings" label="Set the franchise" tone="teal" />
           </div>
-        ) : franchiseMatches > 0 && franchiseMatches < MIN_SQUAD_MATCHES ? (
+        ) : franchiseMatches.total > 0 && franchiseMatches.total < MIN_SQUAD_MATCHES ? (
           <p>
-            “{focus.franchise}” has {franchiseMatches} uploaded match
-            {franchiseMatches === 1 ? '' : 'es'}; a squad shows from {MIN_SQUAD_MATCHES}.
+            “{focus.franchise}” has {franchiseMatches.total}{' '}
+            {franchiseMatches.synced === 0
+              ? 'uploaded '
+              : franchiseMatches.synced === franchiseMatches.total
+                ? 'synced '
+                : ''}
+            match{franchiseMatches.total === 1 ? '' : 'es'}
+            {franchiseMatches.synced > 0 && franchiseMatches.synced < franchiseMatches.total
+              ? ` (${franchiseMatches.synced} synced, ${franchiseMatches.total - franchiseMatches.synced} uploaded)`
+              : ''}
+            ; a squad shows from {MIN_SQUAD_MATCHES}.
           </p>
         ) : (
           <p>
             None of the squads in the uploaded scorecards is {possessive(data.client.name)}{' '}
             franchise (“
-            {focus.franchise}”).
+            {focus.franchise}”)
+            {franchiseMatches.synced ? '.' : ', and no synced scorecard has a side of that name.'}
           </p>
         )}
         {(!all.length || focus.franchise) && <AddDataLink />}
@@ -510,7 +554,7 @@ function ProTeamView() {
       </div>
       <div className="pro-note">
         <Pill tone="muted">
-          Uploaded scorecards · {all.length} matches
+          {sourceLabel(all.length, synced)}
           {withBalls ? `, ${withBalls} ball by ball` : ''}
         </Pill>
         <span>
@@ -1149,7 +1193,7 @@ function bowlPoints(p: ProPlayer, bases: Record<ProFormat, Baseline | null>, las
     key: `${l.matchId}-${i}`,
     value: l.w,
     text: `${l.w}/${l.r}`,
-    tip: `${fmtDay(l.date)} ${l.format} v ${l.opp}: ${l.w}/${l.r} in ${overs(l.balls)} ov · econ ${r1((l.r / l.balls) * 6)} · ${l.dots} dots`,
+    tip: `${fmtDay(l.date)} ${l.format} v ${l.opp}: ${l.w}/${l.r} in ${overs(l.balls)} ov · econ ${r1((l.r / l.balls) * 6)}${l.dots === null ? '' : ` · ${l.dots} dots`}`,
     good: (l.r / l.balls) * 6 <= (bases[l.format]?.econ ?? 99) || l.w >= 2,
   }));
 }
@@ -1497,7 +1541,7 @@ function PlayerDeepDive({
             />
             <Tile
               label="Dots bowled"
-              value={`${r0(p.bowl.dotPct)}%`}
+              value={p.bowl.dotPct === null ? SCORECARD_ONLY : `${r0(p.bowl.dotPct)}%`}
               sub={`${p.bowl.wd} wides · ${p.bowl.nb} no-balls`}
             />
           </>
@@ -1693,7 +1737,7 @@ function PlayerDeepDive({
                 s.wkts,
                 r1(s.econ),
                 r1(s.avg),
-                `${r0(s.dotPct)}%`,
+                s.dotPct === null ? '–' : `${r0(s.dotPct)}%`,
                 s.best,
               ])}
             />
@@ -2299,7 +2343,10 @@ function TeamView({
                   ours: c.scoreAt3rdWicket.ours ?? 0,
                   theirs: c.scoreAt3rdWicket.theirs ?? 0,
                 },
-                { label: 'Dot balls bowled %', ours: c.dotPct.ours, theirs: c.dotPct.theirs },
+                // Only where the cards record bowlers' dots (synced scorecards may not).
+                ...(c.dotPct.ours !== null && c.dotPct.theirs !== null
+                  ? [{ label: 'Dot balls bowled %', ours: c.dotPct.ours, theirs: c.dotPct.theirs }]
+                  : []),
                 {
                   label: 'Wides + no-balls per 10 ov',
                   ours: c.widesNoBallsPer10.ours,
@@ -3386,14 +3433,14 @@ function ProPlayerPanel({
                   key: `${l.matchId}-${i}`,
                   value: l.w,
                   text: `${l.w}/${l.r}`,
-                  tip: `${fmtDay(l.date)} ${l.format} v ${l.opp}: ${l.w}/${l.r} in ${overs(l.balls)} ov · econ ${r1((l.r / l.balls) * 6)} · ${l.dots} dots`,
+                  tip: `${fmtDay(l.date)} ${l.format} v ${l.opp}: ${l.w}/${l.r} in ${overs(l.balls)} ov · econ ${r1((l.r / l.balls) * 6)}${l.dots === null ? '' : ` · ${l.dots} dots`}`,
                 }))}
                 valueLabel="Wickets"
               />
               <p className="pro-line">
                 {overs(p.bowl.balls)} overs · {p.bowl.maidens} maidens · dot balls{' '}
-                {r0(p.bowl.dotPct)}% · {p.bowl.wd} wides, {p.bowl.nb} no-balls · {p.bowl.hauls} big
-                hauls
+                {p.bowl.dotPct === null ? SCORECARD_ONLY : `${r0(p.bowl.dotPct)}%`} · {p.bowl.wd}{' '}
+                wides, {p.bowl.nb} no-balls · {p.bowl.hauls} big hauls
               </p>
             </>
           )}

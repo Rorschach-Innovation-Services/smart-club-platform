@@ -8,7 +8,7 @@
  */
 import { useState } from 'react';
 import { partnerships } from './scouting';
-import { isLegalBall, isNotOutText, type ScoutInnings } from './scouting-matches';
+import { isLegalBall, isNotOutText, SCORECARD_ONLY, type ScoutInnings } from './scouting-matches';
 import { oversToBalls, shortTeam, type ProMatch } from './pro-scorecards';
 import { isUs, type Baseline, type Squad } from './pro-team';
 import type { ProFormat } from './pro-scorecards';
@@ -190,7 +190,10 @@ function InningsCard({
   const balls = oversToBalls(inn.overs);
   const fours = inn.batting.reduce((a, b) => a + b.f4, 0);
   const sixes = inn.batting.reduce((a, b) => a + b.f6, 0);
-  const dots = inn.bowling.reduce((a, b) => a + b.dots, 0);
+  // Dots only where the card records them (a synced scorecard may not): unknown, never 0.
+  const dotRows = inn.bowling.filter((b) => b.dots !== null && b.dots !== undefined);
+  const dots = dotRows.reduce((a, b) => a + (b.dots ?? 0), 0);
+  const dotBalls = dotRows.reduce((a, b) => a + oversToBalls(b.o), 0);
   return (
     <section
       className={`card pro-inn-card${us ? ' us' : ''}`}
@@ -206,8 +209,10 @@ function InningsCard({
             {inn.wkts < 10 ? `/${inn.wkts}` : ' all out'} in {inn.overs} overs · run rate{' '}
             {balls ? r1((inn.total / balls) * 6) : '–'}
             {base ? ` (format average ${r1(base.econ)})` : ''} · {fours} fours, {sixes} sixes ·{' '}
-            {dots} dot balls ({balls ? Math.round((dots / balls) * 100) : 0}%) · extras {inn.extras}{' '}
-            ({inn.exb.w}w {inn.exb.nb}nb)
+            {dotBalls
+              ? `${dots} dot balls (${Math.round((dots / dotBalls) * 100)}%)`
+              : `dot balls ${SCORECARD_ONLY}`}{' '}
+            · extras {inn.extras} ({inn.exb.w}w {inn.exb.nb}nb)
           </div>
         </div>
       </div>
@@ -254,7 +259,7 @@ function InningsCard({
               label: `${shortName(b.n)} · ${b.w}/${b.r}`,
               value: e,
               tone: (us ? 'context' : 'squad') as Tone,
-              text: `${r1(e)} · ${b.o} ov · ${b.dots} dots${b.wd + b.nb ? ` · ${b.wd}w ${b.nb}nb` : ''}`,
+              text: `${r1(e)} · ${b.o} ov${b.dots === null ? '' : ` · ${b.dots} dots`}${b.wd + b.nb ? ` · ${b.wd}w ${b.nb}nb` : ''}`,
             };
           })}
           refValue={base?.econ}
@@ -286,7 +291,7 @@ function InningsCard({
                   <td>
                     {b.o}-{b.m}-{b.r}-{b.w}
                   </td>
-                  <td className="ump-sub">{b.dots} dots</td>
+                  <td className="ump-sub">{b.dots === null ? '' : `${b.dots} dots`}</td>
                 </tr>
               ))}
             </tbody>
@@ -416,8 +421,16 @@ export function ProMatchView({
   const balls = (xs: ScoutInnings[]) => sumBy(xs, (i) => oversToBalls(i.overs));
   const rate = (xs: ScoutInnings[]) =>
     balls(xs) ? (sumBy(xs, (i) => i.total) / balls(xs)) * 6 : 0;
-  const dotsBowled = (xs: ScoutInnings[]) =>
-    balls(xs) ? (sumBy(xs, (i) => i.bowling.reduce((a, b) => a + b.dots, 0)) / balls(xs)) * 100 : 0;
+  // Over the bowlers whose dots the cards record; null when none do (synced scorecards).
+  const dotsBowled = (xs: ScoutInnings[]): number | null => {
+    const known = xs
+      .flatMap((i) => i.bowling)
+      .filter((b) => b.dots !== null && b.dots !== undefined);
+    const kb = known.reduce((a, b) => a + oversToBalls(b.o), 0);
+    return kb ? (known.reduce((a, b) => a + (b.dots ?? 0), 0) / kb) * 100 : null;
+  };
+  const dotsUs = dotsBowled(theirs);
+  const dotsThem = dotsBowled(ours);
   const bnd = (xs: ScoutInnings[]) =>
     sumBy(xs, (i) => i.batting.reduce((a, b) => a + b.f4 + b.f6, 0));
   // Standouts: best innings and spells on each side.
@@ -467,9 +480,11 @@ export function ProMatchView({
         />
         <Tile
           label="Dot balls bowled"
-          value={`${Math.round(dotsBowled(theirs))}%`}
-          sub={`${opp} ${Math.round(dotsBowled(ours))}%`}
-          tone={dotsBowled(theirs) >= dotsBowled(ours) ? 'good' : 'bad'}
+          value={dotsUs === null ? SCORECARD_ONLY : `${Math.round(dotsUs)}%`}
+          sub={dotsThem === null ? `${opp} –` : `${opp} ${Math.round(dotsThem)}%`}
+          tone={
+            dotsUs === null || dotsThem === null ? undefined : dotsUs >= dotsThem ? 'good' : 'bad'
+          }
         />
         <Tile
           label="Boundaries"
@@ -563,7 +578,7 @@ export function ProMatchView({
                         {w.w}/{w.r}
                       </strong>{' '}
                       <span>
-                        {w.n} · {w.o} overs · {w.dots} dots
+                        {w.n} · {w.o} overs{w.dots === null ? '' : ` · ${w.dots} dots`}
                       </span>
                     </button>
                   )}
@@ -607,7 +622,9 @@ export function ProMatchView({
                   ours: sumBy(ours, (i) => i.batting.reduce((a, b) => a + b.f6, 0)),
                   theirs: sumBy(theirs, (i) => i.batting.reduce((a, b) => a + b.f6, 0)),
                 },
-                { label: 'Dot balls bowled %', ours: dotsBowled(theirs), theirs: dotsBowled(ours) },
+                ...(dotsUs !== null && dotsThem !== null
+                  ? [{ label: 'Dot balls bowled %', ours: dotsUs, theirs: dotsThem }]
+                  : []),
               ]}
             />
           </div>

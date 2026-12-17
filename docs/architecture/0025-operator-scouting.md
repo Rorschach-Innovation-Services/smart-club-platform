@@ -192,6 +192,21 @@ date and sides pair a derived match with an uploaded one (the uploaded one is ke
 uploaded match standing in for one derived match at most); within one source, rows are told
 apart by id, so a same-day double-header keeps both games.
 
+Professional team reads the pro uploads and, when `franchise` is set, the client's synced
+franchise games: a derived match with a side whose name contains the franchise phrase (whole
+words, `hasPhrase`) becomes a `ProMatch` (`syncedProMatches` / `proMatchFromSynced` in
+`from-platform.ts`). It keeps what the card carries (innings, batting, bowling, fall of
+wickets, extras with `pen`, dots, `perOver`, `balls`, `detail`), unknown staying unknown; its
+deliveries are renumbered from over 1, as an uploaded ball-by-ball's are (a synced card counts
+from 0). The format comes from the fixture's allotment (else the format word, else the longest
+innings), the result from the fixture (else from the totals, as for an upload). The pro
+analytics treat a bowler's missing dots as unknown (`dots: null`, dot shares over the known
+balls only, "n/a — scorecard only" on screen). A game both uploaded and synced is kept once
+(`mergeProMatches`: same date, gender and two teams by `nameSimilarity`): the copy with
+ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and
+views that also read the events (Pathways → Milestones, Professional team → Exits, the
+Pathways tab count) skip that match in the events, so a synced franchise game counts once.
+
 ### Every screen says whose data it is
 
 A provenance bar on every area names the client, the number of synced scorecards and their

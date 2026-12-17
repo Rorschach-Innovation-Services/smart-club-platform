@@ -111,14 +111,10 @@ test('an operator turns scouting on, uploads franchise scorecards and sees the p
 
   await signInAsOperator(page);
   await page.goto(`/platform/tenants/${TENANT}?tenant=${TENANT}`);
-  const flagRow = page
-    .locator('div')
-    .filter({ has: page.getByText('Scouting & Talent ID', { exact: true }) })
-    .filter({ has: page.getByRole('button', { name: /^(On|Off)$/ }) })
-    .last();
-  await expect(flagRow).toBeVisible();
+  const flag = page.getByRole('radiogroup', { name: 'Scouting & Talent ID' });
+  await expect(flag).toBeVisible();
   await expect(card(page, 'Scouting')).toHaveCount(0);
-  await flagRow.getByRole('button', { name: 'Off' }).click();
+  await flag.getByRole('radio', { name: 'On', exact: true }).check();
   await page.getByRole('button', { name: 'Save features' }).click();
   await expect(page.locator('.toast')).toContainText('Features saved');
 

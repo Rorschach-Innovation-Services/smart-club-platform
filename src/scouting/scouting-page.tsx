@@ -1012,7 +1012,9 @@ export function OperatorScoutingPage() {
       scouting,
       schools,
       pro,
-      pathways: scouting + data.pathMatches.length + data.proMatches.length,
+      // A synced franchise game is in the events already: counted once.
+      pathways:
+        scouting + data.pathMatches.length + data.proMatches.filter((m) => !m.syncedId).length,
     };
   }, [events, data.pathMatches, data.proMatches, focus]);
   const areas: [typeof view, string, string][] = [

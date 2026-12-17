@@ -44,8 +44,9 @@ import {
   type PathMatch,
   type Site,
 } from './pathways';
-import type { ProMatch } from './pro-scorecards';
+import { decide, oversToBalls, seasonOf, type ProFormat, type ProMatch } from './pro-scorecards';
 import { eventFromMatches } from './scouting-build';
+import { hasPhrase } from './scouting-focus';
 import type { ScoutBatRow, ScoutBowlRow, ScoutInnings, ScoutMatch } from './scouting-matches';
 import type { ScoutingEvent } from './types';
 import type {
@@ -329,6 +330,8 @@ const ageGroupOf = (...names: string[]) => {
 
 export interface DerivedEvents {
   events: ScoutingEvent[];
+  /** Every match the scorecards became, oldest first (the events hold the same objects). */
+  matches: ScoutMatch[];
   /** Scorecards turned into matches. */
   scorecards: number;
   /** Of those, the ones with every delivery (`detail: 'balls'`). */
@@ -384,6 +387,7 @@ export function eventsFromPlatform(input: {
     else bySeries.set(f.seriesId, [{ f, m: match }]);
   }
   const events: ScoutingEvent[] = [];
+  const all: ScoutMatch[] = [];
   for (const [seriesId, list] of bySeries) {
     const f0 = list[0].f;
     const ours = new Set<string>();
@@ -394,6 +398,7 @@ export function eventsFromPlatform(input: {
     const matches = list
       .map((x) => x.m)
       .sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+    all.push(...matches);
     // What the cards hold: say how many carry deliveries, else what a scorecard alone has.
     const cards = `${matches.length} synced scorecard${matches.length === 1 ? '' : 's'}`;
     const bbb = matches.filter((m) => (m.innings ?? []).some((i) => i.balls?.length)).length;
@@ -415,6 +420,7 @@ export function eventsFromPlatform(input: {
   dates.sort();
   return {
     events,
+    matches: all.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id)),
     scorecards: used,
     withBalls,
     guessedSides,
@@ -423,6 +429,117 @@ export function eventsFromPlatform(input: {
     from: dates[0] ?? null,
     to: dates[dates.length - 1] ?? null,
   };
+}
+
+/* ─── Synced scorecards → the professional team ─── */
+
+/**
+ * The pro format of a synced match: two innings a side is multi-day; otherwise the fixture's
+ * allotment (20 or fewer overs T20, up to 50 one-day); with none recorded, the format word,
+ * then the longest innings (as an uploaded scorecard is read).
+ */
+function proFormatOf(m: ScoutMatch): ProFormat {
+  const inns = m.innings ?? [];
+  if (inns.length > 2) return 'Multi-day';
+  if (m.overs) return m.overs <= 20 ? 'T20' : m.overs <= 50 ? 'One-Day' : 'Multi-day';
+  if (/\bt(?:20|10)\b/i.test(m.event)) return 'T20';
+  const longest = Math.max(0, ...inns.map((i) => oversToBalls(i.overs)));
+  return longest > 50 * 6 ? 'Multi-day' : longest > 20 * 6 ? 'One-Day' : 'T20';
+}
+
+/** How the fixture's result was won, from its summary ("won by 11 runs"); unknown when unsaid. */
+function resultKindOf(m: ScoutMatch): ProMatch['resultKind'] {
+  const t = m.result ?? '';
+  if (/\btied?\b/i.test(t)) return 'tie';
+  if (/\bdrawn?\b/i.test(t)) return 'draw';
+  if (!m.winner) return 'unknown';
+  if (/\binnings\b/i.test(t)) return 'innings';
+  if (/\d+\s*runs?\b/i.test(t)) return 'runs';
+  if (/\d+\s*wickets?\b/i.test(t)) return 'wickets';
+  return 'unknown';
+}
+
+/**
+ * A synced match as a professional-team match. Everything the card has is kept (innings,
+ * batting, bowling, fall of wickets, extras with penalties, dots, `perOver`, `balls` — overs
+ * renumbered from 1 — and `detail`): unknown stays unknown. The result is the fixture's; a fixture with no result
+ * recorded is read from the totals, as an uploaded scorecard is.
+ */
+export function proMatchFromSynced(m: ScoutMatch): ProMatch {
+  const format = proFormatOf(m);
+  const innings = m.innings ?? [];
+  const hasResult = !!m.winner || !!m.result;
+  const read = hasResult
+    ? { winner: m.winner, result: m.result, resultKind: resultKindOf(m) }
+    : innings.length
+      ? decide(innings, format, m.overs ?? (format === 'T20' ? 20 : format === 'One-Day' ? 50 : 0))
+      : { winner: null, result: 'No result', resultKind: 'unknown' as const };
+  return {
+    ...m,
+    event: m.event || format,
+    ...read,
+    // Deliveries: a synced card numbers overs from 0, the professional team (as an uploaded
+    // ball-by-ball, match-import.ts) from 1 — its phases, worm and spells read them that way.
+    innings: m.innings
+      ? m.innings.map((inn) =>
+          inn.balls
+            ? { ...inn, balls: inn.balls.map((d) => [d[0] + 1, ...d.slice(1)] as typeof d) }
+            : inn,
+        )
+      : m.innings,
+    format,
+    gender: /\b(?:ladies|women)\b/i.test(`${m.home} ${m.away} ${m.stage}`) ? 'women' : 'men',
+    season: seasonOf(m.date),
+    synced: true,
+    syncedId: m.id,
+  };
+}
+
+/**
+ * The client's franchise games among its synced matches: those where a side's name contains
+ * the franchise phrase as whole words (scouting-focus hasPhrase, as everywhere else). None
+ * without a franchise.
+ */
+export function syncedProMatches(matches: ScoutMatch[], franchise: string | null): ProMatch[] {
+  if (!franchise?.trim()) return [];
+  return matches
+    .filter(
+      (m) => m.innings?.length && (hasPhrase(m.home, franchise) || hasPhrase(m.away, franchise)),
+    )
+    .map(proMatchFromSynced);
+}
+
+const withBalls = (m: ProMatch) => (m.innings ?? []).some((i) => (i.balls?.length ?? 0) > 0);
+
+/** Same team, names normalised ("DP World Lions" and "Lions"; "Clares CC" and "Clares"). */
+const sameTeam = (a: string, b: string) => nameSimilarity(a, b) >= 0.9;
+
+/** One game in two sources: the same date, gender and two teams (either way round). */
+export const sameProGame = (a: ProMatch, b: ProMatch) =>
+  a.date === b.date &&
+  a.gender === b.gender &&
+  ((sameTeam(a.home, b.home) && sameTeam(a.away, b.away)) ||
+    (sameTeam(a.home, b.away) && sameTeam(a.away, b.home)));
+
+/**
+ * The uploads and the synced franchise matches as one list: a game in both is kept once — the
+ * copy with ball-by-ball, else the upload — and the copy kept carries the synced copy's id
+ * (`syncedId`). Each upload stands in for one synced match at most, so a same-day double
+ * header keeps both games.
+ */
+export function mergeProMatches(uploaded: ProMatch[], synced: ProMatch[]): ProMatch[] {
+  const out = [...uploaded];
+  const paired = new Set<number>();
+  for (const s of synced) {
+    const at = out.findIndex((u, k) => k < uploaded.length && !paired.has(k) && sameProGame(u, s));
+    if (at < 0) {
+      out.push(s);
+      continue;
+    }
+    paired.add(at);
+    out[at] = withBalls(s) && !withBalls(out[at]) ? s : { ...out[at], syncedId: s.id };
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
 }
 
 /* ─── Fixtures with results → PathMatch ─── */

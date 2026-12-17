@@ -13,6 +13,7 @@ import { ScoutingApp } from './index';
 import { ScoutingDataProvider, scoutingKeys, useScoutingData } from './data';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { fakeLoaders, listStore, type FakeSource } from './__fixtures__/scouting-test-kit';
+import { SYNCED_BALL_CARD, SYNCED_BALL_FIXTURE } from './__fixtures__/synced-ball-card';
 import type { ScoutFileWithUrl, SourceFixture, SourceScorecardInnings } from './source-types';
 
 const renderApp = (source: FakeSource, query = '', onOpenData?: () => void) => {
@@ -119,6 +120,8 @@ describe('a client with no data yet', () => {
     const text = document.body.textContent ?? '';
     for (const invented of ['Highveld', 'Hawks', 'Kestrel', 'Riverside', 'sample', 'Sample'])
       expect(text).not.toContain(invented);
+    // What feeds the Professional team: uploads, and the franchise's synced scorecards.
+    expect(text).toContain('synced scorecards of the client');
     expect(loaders.calls).toEqual(
       expect.arrayContaining(['source:client:', 'source:scorecards:', 'files', 'settings']),
     );
@@ -375,5 +378,24 @@ describe('a files refetch with fresh URLs but the same files', () => {
     // consumers memoise on is the same reference.
     expect(seen[seen.length - 1].proMatches).toBe(first.proMatches);
     expect(seen[seen.length - 1].events).toBe(first.events);
+  });
+});
+
+describe('a franchise client’s synced scorecards', () => {
+  it('counts a synced franchise game on Professional team, and once across the stages', async () => {
+    renderApp({
+      client: { slug: 'clares-pro', name: 'Clares Pro' },
+      fixtures: [SYNCED_BALL_FIXTURE],
+      scorecards: [SYNCED_BALL_CARD],
+      settings: { franchise: 'Clares' },
+    });
+    const areas = within(await screen.findByRole('tablist', { name: 'Scouting area' }));
+    const count = (area: string) =>
+      areas.getByRole('tab', { name: area }).querySelector('.sc-tab-count')?.textContent;
+    await waitFor(() => expect(count('Professional team')).toBe('1'));
+    expect(count('Player scouting')).toBe('1');
+    // Pathways: the scorecard (Player scouting) and the fixture's result (the pyramid), as
+    // before; the professional team's copy of the same game is not counted again.
+    expect(count('Pathways')).toBe('2');
   });
 });

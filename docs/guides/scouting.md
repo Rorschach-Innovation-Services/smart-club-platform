@@ -17,7 +17,10 @@ You look at one client at a time. Nothing you upload for one client shows up und
 ## Turning it on for a client
 
 1. `/platform` → the client → settings page.
-2. Under **Features**, tick **Scouting & Talent ID** and save. It is off by default.
+2. Under **Features**, set **Scouting & Talent ID** to **On** and save. It is off by default.
+   Each flag there has three choices: **Default** (not set for this client, so the platform
+   default applies, named as "Default (off)" or "Default (on)"), **On** and **Off**. Choosing
+   **Default** and saving removes the flag from the client, so it follows the default again.
 3. A **Scouting** card appears on the client's page. Its **Open scouting** button opens the
    dashboards. The **Data & settings** button above the dashboards opens the data page
    (settings and uploads) at `/platform/tenants/<slug>/scouting/data`. Its **Open scouting**
@@ -113,25 +116,42 @@ refused with "Not a recognised export: …".
 
 | Source                         | Player scouting | Schools | Professional team | Pathways                                   |
 | ------------------------------ | :-------------: | :-----: | :---------------: | ------------------------------------------ |
-| Synced scorecards (derived)    |        ✓        |         |                   | Milestones (age-group and club stages)     |
+| Synced scorecards (derived)    |        ✓        |         | Franchise games ¹ | Milestones (age-group and club stages)     |
 | Fixtures and results (derived) |                 |    ✓    |                   | Pyramid & leagues                          |
 | Register, clearances (derived) |                 |         |       Exits       |                                            |
 | Professional uploads           |                 |         |   ✓ (every tab)   | Milestones (professional stage), Improvers |
 | Results uploads                |                 |    ✓    |                   | Pyramid & leagues                          |
 | WebSports uploads              |        ✓        |         |                   | Milestones                                 |
 
-Professional team needs the **Franchise** setting as well as the pro uploads. A team counts
-as a squad from 3 uploaded matches. Professional team tells you which case you are in:
+¹ A synced scorecard where one side's name contains the **Franchise** setting (whole words, any
+case, as below) is also a professional match. It keeps what the card has: batting, bowling,
+fall of wickets, extras with penalties, and dot balls, runs per over and every delivery when
+the card carries them. A card without deliveries shows the over charts and dot figures as
+[n/a — scorecard only](#na-scorecard-only), never zero. When the same game is synced and
+uploaded (same date, gender and two teams, "DP World Lions" and "Lions" counting as the same
+team), it shows once: the copy with ball-by-ball, otherwise the upload. In Pathways →
+Milestones it counts once, at the professional stage.
 
-- no franchise set: "Set <client>’s franchise first." with the teams the uploaded matches
+Professional team needs the **Franchise** setting. Its matches are the pro uploads plus the
+client's synced franchise games, and the label above the squad says where they came from:
+"Uploaded scorecards · 12 matches", "Synced scorecards · 8 matches", or for both "Scorecards ·
+20 matches (8 synced, 12 uploaded)", followed by how many are ball by ball. A team counts as a
+squad from 3 matches. Professional team tells you which case you are in:
+
+- nothing at all and no franchise set: "No professional-team scorecards for <client> yet."
+  and "Set <client>’s franchise to include synced matches…" with a **Set the franchise**
+  button (it opens the data page at the settings);
+- nothing at all with a franchise set: "No professional-team scorecards for <client> yet."
+  and "Synced scorecards were checked too: none of the 40 has a side named “Lions”.";
+- uploads but no franchise set: "Set <client>’s franchise first." with the teams the uploaded matches
   name ("The uploads name Hawks and Kestrels, but none is shown as <client>’s until…"; when
   no team has 3 matches yet it adds "A squad needs at least 3 matches.") and a **Set the
   franchise** button, which opens the data page at the settings with
   the **Franchise** field ready;
-- the franchise has 1 or 2 uploaded matches: "“Lions” has 2 uploaded matches; a squad shows
-  from 3."
+- the franchise has 1 or 2 matches: "“Lions” has 2 uploaded matches; a squad shows from 3."
+  ("synced matches" when they are all synced; "2 matches (1 synced, 1 uploaded)" when mixed);
 - no squad matches the franchise: "None of the squads in the uploaded scorecards is
-  <client>’s franchise (“Lions”)."
+  <client>’s franchise (“Lions”), and no synced scorecard has a side of that name."
 
 ## Settings
 
@@ -159,14 +179,14 @@ refused (nothing is written) and the card says "Someone else saved these setting
 were editing. Reload to see theirs, then make your change again." What you typed stays on the
 page until you choose **Reload**, which fills the form with their settings.
 
-| Setting                             | What it does                                                                                                                                                                                                                                                                                             |
-| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Franchise**                       | The franchise as it appears in pro scorecard team names, matched as whole words in any case: `Lions` matches "DP World Lions" and "DP World Lions Women"; `Western Province` matches "Western Province Pro". Empty: no pro squad is the client's. Other franchises' games still set the format averages. |
-| **Union names**                     | Union names as they appear in results and WebSports exports, e.g. `Gauteng`. Uploaded events from these unions count as the client's.                                                                                                                                                                    |
-| **High-school competition words**   | Words in a competition or division name that mark top high-school cricket, matched as plain text (not case-sensitive). The general rules (U14–U19, 1st XI…) are built in.                                                                                                                                |
-| **Premier league words**            | Words in a competition or division name that mark the top club league, matched the same way.                                                                                                                                                                                                             |
-| **School competition words**        | Words that mark one of the client's own leagues as school cricket, so its fixtures go under Schools instead of clubs.                                                                                                                                                                                    |
-| **WebSports: minimum league games** | A side counts as the client's in WebSports files once it has this many league games in the client's results (1–100, default 10). Stops a touring side that played once from counting.                                                                                                                    |
+| Setting                             | What it does                                                                                                                                                                                                                                                                                                                                                                                               |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Franchise**                       | The franchise as it appears in pro scorecard team names, matched as whole words in any case: `Lions` matches "DP World Lions" and "DP World Lions Women"; `Western Province` matches "Western Province Pro". The synced scorecards with a side of that name join Professional team too. Empty: no pro squad is the client's, and no synced game is. Other franchises' games still set the format averages. |
+| **Union names**                     | Union names as they appear in results and WebSports exports, e.g. `Gauteng`. Uploaded events from these unions count as the client's.                                                                                                                                                                                                                                                                      |
+| **High-school competition words**   | Words in a competition or division name that mark top high-school cricket, matched as plain text (not case-sensitive). The general rules (U14–U19, 1st XI…) are built in.                                                                                                                                                                                                                                  |
+| **Premier league words**            | Words in a competition or division name that mark the top club league, matched the same way.                                                                                                                                                                                                                                                                                                               |
+| **School competition words**        | Words that mark one of the client's own leagues as school cricket, so its fixtures go under Schools instead of clubs.                                                                                                                                                                                                                                                                                      |
+| **WebSports: minimum league games** | A side counts as the client's in WebSports files once it has this many league games in the client's results (1–100, default 10). Stops a touring side that played once from counting.                                                                                                                                                                                                                      |
 
 The franchise is 2–60 letters, digits, spaces, hyphens, apostrophes or full stops, starting
 with a letter or digit (e.g. “Lions” or “Western Province”). Union names take up to 20
@@ -264,7 +284,7 @@ Older synced scorecards don't record dot balls or what happened in each over. Wh
 needs them, it shows **n/a — scorecard only** instead of a number. The worm, runs per over,
 phases and wagon wheels are hidden for those matches. Cards in Medicoach's newer format fill
 in whatever they carry (dot balls, runs per over, every delivery); for professional matches,
-upload the ball-by-ball file. A zero always means zero, never "unknown". A very long card is
+upload the ball-by-ball file (a synced franchise game with every delivery needs none). A zero always means zero, never "unknown". A very long card is
 stored without its deliveries (over 350 KB), keeping its dot balls and runs per over.
 
 The overs allotted come from the fixture. When it doesn't record them, the match shows

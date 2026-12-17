@@ -139,6 +139,66 @@ describe('client settings: the Scouting card', () => {
   });
 });
 
+describe('client settings: a feature flag back to its default', () => {
+  it('offers Default (naming it), On and Off for every known flag', async () => {
+    vi.mocked(api.platformGetTenant).mockResolvedValue(config({ whatsappInvites: false }));
+    renderPortal();
+    const scouting = await screen.findByRole('radiogroup', { name: 'Scouting & Talent ID' });
+    expect(
+      within(scouting)
+        .getAllByRole('radio')
+        .map((r) => r.closest('label')!.textContent),
+    ).toEqual(['Default (off)', 'On', 'Off']);
+    // Not stored: Default is the one chosen.
+    expect(within(scouting).getByRole('radio', { name: 'Default (off)' })).toBeChecked();
+    // Stored off, against a default of on.
+    const whatsapp = screen.getByRole('radiogroup', { name: 'WhatsApp invites' });
+    expect(within(whatsapp).getByRole('radio', { name: 'Off' })).toBeChecked();
+    expect(within(whatsapp).getByRole('radio', { name: 'Default (on)' })).not.toBeChecked();
+    for (const label of ['Self-serve branding', 'Veterans module', 'CQI module'])
+      expect(screen.getByRole('radiogroup', { name: label })).toBeInTheDocument();
+  });
+
+  it('a flag set Off, switched to Default, is left out of the saved features', async () => {
+    vi.mocked(api.platformGetTenant).mockResolvedValue(
+      config({ scouting: false, whatsappInvites: true }),
+    );
+    vi.mocked(api.platformUpdateTenant).mockResolvedValue(config({ whatsappInvites: true }));
+    const user = renderPortal();
+    const flag = await screen.findByRole('radiogroup', { name: 'Scouting & Talent ID' });
+    expect(within(flag).getByRole('radio', { name: 'Off' })).toBeChecked();
+    const save = screen.getByRole('button', { name: 'Save features' });
+    expect(save).toBeDisabled();
+
+    // By keyboard: into the group, then the arrow keys (Off → Default wraps round).
+    within(flag).getByRole('radio', { name: 'Off' }).focus();
+    await user.keyboard('{ArrowRight}');
+    expect(within(flag).getByRole('radio', { name: 'Default (off)' })).toBeChecked();
+    expect(save).toBeEnabled();
+    await user.click(save);
+
+    await waitFor(() => expect(api.platformUpdateTenant).toHaveBeenCalledTimes(1));
+    const [, patch] = vi.mocked(api.platformUpdateTenant).mock.calls[0];
+    expect(patch).toEqual({ features: { whatsappInvites: true } });
+    expect('scouting' in patch.features!).toBe(false);
+    // The default is off: still no Scouting card, and Default stays chosen.
+    await waitFor(() =>
+      expect(within(flag).getByRole('radio', { name: 'Default (off)' })).toBeChecked(),
+    );
+    expect(screen.queryByRole('button', { name: 'Open scouting' })).not.toBeInTheDocument();
+  });
+
+  it('switching On back to Default after a change leaves nothing to save', async () => {
+    vi.mocked(api.platformGetTenant).mockResolvedValue(config({}));
+    const user = renderPortal();
+    const flag = await screen.findByRole('radiogroup', { name: 'Scouting & Talent ID' });
+    await user.click(within(flag).getByRole('radio', { name: 'On' }));
+    expect(screen.getByRole('button', { name: 'Save features' })).toBeEnabled();
+    await user.click(within(flag).getByRole('radio', { name: 'Default (off)' }));
+    expect(screen.getByRole('button', { name: 'Save features' })).toBeDisabled();
+  });
+});
+
 /** The browser's Back, for a MemoryRouter. */
 function BackButton() {
   const navigate = useNavigate();
@@ -177,16 +237,17 @@ describe('client settings: turning the flag off', () => {
 
     // The client's settings: Scouting & Talent ID off, saved.
     await user.click(screen.getByRole('button', { name: 'Client settings' }));
-    let row = (await screen.findByText('Scouting & Talent ID', undefined, {
-      timeout: 10_000,
-    })) as HTMLElement;
-    while (!within(row).queryByRole('button', { name: /^(On|Off)$/ })) row = row.parentElement!;
+    const flag = await screen.findByRole(
+      'radiogroup',
+      { name: 'Scouting & Talent ID' },
+      { timeout: 10_000 },
+    );
     vi.mocked(api.platformUpdateTenant).mockResolvedValue(config({ scouting: false }));
     vi.mocked(api.platformGetTenant).mockResolvedValue(config({ scouting: false }));
     vi.mocked(api.platformScoutingSettings).mockRejectedValue(
       new ApiError(403, 'scouting not enabled for this client', 'scouting_disabled'),
     );
-    await user.click(within(row).getByRole('button', { name: 'On' }));
+    await user.click(within(flag).getByRole('radio', { name: 'Off' }));
     await user.click(screen.getByRole('button', { name: 'Save features' }));
     await waitFor(() => expect(api.platformUpdateTenant).toHaveBeenCalled());
 

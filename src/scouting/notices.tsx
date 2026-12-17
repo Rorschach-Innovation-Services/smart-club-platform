@@ -137,8 +137,8 @@ export function NoDataYet() {
         <p className="sc-empty-line">
           <strong>Player scouting</strong> reads the client&apos;s synced scorecards and WebSports
           uploads · <strong>Schools</strong> the union&apos;s results export ·{' '}
-          <strong>Professional team</strong> franchise Scorecard and Ball-by-Ball uploads ·{' '}
-          <strong>Pathways</strong> all of them.
+          <strong>Professional team</strong> franchise Scorecard and Ball-by-Ball uploads and the
+          synced scorecards of the client&apos;s franchise · <strong>Pathways</strong> all of them.
         </p>
         <AddDataLink tone="teal" />
       </div>

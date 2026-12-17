@@ -857,12 +857,8 @@ test('turning scouting off hides the data (403) and turning it on brings it back
 
   // Off, from the client's settings in the same tab, then Back to the open Scouting page.
   await page.getByRole('button', { name: 'Client settings' }).click();
-  const flagRow = page
-    .locator('div')
-    .filter({ has: page.getByText('Scouting & Talent ID', { exact: true }) })
-    .filter({ has: page.getByRole('button', { name: /^(On|Off)$/ }) })
-    .last();
-  await flagRow.getByRole('button', { name: 'On' }).click();
+  const flag = page.getByRole('radiogroup', { name: 'Scouting & Talent ID' });
+  await flag.getByRole('radio', { name: 'Off', exact: true }).check();
   await page.getByRole('button', { name: 'Save features' }).click();
   await expect(page.locator('.toast')).toContainText('Features saved');
   await page.goBack();
@@ -884,7 +880,7 @@ test('turning scouting off hides the data (403) and turning it on brings it back
 
   // On again: nothing was deleted.
   await page.getByRole('button', { name: `Open ${name} settings` }).click();
-  await flagRow.getByRole('button', { name: 'Off' }).click();
+  await flag.getByRole('radio', { name: 'On', exact: true }).check();
   await page.getByRole('button', { name: 'Save features' }).click();
   await expect(page.locator('.toast')).toContainText('Features saved');
   await page.goBack();
@@ -897,6 +893,31 @@ test('turning scouting off hides the data (403) and turning it on brings it back
   await expect(provenance(page)).toContainText('1 uploaded file', { timeout: 30_000 });
   await provenance(page).getByRole('button', { name: 'Show files (1)' }).click();
   await expect(provenance(page)).toContainText(pair.scorecard.name);
+});
+
+test('a flag set back to Default is unset on the server, and scouting follows the default', async ({
+  page,
+  request,
+}) => {
+  test.setTimeout(120_000);
+  await setScouting(request, DOLPHINS, false);
+  await signIn(page);
+  await page.goto(`/platform/tenants/${DOLPHINS}?tenant=${DOLPHINS}`);
+  const flag = page.getByRole('radiogroup', { name: 'Scouting & Talent ID' });
+  await expect(flag.getByRole('radio', { name: 'Off', exact: true })).toBeChecked({
+    timeout: 30_000,
+  });
+  await flag.getByRole('radio', { name: 'Default (off)' }).check();
+  await page.getByRole('button', { name: 'Save features' }).click();
+  await expect(page.locator('.toast')).toContainText('Features saved');
+  // The key is gone from the stored features (PUT replaces them wholesale), not set false.
+  const cfg = await getTenant(request, DOLPHINS);
+  expect(Object.keys(cfg.features ?? {})).not.toContain('scouting');
+  // The default is off: no Scouting card, and the API refuses.
+  await expect(flag.getByRole('radio', { name: 'Default (off)' })).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Open scouting' })).toHaveCount(0);
+  const res = await request.get(`${scoutingApi(DOLPHINS)}/settings`, { headers: opHeaders() });
+  expect(res.status()).toBe(403);
 });
 
 /* ─── f. A deleted file leaves the dashboards ─── */

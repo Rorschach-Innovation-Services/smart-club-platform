@@ -20,6 +20,17 @@ export interface ProMatch extends ScoutMatch {
   season: string;
   /** How the result was worked out from the totals; null when it can't be (rain, DLS). */
   resultKind: 'runs' | 'wickets' | 'innings' | 'tie' | 'draw' | 'unknown';
+  /**
+   * True for a match taken from the client's synced scorecards (from-platform.ts
+   * syncedProMatches), not from an upload. Absent: uploaded.
+   */
+  synced?: boolean;
+  /**
+   * The derived match id (`fx-…`) of the synced scorecard this match stands for: its own id on
+   * a synced match; on an upload, the synced copy of the same game it replaced. The same game
+   * is in Player scouting's events under that id, so views that read both skip it there.
+   */
+  syncedId?: string;
 }
 
 /** Minimal CSV reader for the export: quoted fields, commas inside quotes, CRLF. */
@@ -105,9 +116,18 @@ const ballsToOvers = (b: number) => `${Math.floor(b / 6)}${b % 6 ? `.${b % 6}` :
 export const genderOf = (team: string): Gender =>
   /\b(ladies|women)\b/i.test(team) ? 'women' : 'men';
 
-/** "WSB Western Province Women" → "Western Province", "DP World Lions" → "Lions". */
+/**
+ * "WSB Western Province Women" → "Western Province", "DP World Lions" → "Lions". A trailing
+ * club word (synced fixture names: "Clares CC", "Lions Cricket Club") is dropped first, so the
+ * club's own name is what's left: "Clares".
+ */
 export function shortTeam(name: string) {
-  const s = name.replace(/\b(ladies|women)\b/gi, '').trim();
+  const s =
+    name
+      .replace(/\b(ladies|women)\b/gi, '')
+      .trim()
+      .replace(/(?:\s+(?:cc|c\.c\.|club|cricket|xi))+$/i, '')
+      .trim() || name.trim();
   if (/western province$/i.test(s)) return 'Western Province';
   if (/eastern cape iinyathi$/i.test(s)) return 'Iinyathi';
   if (/garden route badgers$/i.test(s)) return 'Badgers';
@@ -282,7 +302,7 @@ export function parseScorecard(text: string, id: string): ProMatch | null {
  * with wickets and overs in hand was cut by weather, so it is left unknown rather than guessed.
  * Multi-day: an innings win, a fourth-innings chase or a draw.
  */
-function decide(
+export function decide(
   inns: ScoutInnings[],
   format: ProFormat,
   overs: number,

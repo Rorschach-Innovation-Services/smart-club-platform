@@ -116,7 +116,8 @@ export interface Baseline {
   econ: number;
   /** Balls per wicket (bowlers' wickets). */
   bpw: number;
-  dotPct: number;
+  /** Over the bowlers whose dots the cards record; null when none do (synced scorecards). */
+  dotPct: number | null;
   boundaryPct: number;
 }
 
@@ -134,6 +135,7 @@ export function baselines(matches: ProMatch[]): Record<ProFormat, Baseline | nul
     let bowlRuns = 0;
     let wkts = 0;
     let dots = 0;
+    let dotBalls = 0;
     let bnd = 0;
     for (const inn of inns) {
       for (const r of inn.batting) {
@@ -148,7 +150,10 @@ export function baselines(matches: ProMatch[]): Record<ProFormat, Baseline | nul
         bowlBalls += oversToBalls(b.o);
         bowlRuns += b.r;
         wkts += b.w;
-        dots += b.dots;
+        if (b.dots !== null && b.dots !== undefined) {
+          dots += b.dots;
+          dotBalls += oversToBalls(b.o);
+        }
       }
     }
     res[format] =
@@ -161,7 +166,7 @@ export function baselines(matches: ProMatch[]): Record<ProFormat, Baseline | nul
             ballsPerInns: balls / innsN,
             econ: (bowlRuns / bowlBalls) * 6,
             bpw: bowlBalls / wkts,
-            dotPct: (dots / bowlBalls) * 100,
+            dotPct: dotBalls ? (dots / dotBalls) * 100 : null,
             boundaryPct: (bnd / balls) * 100,
           }
         : null;
@@ -259,7 +264,8 @@ export interface BowlLine {
   r: number;
   w: number;
   m: number;
-  dots: number;
+  /** Null when the card doesn't record the bowler's dots (synced scorecards): unknown, not 0. */
+  dots: number | null;
   wd: number;
   nb: number;
 }
@@ -311,6 +317,8 @@ export interface ProPlayer {
     wkts: number;
     maidens: number;
     dots: number;
+    /** Balls bowled whose dots were recorded (synced scorecards may lack them). */
+    dotBalls: number;
     wd: number;
     nb: number;
     econ: number | null;
@@ -402,7 +410,7 @@ function bowlLines(squad: Squad, ms: ProMatch[]) {
             r: b.r,
             w: b.w,
             m: b.m,
-            dots: b.dots,
+            dots: b.dots ?? null,
             wd: b.wd,
             nb: b.nb,
           },
@@ -520,6 +528,8 @@ export function squadPlayers(squad: Squad, f: ProFilter, allMatches: ProMatch[])
     const wBalls = sum(wl, (l) => l.balls);
     const wRuns = sum(wl, (l) => l.r);
     const wk = sum(wl, (l) => l.w);
+    const wDotLines = wl.filter((l) => l.dots !== null);
+    const wDotBalls = sum(wDotLines, (l) => l.balls);
     const bestLine = [...wl].sort((a, b) => b.w - a.w || a.r - b.r)[0];
     const fmts = [...new Set([...bl.map((l) => l.format), ...wl.map((l) => l.format)])];
     const minBat = Math.min(...fmts.map((x) => MIN_SAMPLE[x].balls));
@@ -563,13 +573,14 @@ export function squadPlayers(squad: Squad, f: ProFilter, allMatches: ProMatch[])
         runs: wRuns,
         wkts: wk,
         maidens: sum(wl, (l) => l.m),
-        dots: sum(wl, (l) => l.dots),
+        dots: sum(wDotLines, (l) => l.dots ?? 0),
+        dotBalls: wDotBalls,
         wd: sum(wl, (l) => l.wd),
         nb: sum(wl, (l) => l.nb),
         econ: wBalls ? (wRuns / wBalls) * 6 : null,
         avg: wk ? wRuns / wk : null,
         sr: wk ? wBalls / wk : null,
-        dotPct: wBalls ? (sum(wl, (l) => l.dots) / wBalls) * 100 : null,
+        dotPct: wDotBalls ? (sum(wDotLines, (l) => l.dots ?? 0) / wDotBalls) * 100 : null,
         best: bestLine ? `${bestLine.w}/${bestLine.r}` : null,
         hauls: wl.filter((l) => l.w >= (l.format === 'T20' ? 3 : l.format === 'One-Day' ? 4 : 5))
           .length,
@@ -864,9 +875,13 @@ export function teamComparisons(squad: Squad, ms: ProMatch[]) {
     const balls = sum(xs, (i) => oversToBalls(i.overs));
     return balls ? (sum(xs, (i) => i.exb.w + i.exb.nb) / balls) * 60 : 0;
   };
-  const dotShare = (xs: ScoutInnings[]) => {
-    const balls = sum(xs, (i) => oversToBalls(i.overs));
-    return balls ? (sum(xs, (i) => sum(i.bowling, (b) => b.dots)) / balls) * 100 : 0;
+  // Over the bowlers whose dots the cards record; null when none do (synced scorecards).
+  const dotShare = (xs: ScoutInnings[]): number | null => {
+    const known = xs
+      .flatMap((i) => i.bowling)
+      .filter((b) => b.dots !== null && b.dots !== undefined);
+    const balls = sum(known, (b) => oversToBalls(b.o));
+    return balls ? (sum(known, (b) => b.dots ?? 0) / balls) * 100 : null;
   };
   const topOrder = (xs: ScoutInnings[]) => {
     const at3 = xs.filter((i) => i.fow[2]).map((i) => i.fow[2].score);
@@ -1004,7 +1019,11 @@ export function bowlSplits(lines: BowlLine[], by: (l: BowlLine) => string): Bowl
       econ: balls ? (runs / balls) * 6 : null,
       avg: wkts ? runs / wkts : null,
       sr: wkts ? balls / wkts : null,
-      dotPct: balls ? (sum(ls, (l) => l.dots) / balls) * 100 : null,
+      dotPct: (() => {
+        const known = ls.filter((l) => l.dots !== null);
+        const kb = sum(known, (l) => l.balls);
+        return kb ? (sum(known, (l) => l.dots ?? 0) / kb) * 100 : null;
+      })(),
       best: `${best.w}/${best.r}`,
     };
   });

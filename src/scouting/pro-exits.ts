@@ -185,16 +185,32 @@ export function exitReport(
           detail: pool.name,
         }),
       );
+  // A synced franchise game is in an event too: it is the squad's own game, not a sighting.
+  const pro = new Set(allMatches.map((m) => m.syncedId).filter(Boolean));
   for (const ev of sources.events ?? []) {
     if (/^u\s?\d+/i.test(ev.ageGroup)) continue;
-    ev.players.forEach((p) =>
-      push(p.name, {
-        kind: 'scouting',
-        where: ev.teams.find((t) => t.code === p.hub)?.name ?? p.hub,
-        date: ev.dates.to,
-        detail: ev.name,
-      }),
-    );
+    const where = (p: (typeof ev.players)[number]) =>
+      ev.teams.find((t) => t.code === p.hub)?.name ?? p.hub;
+    if (!ev.matches.some((m) => pro.has(m.id))) {
+      ev.players.forEach((p) =>
+        push(p.name, { kind: 'scouting', where: where(p), date: ev.dates.to, detail: ev.name }),
+      );
+      continue;
+    }
+    // Only the event's other games count, each player's latest of them.
+    const last = new Map<string, string>();
+    for (const m of ev.matches) {
+      if (pro.has(m.id)) continue;
+      for (const inn of m.innings ?? [])
+        for (const n of [...inn.batting.map((r) => r.n), ...inn.bowling.map((r) => r.n)]) {
+          const k = normName(n);
+          if ((last.get(k) ?? '') < m.date) last.set(k, m.date);
+        }
+    }
+    ev.players.forEach((p) => {
+      const date = last.get(normName(p.name));
+      if (date) push(p.name, { kind: 'scouting', where: where(p), date, detail: ev.name });
+    });
   }
   // Open clearances on the register, by name: the club they're moving to.
   const pending = new Map<string, string>();
