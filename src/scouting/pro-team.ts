@@ -16,6 +16,7 @@ import { dismissalKind, fielderOf, isOut, partnershipByWicket, runSources } from
 import type { DismissalKind } from './scouting';
 import { isLegalBall, type ScoutInnings } from './scouting-matches';
 import {
+  isFranchiseSide,
   oversToBalls,
   shortTeam,
   type Gender,
@@ -52,11 +53,14 @@ export function detectSquads(matches: ProMatch[]): Squad[] {
     const ms = matches.filter((m) => m.gender === gender);
     if (!ms.length) continue;
     // Count matches per team, sponsor and gender words stripped ("Fidelity Titans Ladies" →
-    // "Titans"); remember the full names so the most-used one can be the squad's label.
+    // "Titans"); remember the full names so the most-used one can be the squad's label. A side
+    // that isn't a franchise's senior team ("Lions U19", "Dolphins A", a club "Western Province
+    // Cricket Club") counts for no one: isFranchiseSide.
     const counts = new Map<string, { n: number; names: Map<string, number> }>();
     for (const m of ms)
       for (const t of new Set([m.home, m.away])) {
         const short = shortTeam(t);
+        if (!isFranchiseSide(t, short)) continue;
         const c = counts.get(short) ?? { n: 0, names: new Map() };
         c.n++;
         c.names.set(t, (c.names.get(t) ?? 0) + 1);
@@ -75,7 +79,8 @@ export function detectSquads(matches: ProMatch[]): Squad[] {
         gender,
         key,
         name,
-        matches: ms.filter((m) => [m.home, m.away].some((t) => t.toLowerCase().includes(key))),
+        // The squad's own side by the same rule, not its word anywhere in a name.
+        matches: ms.filter((m) => [m.home, m.away].some((t) => isFranchiseSide(t, short))),
       });
     }
   }

@@ -123,14 +123,16 @@ refused with "Not a recognised export: …".
 | Results uploads                |                 |    ✓    |                   | Pyramid & leagues                          |
 | WebSports uploads              |        ✓        |         |                   | Milestones                                 |
 
-¹ A synced scorecard where one side's name contains the **Franchise** setting (whole words, any
-case, as below) is also a professional match. It keeps what the card has: batting, bowling,
-fall of wickets, extras with penalties, and dot balls, runs per over and every delivery when
-the card carries them. A card without deliveries shows the over charts and dot figures as
+¹ A synced scorecard where one side is the **Franchise** (as below) is also a professional
+match; it is a women's game when its team names, series, league or division say women, ladies
+or girls. It keeps what the card has: batting, bowling, fall of wickets, extras with
+penalties, and dot balls, runs per over and every delivery when the card carries them. A card
+without deliveries shows the over charts and dot figures as
 [n/a — scorecard only](#na-scorecard-only), never zero. When the same game is synced and
-uploaded (same date, gender and two teams, "DP World Lions" and "Lions" counting as the same
-team), it shows once: the copy with ball-by-ball, otherwise the upload. In Pathways →
-Milestones it counts once, at the professional stage.
+uploaded (same date, gender and two sides, "DP World Lions" and "Central Gauteng Lions"
+counting as the same side, and the same side batting first for about the same total), it shows
+once: the copy with ball-by-ball, otherwise the upload. In Pathways → Milestones it counts
+once, at the professional stage.
 
 Professional team needs the **Franchise** setting. Its matches are the pro uploads plus the
 client's synced franchise games, and the label above the squad says where they came from:
@@ -181,7 +183,7 @@ page until you choose **Reload**, which fills the form with their settings.
 
 | Setting                             | What it does                                                                                                                                                                                                                                                                                                                                                                                               |
 | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Franchise**                       | The franchise as it appears in pro scorecard team names, matched as whole words in any case: `Lions` matches "DP World Lions" and "DP World Lions Women"; `Western Province` matches "Western Province Pro". The synced scorecards with a side of that name join Professional team too. Empty: no pro squad is the client's, and no synced game is. Other franchises' games still set the format averages. |
+| **Franchise**                       | Franchise words as pro team names write them, whole words, any case, with only sponsor or gender words near: `Lions` is "DP World Lions" and "Lions Women", not "Lions U19", "Lions A" or a club ("Western Province Cricket Club" isn't `Western Province`). Its synced games join Professional team. Empty: no pro squad or synced game is the client's. Other franchises' games set the format averages. |
 | **Union names**                     | Union names as they appear in results and WebSports exports, e.g. `Gauteng`. Uploaded events from these unions count as the client's.                                                                                                                                                                                                                                                                      |
 | **High-school competition words**   | Words in a competition or division name that mark top high-school cricket, matched as plain text (not case-sensitive). The general rules (U14–U19, 1st XI…) are built in.                                                                                                                                                                                                                                  |
 | **Premier league words**            | Words in a competition or division name that mark the top club league, matched the same way.                                                                                                                                                                                                                                                                                                               |

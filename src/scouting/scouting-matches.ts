@@ -57,6 +57,13 @@ export interface ScoutMatch {
   /** Format, e.g. 'T20', '50-Over', 'T50'. */
   event: string;
   stage: string;
+  /**
+   * A synced match's competition names, as the fixture has them (series; league and division
+   * when recorded): what its gender is read from. Absent on uploads.
+   */
+  series?: string;
+  league?: string;
+  division?: string;
   /** Overs allotted a side; null when the source doesn't record it (never guessed). */
   overs: number | null;
   venue: string;
