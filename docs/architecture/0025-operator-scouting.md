@@ -216,11 +216,15 @@ innings), the result from the fixture (else from the totals, as for an upload). 
 analytics treat a bowler's missing dots as unknown (`dots: null`, dot shares over the known
 balls only, "n/a — scorecard only" on screen). A game both uploaded and synced is kept once
 (`mergeProMatches` / `sameProGame` under `settings.franchise`: same date and gender; the same
-two sides by `sideIdentity`, the franchise by its phrase whatever the sponsor and any other side
-by its whole name less gender words and a trailing "CC" / "Club" / "Cricket Club" — "Titans" is
-"Titans Cricket Club", "Lions A" is never "Titans A", and an opponent's sponsor name is not
-matched to its plain name; and, as the uploader's `sameGame`, the first innings by the same side
-within 6 runs when both have one). A synced card corrected after the upload by more than 6 runs
+two sides, either way round, the franchise by its phrase whatever the sponsor (and never a club
+named like it: "Hawks CC" is not the Hawks); and, as the uploader's `sameGame`, the first
+innings by the same side within 6 runs when both have one). When both copies have the franchise
+as a side, the rest already agrees so closely that the opponent, and the first innings' batting
+side, are read loosely (`opponentIdentity`): by its own word (`candidatePhrase`), else its whole
+name less gender words and a trailing "CC" / "Club" / "Cricket Club" — "Six Gun Grill Titans" is
+"Titans", "Titans Cricket Club" is "Titans", "Kestrels CC" is "Kestrels", while a name ending in
+a marker has no own word, so "Titans A" is neither "Titans" nor "Warriors A". Otherwise every
+side is its whole name less gender and trailing club words (`sideIdentity`). A synced card corrected after the upload by more than 6 runs
 reads as another game; that limit is kept (two games on one day differ in their first innings)
 and the guide tells the operator to re-upload or delete the stale copy: the copy with ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and
 views that also read the events (Pathways → Milestones, Professional team → Exits, the

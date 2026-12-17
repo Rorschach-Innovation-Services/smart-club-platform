@@ -197,11 +197,13 @@ entries, each word list up to 30.
 
 A game that is both uploaded and synced shows once when the date, gender and both sides match
 and the first innings is by the same side with totals within 6 runs. The franchise matches
-under any sponsor name; an opponent matches only by its own name, apart from gender words and a
-trailing "CC", "Club" or "Cricket Club" ("Titans" and "Titans Cricket Club" are one side,
-"Six Gun Grill Titans" and "Titans" are not). A synced card corrected by more than 6 runs after
-the upload, or named with a sponsor the upload doesn't use, shows as a second game: re-upload the
-corrected scorecard or delete the stale one.
+under any sponsor name, and a club named like it ("Hawks CC" for the Hawks) is never the
+franchise. When both copies have the franchise as a side, the opponent matches by its own word,
+with or without a sponsor or a trailing "CC", "Club" or "Cricket Club": "DP World Lions v Six
+Gun Grill Titans" and "Lions v Titans" on the same day are one game, and so are "Titans Cricket
+Club" and "Titans", or "Kestrels" and "Kestrels CC". An A side, academy or age group stays
+another side ("Titans A" is not the Titans). A synced card corrected by more than 6 runs after
+the upload shows as a second game: re-upload the corrected scorecard or delete the stale one.
 
 ## What the screens tell you
 

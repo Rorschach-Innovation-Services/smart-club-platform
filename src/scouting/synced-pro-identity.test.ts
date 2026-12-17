@@ -197,9 +197,59 @@ describe('one game in two sources', () => {
     for (const [a, b] of pairs) {
       const up = pm(a, 'Kestrels', [a, 150]);
       const s = pm(b, 'Kestrels', [b, 150], { id: 's', synced: true });
-      expect(sameProGame(up, s), `${a} / ${b}`).toBe(false);
-      expect(mergeProMatches([up], [s])).toHaveLength(2);
+      const franchise = a.split(' ').pop()!;
+      for (const f of [undefined, franchise]) {
+        expect(sameProGame(up, s, f), `${a} / ${b} (${f})`).toBe(false);
+        expect(mergeProMatches([up], [s], f)).toHaveLength(2);
+      }
     }
+  });
+
+  it('an opponent is known by its own word, once date, gender, franchise and first innings agree', () => {
+    const up = pm('DP World Lions', 'Six Gun Grill Titans', ['DP World Lions', 160]);
+    const s = pm('Lions', 'Titans', ['Lions', 158], { id: 's', synced: true });
+    expect(sameProGame(up, s, 'Lions')).toBe(true);
+    expect(mergeProMatches([up], [s], 'Lions')).toHaveLength(1);
+    // The opponent batting first is the same side under both names.
+    const upT = pm('DP World Lions', 'Six Gun Grill Titans', ['Six Gun Grill Titans', 160]);
+    expect(sameProGame(upT, pm('Titans', 'Lions', ['Titans', 163]), 'Lions')).toBe(true);
+    // Club words are dropped: "Titans Cricket Club" is "Titans", "Kestrels CC" is "Kestrels",
+    // and "Highveld Hawks" is "Hawks CC" when the Hawks are the opponent.
+    for (const [a, b] of [
+      ['Titans Cricket Club', 'Titans'],
+      ['Kestrels', 'Kestrels CC'],
+      ['Coastal Kestrels', 'Kestrels CC'],
+      ['Highveld Hawks', 'Hawks CC'],
+    ])
+      expect(
+        sameProGame(pm('Lions', a, ['Lions', 150]), pm('Lions', b, ['Lions', 150]), 'Lions'),
+        `${a} / ${b}`,
+      ).toBe(true);
+    // A marker still makes another side: "Titans A" is not the Titans, nor the Warriors A.
+    for (const [a, b] of [
+      ['Titans', 'Titans A'],
+      ['Titans A', 'Warriors A'],
+      ['Titans', 'Titans U19'],
+      ['Titans', 'Warriors'],
+    ])
+      expect(
+        sameProGame(pm('Lions', a, ['Lions', 150]), pm('Lions', b, ['Lions', 150]), 'Lions'),
+        `${a} / ${b}`,
+      ).toBe(false);
+    expect(
+      sameProGame(pm('Lions A', 'Titans A', null), pm('Dolphins A', 'Warriors A', null), 'Lions'),
+    ).toBe(false);
+    // The first innings still decides: beyond six runs, or the other side batting first, splits.
+    expect(sameProGame(up, pm('Lions', 'Titans', ['Lions', 167]), 'Lions')).toBe(false);
+    expect(sameProGame(up, pm('Lions', 'Titans', ['Titans', 160]), 'Lions')).toBe(false);
+    // As the franchise side, "Hawks CC" is never the franchise.
+    expect(
+      sameProGame(
+        pm('Highveld Hawks', 'Kestrels', ['Highveld Hawks', 150]),
+        pm('Hawks CC', 'Kestrels', ['Hawks CC', 150]),
+        'Hawks',
+      ),
+    ).toBe(false);
   });
 
   it('needs the same first innings: batting side, and the total within six runs', () => {

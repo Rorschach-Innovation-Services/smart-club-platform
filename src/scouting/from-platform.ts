@@ -45,7 +45,13 @@ import {
   type Site,
 } from './pathways';
 import { decide, oversToBalls, seasonOf, type ProFormat, type ProMatch } from './pro-scorecards';
-import { genderOfTeamOrCompetition, isFranchiseSide, sideIdentity } from './team-identity';
+import {
+  genderOfTeamOrCompetition,
+  isFranchiseSide,
+  opponentIdentity,
+  phraseKey,
+  sideIdentity,
+} from './team-identity';
 import { eventFromMatches } from './scouting-build';
 import type { ScoutBatRow, ScoutBowlRow, ScoutInnings, ScoutMatch } from './scouting-matches';
 import type { ScoutingEvent } from './types';
@@ -524,28 +530,40 @@ export function syncedProMatches(matches: ScoutMatch[], franchise: string | null
 
 const withBalls = (m: ProMatch) => (m.innings ?? []).some((i) => (i.balls?.length ?? 0) > 0);
 
-const teamsOf = (m: ProMatch, franchise?: string | null) =>
-  [sideIdentity(m.home, franchise), sideIdentity(m.away, franchise)].sort().join(' v ');
+const hasFranchiseSide = (m: ProMatch, franchise?: string | null): franchise is string =>
+  !!franchise && (isFranchiseSide(m.home, franchise) || isFranchiseSide(m.away, franchise));
 
 /**
- * One game in two sources: the same date and gender, the same two sides (either way round) by
- * who they are (team-identity sideIdentity: with `franchise` "Lions", "DP World Lions" and
- * "Central Gauteng Lions Women" are the Lions; any other side is its whole name, so "Titans
- * Cricket Club" is "Titans" but "Lions A" is never "Titans A"), and — as the uploader's sameGame
- * — the first innings by the same side, its total within 6 runs, when both have one. Two games
- * on one day differ in their first innings. A synced card corrected after an upload by more than
- * 6 runs reads as another game (the guide says so); the rule is not loosened for it.
+ * One game in two sources: the same date and gender, the same two sides (either way round), and
+ * — as the uploader's sameGame — the first innings by the same side, its total within 6 runs,
+ * when both have one. Two games on one day differ in their first innings. A synced card
+ * corrected after an upload by more than 6 runs reads as another game (the guide says so); the
+ * rule is not loosened for it.
+ *
+ * Who a side is (team-identity): the client's `franchise` by its phrase, whatever the sponsor or
+ * region ("DP World Lions", "Central Gauteng Lions Women" are the Lions), and never a club named
+ * like it ("Hawks CC" is not the Hawks franchise). When both copies have the franchise as a side,
+ * everything else already agrees so closely that the opponent is read loosely, by its own word
+ * (opponentIdentity: "Six Gun Grill Titans" is "Titans", "Titans Cricket Club" is "Titans"),
+ * the first innings' batting side too; a marker still makes another side ("Titans A" is neither
+ * the Titans nor the Warriors A). Otherwise every side is its whole name, gender and trailing
+ * club words aside (sideIdentity).
  */
 export const sameProGame = (a: ProMatch, b: ProMatch, franchise?: string | null) => {
-  if (a.date !== b.date || a.gender !== b.gender || teamsOf(a, franchise) !== teamsOf(b, franchise))
-    return false;
+  if (a.date !== b.date || a.gender !== b.gender) return false;
+  const loose = hasFranchiseSide(a, franchise) && hasFranchiseSide(b, franchise);
+  const who = (name: string) =>
+    franchise && isFranchiseSide(name, franchise)
+      ? `franchise:${phraseKey(franchise)}`
+      : loose
+        ? opponentIdentity(name)
+        : sideIdentity(name);
+  const teams = (m: ProMatch) => [who(m.home), who(m.away)].sort().join(' v ');
+  if (teams(a) !== teams(b)) return false;
   const ia = a.innings?.[0];
   const ib = b.innings?.[0];
   if (!ia || !ib) return true;
-  return (
-    sideIdentity(ia.bat, franchise) === sideIdentity(ib.bat, franchise) &&
-    Math.abs(ia.total - ib.total) <= 6
-  );
+  return who(ia.bat) === who(ib.bat) && Math.abs(ia.total - ib.total) <= 6;
 };
 
 /**

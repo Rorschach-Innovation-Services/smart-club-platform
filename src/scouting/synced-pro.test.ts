@@ -180,16 +180,16 @@ describe('synced scorecards → the professional team', () => {
 describe('a game both synced and uploaded is kept once', () => {
   const pair = hawksPair();
   const upload = parseScorecard(pair.scorecard.text, 'upload-1')!;
-  // The same game, synced: the franchise's name differs from the export's ("Hawks" for
-  // "Highveld Hawks"; the merge reads it by settings.franchise), the opponent's is the same, and
-  // the first innings is the same side's and total.
+  // The same game, synced: the names differ from the export's ("Hawks" for "Highveld Hawks",
+  // "Kestrels" for "Coastal Kestrels"; the merge reads the franchise by settings.franchise and
+  // the opponent by its own word), and the first innings is the same side's and total.
   const syncedFixture: SourceFixture = {
     ...SYNCED_BALL_FIXTURE,
     seriesId: 's-pro',
     fixtureId: 'f9',
     date: upload.date,
     homeName: 'Hawks',
-    awayName: 'Coastal Kestrels',
+    awayName: 'Kestrels',
   };
   const syncedCard = (sc: SourceScorecard): SourceScorecard => ({
     ...sc,
@@ -197,7 +197,7 @@ describe('a game both synced and uploaded is kept once', () => {
     fixtureId: 'f9',
     innings: sc.innings.map((i, k) => ({
       ...i,
-      battingTeamName: k ? 'Coastal Kestrels' : 'Hawks',
+      battingTeamName: k ? 'Kestrels' : 'Hawks',
       totalRuns: k ? 11 : 20,
     })),
   });

@@ -163,6 +163,19 @@ export function sideIdentity(name: string, franchise?: string | null): string {
   return words.join(' ');
 }
 
+/**
+ * Who an opponent is, loosely, for telling whether two copies of one game are the same game once
+ * the date, gender, franchise and first innings already agree: its own word when it has one
+ * (candidatePhrase: "Six Gun Grill Titans" and "Titans" are "titans"; "Coastal Kestrels" is
+ * "kestrels"), else its whole name less gender and trailing club words (sideIdentity: "Titans
+ * Cricket Club" and "Kestrels CC" are "titans" and "kestrels"). A side ending in a marker has no
+ * own word, so "Titans A" stays "titans a": never the Titans, never the Warriors A.
+ */
+export function opponentIdentity(name: string): string {
+  const phrase = candidatePhrase(name);
+  return phrase ? nameWords(phrase).join(' ') : sideIdentity(name);
+}
+
 const WOMEN_TEAM = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b|\(w\)/i;
 const WOMEN_COMPETITION = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b/i;
 const MEN_COMPETITION = /\b(?:men|mens|men['’]s|boys?|mixed)\b/i;
