@@ -450,6 +450,71 @@ describe('a replayed club signup that races the erasure', () => {
     assert.deepEqual(await res.json(), { clubId: 'late-cc', replayed: true });
     assert.ok(await repo.getUser(subFor('calm@replay.test')));
   });
+
+  test('a replay that changed nothing, its link revoked meanwhile: 410, the record intact', async () => {
+    const T = 'replay-revoked-unchanged';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token, { repEmail: 'same@replay.test' })).status, 201);
+    const sub = subFor('same@replay.test');
+    const before = await repo.getUser(sub);
+    assert.ok(before?.memberships.some((m) => m.tenantId === T && m.clubIds.includes('late-cc')));
+    // An admin rotates the link just as the replay reads the chair's record (club on it already).
+    armed = { pkPrefix: `USER#${sub}`, op: 'GetItem', step: () => repo.revokeSignupLinks(T) };
+    const res = await clubSignup(token, { repEmail: 'same@replay.test' });
+    assert.equal(armed, null, 'the interleaving ran');
+    assert.equal(res.status, 410, await res.clone().text());
+    assert.deepEqual(await repo.getUser(sub), before);
+    assert.ok(await repo.getClub(T, 'late-cc'), 'the replay leaves the club alone');
+  });
+
+  test('a replay that appended the club, its link revoked meanwhile: only that club comes off', async () => {
+    const T = 'replay-revoked-added';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token, { repEmail: 'two@replay.test' })).status, 201);
+    const sub = subFor('two@replay.test');
+    // The chair's membership has since lost this club and holds another one of the union's.
+    const profile = (await repo.getUser(sub))!;
+    const memberships = profile.memberships.map((m) =>
+      m.tenantId === T ? { ...m, clubIds: ['other-cc'] } : m,
+    );
+    await repo.putUser({ ...profile, memberships });
+    armed = { pkPrefix: `USER#${sub}`, op: 'GetItem', step: () => repo.revokeSignupLinks(T) };
+    const res = await clubSignup(token, { repEmail: 'two@replay.test' });
+    assert.equal(armed, null, 'the interleaving ran');
+    assert.equal(res.status, 410, await res.clone().text());
+    const after = await repo.getUser(sub);
+    assert.ok(after, 'the record stays');
+    assert.deepEqual(after.memberships, memberships);
+  });
+
+  test('a replay whose re-check read fails: 500, the membership kept, no audit row', async () => {
+    const T = 'replay-recheck-fails';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token, { repEmail: 'flaky@replay.test' })).status, 201);
+    const sub = subFor('flaky@replay.test');
+    // The membership has lost the club, so the replay writes it back before the re-check.
+    const profile = (await repo.getUser(sub))!;
+    await repo.putUser({
+      ...profile,
+      memberships: profile.memberships.filter((m) => m.tenantId !== T),
+    });
+    const trail = await auditHistory(T, 'club', 'late-cc');
+    assert.equal(trail.length, 1, 'precondition: the first signup is in the trail');
+    // The first TOKEN# read is the link check up front; fail the re-check after the writes.
+    failGet = { pkPrefix: `TOKEN#${token}`, skip: 1 };
+    const res = await clubSignup(token, { repEmail: 'flaky@replay.test' });
+    assert.equal(failGet, null, 'the re-check read was failed');
+    assert.equal(res.status, 500, await res.clone().text());
+    const after = await repo.getUser(sub);
+    assert.ok(
+      after?.memberships.some((m) => m.tenantId === T && m.clubIds.includes('late-cc')),
+      'the membership the replay wrote is kept',
+    );
+    assert.deepEqual(await auditHistory(T, 'club', 'late-cc'), trail);
+  });
 });
 
 describe('the link re-check read fails after the signup wrote its record', () => {

@@ -124,10 +124,11 @@ function bareWords(name: string): string[] {
     .split(/\s+/)
     .filter(Boolean)
     .filter((w) => !GENDER_WORDS.has(nameWords(w).join('')) || nameWords(w).join('') === 'w');
-  // A bare "W" only counts as a gender word at the end ("Lions W").
-  if (words.length > 1 && nameWords(words[words.length - 1]).join('') === 'w') words.pop();
+  // Club words first, then a bare "W", which only counts as a gender word at the end ("Lions W",
+  // "Titans W CC").
   while (words.length > 1 && CLUB_WORDS.has(nameWords(words[words.length - 1]).join('')))
     words.pop();
+  if (words.length > 1 && nameWords(words[words.length - 1]).join('') === 'w') words.pop();
   return words;
 }
 
@@ -147,16 +148,18 @@ export function candidatePhrase(name: string): string | null {
 }
 
 /**
- * A side's short name for display: a franchise by its own word ("WSB Western Province Women" →
- * "Western Province", "DP World Lions" → "Lions"); any other side by its whole name, gender and
- * trailing club words dropped ("Clares CC" → "Clares", "Lions A" → "Lions A", "Titans U19" →
- * "Titans U19"). A name made only of club words ("Cricket Club", "CC") is kept as it was.
+ * A side's short name for display: its own word, read from the name less gender and trailing
+ * club words as opponentIdentity reads it ("WSB Western Province Women" → "Western Province",
+ * "DP World Lions" → "Lions", "Old Edwardians" and "Old Edwardians CC" → "Edwardians"); a side
+ * ending in a marker by its whole name, gender and trailing club words dropped ("Clares CC" →
+ * "Clares", "Lions A" → "Lions A", "Titans U19" → "Titans U19"). A name made only of club words
+ * ("Cricket Club", "CC") is kept as it was.
  */
 export function shortTeam(name: string): string {
   const words = bareWords(name);
   if (!words.length || words.every((w) => CLUB_WORDS.has(nameWords(w).join(''))))
     return name.trim();
-  return candidatePhrase(name) ?? words.join(' ');
+  return candidatePhrase(words.join(' ')) ?? words.join(' ');
 }
 
 /**
@@ -168,8 +171,8 @@ export function shortTeam(name: string): string {
 export function sideIdentity(name: string, franchise?: string | null): string {
   if (franchise && isFranchiseSide(name, franchise)) return phraseKey(franchise);
   const words = nameWords(name).filter((w) => !GENDER_WORDS.has(w) || w === 'w');
-  if (words.length > 1 && words[words.length - 1] === 'w') words.pop();
   while (words.length > 1 && CLUB_WORDS.has(words[words.length - 1])) words.pop();
+  if (words.length > 1 && words[words.length - 1] === 'w') words.pop();
   return words.join(' ');
 }
 
@@ -187,20 +190,30 @@ export function opponentIdentity(name: string): string {
   return phrase ? nameWords(phrase).join(' ') : sideIdentity(name);
 }
 
-const WOMEN_TEAM = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b|\(w\)|(?:^|\s)w\s*$/i;
-const MEN_TEAM = /\b(?:men|mens|men['’]s|male)\b/i;
+const WOMEN_TEAM = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b|\(w\)/i;
+const MEN_TEAM = /\b(?:men|mens|men['’]s|male|boys?)\b/i;
 const WOMEN_COMPETITION = /\b(?:women|womens|women['’]s|ladies|female|girls?)\b/i;
 const MEN_COMPETITION = /\b(?:men|mens|men['’]s|boys?|mixed)\b/i;
 
 /**
+ * True when a team name's last word, trailing club words aside, is a bare "W" ("Lions W",
+ * "Lions W.", "Lions-W", "Titans W CC"): the words sideIdentity drops it from.
+ */
+function endsInW(team: string): boolean {
+  const words = nameWords(team);
+  while (words.length > 1 && CLUB_WORDS.has(words[words.length - 1])) words.pop();
+  return words.length > 1 && words[words.length - 1] === 'w';
+}
+
+/**
  * A professional game's gender, one rule for uploads and synced cards: a team name that says
- * women ("Lions Women", "Lions (W)", "Lions W", "Lions Girls U19") decides; then a team name
- * that says men ("Lions Men") makes it men; otherwise a competition name (series, league,
- * division) that says women and not also men ("Women's T20" yes; "Men & Women Premier League"
- * no); otherwise men.
+ * women ("Lions Women", "Lions (W)", "Lions W", "Titans W CC", "Lions Girls U19") decides; then a
+ * team name that says men ("Lions Men", "Lions Boys U19") makes it men; otherwise a competition
+ * name (series, league, division) that says women and not also men, boys or mixed ("Women's T20"
+ * yes; "Men & Women Premier League" no); otherwise men.
  */
 export function genderOfTeamOrCompetition(teams: string[], competitions: string[] = []): Gender {
-  if (teams.some((t) => WOMEN_TEAM.test(t))) return 'women';
+  if (teams.some((t) => WOMEN_TEAM.test(t) || endsInW(t))) return 'women';
   if (teams.some((t) => MEN_TEAM.test(t))) return 'men';
   if (competitions.some((c) => WOMEN_COMPETITION.test(c) && !MEN_COMPETITION.test(c)))
     return 'women';

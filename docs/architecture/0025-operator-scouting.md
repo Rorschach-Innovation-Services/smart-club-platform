@@ -207,8 +207,11 @@ without it, by the phrase each name would be the franchise under (`candidatePhra
 name ending in a marker), so a squad is never "a-men" or "academy-men". `isUs` is
 `isFranchiseSide` against the squad's phrase, so "Eastern Province" is not the Western Province
 squad. Gender is one rule for uploads and synced cards (`genderOfTeamOrCompetition`): team names
-first (women, ladies, female, girls, "(W)"), then a series, league or division that says women
-and not also men; otherwise men. Pathways keeps its own `genderOf` for club and school results. It keeps what the card carries (innings, batting, bowling, fall of
+first: a team name with a women's word (women, women's, ladies, female, girl, girls, "(W)", or a
+last word "W" once trailing club words are set aside: "Lions W", "Lions W.", "Lions-W", "Titans W
+CC") makes it women; otherwise a team name with a men's word (men, men's, male, boy, boys) makes
+it men, even in a women's competition. Only then a series, league or division that says women
+and not also men, boys or mixed makes it women; otherwise men. Pathways keeps its own `genderOf` for club and school results. It keeps what the card carries (innings, batting, bowling, fall of
 wickets, extras with `pen`, dots, `perOver`, `balls`, `detail`), unknown staying unknown; its
 deliveries are renumbered from over 1, as an uploaded ball-by-ball's are (a synced card counts
 from 0). The format comes from the fixture's allotment (else the format word, else the longest
@@ -221,14 +224,18 @@ named like it: "Hawks CC" is not the Hawks); and, as the uploader's `sameGame`, 
 innings by the same side within 6 runs when both have one). When both copies have the franchise
 as a side, the rest already agrees so closely that the opponent, and the first innings' batting
 side, are read loosely (`opponentIdentity`): by its own word (`candidatePhrase` of the name less
-gender and trailing club words, so "Old Edwardians CC" is "Old Edwardians"), else its whole
+gender and trailing club words, so "Old Edwardians CC" is "Edwardians"), else its whole
 name less gender words and a trailing "CC" / "Club" / "Cricket Club" — "Six Gun Grill Titans" is
 "Titans", "Titans Cricket Club" is "Titans", "Kestrels CC" is "Kestrels", while a name ending in
-a marker has no own word, so "Titans A" is neither "Titans" nor "Warriors A". The loose reading
-needs the first innings: when either copy has none, the opponent matches by `sideIdentity`
-only. Gender words are women's ("Women", "(W)", a trailing "W") and men's ("Men", "Men's",
-"Male"); both may follow the franchise and are dropped when reading a side, and only the
-women's make a game a women's game. Otherwise every
+a marker has no own word, so "Titans A" is neither "Titans" nor "Warriors A". A defensive
+rule, which no operator sees today: the loose reading needs the first innings, so when either
+copy has none the opponent matches by `sideIdentity` only (`syncedProMatches` drops a synced
+card without innings and the scorecard parser returns null for an upload without one, so both
+copies always have innings now). Gender words are women's ("Women", "(W)", a trailing "W") and
+men's ("Men", "Men's", "Male"); both may follow the franchise and are dropped when reading a
+side, and the gender rule above reads them (with "Girls" and "Boys") team names first: a
+women's word makes it women, a men's word men, and only with neither does a competition
+that says women (and not men, boys or mixed) make it women; otherwise men. Otherwise every
 side is its whole name less gender and trailing club words (`sideIdentity`). A synced card corrected after the upload by more than 6 runs
 reads as another game; that limit is kept (two games on one day differ in their first innings)
 and the guide tells the operator to re-upload or delete the stale copy: the copy with ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and

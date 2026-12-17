@@ -344,4 +344,34 @@ describe('club words and a trailing W, read the same everywhere', () => {
     expect(genderOfTeamOrCompetition(['West Wanderers', 'Titans'])).toBe('men');
     expect(genderOfTeamOrCompetition(['Lions Men', 'Titans Men'], ['Women’s T20'])).toBe('men');
   });
+
+  it.each(['Lions W.', 'Lions-W', 'Titans W CC'])(
+    '"%s" is a women’s side to the gender rule as to who the side is',
+    (name) => {
+      expect(genderOfTeamOrCompetition([name, 'Knights'])).toBe('women');
+      expect(sideIdentity(name)).toBe(name.startsWith('Lions') ? 'lions' : 'titans');
+    },
+  );
+
+  it('"Titans W CC" is the Titans however it is read', () => {
+    expect(sideIdentity('Titans W CC')).toBe('titans');
+    expect(opponentIdentity('Titans W CC')).toBe('titans');
+    expect(shortTeam('Titans W CC')).toBe('Titans');
+  });
+
+  it('a boys’ side is men’s, as a girls’ side is women’s, whatever the competition', () => {
+    expect(genderOfTeamOrCompetition(['Lions Boys U19', 'Titans'], ['Women’s T20'])).toBe('men');
+    expect(genderOfTeamOrCompetition(['Lions Boy', 'Titans'], ['Women’s T20'])).toBe('men');
+    expect(genderOfTeamOrCompetition(['Lions Girls U19', 'Titans Boys U19'])).toBe('women');
+  });
+
+  it('a club’s short name is the same with or without its club words', () => {
+    expect(shortTeam('Old Edwardians CC')).toBe(shortTeam('Old Edwardians'));
+    expect(shortTeam('Old Edwardians')).toBe('Edwardians');
+    expect(shortTeam('Six Gun Grill Titans Cricket Club')).toBe('Titans');
+    expect(shortTeam('Western Province Cricket Club')).toBe('Western Province');
+    expect(shortTeam('Clares CC')).toBe('Clares');
+    expect(shortTeam('Lions A CC')).toBe('Lions A');
+    expect(shortTeam('Cricket Club')).toBe('Cricket Club');
+  });
 });

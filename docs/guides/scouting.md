@@ -209,9 +209,7 @@ the upload shows as a second game: re-upload the corrected scorecard or delete t
 That loose opponent match reads the opponent's own name word, so "Eastern Storm" and "Western
 Storm" both read as "Storm". It is only used when everything else agrees: the same date and
 gender, the franchise as a side in both copies, the same side batting first, and first-innings
-totals within 6 runs. When either copy has no innings, the opponent has to match by its whole
-name (gender and trailing club words aside), so "Lions v Eastern Storm" never pairs with "Lions v
-Western Storm", and "Six Gun Grill Titans" doesn't pair with "Titans" on a card without innings.
+totals within 6 runs.
 
 ## What the screens tell you
 

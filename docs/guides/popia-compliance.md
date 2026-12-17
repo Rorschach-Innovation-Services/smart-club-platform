@@ -148,8 +148,11 @@ deletion:
   writes, and if it is gone they undo what that request wrote (the club, the membership it
   added and, if the request created it, the `USER#` record and Cognito account; or the pending
   official) and answer `410`. A user who already had an account keeps it and every other
-  membership; a rep of another club in the union keeps that club; an admin's record is not
-  touched.
+  membership; a rep of another club in the union is meant to keep that club; an admin's
+  record is not touched. This is a limit, not a guarantee: the membership write and its undo
+  are unguarded read-modify-writes of the `USER#` record (`ensureSignupMembership`), so in a
+  window of milliseconds during the erasure a signup can write back a membership the erasure
+  had just removed. Rerunning the erasure removes it, so rerun it if a signup was in flight.
 - A club signup **replay** (the chair resubmitting their own club's name) re-checks the token
   the same way. This covers a resubmit that started before the erasure deleted the chair's
   `USER#` record and login: without the re-check it would recreate both, with a membership

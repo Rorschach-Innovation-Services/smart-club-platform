@@ -94,12 +94,23 @@ Behaviour:
     e.g. the erasure had just deleted the chair's) is deleted along with its Cognito account.
     A new membership on an existing record is dropped, and the user keeps their memberships
     in other unions. A club appended to an existing rep membership in this union is taken
-    off it, and their other clubs stay. An admin's membership, or one that already held the
-    club, was not changed and is left as is.
+    off it, and their other clubs are meant to stay. An admin's membership, or one that
+    already held the club, was not changed and is left as is.
+  - limit: `ensureSignupMembership` and the undo are unguarded read-modify-writes of the
+    `USER#` record. During a tenant erasure, a signup that reads the record in the
+    milliseconds before the erasure deletes or rewrites it can write it back, so a
+    membership can be resurrected. Rerunning the erasure removes it; this is a limit, not a
+    guarantee that other clubs or the erasure's removals always stand.
+  - if an admin rotates the link while a chair's replay is in flight, the replay is undone
+    and answers `410` like any other. When the replay was restoring the chair's missing
+    membership, that write is undone: the club stays without a rep who can sign in, and the
+    union must invite the chair (Team & Access). A chair whose membership already held the
+    club keeps it.
 - **Re-check read fails:** if the second token read itself fails (a DynamoDB error), the
   request answers `500` and keeps what it wrote. A first signup still records its audit row
   for the club (`club.signup`, outcome `failed`), because a retry takes the replay path,
-  which writes no audit row.
+  which writes no audit row. A replay keeps the membership it wrote and writes no audit row
+  either (the club's trail is unchanged).
 
 ```
 201 → { clubId, clubName, email }
