@@ -267,6 +267,10 @@ const resultOf = async (fixtureId: string) => {
 const correctionPath = (fixtureId: string, seriesId = 's-cor') =>
   `/series/${seriesId}/fixtures/${fixtureId}/result/correction`;
 
+/** The first page of the tenant's open correction intents snapshotted before `before`. */
+const listOpens = async (before: string, limit = 50) =>
+  (await repo.pageCorrectionOpensBefore(T, before, limit)).rows;
+
 /** How many `fixture-result.correct` entries the fixture-result `id` has. */
 const correctEntryCount = async (id: string) =>
   (
@@ -1651,15 +1655,13 @@ describe('the pending "confirm for the admin"', () => {
       before: null,
       at: '2026-12-14T10:00:00.000Z',
     });
-    assert.ok(
-      (await repo.listCorrectionOpensBefore(T, '9999')).some((r) => r.seriesId === 's-gone'),
-    );
+    assert.ok((await listOpens('9999')).some((r) => r.seriesId === 's-gone'));
     assert.equal((await call('DELETE', '/series/s-gone')).status, 200);
     assert.equal(await repo.getPendingCorrection(T, 's-gone', 'f1'), null);
     assert.equal(await repo.getCorrectionIntent(T, 's-gone', 'f1', K('key-gone-0001')), null);
     // …and the intent's open-index row (the reconcile sweep has nothing left to ask about).
     assert.equal(
-      (await repo.listCorrectionOpensBefore(T, '9999')).some((r) => r.seriesId === 's-gone'),
+      (await listOpens('9999')).some((r) => r.seriesId === 's-gone'),
       false,
     );
   });
@@ -1692,9 +1694,7 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
   const RECONCILE = /\/summary-correction\/reconcile$/;
   /** Every open-index row of the tenant (the test table only). */
   const openRows = (seriesId: string) =>
-    repo
-      .listCorrectionOpensBefore(T, '9999', 1000)
-      .then((rows) => rows.filter((r) => r.seriesId === seriesId));
+    listOpens('9999', 1000).then((rows) => rows.filter((r) => r.seriesId === seriesId));
   const later = (ms: number) => () => new Date(Date.now() + ms);
   const warnings: Array<Record<string, string>> = [];
   const sweep = (now = later(6 * 60_000)) =>
@@ -1735,8 +1735,7 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
   beforeEach(async () => {
     warnings.length = 0;
     // Each test starts from an empty index (earlier suites leave unknown outcomes behind).
-    for (const r of await repo.listCorrectionOpensBefore(T, '9999', 1000))
-      await repo.deleteCorrectionOpen(T, r);
+    for (const r of await listOpens('9999', 1000)) await repo.deleteCorrectionOpen(T, r);
   });
 
   test('the intent stores who sent it (sub, email, name, role); its email expires with it (30 days)', async () => {
@@ -2035,8 +2034,9 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
 
   test('medicoach unreachable (or another refusal): kept and retried; one Sentry warning past 24 hours', async () => {
     await submitUnknown('s-rc-down', K('key-rc-down-1'));
+    // A 500 is about this one ask: the sweep moves on (here, to the end of the index).
     for (const [r, stopped] of [
-      [{ status: 500, body: {} }, 'unavailable'],
+      [{ status: 500, body: {} }, undefined],
       [
         { status: 503, body: { error: 'busy', code: 'CRICKET_SUMMARY_SHEET_CHECK_FAILED' } },
         undefined,
@@ -2205,22 +2205,74 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     assert.equal((await openRows('s-rc-page')).length, 26);
   });
 
-  test('medicoach unreachable: the tenant’s sweep stops at the first failure (the rest wait)', async () => {
+  /** The idempotency key a reconcile request asked about. */
+  const keyOf = (req: Seen) => (JSON.parse(req.body) as { idempotencyKey: string }).idempotencyKey;
+
+  test('a 500 on the head row: the good row behind it is still reconciled (no head-of-line block)', async () => {
+    await repo.putSeries(T, series('s-rc-hol500'));
+    // Older than the good one, so it sorts in front of it.
+    await putIntent('s-rc-hol500', 'f1', K('key-rc-hol500-bad'), 2 * 3_600_000);
+    await submitUnknown('s-rc-hol500-good', K('key-rc-hol500-ok'));
+    seen = [];
+    reply = (req) =>
+      !RECONCILE.test(req.url)
+        ? { status: 404, body: {} }
+        : keyOf(req) === K('key-rc-hol500-bad')
+          ? { status: 500, body: {} }
+          : applied();
+    const out = await sweep();
+    assert.equal(reconcileSeen().length, 2);
+    assert.equal(out.failed, 1);
+    assert.equal(out.recorded, 1);
+    assert.equal(out.stopped, undefined);
+    assert.equal((await entryOf('s-rc-hol500-good#f1')).length, 1);
+    assert.equal((await openRows('s-rc-hol500-good')).length, 0);
+    // The failing row stays for the next run.
+    assert.equal((await openRows('s-rc-hol500')).length, 1);
+  });
+
+  test('3 consecutive 500s stop the tenant’s sweep (the rest wait); a signature refusal stops it at once', async () => {
     await repo.putSeries(T, series('s-rc-stop'));
-    for (let i = 0; i < 3; i++)
+    for (let i = 0; i < 4; i++)
       await putIntent('s-rc-stop', 'f1', K(`key-rc-stop-${i}`), 3_600_000 - i * 1000);
-    for (const r of [
-      { status: 500, body: {} },
-      { status: 401, body: { error: 'bad signature' } },
-    ]) {
+    for (const [r, asked] of [
+      [{ status: 500, body: {} }, sweepMod.RECONCILE_MAX_CONSECUTIVE_FAILURES],
+      [{ status: 401, body: { error: 'bad signature' } }, 1],
+    ] as const) {
       seen = [];
       reply = () => r;
       const out = await sweep();
-      assert.equal(reconcileSeen().length, 1, String(r.status));
-      assert.equal(out.failed, 1);
+      assert.equal(reconcileSeen().length, asked, String(r.status));
+      assert.equal(out.failed, asked);
       assert.equal(out.stopped, 'unavailable');
-      assert.equal((await openRows('s-rc-stop')).length, 3);
+      assert.equal((await openRows('s-rc-stop')).length, 4);
     }
+    assert.equal(sweepMod.RECONCILE_MAX_CONSECUTIVE_FAILURES, 3);
+  });
+
+  test('medicoach unreachable (a timeout, no answer at all): the tenant’s sweep stops at the first ask', async () => {
+    await repo.putSeries(T, series('s-rc-tmo'));
+    for (let i = 0; i < 3; i++)
+      await putIntent('s-rc-tmo', 'f1', K(`key-rc-tmo-${i}`), 3_600_000 - i * 1000);
+    let asks = 0;
+    const out = await sweepMod.sweepOpenCorrections(T, {
+      repo,
+      url: stubUrl,
+      secret: SECRET,
+      now: later(6 * 60_000),
+      fetch: async () => {
+        asks++;
+        throw Object.assign(new Error('The operation was aborted due to timeout'), {
+          name: 'TimeoutError',
+        });
+      },
+      warn: () => {},
+      log: () => {},
+    });
+    assert.equal(asks, 1);
+    assert.equal(out.failed, 1);
+    assert.equal(out.stopped, 'unavailable');
+    assert.equal((await openRows('s-rc-tmo')).length, 3);
   });
 
   test('the sweep has its own budget per tenant: once spent, the rest wait for the next run', async () => {
@@ -2292,6 +2344,114 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
       assert.equal(next.recorded, 1, sid);
       assert.equal((await entryOf(`${sid}#f1`)).length, 1, sid);
     }
+  });
+
+  /** The sweep, over a repo with some calls replaced (to stage a race or a failure). */
+  const sweepWith = (over: Partial<typeof repo>, now = later(6 * 60_000)) =>
+    sweepMod.sweepOpenCorrections(T, {
+      repo: { ...repo, ...over },
+      url: stubUrl,
+      secret: SECRET,
+      now,
+      warn: (_m, extra) => {
+        warnings.push(extra);
+      },
+      log: () => {},
+    });
+  const auditDown = async () => {
+    throw Object.assign(new Error('audit store down'), { name: 'ServiceUnavailable' });
+  };
+
+  test('a different correction replaces the pending row between our write and our claim: the open row is claimed instead, and the entry recorded once', async () => {
+    await submitUnknown('s-rc-swap', K('key-rc-swap-01'));
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const out = await sweepWith({
+      markPendingCorrectionAudited: async (
+        ...a: Parameters<typeof repo.markPendingCorrectionAudited>
+      ) => {
+        // A newer correction (another key, a later result) lands in between.
+        await repo.putPendingCorrection(T, {
+          seriesId: 's-rc-swap',
+          fixtureId: 'f1',
+          idempotencyKey: K('key-rc-swap-02'),
+          correctedAt: new Date().toISOString(),
+          correctedBy: 'sub-other',
+          expectedRecordedAt: '2026-12-15T09:00:00.000Z',
+          resultText: 'Alpha CC won by 1 run',
+        });
+        return repo.markPendingCorrectionAudited(...a);
+      },
+    });
+    assert.equal(out.recorded, 1);
+    assert.equal((await entryOf('s-rc-swap#f1')).length, 1);
+    assert.equal((await openRows('s-rc-swap')).length, 0);
+    // The newer correction's row is left as it was.
+    const pending = (await repo.getPendingCorrection(T, 's-rc-swap', 'f1'))!;
+    assert.equal(pending.idempotencyKey, K('key-rc-swap-02'));
+    assert.equal(pending.auditedAt, undefined);
+    // A later run has nothing left to record.
+    assert.equal((await sweep()).checked, 0);
+    assert.equal((await entryOf('s-rc-swap#f1')).length, 1);
+  });
+
+  test('the entry fails after our pending-row claim while a replay deleted the open row: the row is put back and the next run records it', async () => {
+    await submitUnknown('s-rc-gone-open', K('key-rc-gone-open'));
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    const [row] = await openRows('s-rc-gone-open');
+    const out = await sweepWith({
+      putAuditEntry: async () => {
+        // A live replay saw "already audited" and finished its bookkeeping meanwhile.
+        await repo.deleteCorrectionOpen(T, row);
+        return auditDown();
+      },
+    });
+    assert.equal(out.failed, 1);
+    assert.equal((await entryOf('s-rc-gone-open#f1')).length, 0);
+    assert.equal(
+      (await repo.getPendingCorrection(T, 's-rc-gone-open', 'f1'))?.auditedAt,
+      undefined,
+    );
+    assert.equal((await openRows('s-rc-gone-open')).length, 1, 'put back for the sweep');
+    assert.equal((await sweep()).recorded, 1);
+    assert.equal((await entryOf('s-rc-gone-open#f1')).length, 1);
+  });
+
+  test('an open row put back after a failed entry keeps its warning stamp: no second "still unknown" warning', async () => {
+    await submitUnknown('s-rc-rewarn', K('key-rc-rewarn1'));
+    const [row] = await openRows('s-rc-rewarn');
+    const WARNED = '2026-12-15T08:00:00.000Z';
+    await repo.markCorrectionOpenWarned(T, row, WARNED);
+    // No result: the open row itself is the claim, deleted and then put back.
+    reply = (req) =>
+      RECONCILE.test(req.url) ? applied({ result: null }) : { status: 404, body: {} };
+    const out = await sweepWith({ putAuditEntry: auditDown }, later(25 * 60 * 60_000));
+    assert.equal(out.failed, 1);
+    const [back] = await openRows('s-rc-rewarn');
+    assert.equal(back?.warnedAt, WARNED);
+    assert.equal(warnings.length, 0, 'already warned: not again');
+  });
+
+  test('recorded long after it was sent (an 8-day outage): the pending row still waits for the pull, then confirms', async () => {
+    await repo.putSeries(T, series('s-rc-late'));
+    await repo.putFixtureResultIfNewer(T, stored('s-rc-late', 'f1', R0));
+    await putIntent('s-rc-late', 'f1', K('key-rc-late-01'), 8 * 86_400_000);
+    const intent = (await repo.getCorrectionIntent(T, 's-rc-late', 'f1', K('key-rc-late-01')))!;
+    reply = (req) => (RECONCILE.test(req.url) ? applied() : { status: 404, body: {} });
+    assert.equal((await sweep()).recorded, 1);
+    // The old result is still stored: the row is not garbage-collected, though its
+    // correctedAt (when the admin sent it) is over 7 days old.
+    const pending = (await repo.getPendingCorrection(T, 's-rc-late', 'f1'))!;
+    assert.equal(pending.correctedAt, intent.at);
+    assert.equal(pending.appliedAt, undefined);
+    // The pull stores the corrected result: confirmed in the admin's name.
+    assert.equal(
+      await confirmMod.applyPendingCorrectionConfirmation(repo, T, stored('s-rc-late', 'f1', R1)),
+      'applied',
+    );
+    assert.equal(
+      (await repo.getResultConfirmation(T, 's-rc-late', 'f1'))?.confirmedBy,
+      'sub-admin',
+    );
   });
 
   test('an intent younger than 5 minutes is left to its own request: not asked about', async () => {

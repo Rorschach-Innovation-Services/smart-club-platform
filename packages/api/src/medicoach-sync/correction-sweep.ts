@@ -21,9 +21,14 @@
  *                  (dropped with one warning);
  *  - another refusal or error → the row stays and the next run asks again; one Sentry warning
  *                  once it is over 24 hours old;
- *  - medicoach unreachable, or our signature refused → this tenant's sweep stops at once: every
- *                  other ask would fail the same way, and the run's time is better spent on
- *                  the pull.
+ *  - a 5xx with no code, or an answer outside the contract → the same, and the sweep moves on
+ *                  to the next row: the answer is about this one request, so a row medicoach
+ *                  keeps failing does not block the newer ones behind it. After
+ *                  {@link RECONCILE_MAX_CONSECUTIVE_FAILURES} such answers in a row the tenant's
+ *                  sweep stops (medicoach itself is failing);
+ *  - medicoach unreachable (no answer, or a timeout), or our signature refused → this
+ *                  tenant's sweep stops at once: every other ask would fail the same way, and
+ *                  the run's time is better spent on the pull.
  *
  * Rows that can never be answered do not block the ones behind them: an expired row, a stale
  * one (its snapshot gone or retaken), one with nobody to record it for, and one whose fixture
@@ -44,6 +49,7 @@ import {
   MedicoachCorrectionAuthError,
   MedicoachCorrectionError,
   MedicoachCorrectionUnavailableError,
+  MedicoachCorrectionUnreachableError,
   reconcileCorrection,
 } from './summary-correction.js';
 import type { CorrectionOpenRow } from '../repo.js';
@@ -65,6 +71,11 @@ export const RECONCILE_BATCH = 25;
 export const RECONCILE_PAGE = 25;
 /** The sweep's own time per tenant, inside the run's deadline. */
 export const RECONCILE_BUDGET_MS = 30_000;
+/**
+ * Per-row failed answers (a 5xx with no code, or off-contract) in a row after which the tenant's
+ * sweep stops: one is about that row, this many say medicoach itself is failing.
+ */
+export const RECONCILE_MAX_CONSECUTIVE_FAILURES = 3;
 
 export interface CorrectionSweepDeps {
   repo: CorrectionRecordRepo &
@@ -183,6 +194,9 @@ export async function sweepOpenCorrections(
     );
   };
 
+  /** Per-row failed answers in a row (reset by any other outcome of an ask). */
+  let consecutiveFailures = 0;
+
   /** One row: `'stop'` ends this tenant's sweep. */
   const handle = async (row: CorrectionOpenRow): Promise<'next' | 'stop'> => {
     const ids = `${row.seriesId}/${row.fixtureId} key ${row.idempotencyKey}`;
@@ -213,6 +227,12 @@ export async function sweepOpenCorrections(
       if (!intent || intent.at !== row.at || !intent.actor?.sub) {
         await repo.deleteCorrectionOpen(tenant, row);
         summary.dropped++;
+        const why = !intent
+          ? 'snapshot-gone'
+          : intent.at !== row.at
+            ? 'snapshot-retaken'
+            : 'no-actor';
+        log(`[result-correction] ${tenant}: ${ids} stale (${why}) — dropped`);
         return 'next';
       }
       const series = await repo.getSeries(tenant, row.seriesId);
@@ -235,6 +255,7 @@ export async function sweepOpenCorrections(
         { url: deps.url, secret: deps.secret, ...(deps.fetch ? { fetch: deps.fetch } : {}) },
       );
       if (res.status === 'dry-run') return 'stop';
+      consecutiveFailures = 0;
       if (res.data.applied) {
         const actor = intent.actor;
         const out = await recordAppliedCorrection(
@@ -248,6 +269,8 @@ export async function sweepOpenCorrections(
             correctedBy: actor.sub,
             // When the admin sent it, not when the sweep found out.
             correctedAt: intent.at,
+            // Kept if the open row has to be put back (so it is not warned about twice).
+            ...(row.warnedAt ? { openWarnedAt: row.warnedAt } : {}),
             now: nowDate,
           },
           (record) => writeReconciledCorrectionAudit(repo, tenant, actor, record, nowDate()),
@@ -273,6 +296,8 @@ export async function sweepOpenCorrections(
       }
       return 'next';
     } catch (err) {
+      // Any answer but a per-row failure (a refusal, or a fault of ours) breaks the run.
+      if (!(err instanceof MedicoachCorrectionUnavailableError)) consecutiveFailures = 0;
       // The key was used on another fixture or tenant: medicoach's answer is about that, not
       // this intent. Nothing can be learned here, so clean up and tell Sentry (ids only).
       if (err instanceof MedicoachCorrectionError && err.code === 'IDEMPOTENCY_KEY_REUSED') {
@@ -315,10 +340,20 @@ export async function sweepOpenCorrections(
       log(`[result-correction] ${tenant}: reconcile of ${ids} failed — ${reason}`);
       if (ageOf(row) > RECONCILE_WARN_AFTER_MS)
         await warnStuck(row, err instanceof Error ? err.name : 'error');
-      // Medicoach is down or refuses our signature: every other ask would fail the same way.
+      // Medicoach gave no answer, or refuses our signature: every other ask would fail the same
+      // way.
       if (
-        err instanceof MedicoachCorrectionUnavailableError ||
+        err instanceof MedicoachCorrectionUnreachableError ||
         err instanceof MedicoachCorrectionAuthError
+      ) {
+        summary.stopped = 'unavailable';
+        return 'stop';
+      }
+      // A 5xx with no code, or an off-contract answer: about this row, so the next one is still
+      // asked, unless medicoach keeps failing every ask.
+      if (
+        err instanceof MedicoachCorrectionUnavailableError &&
+        ++consecutiveFailures >= RECONCILE_MAX_CONSECUTIVE_FAILURES
       ) {
         summary.stopped = 'unavailable';
         return 'stop';

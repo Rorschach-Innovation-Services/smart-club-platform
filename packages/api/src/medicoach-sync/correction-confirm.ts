@@ -14,8 +14,10 @@
  *    the same key, not yet applied). A failed confirmation write leaves the row unapplied, so a
  *    later sync run or the route's retry confirms it; a retried correction never re-arms it;
  *  - PENDING_CORRECTION_TTL_MS only garbage-collects: a row still unapplied that long after
- *    the correction (its result was superseded before smart club pulled it) is deleted when a
- *    different result is stored. It never widens what gets confirmed.
+ *    it was written (`writtenAt`; `correctedAt` on older rows), its result superseded before
+ *    smart club pulled it, is deleted when a different result is stored. Counted from the write,
+ *    not the correction: the reconcile sweep may record a correction days after it was sent,
+ *    and its row must still wait for the pull. It never widens what gets confirmed.
  *
  * Called from the puller right after it stores a result, and from the correction route right
  * after it writes the pending row (the cron may have stored the corrected result in between).
@@ -61,7 +63,8 @@ export async function applyPendingCorrectionConfirmation(
   const recordedAt = canonical(stored.recordedAt);
   const expected = canonical(pending.expectedRecordedAt);
   if (stored.cleared || !recordedAt || !expected || recordedAt !== expected) {
-    if (now.getTime() - Date.parse(pending.correctedAt) > PENDING_CORRECTION_TTL_MS) {
+    const writtenAt = pending.writtenAt ?? pending.correctedAt;
+    if (now.getTime() - Date.parse(writtenAt) > PENDING_CORRECTION_TTL_MS) {
       await repo.deletePendingCorrectionIfUnapplied(
         tenant,
         stored.seriesId,

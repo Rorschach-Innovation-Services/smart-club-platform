@@ -15,9 +15,12 @@
  *  4. the corrected result confirmed for the admin at once if the sync already stored it.
  *
  * Exactly one caller claims, so a sweep that runs twice, or races a live replay, records once.
- * If the entry cannot be written after the claim (the sweep's standalone write throws), the
- * claim is released (`auditedAt` removed only while it is this call's stamp, or the open row
- * put back) and the error rethrown, so the next run claims and records it.
+ * If the pending row stops being ours between the write and the claim (a different correction
+ * replaced it), the open-index row is claimed instead. If the entry cannot be written after
+ * the claim (the sweep's standalone write throws), the claim is released (`auditedAt` removed
+ * only while it is this call's stamp) and the open row put back (a concurrent replay that saw
+ * "already audited" may have deleted it), and the error rethrown, so the next run claims and
+ * records it.
  */
 import { auditResultCorrection, type CorrectionAuditWriter } from './correction-audit.js';
 import { applyPendingCorrectionConfirmation } from './correction-confirm.js';
@@ -54,6 +57,11 @@ export interface AppliedCorrection {
   correctedBy: string;
   /** When it was corrected (default: now). The sweep passes the intent's `at`, when it was sent. */
   correctedAt?: string;
+  /**
+   * The open-index row's `warnedAt` (the sweep's read of it), kept if the row is put back after a
+   * failed audit write, so its "still unknown" warning is not sent twice.
+   */
+  openWarnedAt?: string;
   now?: () => Date;
 }
 
@@ -92,6 +100,7 @@ export async function recordAppliedCorrection(
         fixtureId,
         idempotencyKey: key,
         correctedAt: c.correctedAt ?? now(),
+        writtenAt: now(),
         correctedBy: c.correctedBy,
         expectedRecordedAt: isoInstant(outcome.result.recordedAt),
         resultText: outcome.resultText,
@@ -110,6 +119,11 @@ export async function recordAppliedCorrection(
       const stamp = now();
       audit = await repo.markPendingCorrectionAudited(tenant, seriesId, fixtureId, key, stamp);
       if (audit) auditStamp = stamp;
+      // Refused: already audited (by a concurrent caller), or a different correction replaced
+      // the row since. Only in the second case is there no row of ours left to claim by.
+      else
+        ours =
+          (await repo.getPendingCorrection(tenant, seriesId, fixtureId))?.idempotencyKey === key;
     }
   }
   if (!ours) {
@@ -128,7 +142,16 @@ export async function recordAppliedCorrection(
       try {
         if (auditStamp)
           await repo.releasePendingCorrectionAudit(tenant, seriesId, fixtureId, key, auditStamp);
-        else if (openClaimed) await repo.restoreCorrectionOpen(tenant, intent);
+        // Put the open row back either way: a replay that saw "already audited" may have deleted
+        // it meanwhile, and the sweep only retries what the index still holds.
+        if (auditStamp || openClaimed)
+          await repo.restoreCorrectionOpen(tenant, {
+            seriesId: intent.seriesId,
+            fixtureId: intent.fixtureId,
+            idempotencyKey: intent.idempotencyKey,
+            at: intent.at,
+            ...(c.openWarnedAt ? { warnedAt: c.openWarnedAt } : {}),
+          });
       } catch {
         /* the original error is the one to report */
       }

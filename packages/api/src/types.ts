@@ -1511,6 +1511,12 @@ export interface PendingCorrectionConfirmation {
   /** When medicoach accepted the correction (smart club's clock). */
   correctedAt: string;
   /**
+   * When this row was written (smart club's clock). The garbage-collection age is counted from
+   * it, not from `correctedAt`: the reconcile sweep can write a row long after the correction
+   * (it passes the intent's `at`). Absent on rows written before it existed (`correctedAt` then).
+   */
+  writtenAt?: string;
+  /**
    * The admin who corrected it: their opaque id (Cognito `sub`), the confirmation's
    * `confirmedBy`. Rows written before ADR 0025's erasure decision hold an email.
    */

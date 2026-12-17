@@ -108,6 +108,7 @@ import {
 import { PLATFORM_TENANT } from './types.js';
 import {
   FORMER_STAFF_LABEL,
+  UNRESOLVED_CONFIRMER_LABEL,
   confirmerIds,
   confirmerLabel,
   joinFixtureResults,
@@ -8867,12 +8868,21 @@ app.post('/series/:id/fixtures/:fixtureId/result/confirm', requireAdmin, async (
     ...(typeof body.note === 'string' && body.note.trim() ? { note: body.note.trim() } : {}),
   });
   // Stored already: the label is display only. If the profile read fails, or there is no
-  // profile (a dev identity), the token's own email labels it.
-  const users = await repo.getUserDisplays([confirmer]).catch(() => null);
-  const label = users ? confirmerLabel(confirmer, users) : FORMER_STAFF_LABEL;
+  // profile (a dev identity), the token's own email labels it; with no email either, a failed
+  // read is the neutral "Admin" (as GET /series shows it), never "Former staff member".
+  const users = await repo.getUserDisplays([confirmer]).catch((err: unknown) => {
+    console.warn(
+      `[result-confirm] confirmer label unavailable: ${err instanceof Error ? err.name : 'error'}`,
+    );
+    return null;
+  });
+  const label = users ? confirmerLabel(confirmer, users) : UNRESOLVED_CONFIRMER_LABEL;
   const confirmation = {
     ...conf,
-    confirmedByLabel: label === FORMER_STAFF_LABEL && ra.email ? ra.email : label,
+    confirmedByLabel:
+      (label === FORMER_STAFF_LABEL || label === UNRESOLVED_CONFIRMER_LABEL) && ra.email
+        ? ra.email
+        : label,
   };
   auditResultConfirmation(series, fixtureId, view.confirmation ? view : null, {
     ...view,

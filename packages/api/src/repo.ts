@@ -2106,22 +2106,14 @@ export async function pageCorrectionOpensBefore(
   };
 }
 
-/** The first page of {@link pageCorrectionOpensBefore}: at most `limit` rows. */
-export async function listCorrectionOpensBefore(
-  tenant: string,
-  before: string,
-  limit = 50,
-): Promise<CorrectionOpenRow[]> {
-  return (await pageCorrectionOpensBefore(tenant, before, limit)).rows;
-}
-
 /**
  * Put an open-index row back after its claim was taken but the audit entry could not be
- * written, so the next sweep asks again. Only if the row is absent (idempotent).
+ * written, so the next sweep asks again. Only if the row is absent (idempotent). `warnedAt`,
+ * from the caller's read of the row, is kept so the row is not warned about a second time.
  */
 export async function restoreCorrectionOpen(
   tenant: string,
-  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at'>,
+  row: Pick<CorrectionOpenRow, 'seriesId' | 'fixtureId' | 'idempotencyKey' | 'at' | 'warnedAt'>,
 ): Promise<void> {
   try {
     await ddb.send(
@@ -2134,6 +2126,7 @@ export async function restoreCorrectionOpen(
           idempotencyKey: row.idempotencyKey,
           at: row.at,
           expiresAt: Math.floor(Date.parse(row.at) / 1000) + CORRECTION_INTENT_TTL_SECONDS,
+          ...(row.warnedAt ? { warnedAt: row.warnedAt } : {}),
         },
         ConditionExpression: 'attribute_not_exists(sk)',
       }),

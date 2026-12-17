@@ -14,7 +14,9 @@
  *    carrying medicoach's HTTP status, code and extras, for the route to pass through;
  *  - 401/403 (medicoach refused our signature or secret) → `MedicoachCorrectionAuthError`;
  *  - unreachable, a timeout, 5xx, or a body outside the contract →
- *    `MedicoachCorrectionUnavailableError` (technical text only).
+ *    `MedicoachCorrectionUnavailableError` (technical text only). Of those, no answer at all
+ *    (unreachable, a timeout) is the subclass `MedicoachCorrectionUnreachableError`: an answer
+ *    is about one request, no answer is about medicoach (the reconcile sweep stops on it).
  *
  * PERSONAL DATA: the draft and the prefill carry player names. Never log a body.
  */
@@ -98,6 +100,19 @@ export class MedicoachCorrectionUnavailableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'MedicoachCorrectionUnavailableError';
+  }
+}
+
+/**
+ * No answer at all: medicoach unreachable, or the request timed out. A subclass of
+ * {@link MedicoachCorrectionUnavailableError} (the route maps both alike); the reconcile sweep
+ * tells them apart, since no answer means every other ask would fail the same way, while a 5xx or
+ * an off-contract answer is about one request.
+ */
+export class MedicoachCorrectionUnreachableError extends MedicoachCorrectionUnavailableError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'MedicoachCorrectionUnreachableError';
   }
 }
 
@@ -203,7 +218,7 @@ async function send(deps: CorrectionClientDeps, pq: string, init: RequestInit): 
   try {
     return await (deps.fetch ?? fetch)(`${deps.url}${pq}`, init);
   } catch (err) {
-    throw new MedicoachCorrectionUnavailableError(
+    throw new MedicoachCorrectionUnreachableError(
       `medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`,
     );
   }
@@ -217,7 +232,10 @@ async function readBody(res: Response): Promise<unknown> {
   let body: unknown;
   try {
     body = await res.json();
-  } catch {
+  } catch (err) {
+    // The timeout fired while the body was still arriving: no answer, like a failed send.
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+      throw new MedicoachCorrectionUnreachableError(`medicoach unreachable: ${err.name}`);
     body = undefined;
   }
   if (res.ok) {
