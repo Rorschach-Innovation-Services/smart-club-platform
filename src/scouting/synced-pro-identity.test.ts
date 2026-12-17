@@ -173,7 +173,7 @@ describe('one game in two sources', () => {
   it('a franchise’s sponsor and union names are the same side', () => {
     const up = pm('DP World Lions', 'Titans', ['DP World Lions', 160]);
     for (const other of ['Central Gauteng Lions', 'Imperial Lions', 'Lions'])
-      expect(sameProGame(up, pm('Titans', other, [other, 158]))).toBe(true);
+      expect(sameProGame(up, pm('Titans', other, [other, 158]), 'Lions')).toBe(true);
     expect(
       mergeProMatches(
         [up],
@@ -183,6 +183,7 @@ describe('one game in two sources', () => {
             synced: true,
           }),
         ],
+        'Lions',
       ),
     ).toHaveLength(1);
   });

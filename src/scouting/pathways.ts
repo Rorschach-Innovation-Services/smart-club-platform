@@ -362,10 +362,13 @@ export function genderOf(...texts: string[]): Gender {
   return /\b(women|womens|women's|ladies|girls?|female)\b/i.test(texts.join(' ')) ? 'women' : 'men';
 }
 
-/** "U13A", "Under 13", "U15s" → "U13"/"U15"; senior sides and 1st XIs → "Open". */
+/**
+ * "U13A", "Under 13", "U15s", "U-17", "U/19", "Under-19" → "U13"/"U15"/…; senior sides and 1st
+ * XIs → "Open".
+ */
 export function ageOf(...texts: string[]): string {
   for (const t of texts) {
-    const m = /\b(?:u|under)\s?(\d{1,2})(?!\d)/i.exec(t);
+    const m = /\b(?:u|under)[\s\-/]?(\d{1,2})(?!\d)/i.exec(t);
     if (m) {
       const n = Number(m[1]);
       if (n >= 9 && n <= 19) return `U${n}`;

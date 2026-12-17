@@ -93,9 +93,12 @@ export function PathwaysPage() {
   const squads = useMemo(
     () => [
       ...new Set(
-        detectSquads(proMatches)
-          .filter((s) => isOurFranchise(focus, s.name))
-          .map((s) => shortTeam(s.name)),
+        (!focus
+          ? detectSquads(proMatches)
+          : focus.franchise
+            ? detectSquads(proMatches, focus.franchise)
+            : []
+        ).map((s) => shortTeam(s.name)),
       ),
     ],
     [proMatches, focus],

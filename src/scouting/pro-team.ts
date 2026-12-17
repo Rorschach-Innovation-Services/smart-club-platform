@@ -15,14 +15,8 @@
 import { dismissalKind, fielderOf, isOut, partnershipByWicket, runSources } from './scouting';
 import type { DismissalKind } from './scouting';
 import { isLegalBall, type ScoutInnings } from './scouting-matches';
-import {
-  isFranchiseSide,
-  oversToBalls,
-  shortTeam,
-  type Gender,
-  type ProFormat,
-  type ProMatch,
-} from './pro-scorecards';
+import { oversToBalls, type Gender, type ProFormat, type ProMatch } from './pro-scorecards';
+import { candidatePhrase, isFranchiseSide, phraseKey, shortTeam } from './team-identity';
 
 /* ─── The squad: which side in the files is "us" ─── */
 
@@ -30,7 +24,10 @@ export interface Squad {
   /** `${key}-${gender}`, for the URL. */
   id: string;
   gender: Gender;
-  /** The word every one of our team names shares, e.g. "hawks". */
+  /**
+   * The franchise phrase's words joined by "-" (team-identity phraseKey): "lions",
+   * "western-province". Which sides are ours reads it back as the phrase (isUs).
+   */
   key: string;
   /** The most-used full name, e.g. "DP World Lions". */
   name: string;
@@ -42,52 +39,66 @@ export const SQUAD_SHARE = 0.4;
 /** The fewest matches a team needs to count as a squad (whatever its share). */
 export const MIN_SQUAD_MATCHES = 3;
 
+const squadOf = (phrase: string, gender: Gender, ms: ProMatch[]): Squad | null => {
+  const names = new Map<string, number>();
+  const matches = ms.filter((m) => {
+    const ours = [m.home, m.away].filter((t) => isFranchiseSide(t, phrase));
+    for (const t of new Set(ours)) names.set(t, (names.get(t) ?? 0) + 1);
+    return ours.length > 0;
+  });
+  if (matches.length < MIN_SQUAD_MATCHES) return null;
+  const key = phraseKey(phrase);
+  const name = [...names].sort((a, b) => b[1] - a[1])[0][0];
+  return { id: `${key}-${gender}`, gender, key, name, matches };
+};
+
 /**
- * The franchises the files are about, per gender: a team on one side of most of the matches
- * (an export is a franchise's own games, under changing sponsor names; the library may hold
- * several franchises' exports). Opponents who turn up now and then are not squads.
+ * The franchise's squads, one per gender with at least MIN_SQUAD_MATCHES games. With `franchise`
+ * (settings.franchise) the squad is that franchise, whatever its share of the files: its sides by team-identity isFranchiseSide
+ * (sponsor or region words before, only gender words or "Cricket" after). Without one, the
+ * franchises the files are about: a side on one side of most of a gender's matches (an export is
+ * a franchise's own games, under changing sponsor names), by the phrase its name would be the
+ * franchise under (team-identity candidatePhrase). A sides, academies, age groups and clubs make
+ * no squad; opponents who turn up now and then are not squads.
  */
-export function detectSquads(matches: ProMatch[]): Squad[] {
+export function detectSquads(matches: ProMatch[], franchise?: string | null): Squad[] {
   const out: Squad[] = [];
+  const phrase = franchise?.trim();
   for (const gender of ['men', 'women'] as Gender[]) {
     const ms = matches.filter((m) => m.gender === gender);
     if (!ms.length) continue;
-    // Count matches per team, sponsor and gender words stripped ("Fidelity Titans Ladies" →
-    // "Titans"); remember the full names so the most-used one can be the squad's label. A side
-    // that isn't a franchise's senior team ("Lions U19", "Dolphins A", a club "Western Province
-    // Cricket Club") counts for no one: isFranchiseSide.
-    const counts = new Map<string, { n: number; names: Map<string, number> }>();
-    for (const m of ms)
-      for (const t of new Set([m.home, m.away])) {
-        const short = shortTeam(t);
-        if (!isFranchiseSide(t, short)) continue;
-        const c = counts.get(short) ?? { n: 0, names: new Map() };
-        c.n++;
-        c.names.set(t, (c.names.get(t) ?? 0) + 1);
-        counts.set(short, c);
+    if (phrase) {
+      const squad = squadOf(phrase, gender, ms);
+      if (squad) out.push(squad);
+      continue;
+    }
+    const counts = new Map<string, { phrase: string; n: number }>();
+    for (const m of ms) {
+      const keys = new Map<string, string>();
+      for (const t of [m.home, m.away]) {
+        const p = candidatePhrase(t);
+        if (p) keys.set(phraseKey(p), p);
       }
-    const squads = [...counts]
-      .filter(([, c]) => c.n >= Math.max(MIN_SQUAD_MATCHES, ms.length * SQUAD_SHARE))
-      .sort((a, b) => b[1].n - a[1].n);
-    for (const [short, c] of squads) {
-      // The club's own name is the last word ("Western Province" → "province" is enough to
-      // tell its sides apart from everyone else's).
-      const key = short.toLowerCase().split(/\s+/).pop() ?? short.toLowerCase();
-      const name = [...c.names].sort((a, b) => b[1] - a[1])[0][0];
-      out.push({
-        id: `${key}-${gender}`,
-        gender,
-        key,
-        name,
-        // The squad's own side by the same rule, not its word anywhere in a name.
-        matches: ms.filter((m) => [m.home, m.away].some((t) => isFranchiseSide(t, short))),
-      });
+      for (const [key, p] of keys) {
+        const c = counts.get(key) ?? { phrase: p, n: 0 };
+        c.n++;
+        counts.set(key, c);
+      }
+    }
+    const found = [...counts.values()]
+      .filter((c) => c.n >= Math.max(MIN_SQUAD_MATCHES, ms.length * SQUAD_SHARE))
+      .sort((a, b) => b.n - a.n);
+    for (const c of found) {
+      const squad = squadOf(c.phrase, gender, ms);
+      if (squad) out.push(squad);
     }
   }
   return out;
 }
 
-export const isUs = (squad: Squad, team: string) => team.toLowerCase().includes(squad.key);
+/** The side is the squad's franchise, by the same rule that formed the squad. */
+export const isUs = (squad: Squad, team: string) =>
+  isFranchiseSide(team, squad.key.replace(/-/g, ' '));
 export const opponentOf = (squad: Squad, m: ProMatch) =>
   shortTeam(isUs(squad, m.home) ? m.away : m.home);
 

@@ -64,7 +64,9 @@ describe('the focus', () => {
   it('matches a franchise phrase as whole words, in any case and with or without accents', () => {
     const wp = focusOf('wp', 'WP', { franchise: '  Western   Province ', unions: [] });
     expect(wp.franchise).toBe('Western Province');
-    expect(isOurFranchise(wp, 'Western Province Pro')).toBe(true);
+    expect(isOurFranchise(wp, 'WSB Western Province')).toBe(true);
+    // Only gender words or "Cricket" may follow the franchise's name.
+    expect(isOurFranchise(wp, 'Western Province Pro')).toBe(false);
     expect(isOurFranchise(wp, 'WESTERN PROVINCE women')).toBe(true);
     expect(isOurFranchise(wp, 'Province Western')).toBe(false);
     expect(isOurFranchise(wp, 'Western Provinces')).toBe(false);
@@ -77,7 +79,7 @@ describe('the focus', () => {
     expect(isOurFranchise(lions, 'Lionsgate XI')).toBe(false);
     // Accents and punctuation don't matter.
     const ost = focusOf('x', 'X', { franchise: 'Équipe Côte', unions: [] });
-    expect(isOurFranchise(ost, 'Equipe-Cote Pro')).toBe(true);
+    expect(isOurFranchise(ost, 'Banque Equipe-Cote')).toBe(true);
   });
 
   it('counts events carrying the client slug as the client’s, whatever the settings', () => {

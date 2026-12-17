@@ -549,6 +549,7 @@ export function ScoutingDataProvider({
       mergeProMatches(
         files.parsed.proMatches,
         syncedProMatches(sources.derived.matches, franchise),
+        franchise,
       ),
     [files.parsed.proMatches, sources.derived.matches, franchise],
   );

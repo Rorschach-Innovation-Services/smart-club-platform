@@ -1,8 +1,8 @@
 /**
  * One client's own scouting dashboard. The operator views a single client at a time, and the
- * client's Scouting settings say what counts as theirs: its franchise's squads (by a phrase,
- * as whole words, in the squad names), its club players from the scouting reports, its sides in the events, and its
- * schools and clubs.
+ * client's Scouting settings say what counts as theirs: its franchise's squads (by a phrase:
+ * team-identity isFranchiseSide), its club players from the scouting reports, its sides in the
+ * events, and its schools and clubs.
  *
  * Events derived from the client's own scorecards carry `union = <client slug>` and are always
  * the client's, whatever the settings say; uploaded events count when their union is one the
@@ -13,6 +13,7 @@ import type { ScoutSettings } from './source-types';
 import type { ScoutPool } from './scout-pool';
 import { eventFromPool } from './scouting-build';
 import type { ScoutingEvent } from './types';
+import { isFranchiseSide, nameWords } from './team-identity';
 
 export interface Focus {
   /** The client's slug: events derived from its own data carry it as their union. */
@@ -21,7 +22,8 @@ export interface Focus {
   label: string;
   /**
    * The franchise as the settings name it ("Lions", "Western Province"), trimmed; null when
-   * unset. Matched as whole words, case and accents ignored (isOurFranchise).
+   * unset. A side is the franchise by team-identity isFranchiseSide (isOurFranchise): the phrase
+   * as whole words, sponsor or region words before it, only gender words or "Cricket" after it.
    */
   franchise: string | null;
   /** The provincial unions whose club players and events count as ours. */
@@ -46,19 +48,11 @@ export const inUnion = (focus: Focus | null, union: string | undefined) =>
     (union.toLowerCase() === focus.tenant.toLowerCase() ||
       focus.unions.some((u) => u.toLowerCase() === union.toLowerCase())));
 
-/** Lowercase words, accents and punctuation dropped: "DP World Lions!" → ["dp","world","lions"]. */
-const nameWords = (s: string) =>
-  s
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean);
-
 /**
  * True when `name` contains `phrase` as whole words, in order (case, accents and punctuation
- * ignored): "Lions" is in "DP World Lions" but not in "Lionsgate"; "Western Province" is in
- * "Western Province Pro".
+ * ignored), whatever comes around it: "Lions" is in "DP World Lions" and in "Lions A" but not in
+ * "Lionsgate". Not a franchise test — "Lions A" is not the Lions: use isOurFranchise
+ * (team-identity isFranchiseSide) for that.
  */
 export function hasPhrase(name: string, phrase: string): boolean {
   const want = nameWords(phrase);
@@ -69,9 +63,12 @@ export function hasPhrase(name: string, phrase: string): boolean {
   return false;
 }
 
-/** A franchise team name is ours ("DP World Lions Women" for the Lions). */
+/**
+ * A team name is our franchise's ("DP World Lions Women" for the Lions; not "Lions A" or "Lions
+ * U19"): team-identity isFranchiseSide, the rule the squads and the synced games read too.
+ */
 export const isOurFranchise = (focus: Focus | null, team: string) =>
-  !focus || (!!focus.franchise && hasPhrase(team, focus.franchise));
+  !focus || (!!focus.franchise && isFranchiseSide(team, focus.franchise));
 
 /** Scouting pools, narrowed to the client's players. */
 export function focusPools(focus: Focus | null, pools: ScoutPool[]): ScoutPool[] {

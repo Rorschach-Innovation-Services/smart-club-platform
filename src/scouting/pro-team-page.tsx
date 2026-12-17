@@ -346,10 +346,13 @@ function ProTeamView() {
   // Only the client's franchise squads (other franchises' games still set the format averages);
   // with no franchise set, none is the client's.
   const { focus } = data;
+  // Every squad in the files, for the set-the-franchise note.
   const allSquads = useMemo(() => detectSquads(all), [all]);
+  // The squads are the configured franchise's (detectSquads keys them by settings.franchise), by
+  // the same rule as the page notes below (isOurFranchise).
   const squads = useMemo(
-    () => allSquads.filter((s) => isOurFranchise(focus, s.name)),
-    [allSquads, focus],
+    () => (focus.franchise ? detectSquads(all, focus.franchise) : []),
+    [all, focus.franchise],
   );
   // Matches naming the franchise (uploaded and synced): a squad needs MIN_SQUAD_MATCHES
   // (detectSquads).

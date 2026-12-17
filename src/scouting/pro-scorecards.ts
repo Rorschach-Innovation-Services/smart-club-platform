@@ -8,7 +8,7 @@
  */
 import type { ScoutBatRow, ScoutBowlRow, ScoutInnings, ScoutMatch } from './scouting-matches';
 import { isNotOutText } from './scouting-matches';
-import { ageOf } from './pathways';
+import { genderOfTeamOrCompetition, shortTeam } from './team-identity';
 
 export type ProFormat = 'T20' | 'One-Day' | 'Multi-day';
 export const PRO_FORMATS: ProFormat[] = ['T20', 'One-Day', 'Multi-day'];
@@ -114,102 +114,9 @@ export const oversToBalls = (o: string) => {
 };
 const ballsToOvers = (b: number) => `${Math.floor(b / 6)}${b % 6 ? `.${b % 6}` : ''}`;
 
-export const genderOf = (team: string): Gender =>
-  /\b(ladies|women)\b/i.test(team) ? 'women' : 'men';
-
-/**
- * "WSB Western Province Women" → "Western Province", "DP World Lions" → "Lions". A trailing
- * club word (synced fixture names: "Clares CC", "Lions Cricket Club") is dropped first, so the
- * club's own name is what's left: "Clares".
- */
-export function shortTeam(name: string) {
-  const bare = name.replace(/\b(ladies|women)\b/gi, '').trim();
-  // A name made only of club words ("Cricket Club", "CC") is kept as it was.
-  if (!bare || /^(?:(?:cc|c\.c\.|club|cricket|xi)(?:\s+|$))+$/i.test(bare)) return name.trim();
-  const s = bare.replace(/(?:\s+(?:cc|c\.c\.|club|cricket|xi))+$/i, '').trim() || bare;
-  if (/western province$/i.test(s)) return 'Western Province';
-  if (/eastern cape iinyathi$/i.test(s)) return 'Iinyathi';
-  if (/garden route badgers$/i.test(s)) return 'Badgers';
-  return s.split(/\s+/).slice(-1)[0] || s;
-}
-
-const teamWords = (s: string) =>
-  s
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean);
-
-/**
- * Words that make a side something other than a franchise's senior team: a club ("CC",
- * "Club", "XI"), a second string ("A", "B", "II", "2nds"), a youth or development side.
- */
-const NOT_SENIOR_SIDE = new Set([
-  'cc',
-  'club',
-  'xi',
-  'a',
-  'b',
-  'c',
-  'd',
-  'ii',
-  'iii',
-  '2nd',
-  '2nds',
-  '3rd',
-  '3rds',
-  'seconds',
-  'thirds',
-  'reserves',
-  'academy',
-  'emerging',
-  'development',
-  'dev',
-  'colts',
-  'junior',
-  'juniors',
-  'youth',
-  'boys',
-  'girls',
-  'school',
-  'schools',
-  'college',
-  'university',
-  'varsity',
-  'under',
-]);
-const notSeniorWord = (w: string) => NOT_SENIOR_SIDE.has(w) || /^u\d{1,2}s?$/.test(w);
-
-/**
- * True when `name` is the side `phrase` names and nothing else: the phrase as whole words (case,
- * accents, punctuation ignored), with only sponsor, region or gender words around it — "DP World
- * Lions", "Central Gauteng Lions" and "Lions Women" are the Lions; "Lions U19", "Lions A",
- * "Lions XI" and "Western Province Cricket Club" (a club) are not.
- */
-export function isFranchiseSide(name: string, phrase: string): boolean {
-  const want = teamWords(phrase);
-  if (!want.length || ageOf(name) !== 'Open') return false;
-  const have = teamWords(name);
-  for (let i = 0; i + want.length <= have.length; i++)
-    if (want.every((w, k) => have[i + k] === w))
-      return ![...have.slice(0, i), ...have.slice(i + want.length)].some(notSeniorWord);
-  return false;
-}
-
-/**
- * Who a side is, for telling one game from another across sources: a franchise-style name by its
- * club word ("DP World Lions", "Imperial Lions" → "lions"); anything else — a club, an age group,
- * an A side — by all its words ("Hawks CC" → "hawks cc", "Lions U19" → "lions u19"). Gender
- * words are left out: gender is compared on its own.
- */
-export function sideIdentity(name: string): string {
-  const short = shortTeam(name);
-  if (isFranchiseSide(name, short)) return teamWords(short).join(' ');
-  return teamWords(name)
-    .filter((w) => w !== 'women' && w !== 'ladies')
-    .join(' ');
-}
+// Who a side is lives in team-identity.ts; re-exported here for the many callers that read the
+// short name next to the scorecard parser.
+export { isFranchiseSide, shortTeam, sideIdentity } from './team-identity';
 
 /** SA cricket season for a date: August–July, e.g. 2025-10-01 → "2025/26". */
 export function seasonOf(date: string) {
@@ -367,7 +274,7 @@ export function parseScorecard(text: string, id: string): ProMatch | null {
     result,
     innings,
     format,
-    gender: genderOf(home) === 'women' || genderOf(away) === 'women' ? 'women' : 'men',
+    gender: genderOfTeamOrCompetition([home, away]),
     season: seasonOf(date),
     resultKind,
   };

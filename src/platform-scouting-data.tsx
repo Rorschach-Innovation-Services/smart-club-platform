@@ -44,7 +44,7 @@ import { detectedNamesFromSources, type DetectedNames } from './scouting/detecte
 import { fetchFileTextFresh } from './scouting/file-text';
 import { loadPart, scoutingKeys } from './scouting/keys';
 import { possessive } from './scouting/possessive';
-import { shortTeam } from './scouting/pro-scorecards';
+import { candidatePhrase } from './scouting/team-identity';
 import { planImport, type PlanItem } from './scouting/match-import';
 import type {
   ScoutFileKind,
@@ -885,11 +885,12 @@ function SettingsCard({
   const [conflict, setConflict] = useState(false);
   const [busy, setBusy] = useState(false);
   // Names in the client's data: franchises as their scorecards name them ("Hawks" for
-  // Highveld Hawks), and competition / division names for the keyword fields.
+  // Highveld Hawks; an A side, age group or club suggests none: team-identity candidatePhrase),
+  // and competition / division names for the keyword fields.
   const franchises = useMemo(() => {
     const by = new Map<string, string>();
     for (const t of detected.proTeams) {
-      const f = shortTeam(t);
+      const f = candidatePhrase(t);
       if (f && !by.has(f.toLocaleLowerCase())) by.set(f.toLocaleLowerCase(), f);
     }
     return [...by.values()].sort((a, b) => a.localeCompare(b));

@@ -180,7 +180,8 @@ describe('synced scorecards → the professional team', () => {
 describe('a game both synced and uploaded is kept once', () => {
   const pair = hawksPair();
   const upload = parseScorecard(pair.scorecard.text, 'upload-1')!;
-  // The same game, synced: the names differ from the export's ("Hawks" for "Highveld Hawks"),
+  // The same game, synced: the franchise's name differs from the export's ("Hawks" for
+  // "Highveld Hawks"; the merge reads it by settings.franchise), the opponent's is the same, and
   // the first innings is the same side's and total.
   const syncedFixture: SourceFixture = {
     ...SYNCED_BALL_FIXTURE,
@@ -188,7 +189,7 @@ describe('a game both synced and uploaded is kept once', () => {
     fixtureId: 'f9',
     date: upload.date,
     homeName: 'Hawks',
-    awayName: 'Kestrels',
+    awayName: 'Coastal Kestrels',
   };
   const syncedCard = (sc: SourceScorecard): SourceScorecard => ({
     ...sc,
@@ -196,7 +197,7 @@ describe('a game both synced and uploaded is kept once', () => {
     fixtureId: 'f9',
     innings: sc.innings.map((i, k) => ({
       ...i,
-      battingTeamName: k ? 'Kestrels' : 'Hawks',
+      battingTeamName: k ? 'Coastal Kestrels' : 'Hawks',
       totalRuns: k ? 11 : 20,
     })),
   });
@@ -205,7 +206,7 @@ describe('a game both synced and uploaded is kept once', () => {
 
   it('keeps the upload when neither or both have ball-by-ball, and links the synced copy', () => {
     const [s] = synced(scorecardOnly(SYNCED_BALL_CARD));
-    const out = mergeProMatches([upload], [s]);
+    const out = mergeProMatches([upload], [s], 'Hawks');
     expect(out).toHaveLength(1);
     expect(out[0].id).toBe('upload-1');
     expect(out[0].synced).toBeUndefined();
@@ -218,14 +219,14 @@ describe('a game both synced and uploaded is kept once', () => {
     ).save[0];
     expect(withBalls.innings!.every((i) => i.balls?.length)).toBe(true);
     const [sb] = synced(SYNCED_BALL_CARD);
-    const both = mergeProMatches([withBalls], [sb]);
+    const both = mergeProMatches([withBalls], [sb], 'Hawks');
     expect(both.map((m) => m.id)).toEqual([withBalls.id]);
     expect(both[0].syncedId).toBe('fx-s-pro-f9');
   });
 
   it('keeps the synced copy when only it has ball-by-ball', () => {
     const [s] = synced(SYNCED_BALL_CARD);
-    const out = mergeProMatches([upload], [s]);
+    const out = mergeProMatches([upload], [s], 'Hawks');
     expect(out).toHaveLength(1);
     expect(out[0]).toMatchObject({ id: 'fx-s-pro-f9', synced: true, detail: 'balls' });
   });
@@ -235,7 +236,7 @@ describe('a game both synced and uploaded is kept once', () => {
     expect(mergeProMatches([upload], [{ ...s, date: '2025-10-13' }])).toHaveLength(2);
     expect(mergeProMatches([upload], [{ ...s, gender: 'women' }])).toHaveLength(2);
     // Each upload stands in for one synced game at most (a double header keeps both).
-    expect(mergeProMatches([upload], [s, { ...s, id: 'fx-s-pro-f10' }])).toHaveLength(2);
+    expect(mergeProMatches([upload], [s, { ...s, id: 'fx-s-pro-f10' }], 'Hawks')).toHaveLength(2);
   });
 });
 
@@ -266,7 +267,8 @@ describe('team names on synced fixtures', () => {
   it('drops a trailing club word, so the club’s own name is the squad', () => {
     expect(shortTeam('Clares CC')).toBe('Clares');
     expect(shortTeam('Lions Cricket Club')).toBe('Lions');
-    expect(shortTeam('Hawks XI')).toBe('Hawks');
+    // An XI is a side of its own, not the club: its whole name.
+    expect(shortTeam('Hawks XI')).toBe('Hawks XI');
     expect(shortTeam('DP World Lions')).toBe('Lions');
     expect(shortTeam('CC')).toBe('CC');
   });

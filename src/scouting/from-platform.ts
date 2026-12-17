@@ -44,15 +44,8 @@ import {
   type PathMatch,
   type Site,
 } from './pathways';
-import {
-  decide,
-  isFranchiseSide,
-  oversToBalls,
-  seasonOf,
-  sideIdentity,
-  type ProFormat,
-  type ProMatch,
-} from './pro-scorecards';
+import { decide, oversToBalls, seasonOf, type ProFormat, type ProMatch } from './pro-scorecards';
+import { genderOfTeamOrCompetition, isFranchiseSide, sideIdentity } from './team-identity';
 import { eventFromMatches } from './scouting-build';
 import type { ScoutBatRow, ScoutBowlRow, ScoutInnings, ScoutMatch } from './scouting-matches';
 import type { ScoutingEvent } from './types';
@@ -498,9 +491,13 @@ export function proMatchFromSynced(m: ScoutMatch): ProMatch {
         )
       : m.innings,
     format,
-    // Team names and every competition name: "Women's T20" may be the series with a
-    // "Division 1" under it, and a girls' side is a women's side.
-    gender: genderOf(m.home, m.away, m.series ?? '', m.league ?? '', m.division ?? m.stage),
+    // The uploads' rule (team-identity genderOfTeamOrCompetition): team names first, then any
+    // competition name that says women and not men — "Women's T20" may be the series with a
+    // "Division 1" under it; "Men & Women Premier League" says neither.
+    gender: genderOfTeamOrCompetition(
+      [m.home, m.away],
+      [m.series ?? '', m.league ?? '', m.division ?? m.stage],
+    ),
     season: seasonOf(m.date),
     synced: true,
     syncedId: m.id,
@@ -509,9 +506,10 @@ export function proMatchFromSynced(m: ScoutMatch): ProMatch {
 
 /**
  * The client's franchise games among its synced matches: those where a side is the franchise
- * (pro-scorecards isFranchiseSide): the phrase as whole words with only sponsor or gender words
- * around it. A union's club named like it ("Western Province Cricket Club") or its age-group
- * and A sides ("Lions U19", "Lions A") are not. None without a franchise.
+ * (team-identity isFranchiseSide): the phrase as whole words, sponsor or region words before it,
+ * only gender words or "Cricket" after it. A union's club named like it ("Western Province
+ * Cricket Club"), its age-group and A sides ("Lions U19", "Lions A") and its academy are not.
+ * None without a franchise.
  */
 export function syncedProMatches(matches: ScoutMatch[], franchise: string | null): ProMatch[] {
   if (!franchise?.trim()) return [];
@@ -526,34 +524,48 @@ export function syncedProMatches(matches: ScoutMatch[], franchise: string | null
 
 const withBalls = (m: ProMatch) => (m.innings ?? []).some((i) => (i.balls?.length ?? 0) > 0);
 
-const teamsOf = (m: ProMatch) => [sideIdentity(m.home), sideIdentity(m.away)].sort().join(' v ');
+const teamsOf = (m: ProMatch, franchise?: string | null) =>
+  [sideIdentity(m.home, franchise), sideIdentity(m.away, franchise)].sort().join(' v ');
 
 /**
  * One game in two sources: the same date and gender, the same two sides (either way round) by
- * who they are (pro-scorecards sideIdentity: "DP World Lions" and "Central Gauteng Lions" are
- * one side; "Lions U19", "Dolphins A" and "Hawks CC" are not the franchise), and — as the
- * uploader's sameGame — the first innings by the same side, its total within 6 runs, when both
- * have one. Two games on one day differ in their first innings.
+ * who they are (team-identity sideIdentity: with `franchise` "Lions", "DP World Lions" and
+ * "Central Gauteng Lions Women" are the Lions; any other side is its whole name, so "Titans
+ * Cricket Club" is "Titans" but "Lions A" is never "Titans A"), and — as the uploader's sameGame
+ * — the first innings by the same side, its total within 6 runs, when both have one. Two games
+ * on one day differ in their first innings. A synced card corrected after an upload by more than
+ * 6 runs reads as another game (the guide says so); the rule is not loosened for it.
  */
-export const sameProGame = (a: ProMatch, b: ProMatch) => {
-  if (a.date !== b.date || a.gender !== b.gender || teamsOf(a) !== teamsOf(b)) return false;
+export const sameProGame = (a: ProMatch, b: ProMatch, franchise?: string | null) => {
+  if (a.date !== b.date || a.gender !== b.gender || teamsOf(a, franchise) !== teamsOf(b, franchise))
+    return false;
   const ia = a.innings?.[0];
   const ib = b.innings?.[0];
   if (!ia || !ib) return true;
-  return sideIdentity(ia.bat) === sideIdentity(ib.bat) && Math.abs(ia.total - ib.total) <= 6;
+  return (
+    sideIdentity(ia.bat, franchise) === sideIdentity(ib.bat, franchise) &&
+    Math.abs(ia.total - ib.total) <= 6
+  );
 };
 
 /**
  * The uploads and the synced franchise matches as one list: a game in both is kept once — the
  * copy with ball-by-ball, else the upload — and the copy kept carries the synced copy's id
  * (`syncedId`). Each upload stands in for one synced match at most, so a same-day double
- * header keeps both games.
+ * header keeps both games. Sides are compared by sameProGame under the client's `franchise`
+ * (settings.franchise), so its sponsor and union names are one side.
  */
-export function mergeProMatches(uploaded: ProMatch[], synced: ProMatch[]): ProMatch[] {
+export function mergeProMatches(
+  uploaded: ProMatch[],
+  synced: ProMatch[],
+  franchise?: string | null,
+): ProMatch[] {
   const out = [...uploaded];
   const paired = new Set<number>();
   for (const s of synced) {
-    const at = out.findIndex((u, k) => k < uploaded.length && !paired.has(k) && sameProGame(u, s));
+    const at = out.findIndex(
+      (u, k) => k < uploaded.length && !paired.has(k) && sameProGame(u, s, franchise),
+    );
     if (at < 0) {
       out.push(s);
       continue;

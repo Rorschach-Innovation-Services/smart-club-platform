@@ -209,8 +209,10 @@ export interface ScoutSettings {
   /**
    * The client's franchise as it appears in pro scorecard team names, e.g. "Lions",
    * "Western Province", "Titans". 2–60 characters: letters, digits, spaces, hyphens, apostrophes,
-   * full stops. A team is the franchise when its name contains this phrase as whole words
-   * (case-insensitive), e.g. "DP World Lions" for "Lions".
+   * full stops. A team is the franchise when its name has this phrase as whole words (case,
+   * accents and punctuation ignored) with only sponsor or region words before it and only gender
+   * words or "Cricket" after it (team-identity isFranchiseSide): "DP World Lions" and "Lions
+   * Women" for "Lions"; not "Lions A", "Lions U19", "Lions Academy" or "Lions Cricket Club".
    */
   franchise?: string;
   /** Union names as they appear in results / WebSports exports, e.g. "Gauteng". */

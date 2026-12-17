@@ -97,13 +97,13 @@ field offers the names found in the client's own data ("Found in your data: …"
 names, and competition and division names for the keyword fields. `unions` has no source
 column in any export, so it stays free text.
 
-| Field                     | What it does                                                                                                                               |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `franchise`               | The franchise as pro team names write it (`Lions`, `Western Province`), matched as whole words in any case. 2–60 characters. Unset = none. |
-| `unions`                  | Union names as they appear in results and WebSports exports (`Gauteng`).                                                                   |
-| `tierKeywords`            | Competition words that mark high-school and premier tiers.                                                                                 |
-| `schoolCompetitions`      | Words that mark one of the client's own leagues as school cricket.                                                                         |
-| `websportsMinLeagueGames` | League games a club or school needs in the results to count as the client's side (default 10).                                             |
+| Field                     | What it does                                                                                                                                                                                                               |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `franchise`               | The franchise as pro team names write it (`Lions`, `Western Province`): whole words in any case, sponsor or region words before, only gender words or "Cricket" after (`team-identity.ts`). 2–60 characters. Unset = none. |
+| `unions`                  | Union names as they appear in results and WebSports exports (`Gauteng`).                                                                                                                                                   |
+| `tierKeywords`            | Competition words that mark high-school and premier tiers.                                                                                                                                                                 |
+| `schoolCompetitions`      | Words that mark one of the client's own leagues as school cricket.                                                                                                                                                         |
+| `websportsMinLeagueGames` | League games a club or school needs in the results to count as the client's side (default 10).                                                                                                                             |
 
 These replace what the standalone app hard-coded for the Lions: `FOCUS_BY_TENANT` in
 `scouting-focus.ts` and the Gauteng competition names in `pathways.ts` (Johnny Waite, Gauteng
@@ -194,24 +194,35 @@ apart by id, so a same-day double-header keeps both games.
 
 Professional team reads the pro uploads and, when `franchise` is set, the client's synced
 franchise games: a derived match with a side that is the franchise becomes a `ProMatch`
-(`syncedProMatches` / `proMatchFromSynced` in `from-platform.ts`). A side is the franchise
-(`isFranchiseSide` in `pro-scorecards.ts`) when its name has the franchise phrase as whole words
-and the words left over are only sponsor, region or gender words: "DP World Lions" and "Lions
-Women" are; a union's club "Western Province Cricket Club", its age groups ("Lions U19") and
-A, XI or development sides are not. `detectSquads` uses the same rule for a squad's matches and
-counts no side that fails it. Gender is read from the team names and the fixture's series,
-league and division (`genderOf`: women, ladies, girls). It keeps what the card carries (innings, batting, bowling, fall of
+(`syncedProMatches` / `proMatchFromSynced` in `from-platform.ts`). Who a side is has one
+module, `src/scouting/team-identity.ts`, read by the squads, the page notes (`isOurFranchise`),
+the synced games and the merge. A side is the franchise (`isFranchiseSide`) when its name has
+the franchise phrase as whole words, anything before it (sponsor and region words: "DP World",
+"Hollywoodbets", "Central Gauteng") and only gender words or "Cricket" after it, with no age
+marker anywhere (U19, U-19, U/19, U 19, Under-19): "DP World Lions", "Vitamin D Lions" and
+"Lions Women's" are; "Lions A", "Lions II", "Lions Cubs", "Lions Academy", "Lions U-19", "Boland
+Landbou" and a union's club "Western Province Cricket Club" are not. `detectSquads` keys the
+squads by `settings.franchise` when it is set (one per gender, from `MIN_SQUAD_MATCHES` games);
+without it, by the phrase each name would be the franchise under (`candidatePhrase`: none for a
+name ending in a marker), so a squad is never "a-men" or "academy-men". `isUs` is
+`isFranchiseSide` against the squad's phrase, so "Eastern Province" is not the Western Province
+squad. Gender is one rule for uploads and synced cards (`genderOfTeamOrCompetition`): team names
+first (women, ladies, female, girls, "(W)"), then a series, league or division that says women
+and not also men; otherwise men. Pathways keeps its own `genderOf` for club and school results. It keeps what the card carries (innings, batting, bowling, fall of
 wickets, extras with `pen`, dots, `perOver`, `balls`, `detail`), unknown staying unknown; its
 deliveries are renumbered from over 1, as an uploaded ball-by-ball's are (a synced card counts
 from 0). The format comes from the fixture's allotment (else the format word, else the longest
 innings), the result from the fixture (else from the totals, as for an upload). The pro
 analytics treat a bowler's missing dots as unknown (`dots: null`, dot shares over the known
 balls only, "n/a — scorecard only" on screen). A game both uploaded and synced is kept once
-(`mergeProMatches` / `sameProGame`: same date and gender; the same two sides by
-`sideIdentity`, a franchise-style name by its club word and anything else by all its words, so
-"Central Gauteng Lions" is "DP World Lions" but "Lions U19", "Dolphins A" and "Hawks CC" are
-not the franchise; and, as the uploader's `sameGame`, the first innings by the same side within
-6 runs when both have one): the copy with ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and
+(`mergeProMatches` / `sameProGame` under `settings.franchise`: same date and gender; the same
+two sides by `sideIdentity`, the franchise by its phrase whatever the sponsor and any other side
+by its whole name less gender words and a trailing "CC" / "Club" / "Cricket Club" — "Titans" is
+"Titans Cricket Club", "Lions A" is never "Titans A", and an opponent's sponsor name is not
+matched to its plain name; and, as the uploader's `sameGame`, the first innings by the same side
+within 6 runs when both have one). A synced card corrected after the upload by more than 6 runs
+reads as another game; that limit is kept (two games on one day differ in their first innings)
+and the guide tells the operator to re-upload or delete the stale copy: the copy with ball-by-ball, else the upload. The copy kept carries `syncedId`, the derived match's id, and
 views that also read the events (Pathways → Milestones, Professional team → Exits, the
 Pathways tab count) skip that match in the events, so a synced franchise game counts once.
 
