@@ -11,6 +11,7 @@ import {
   operatorAuth,
   setReportNoticeWindow,
   signInAsAdmin,
+  STUB_PORT,
 } from './helpers';
 import { approveAndRelease, createSeries, fixture, getSeries, ground } from './fixtures-helpers';
 
@@ -31,7 +32,6 @@ import { approveAndRelease, createSeries, fixture, getSeries, ground } from './f
  * The tenant gets `medicoachSync` on for the spec (restored in afterAll).
  */
 
-const STUB_PORT = 4799;
 const SYNC_SECRET = 'e2e-medicoach-sync-secret';
 const LIVE_REV = 5;
 
