@@ -1726,6 +1726,8 @@ export async function putNoResultScoresCarryingConfirmation(
   tenant: string,
   result: StoredFixtureResult,
   previousRecordedAt: string,
+  /** The wait before a conflict retry: 25–100 ms, jittered. Tests pass `() => 0`. */
+  retryDelayMs: () => number = () => 25 + Math.floor(Math.random() * 76),
 ): Promise<boolean> {
   const { captainRef: _playerRef, ...rest } = result as StoredFixtureResult & {
     captainRef?: unknown;
@@ -1747,6 +1749,11 @@ export async function putNoResultScoresCarryingConfirmation(
   // A TransactionConflict (another write to either item in flight: the office confirming, a
   // second sync run) is retried, re-reading the confirmation, at most twice more.
   for (let attempt = 0; attempt < 3; attempt++) {
+    // Back off before a retry, jittered so two racing writers do not collide again in step.
+    if (attempt > 0) {
+      const wait = retryDelayMs();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
     const conf = await getResultConfirmation(tenant, result.seriesId, result.fixtureId);
     if (!conf || conf.recordedAt !== previousRecordedAt)
       return putFixtureResultIfNewer(tenant, result);

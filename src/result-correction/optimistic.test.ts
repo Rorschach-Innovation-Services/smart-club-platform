@@ -207,7 +207,8 @@ describe('reconcileCorrection', () => {
   it('arrives: the stand-in is laid first (after cancelling an in-flight fetch), then one refetch', async () => {
     const h = harness(response(), [OLD_AT, corrected.recordedAt]);
     expect(await reconcileCorrection(h.deps)).toBe('arrived');
-    expect(h.deps.cancelSeries).toHaveBeenCalledTimes(1);
+    // Before laying the stand-in, and again before marking it arrived.
+    expect(h.deps.cancelSeries).toHaveBeenCalledTimes(2);
     expect(h.get().seen).toHaveLength(1);
     expect(h.deps.refetchSeries).toHaveBeenCalledTimes(1);
     expect(h.get().awaiting).toEqual({});
@@ -257,9 +258,13 @@ describe('reconcileCorrection', () => {
     expect(await reconcileCorrection(h.deps)).toBe('arrived');
     // Still laid (the cache is old), but marked as seen stored.
     expect(h.get().pending['s1:f1']?.arrivedAt).toBe(1_000);
+    // Any fetch begun before was cancelled first, so one landing at or before the stamp is not
+    // the one to trust...
+    expect(h.deps.cancelSeries).toHaveBeenCalledTimes(2);
     expect(settledCorrections(serverList(), h.get().pending, 999)).toEqual([]);
-    // A fetch that succeeded since (even one still showing the old result) settles it.
-    expect(settledCorrections(serverList(), h.get().pending, 1_000)).toEqual(['s1:f1']);
+    expect(settledCorrections(serverList(), h.get().pending, 1_000)).toEqual([]);
+    // ...a fetch that succeeded strictly later (even one still showing the old result) is.
+    expect(settledCorrections(serverList(), h.get().pending, 1_001)).toEqual(['s1:f1']);
   });
 
   it('overlapping corrections: the first one giving up never drops the second one’s stand-in', async () => {

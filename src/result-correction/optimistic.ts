@@ -30,8 +30,10 @@ export interface PendingCorrection {
   /** Who corrected it (their label, as GET /series labels confirmers) and when. */
   by: { label: string; at: string };
   /**
-   * Set (ms, client clock) once the poll saw the result stored: the next successful series
-   * fetch from then on settles the entry even if its own refetch failed.
+   * Set (ms, client clock) once the poll saw the result stored, right after any series fetch in
+   * flight was cancelled: a series fetch that SUCCEEDS strictly later (`dataUpdatedAt >
+   * arrivedAt`) began after the result was stored, and settles the entry even if the
+   * reconcile's own refetch failed. One begun before can never land past it (cancelled).
    */
   arrivedAt?: number;
 }
@@ -95,8 +97,9 @@ function serverReached(
 /**
  * The keys whose overlay can go. Pure:
  *  - the server's data holds the corrected result, or a later one;
- *  - the poll saw it stored (`arrivedAt`) and a series fetch has succeeded since
- *    (`dataUpdatedAt`, the query's), so the stand-in never outlives a refetch that failed;
+ *  - the poll saw it stored (`arrivedAt`) and a series fetch begun after that has succeeded
+ *    (`dataUpdatedAt`, the query's, strictly later), so the stand-in never outlives a refetch
+ *    that failed, and never goes on a fetch that predates the stored result;
  *  - its fixture is no longer in the series (moved, deleted): nothing to lay it over.
  * No list yet (undefined): nothing goes.
  */
@@ -110,7 +113,7 @@ export function settledCorrections(
     .filter(
       ([, p]) =>
         serverReached(list, p) ||
-        (p.arrivedAt !== undefined && dataUpdatedAt >= p.arrivedAt) ||
+        (p.arrivedAt !== undefined && dataUpdatedAt > p.arrivedAt) ||
         !fixtureOf(list, p),
     )
     .map(([k]) => k);
@@ -214,7 +217,11 @@ export async function reconcileCorrection(d: ReconcileDeps): Promise<ReconcileOu
   if (arrived) {
     // The overlay stops applying by itself once the refetched data holds the result; if this
     // refetch fails, the next successful one settles it (`arrivedAt`).
-    if (!superseded) d.markArrived(key, corrected.recordedAt);
+    if (!superseded) {
+      // Discard any fetch begun before the result was stored, so only a later one settles it.
+      await d.cancelSeries().catch(() => {});
+      d.markArrived(key, corrected.recordedAt);
+    }
     await d.refetchSeries().catch(() => {});
     return superseded ? 'superseded' : 'arrived';
   }

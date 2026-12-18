@@ -7,9 +7,9 @@ import type { ResultCorrectionSubmitBody, Scorer, Umpire } from './types';
 import {
   overlayPendingCorrections,
   reconcileCorrection,
-  settledCorrections,
   type PendingCorrections,
 } from './result-correction/optimistic';
+import { useSettledCorrections } from './result-correction/useSettledCorrections';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -1139,6 +1139,7 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                   clubs,
                   users,
                   allSeries,
+                  seriesData: seriesQuery.data,
                   seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
@@ -1212,6 +1213,7 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                 {...{
                   clubs,
                   allSeries,
+                  seriesData: seriesQuery.data,
                   seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
@@ -1304,6 +1306,8 @@ function Shell({
   // When GET /series last succeeded (the query's dataUpdatedAt): settles corrections whose
   // result arrived while their own refetch failed.
   seriesUpdatedAt = 0,
+  // GET /series's data as the query holds it (undefined while none), for settling corrections.
+  seriesData = undefined,
   allLeagues,
   allDistricts = DISTRICTS,
   allCalendars = [],
@@ -1616,15 +1620,9 @@ function Shell({
     () => overlayPendingCorrections(allSeries, pendingCorrections),
     [allSeries, pendingCorrections],
   );
-  useEffect(() => {
-    const done = settledCorrections(allSeries, pendingCorrections, seriesUpdatedAt);
-    if (!done.length) return;
-    setPendingCorrections((m) => {
-      const next = { ...m };
-      for (const k of done) delete next[k];
-      return next;
-    });
-  }, [allSeries, pendingCorrections, seriesUpdatedAt, setPendingCorrections]);
+  // Settled against the query's own data (undefined while there is none), never `allSeries`'
+  // `?? []`: an empty stand-in would prune every pending correction as "left the series".
+  useSettledCorrections(seriesData, pendingCorrections, setPendingCorrections, seriesUpdatedAt);
   // "Sync now" from a Results card: the medicoach page's pull, then the series refetched.
   async function syncNowForResults() {
     const r = await api.medicoachSyncNow();
@@ -1667,6 +1665,8 @@ function Shell({
       addPending: (k, p) => setPendingCorrections((m) => ({ ...m, [k]: p })),
       dropPending: (k, recordedAt) =>
         setPendingCorrections((m) => (m[k]?.corrected.recordedAt === recordedAt ? omit(k)(m) : m)),
+      // After `cancelSeries` (reconcile): no fetch begun before this stamp can still land, so
+      // the next `dataUpdatedAt` past it is from a fetch that started after the result stored.
       markArrived: (k, recordedAt) =>
         setPendingCorrections((m) =>
           m[k]?.corrected.recordedAt === recordedAt

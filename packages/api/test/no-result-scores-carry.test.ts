@@ -131,6 +131,8 @@ const confirmed = (recordedAt: string) => ({
     confirmedBy: 'sub-office',
   },
 });
+/** No backoff in tests. */
+const noWait = () => 0;
 const item = { ...prior, homeScore: '6/0 (1)', recordedAt: R1, orderAt: R1, storedAt: R1 };
 
 describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', () => {
@@ -139,7 +141,7 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
   test('a confirmation of the previous stamp: result + carry in one transaction', async () => {
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).resolves({});
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
     const calls = ddb.commandCalls(TransactWriteCommand);
     assert.equal(calls.length, 1);
     const [put, carry] = calls[0].args[0].input.TransactItems!;
@@ -157,7 +159,7 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
       ddb.reset();
       ddb.on(GetCommand).resolves(got);
       ddb.on(PutCommand).resolves({});
-      assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+      assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
       assert.equal(ddb.commandCalls(TransactWriteCommand).length, 0);
       assert.equal(ddb.commandCalls(PutCommand).length, 1);
     }
@@ -166,7 +168,7 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
   test('cancelled [ConditionalCheckFailed, …]: not newer, nothing stored', async () => {
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).rejects(cancelled(['ConditionalCheckFailed', 'None']));
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), false);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), false);
     assert.equal(ddb.commandCalls(PutCommand).length, 0);
   });
 
@@ -174,7 +176,7 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).rejects(cancelled(['None', 'ConditionalCheckFailed']));
     ddb.on(PutCommand).resolves({});
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
     assert.equal(ddb.commandCalls(PutCommand).length, 1);
   });
 
@@ -184,17 +186,32 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
       .on(TransactWriteCommand)
       .rejectsOnce(cancelled(['TransactionConflict', 'None']))
       .resolves({});
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
     assert.equal(ddb.commandCalls(TransactWriteCommand).length, 2);
     assert.equal(ddb.commandCalls(GetCommand).length, 2);
     assert.equal(ddb.commandCalls(PutCommand).length, 0);
+  });
+
+  test('conflict retries back off by the delay given (25–100 ms jittered by default)', async () => {
+    ddb.on(GetCommand).resolves(confirmed(R0));
+    ddb.on(TransactWriteCommand).rejects(cancelled(['TransactionConflict', 'None']));
+    ddb.on(PutCommand).resolves({});
+    const waits: number[] = [];
+    const t0 = Date.now();
+    await repo.putNoResultScoresCarryingConfirmation(T, item, R0, () => {
+      waits.push(5);
+      return 5;
+    });
+    // One wait before each of the two retries, actually slept.
+    assert.deepEqual(waits, [5, 5]);
+    assert.ok(Date.now() - t0 >= 10);
   });
 
   test('still conflicting after two retries: the result is stored plainly, not thrown', async () => {
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).rejects(cancelled(['None', 'TransactionConflict']));
     ddb.on(PutCommand).resolves({});
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
     assert.equal(ddb.commandCalls(TransactWriteCommand).length, 3);
     assert.equal(ddb.commandCalls(PutCommand).length, 1);
   });
@@ -203,7 +220,7 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
     ddb.on(GetCommand).resolvesOnce(confirmed(R0)).resolves({});
     ddb.on(TransactWriteCommand).rejects(cancelled(['TransactionConflict', 'None']));
     ddb.on(PutCommand).resolves({});
-    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait), true);
     assert.equal(ddb.commandCalls(TransactWriteCommand).length, 1);
     assert.equal(ddb.commandCalls(PutCommand).length, 1);
   });
@@ -211,10 +228,13 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
   test('any other cancellation, or a non-cancellation error, is thrown', async () => {
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).rejects(cancelled(['ThrottlingError', 'None']));
-    await assert.rejects(() => repo.putNoResultScoresCarryingConfirmation(T, item, R0));
+    await assert.rejects(() => repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait));
     ddb.reset();
     ddb.on(GetCommand).resolves(confirmed(R0));
     ddb.on(TransactWriteCommand).rejects(new Error('network'));
-    await assert.rejects(() => repo.putNoResultScoresCarryingConfirmation(T, item, R0), /network/);
+    await assert.rejects(
+      () => repo.putNoResultScoresCarryingConfirmation(T, item, R0, noWait),
+      /network/,
+    );
   });
 });
