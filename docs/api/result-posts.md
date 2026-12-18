@@ -341,7 +341,7 @@ if `from` isn't a date. Audited as `result-posts.mark-handled`.
 Source: `packages/api/src/result-posts-watch.ts` (`checkResultPostsChanges`), the email
 `sendResultPostsChangedEmail` (`notify/email.ts`) and the WhatsApp template
 `result_posts_changed_v1` (`notify/whatsapp.ts`, registry entry `resultPostsChanged`; see the
-[runbook](../runbooks/whatsapp-templates.md#appendix--result_posts_changed_v1-results-posts-changed--not-yet-submitted)).
+[runbook](../runbooks/whatsapp-templates.md#appendix--result_posts_changed_v1-results-posts-changed--approved)).
 
 ### When a weekend is checked
 

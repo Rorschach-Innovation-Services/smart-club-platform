@@ -80,10 +80,10 @@ it for those weekends (an imported result never overwrites a live one without
 
 ## 4. WhatsApp change alerts
 
-Submit the `result_posts_changed_v1` template to Meta:
-[whatsapp-templates.md, appendix result_posts_changed_v1](whatsapp-templates.md#appendix--result_posts_changed_v1-results-posts-changed--not-yet-submitted).
-Until Meta approves it and it is registered, alerts go by email only (WhatsApp is logged
-`template-pending`). Nothing else needs to wait for it.
+Done: Meta approved `result_posts_changed_v1` on 18 Dec 2026 and it is registered
+([whatsapp-templates.md, appendix result_posts_changed_v1](whatsapp-templates.md#appendix--result_posts_changed_v1-results-posts-changed--approved)).
+Admins with a cell on their profile get the alert by WhatsApp as well as email; without one,
+by email only (WhatsApp is logged `no-cell`).
 
 ## 5. Tell the admins
 
