@@ -678,6 +678,42 @@ export function livePathAndQuery(tenant: string, date: string): string {
   return `${LIVE_PATH}?${new URLSearchParams({ tenant, date }).toString()}`;
 }
 
+/* ─────────────────────────── Path segments ─────────────────────────── */
+
+/** Which dynamic segment was refused (the message and Sentry grouping; never the value). */
+export type PathSegmentKind = 'fixtureRef' | 'matchId';
+
+/**
+ * A dynamic path segment (a fixture ref, a match id) smart club will not send. Smart club signs
+ * exactly the path it sends, while deployed medicoach (API Gateway → Lambda) verifies against the
+ * DECODED path, so a segment is sent only when it is plainly literal (`[A-Za-z0-9._:~-]`, not
+ * `.` / `..`). Thrown before any network call; it never carries the value.
+ */
+export class UnsafePathSegmentError extends Error {
+  readonly code = 'UNSAFE_PATH_SEGMENT';
+  constructor(public readonly kind: PathSegmentKind) {
+    super(
+      `the medicoach ${kind === 'fixtureRef' ? 'fixture ref' : 'match id'} can't be sent as a literal path segment`,
+    );
+    this.name = 'UnsafePathSegmentError';
+  }
+}
+
+/** The characters a sent segment may hold: RFC 3986 unreserved plus `:`. */
+const LITERAL_SEGMENT = /^[A-Za-z0-9._:~-]+$/;
+
+/**
+ * `value` as a path segment, sent and signed literally: the wire path, the signed path and the
+ * path medicoach decodes are then one string. Throws {@link UnsafePathSegmentError} for anything
+ * outside `[A-Za-z0-9._:~-]`, for an empty value, and for `.` / `..` (dot segments a URL parser
+ * would collapse).
+ */
+export function literalPathSegment(value: string, kind: PathSegmentKind): string {
+  if (!LITERAL_SEGMENT.test(value) || value === '.' || value === '..')
+    throw new UnsafePathSegmentError(kind);
+  return value;
+}
+
 /**
  * The exact path + query the scorecard fetch sends (and signs) for one medicoach match.
  * `tournamentId` and `tenant` are both required (medicoach resolves a match within its
@@ -693,7 +729,7 @@ export function scorecardPathAndQuery(
     ['tournamentId', tournamentId],
     ['tenant', tenant],
   ]);
-  return `${MATCHES_PATH}/${encodeURIComponent(matchId)}/scorecard?${q.toString()}`;
+  return `${MATCHES_PATH}/${literalPathSegment(matchId, 'matchId')}/scorecard?${q.toString()}`;
 }
 
 /* ─────────────────────────── Signing ─────────────────────────── */
@@ -844,9 +880,13 @@ export type FixtureSquadResponse = z.infer<typeof FixtureSquadResponseSchema>;
  */
 export const SUMMARY_CORRECTION_PATH_PREFIX = '/integrations/smartclub/fixtures';
 
-/** The exact path (no query) of a §9 request for one fixture ref (URL-encoded). */
+/**
+ * The exact path (no query) of a §9 request for one fixture ref. The ref is a literal path
+ * segment (`:` stays `:`): a ref outside `[A-Za-z0-9._:~-]` (or `.` / `..`) throws
+ * {@link UnsafePathSegmentError} before anything is sent.
+ */
 export function summaryCorrectionPath(externalRef: string): string {
-  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${encodeURIComponent(externalRef)}/summary-correction`;
+  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${literalPathSegment(externalRef, 'fixtureRef')}/summary-correction`;
 }
 
 /**

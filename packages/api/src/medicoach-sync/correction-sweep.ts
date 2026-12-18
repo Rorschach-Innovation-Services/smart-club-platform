@@ -45,6 +45,7 @@
 import { fixtureSyncRef, type IdentityFixture } from '../fixture-identity.js';
 import { writeReconciledCorrectionAudit } from './correction-audit.js';
 import { recordAppliedCorrection, type CorrectionRecordRepo } from './correction-record.js';
+import { UnsafePathSegmentError } from '../medicoach-sync-contract.js';
 import {
   MedicoachCorrectionAuthError,
   MedicoachCorrectionError,
@@ -315,6 +316,20 @@ export async function sweepOpenCorrections(
             row,
             'reconcile answered IDEMPOTENCY_KEY_REUSED (key bound to another fixture or tenant)',
             'IDEMPOTENCY_KEY_REUSED',
+          );
+          return 'next';
+        } catch {
+          /* the clean-up failed: counted as failed below, retried next run */
+        }
+      }
+      // The fixture's ref can't travel as a literal path segment, so nothing was ever sent and
+      // no later ask can be either: one warning (ids only, never the ref), then dropped.
+      if (err instanceof UnsafePathSegmentError) {
+        try {
+          await dropTerminal(
+            row,
+            "a correction cannot be reconciled: its fixture ref can't be sent to medicoach",
+            'ref-unsendable',
           );
           return 'next';
         } catch {

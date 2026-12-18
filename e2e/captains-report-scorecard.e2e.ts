@@ -4,6 +4,7 @@ import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { MATCHES_PATH, verifySignature } from '../packages/api/src/medicoach-sync-contract';
+import { medicoachVerifiedPathAndQuery } from '../packages/api/test/medicoach-mirror';
 import {
   API_BASE,
   TENANT,
@@ -104,10 +105,12 @@ const SCORECARD = {
 
 function startStub(): Promise<void> {
   stub = createServer((req, res) => {
+    // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+    // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
     const check = verifySignature({
       secret: SYNC_SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery: req.url ?? '',
+      pathAndQuery: medicoachVerifiedPathAndQuery(req.url ?? ''),
       body: '',
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,

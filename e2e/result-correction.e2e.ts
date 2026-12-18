@@ -1,6 +1,7 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { verifySignature } from '../packages/api/src/medicoach-sync-contract';
+import { medicoachVerifiedPathAndQuery } from '../packages/api/test/medicoach-mirror';
 import { balancedTestDraft, testPrefill } from '../src/result-correction/test-prefill';
 import {
   API_BASE,
@@ -112,10 +113,12 @@ const CORRECTION = /^\/integrations\/smartclub\/fixtures\/([^/?]+)\/summary-corr
 function startStub(): Promise<void> {
   stub = createServer(async (req, res) => {
     const raw = await readBody(req);
+    // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+    // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
     const check = verifySignature({
       secret: SYNC_SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery: req.url ?? '',
+      pathAndQuery: medicoachVerifiedPathAndQuery(req.url ?? ''),
       body: raw,
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,
@@ -357,9 +360,8 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   // What reached medicoach: the corrected card, the prefill's revisions, one key, the admin.
   expect(posts).toHaveLength(1);
   const ref = `smartclub:${TENANT}:fixture:${s.id}:f1`;
-  expect(posts[0].url).toBe(
-    `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction`,
-  );
+  // The ref travels as a literal path segment: ':' is sent and signed as ':'.
+  expect(posts[0].url).toBe(`/integrations/smartclub/fixtures/${ref}/summary-correction`);
   const body = posts[0].body as {
     tenant: string;
     rev: number;

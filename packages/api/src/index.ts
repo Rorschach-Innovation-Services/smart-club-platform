@@ -533,6 +533,7 @@ import {
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
+  UnsafePathSegmentError,
   verifySignature as verifySyncSignature,
 } from './medicoach-sync-contract.js';
 import { SCORECARD_ANSWER_PROBLEM, submissionProblems } from '../../engine/src/captainsReport.js';
@@ -9422,8 +9423,31 @@ app.get('/series/:id/fixtures/:fixtureId/result', requireAdmin, async (c) => {
   return c.json(view ? { recordedAt: view.recordedAt, summary: view.summary } : null);
 });
 
-/** Medicoach's refusal → the same status and code; anything else → 502. */
-function correctionHttpError(err: unknown): never {
+/**
+ * Medicoach's refusal → the same status and code; a ref smart club cannot send → 500; anything
+ * else → 502.
+ */
+function correctionHttpError(
+  err: unknown,
+  at: { tenant: string; seriesId: string; fixtureId: string },
+): never {
+  if (err instanceof UnsafePathSegmentError) {
+    // Our data, never the admin's doing: the fixture's ref can't travel as a literal path
+    // segment, so medicoach could never verify it. Nothing was sent. Page us with the tenant,
+    // series and fixture ids; never the ref itself.
+    Sentry.captureException(err, {
+      level: 'error',
+      tags: { feature: 'result-correction', segment: err.kind, tenant: at.tenant },
+      extra: { seriesId: at.seriesId, fixtureId: at.fixtureId },
+    });
+    throw new HttpError(
+      500,
+      "this fixture's reference can't be sent to medicoach — nothing was changed",
+      {
+        code: 'fixture_ref_unsendable',
+      },
+    );
+  }
   if (err instanceof MedicoachCorrectionAuthError) {
     // Never the admin's doing, and every correction fails until the secret is fixed: page us.
     Sentry.captureException(err, {
@@ -9447,11 +9471,9 @@ function correctionHttpError(err: unknown): never {
 /** The prefill: what medicoach knows about the fixture's result, for the editor. */
 app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async (c) => {
   const ra = c.get('requestAuth')!;
-  const { ref, deps, fixture } = await correctionTarget(
-    ra.tenant,
-    c.req.param('id'),
-    c.req.param('fixtureId'),
-  );
+  const seriesId = c.req.param('id');
+  const fixtureId = c.req.param('fixtureId');
+  const { ref, deps, fixture } = await correctionTarget(ra.tenant, seriesId, fixtureId);
   try {
     const res = await getCorrectionPrefill(ra.tenant, ref, deps);
     if (res.status === 'dry-run')
@@ -9466,7 +9488,7 @@ app.get('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, async
       : res.data;
     return c.json(data);
   } catch (err) {
-    return correctionHttpError(err);
+    return correctionHttpError(err, { tenant: ra.tenant, seriesId, fixtureId });
   }
 });
 
@@ -9619,7 +9641,7 @@ app.post('/series/:id/fixtures/:fixtureId/result/correction', requireAdmin, asyn
       await repo
         .deleteCorrectionIntent(ra.tenant, seriesId, fixtureId, body.idempotencyKey, intent.at)
         .catch((e: unknown) => Sentry.captureException(e));
-    return correctionHttpError(err);
+    return correctionHttpError(err, { tenant: ra.tenant, seriesId, fixtureId });
   }
   if (actorName) await rememberDisplayName(ra.sub, ra.email, actorName);
   // The same bookkeeping the sync's reconcile sweep runs for an answer that never arrived

@@ -54,6 +54,25 @@ describe('explainCorrectionError', () => {
     expect(v.reload).toBeUndefined();
   });
 
+  it.each(['load', 'submit'] as const)(
+    'fixture_ref_unsendable (%s): nothing changed, contact support, fatal, no retry, not reported again',
+    (phase) => {
+      vi.mocked(Sentry.captureMessage).mockClear();
+      const v = explainCorrectionError(
+        new ApiError(500, 'x', 'fixture_ref_unsendable'),
+        null,
+        phase,
+      );
+      expect(v.text).toBe(
+        "This fixture can't be corrected from Smart Club — nothing was changed. Contact support.",
+      );
+      expect(v.fatal).toBe(true);
+      expect(v.retrySame).toBeUndefined();
+      expect(v.reload).toBeUndefined();
+      expect(Sentry.captureMessage).not.toHaveBeenCalled();
+    },
+  );
+
   it('medicoach_unreachable can be retried (not fatal)', () => {
     expect(explainCorrectionError(new ApiError(502, 'x', 'medicoach_unreachable')).fatal).toBe(
       undefined,

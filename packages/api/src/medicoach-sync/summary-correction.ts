@@ -17,6 +17,8 @@
  *    `MedicoachCorrectionUnavailableError` (technical text only). Of those, no answer at all
  *    (unreachable, a timeout) is the subclass `MedicoachCorrectionUnreachableError`: an answer
  *    is about one request, no answer is about medicoach (the reconcile sweep stops on it).
+ *  - a ref outside `[A-Za-z0-9._:~-]` (or `.` / `..`) → the contract's `UnsafePathSegmentError`, thrown
+ *    before anything is sent (refs travel as literal path segments; see `summaryCorrectionPath`).
  *
  * PERSONAL DATA: the draft and the prefill carry player names. Never log a body.
  */

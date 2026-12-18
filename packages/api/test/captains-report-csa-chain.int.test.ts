@@ -32,6 +32,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaptainsReport, League, Series, TenantConfig } from '../src/types.js';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { medicoachVerifiedPathAndQuery } from './medicoach-mirror.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCaptainsReportCsaChain';
@@ -80,10 +81,12 @@ let cards: Record<string, { status: number; body: unknown }> = {};
 const scorecardHits: string[] = [];
 function startStub(): Promise<void> {
   stub = createServer((req, res) => {
+    // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+    // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
     const check = contract.verifySignature({
       secret: SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery: req.url ?? '',
+      pathAndQuery: medicoachVerifiedPathAndQuery(req.url ?? ''),
       body: '',
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,

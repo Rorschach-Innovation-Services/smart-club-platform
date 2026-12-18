@@ -172,6 +172,13 @@ export function explainCorrectionError(
         text: "Smart Club's connection to Medicoach isn't set up correctly. Nothing was changed — please contact support.",
         fatal: true,
       };
+    // Smart club's own data: the fixture's ref can't travel in a medicoach path. Nothing was
+    // sent; the server already reported it to Sentry.
+    case 'fixture_ref_unsendable':
+      return {
+        text: "This fixture can't be corrected from Smart Club — nothing was changed. Contact support.",
+        fatal: true,
+      };
     // Smart club's pre-check and medicoach's own refusal say the same thing in the same words.
     case 'correction_window_closed':
     case 'CORRECTION_WINDOW_CLOSED': {
