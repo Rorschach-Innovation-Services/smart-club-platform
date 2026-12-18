@@ -4,12 +4,12 @@ import {
   LIVE_PATH,
   MATCHES_PATH,
   SUMMARY_CORRECTION_PATH_PREFIX,
-  medicoachVerifiedPathAndQuery,
   verifySignature,
   type FixtureChange,
   type SyncResult,
 } from '../../packages/api/src/medicoach-sync-contract';
 import type { InningsScorecardWire } from '../../packages/api/src/medicoach-sync-contract';
+import { medicoachVerifiedPathAndQuery } from '../../packages/api/test/medicoach-mirror';
 
 /**
  * TEST-ONLY stub of medicoach's sync API for the results-posts e2e suite. It serves the

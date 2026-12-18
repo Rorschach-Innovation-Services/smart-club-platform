@@ -40,6 +40,7 @@ import type {
   TenantConfig,
 } from '../src/types.js';
 import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { medicoachVerifiedPathAndQuery } from './medicoach-mirror.js';
 
 const DDB_PORT = 4911; // unique
 const TABLE = 'SmartClubResultCorrectionTest';
@@ -290,7 +291,7 @@ before(async () => {
       const signed = contract.verifySignature({
         secret: SECRET,
         method: req.method ?? 'GET',
-        pathAndQuery: contract.medicoachVerifiedPathAndQuery(url),
+        pathAndQuery: medicoachVerifiedPathAndQuery(url),
         body: raw,
         timestampHeader: req.headers['x-sync-timestamp'] as string,
         signatureHeader: req.headers['x-sync-signature'] as string,
@@ -2185,6 +2186,40 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     seen = [];
     await sweep();
     assert.equal(reconcileSeen().length, 0, 'not asked again');
+  });
+
+  test("a fixture ref that can't be sent literally is terminal: dropped with one warning, medicoach never asked", async () => {
+    await repo.putSeries(
+      T,
+      series('s-rc-badref', {
+        fixtures: [
+          {
+            id: 'f1',
+            round: 1,
+            date: sastDate(-1),
+            time: '10:00',
+            home: 'a',
+            away: 'b',
+            syncRef: `${T}:s bad:f1`,
+          },
+        ],
+      } as unknown as Partial<Series>),
+    );
+    await putIntent('s-rc-badref', 'f1', K('key-rc-badref-1'), 60 * 60_000);
+    seen = [];
+    reply = () => applied();
+    const out = await sweep();
+    assert.equal(out.dropped, 1);
+    assert.equal(out.failed, 0);
+    assert.equal(reconcileSeen().length, 0);
+    assert.equal((await openRows('s-rc-badref')).length, 0);
+    assert.deepEqual(
+      warnings.map((w) => w.reason),
+      ['ref-unsendable'],
+    );
+    assert.equal(JSON.stringify(warnings).includes('s bad'), false, 'never the ref');
+    await sweep();
+    assert.equal(warnings.length, 1, 'warned once');
   });
 
   test('a fixture gone from its series is terminal: dropped with one warning, not retried', async () => {

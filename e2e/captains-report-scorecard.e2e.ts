@@ -3,11 +3,8 @@ import { createServer, type Server } from 'node:http';
 import { createHmac } from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import {
-  MATCHES_PATH,
-  medicoachVerifiedPathAndQuery,
-  verifySignature,
-} from '../packages/api/src/medicoach-sync-contract';
+import { MATCHES_PATH, verifySignature } from '../packages/api/src/medicoach-sync-contract';
+import { medicoachVerifiedPathAndQuery } from '../packages/api/test/medicoach-mirror';
 import {
   API_BASE,
   TENANT,

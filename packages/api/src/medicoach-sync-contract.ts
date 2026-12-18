@@ -680,66 +680,38 @@ export function livePathAndQuery(tenant: string, date: string): string {
 
 /* ─────────────────────────── Path segments ─────────────────────────── */
 
+/** Which dynamic segment was refused (the message and Sentry grouping; never the value). */
+export type PathSegmentKind = 'fixtureRef' | 'matchId';
+
 /**
- * A dynamic path segment (a fixture ref, a match id) that would need percent-encoding. Smart
- * club refuses to send it: deployed medicoach (API Gateway → Lambda) verifies the signature
- * against the DECODED path, so an encoded segment can never verify while smart club signs
- * exactly what it sends. Thrown before any network call.
+ * A dynamic path segment (a fixture ref, a match id) smart club will not send. Smart club signs
+ * exactly the path it sends, while deployed medicoach (API Gateway → Lambda) verifies against the
+ * DECODED path, so a segment is sent only when it is plainly literal (`[A-Za-z0-9._:~-]`, not
+ * `.` / `..`). Thrown before any network call; it never carries the value.
  */
 export class UnsafePathSegmentError extends Error {
   readonly code = 'UNSAFE_PATH_SEGMENT';
-  constructor() {
-    super('a medicoach path segment needs percent-encoding, so it cannot be signed as sent');
+  constructor(public readonly kind: PathSegmentKind) {
+    super(
+      `the medicoach ${kind === 'fixtureRef' ? 'fixture ref' : 'match id'} can't be sent as a literal path segment`,
+    );
     this.name = 'UnsafePathSegmentError';
   }
 }
 
-/** RFC 3986 `pchar`: unreserved, sub-delims, `:` and `@`. Everything else is percent-encoded. */
-const PCHAR = /^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/;
+/** The characters a sent segment may hold: RFC 3986 unreserved plus `:`. */
+const LITERAL_SEGMENT = /^[A-Za-z0-9._:~-]+$/;
 
 /**
- * One path segment, percent-encoded only where RFC 3986 requires (`:` and `@` stay literal,
- * unlike `encodeURIComponent`). UTF-8 for non-ASCII.
+ * `value` as a path segment, sent and signed literally: the wire path, the signed path and the
+ * path medicoach decodes are then one string. Throws {@link UnsafePathSegmentError} for anything
+ * outside `[A-Za-z0-9._:~-]`, for an empty value, and for `.` / `..` (dot segments a URL parser
+ * would collapse).
  */
-export function encodePathSegment(value: string): string {
-  let out = '';
-  for (const ch of value) out += PCHAR.test(ch) ? ch : encodeURIComponent(ch);
-  return out;
-}
-
-/**
- * `value` as a path segment, sent and signed literally. Throws {@link UnsafePathSegmentError}
- * when it would need ANY percent-encoding (or is empty): the wire path, the signed path and the
- * path medicoach decodes must all be the same string.
- */
-export function literalPathSegment(value: string): string {
-  // Every character must be a pchar; a lone surrogate (which `encodePathSegment` cannot encode)
-  // fails the same check.
-  if (!value || ![...value].every((ch) => PCHAR.test(ch))) throw new UnsafePathSegmentError();
+export function literalPathSegment(value: string, kind: PathSegmentKind): string {
+  if (!LITERAL_SEGMENT.test(value) || value === '.' || value === '..')
+    throw new UnsafePathSegmentError(kind);
   return value;
-}
-
-/**
- * The `pathAndQuery` a receiver verifies the way DEPLOYED medicoach does: API Gateway hands the
- * Lambda an already-decoded `rawPath`, so medicoach's `signedPathAndQuery(c.req.path, c.req.url)`
- * signs the percent-decoded path (Hono's own `decodeURI` alone would keep `%3A`) plus the raw
- * query string. For test stubs of medicoach; `rawPathAndQuery` is the request line's target.
- */
-export function medicoachVerifiedPathAndQuery(rawPathAndQuery: string): string {
-  const q = rawPathAndQuery.indexOf('?');
-  const path = q === -1 ? rawPathAndQuery : rawPathAndQuery.slice(0, q);
-  const query = q === -1 ? '' : rawPathAndQuery.slice(q);
-  const decoded = path
-    .split('/')
-    .map((s) => {
-      try {
-        return decodeURIComponent(s);
-      } catch {
-        return s;
-      }
-    })
-    .join('/');
-  return `${decoded}${query}`;
 }
 
 /**
@@ -757,7 +729,7 @@ export function scorecardPathAndQuery(
     ['tournamentId', tournamentId],
     ['tenant', tenant],
   ]);
-  return `${MATCHES_PATH}/${literalPathSegment(matchId)}/scorecard?${q.toString()}`;
+  return `${MATCHES_PATH}/${literalPathSegment(matchId, 'matchId')}/scorecard?${q.toString()}`;
 }
 
 /* ─────────────────────────── Signing ─────────────────────────── */
@@ -910,11 +882,11 @@ export const SUMMARY_CORRECTION_PATH_PREFIX = '/integrations/smartclub/fixtures'
 
 /**
  * The exact path (no query) of a §9 request for one fixture ref. The ref is a literal path
- * segment (`:` stays `:`): a ref that would need percent-encoding throws
+ * segment (`:` stays `:`): a ref outside `[A-Za-z0-9._:~-]` (or `.` / `..`) throws
  * {@link UnsafePathSegmentError} before anything is sent.
  */
 export function summaryCorrectionPath(externalRef: string): string {
-  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${literalPathSegment(externalRef)}/summary-correction`;
+  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${literalPathSegment(externalRef, 'fixtureRef')}/summary-correction`;
 }
 
 /**

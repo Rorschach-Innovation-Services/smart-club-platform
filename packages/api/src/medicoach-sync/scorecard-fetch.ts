@@ -34,6 +34,8 @@ import {
   ScorecardBatterWireSchema,
   ScorecardBowlerWireSchema,
   ScorecardResponseSchema,
+  UnsafePathSegmentError,
+  literalPathSegment,
   scorecardPathAndQuery,
   signRequest,
 } from '../medicoach-sync-contract.js';
@@ -60,6 +62,55 @@ const HTTP_TIMEOUT_MS = 10_000;
  * it past this is stored without them; `dots` and `perOver` are small and stay.
  */
 export const SCORECARD_ITEM_MAX_BYTES = 350_000;
+
+/**
+ * A match whose id smart club can't send: logged once, and the fixture's card marked terminal
+ * (an available card of this same match is kept as it is, now terminal; anything else becomes an
+ * `available: false` stub) so it is never asked for again. A card already terminal (an imported
+ * CSA card, or this mark) is left alone. Never throws. `'skipped'`: there is no terminal outcome
+ * of its own, and this is the one that means "no request, not a failure, nothing to retry".
+ */
+async function markUnfetchable(
+  deps: ScorecardFetchDeps,
+  tenant: string,
+  seriesId: string,
+  fixtureId: string,
+  medicoachMatchId: string,
+  medicoachTournamentId: string,
+  at: Date,
+  log: (line: string) => void,
+  where: string,
+): Promise<ScorecardFetchOutcome> {
+  try {
+    const kept = await deps.repo.getFixtureScorecard(tenant, seriesId, fixtureId);
+    if (kept?.terminal) return 'skipped';
+    log(
+      `[medicoach-sync] ${where}: the medicoach match id can't be sent as a literal path segment — not fetched, marked terminal`,
+    );
+    const sameMatch =
+      kept?.medicoachMatchId === medicoachMatchId &&
+      kept?.medicoachTournamentId === medicoachTournamentId;
+    const row: StoredFixtureScorecard =
+      kept && sameMatch
+        ? { ...kept, terminal: true }
+        : {
+            seriesId,
+            fixtureId,
+            medicoachMatchId,
+            medicoachTournamentId,
+            schemaVersion: 1,
+            fetchedAt: at.toISOString(),
+            available: false,
+            terminal: true,
+          };
+    await deps.repo.putFixtureScorecard(tenant, row);
+  } catch (err) {
+    log(
+      `[medicoach-sync] ${where}: could not mark an unfetchable match — ${err instanceof Error ? err.name : 'error'}`,
+    );
+  }
+  return 'skipped';
+}
 
 /**
  * `row` as it can be stored: unchanged when it fits {@link SCORECARD_ITEM_MAX_BYTES}, else a
@@ -139,6 +190,25 @@ export async function fetchAndStoreScorecard(
   const now = deps.now ?? (() => new Date());
   if (!deps.url || !deps.secret || !medicoachMatchId || !medicoachTournamentId) return 'skipped';
   const where = `${tenant}: scorecard for ${seriesId}/${fixtureId}`;
+  // A match id that can't travel as a literal path segment can never be fetched (medicoach
+  // verifies the decoded path; smart club signs what it sends). Not an error to retry: no
+  // request, and a terminal "no card" stub so neither the sweep nor a later pull asks again.
+  try {
+    literalPathSegment(medicoachMatchId, 'matchId');
+  } catch (err) {
+    if (!(err instanceof UnsafePathSegmentError)) throw err;
+    return markUnfetchable(
+      deps,
+      tenant,
+      seriesId,
+      fixtureId,
+      medicoachMatchId,
+      medicoachTournamentId,
+      now(),
+      log,
+      where,
+    );
+  }
   try {
     // An imported card (scripts/import-csa-scorecards.ts) is ground truth for a match scored
     // off-platform: never fetch over it, whichever caller asks (puller or sweep).

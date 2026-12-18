@@ -4,7 +4,7 @@
  * API Gateway hands medicoach's Lambda an already-decoded `rawPath`, and medicoach signs
  * `signedPathAndQuery(c.req.path, c.req.url)`: the percent-DECODED path plus the raw query. Smart
  * club signs exactly what it sends, so a dynamic segment (a fixture ref, a match id) must travel
- * literally: `:` stays `:` (RFC 3986 pchar), and a segment that would need ANY percent-encoding is
+ * literally: `:` stays `:` (only `[A-Za-z0-9._:~-]`, never `.` / `..`), and any other segment is
  * refused before a request is made. Then the wire path, the signed path and the decoded path are
  * one string, whichever layer decodes.
  *
@@ -15,7 +15,6 @@ import assert from 'node:assert/strict';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
   UnsafePathSegmentError,
-  encodePathSegment,
   scorecardPathAndQuery,
   signRequest,
   summaryCorrectionPath,
@@ -88,7 +87,7 @@ function mirrorMedicoach() {
 const verifiedRefusal = (err: unknown) =>
   err instanceof MedicoachCorrectionError && err.code === 'FIXTURE_NOT_FOUND';
 
-describe('path segments: literal pchar, never percent-encoded', () => {
+describe('path segments: literal, never percent-encoded', () => {
   test("summaryCorrectionPath keeps ':' literal", () => {
     const p = summaryCorrectionPath('dolphins:s-x:f1');
     assert.equal(p, '/integrations/smartclub/fixtures/dolphins:s-x:f1/summary-correction');
@@ -120,8 +119,22 @@ describe('path segments: literal pchar, never percent-encoded', () => {
     assert.doesNotThrow(() => scorecardPathAndQuery('01J9ZK3Q5V8W', 'tour-9', 'dolphins'));
   });
 
-  test('a segment that would need percent-encoding is refused (space, slash, %, ?, #, non-ASCII, empty)', () => {
-    for (const bad of ['dolphins:s x:f1', 'dolphins/s:f1', 'a%3Ab', 'a?b', 'a#b', 'café', '']) {
+  test('a segment outside [A-Za-z0-9._:~-] is refused (space, slash, %, ?, #, non-ASCII, empty, sub-delims, @, dot segments)', () => {
+    for (const bad of [
+      'dolphins:s x:f1',
+      'dolphins/s:f1',
+      'a%3Ab',
+      'a?b',
+      'a#b',
+      'café',
+      '',
+      'a+b',
+      'a;b',
+      'a@b',
+      "a'b",
+      '.',
+      '..',
+    ]) {
       assert.throws(() => summaryCorrectionPath(bad), UnsafePathSegmentError, JSON.stringify(bad));
       assert.throws(
         () => scorecardPathAndQuery(bad, 't', 'dolphins'),
@@ -129,20 +142,22 @@ describe('path segments: literal pchar, never percent-encoded', () => {
         JSON.stringify(bad),
       );
     }
-    const err = (() => {
+    // Dots inside a segment are fine; only a whole `.` / `..` segment is a dot segment.
+    assert.doesNotThrow(() => summaryCorrectionPath('a..b'));
+    const caught = (fn: () => unknown) => {
       try {
-        summaryCorrectionPath('dolphins:s x:f1');
+        fn();
       } catch (e) {
         return e as UnsafePathSegmentError;
       }
-    })();
-    assert.equal(err?.code, 'UNSAFE_PATH_SEGMENT');
-  });
-
-  test('encodePathSegment encodes only what RFC 3986 requires', () => {
-    assert.equal(encodePathSegment("a:b@c!$&'()*+,;=-._~"), "a:b@c!$&'()*+,;=-._~");
-    assert.equal(encodePathSegment('a b/c?d#e%f'), 'a%20b%2Fc%3Fd%23e%25f');
-    assert.equal(encodePathSegment('é'), '%C3%A9');
+      return undefined;
+    };
+    const refErr = caught(() => summaryCorrectionPath('dolphins:s x:f1'));
+    assert.equal(refErr?.code, 'UNSAFE_PATH_SEGMENT');
+    assert.equal(refErr?.kind, 'fixtureRef');
+    // The error never carries the value.
+    assert.ok(!refErr?.message.includes('s x'));
+    assert.equal(caught(() => scorecardPathAndQuery('m 1', 't', 'dolphins'))?.kind, 'matchId');
   });
 });
 

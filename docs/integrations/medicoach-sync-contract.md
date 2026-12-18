@@ -182,6 +182,10 @@ Smart club owns fixture existence. `created` and `deleted` are success outcomes 
 - `matchId` = a result's `medicoachMatchId`; `tournamentId` = its `medicoachTournamentId`. Both are
   `[A-Za-z0-9_-]{1,128}`. `tournamentId` is REQUIRED: medicoach finds the match through that
   competition's synced fixtures (a match has no index by id alone).
+- `matchId` travels as a literal path segment, never percent-encoded. Smart club enforces this on
+  send: it only requests a `matchId` made of `[A-Za-z0-9._:~-]` that is not `.` or `..`, because it
+  signs exactly the path it sends while the deployed medicoach (API Gateway → Lambda) verifies
+  against the decoded path (see §9). A stored match id outside that set is never fetched.
 - `tenant` is REQUIRED, with the same meaning and format as §1's `tenant` (the smart club tenant slug,
   `[a-z0-9][a-z0-9-]{0,62}`). Only fixtures whose `ref` belongs to that tenant are considered.
 - 400 `"<param> is required"` when `tournamentId` or `tenant` is missing or empty; 400
@@ -800,14 +804,14 @@ exactly as a scorer's confirm would be, and the corrected result reaches smart c
 `/changes` like any other result (the POST also answers it, see `result` below).
 
 Same HMAC signing as every route here. `externalRef` is smart club's fixture ref (the value sent in
-§2 `POST /schedule`), sent as ONE literal path segment: a ref is made only of RFC 3986 `pchar`
-characters (unreserved, `!$&'()*+,;=`, `:` and `@`), so it is never percent-encoded and `:` stays
-`:` (e.g. `/integrations/smartclub/fixtures/dolphins:s-1:f1/summary-correction`). Smart club refuses
-to send a ref that would need any percent-encoding (and so does the §3 scorecard `matchId`
-segment). Why: smart club signs exactly the path it sends, while the deployed medicoach
-(API Gateway → Lambda) sees the DECODED path (API Gateway hands the Lambda an already-decoded
-`rawPath`) and verifies the signature against it plus the raw query string. A literal pchar
-segment is the same string on the wire, in the signature and after decoding.
+§2 `POST /schedule`), sent as ONE literal path segment, never percent-encoded, so `:` stays `:`
+(e.g. `/integrations/smartclub/fixtures/smartclub:dolphins:fixture:s-1:f1/summary-correction`).
+Smart club enforces this on send: it only sends a ref made of `[A-Za-z0-9._:~-]` that is not `.` or
+`..`, and refuses any other ref before a request is made. Why: smart club signs exactly the path it
+sends, while the deployed medicoach (API Gateway → Lambda) sees the DECODED path (API Gateway hands
+the Lambda an already-decoded `rawPath`) and verifies the signature against it plus the raw query
+string. A segment from that set is the same string on the wire, in the signature and after
+decoding. §2 accepts any ref in a body, but a ref outside the set syncs and can't be corrected.
 
 **Trust.** The `actor` (name + email) is ASSERTED by smart club inside the HMAC-signed body.
 Medicoach does not authenticate the person: it trusts smart club, which holds the shared secret, to

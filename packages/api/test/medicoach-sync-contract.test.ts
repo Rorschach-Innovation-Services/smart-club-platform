@@ -226,7 +226,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      'c04f981e212a00fffbf17a0969aa1aa9dc9b73fe6507c03890dfe8327238a707',
+      '7a9754a046ccb1860a6d473a8640e40527070a1d962e113e830182e942d8ac6f',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
@@ -529,8 +529,8 @@ describe('scorecard contract', () => {
   });
 
   test('scorecard path: match id literal, tournamentId then tenant always in the query', () => {
-    // A match id is a literal path segment (`:` stays `:`); one that would need
-    // percent-encoding is refused before anything is sent.
+    // A match id is a literal path segment (`:` stays `:`); one outside [A-Za-z0-9._:~-] is
+    // refused before anything is sent.
     assert.equal(
       scorecardPathAndQuery('csa:pma-1', 'tour-9', 'dolphins'),
       '/integrations/smartclub/matches/csa:pma-1/scorecard?tournamentId=tour-9&tenant=dolphins',

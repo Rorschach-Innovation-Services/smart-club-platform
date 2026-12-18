@@ -32,6 +32,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaptainsReport, League, Series, TenantConfig } from '../src/types.js';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { medicoachVerifiedPathAndQuery } from './medicoach-mirror.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCaptainsReportCsaChain';
@@ -85,7 +86,7 @@ function startStub(): Promise<void> {
     const check = contract.verifySignature({
       secret: SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery: contract.medicoachVerifiedPathAndQuery(req.url ?? ''),
+      pathAndQuery: medicoachVerifiedPathAndQuery(req.url ?? ''),
       body: '',
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,

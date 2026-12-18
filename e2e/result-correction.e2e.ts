@@ -1,9 +1,7 @@
 import { test, expect, type APIRequestContext } from '@playwright/test';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
-import {
-  medicoachVerifiedPathAndQuery,
-  verifySignature,
-} from '../packages/api/src/medicoach-sync-contract';
+import { verifySignature } from '../packages/api/src/medicoach-sync-contract';
+import { medicoachVerifiedPathAndQuery } from '../packages/api/test/medicoach-mirror';
 import { balancedTestDraft, testPrefill } from '../src/result-correction/test-prefill';
 import {
   API_BASE,

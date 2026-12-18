@@ -19,6 +19,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Series, StoredFixtureResult, TenantConfig } from '../src/types.js';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { medicoachVerifiedPathAndQuery } from './medicoach-mirror.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubMedicoachScorecardFetch';
@@ -55,7 +56,7 @@ function startStub(): Promise<void> {
     const check = contract.verifySignature({
       secret: SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery: contract.medicoachVerifiedPathAndQuery(pathAndQuery),
+      pathAndQuery: medicoachVerifiedPathAndQuery(pathAndQuery),
       body: '',
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,
@@ -486,6 +487,34 @@ describe('medicoach scorecard fetch', () => {
     assert.equal((await repo.getFixtureScorecard(T, SERIES, 'f1'))?.available, true);
     // Done: nothing left to sweep.
     assert.equal((await sweep()).candidates, 0);
+  });
+
+  test("a match id that can't be sent as a literal path segment is never requested: logged once, marked terminal, not retried", async () => {
+    const unsendable = /can't be sent as a literal path segment/;
+    // One such stored result next to a fetchable one.
+    await storeResult('f1', { medicoachMatchId: 'pma 1/2' });
+    await storeResult('f2');
+    cards = { 'pma-f2': available('pma-f2') };
+    assert.deepEqual(await sweep(), { candidates: 2, fetched: 1, failed: 0, stored: 1 });
+    assert.deepEqual(
+      scorecardRequests().map((r) => r.pathAndQuery),
+      ['/integrations/smartclub/matches/pma-f2/scorecard?tournamentId=tour-9&tenant=dolphins'],
+    );
+    const marked = await repo.getFixtureScorecard(T, SERIES, 'f1');
+    assert.equal(marked?.available, false);
+    assert.equal(marked?.terminal, true);
+    assert.equal(marked?.medicoachMatchId, 'pma 1/2');
+    assert.equal(logs.filter((l) => unsendable.test(l)).length, 1);
+    assert.equal(
+      logs.some((l) => /f1/.test(l) && /will retry/.test(l)),
+      false,
+    );
+    // Not a candidate again, and nothing more is logged.
+    assert.equal((await sweep()).candidates, 0);
+    assert.equal(logs.filter((l) => unsendable.test(l)).length, 1);
+
+    // (A pull never delivers such an id: the /changes schema allows only [A-Za-z0-9_-]. A row
+    // stored some other way is what this guards.)
   });
 
   test('a sweep gives up after 3 failures in a row (medicoach down)', async () => {
