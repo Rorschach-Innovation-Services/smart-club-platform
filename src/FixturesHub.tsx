@@ -562,9 +562,17 @@ const ExternalIcon = () => (
  * was cut off — and opening it scrolled the clipped list. It opens below the button, or above
  * when there isn't room, and stays inside the viewport ({@link placeMenu}).
  *
+ * It follows the button: re-placed on scroll and resize, and on a once-a-frame check of the
+ * button's position while open (rows above appearing or growing move it without either event).
+ * Each pass bails out when neither the button nor the viewport moved. When the button leaves
+ * the viewport the menu closes.
+ *
  * Keyboard (WAI-ARIA menu button): opening focuses the first item (ArrowUp on the button: the
- * last); ArrowUp/ArrowDown cycle, Home/End jump; Escape or Tab closes and returns focus to the
- * button. A click outside closes it.
+ * last); ArrowUp/ArrowDown cycle, Home/End jump; Escape closes and returns focus to the button.
+ * Tab also closes it and returns focus to the button — a deliberate deviation from the APG
+ * (which moves on to the next tabbable element): the menu lives at the end of <body>, so the
+ * browser's "next" would be wherever the portal sits, not the next control in the row. A click
+ * outside closes it.
  */
 function MoreMenu({
   items,
@@ -579,34 +587,62 @@ function MoreMenu({
   const menu = useRef<HTMLDivElement>(null);
   const focusEdge = useRef<'first' | 'last'>('first');
   const menuId = useId();
+  const triggerId = useId();
 
   const close = (refocus: boolean) => {
     setOpen(false);
     if (refocus) trigger.current?.focus({ preventScroll: true });
   };
 
-  // Measure and place before paint, then whenever the page scrolls or resizes.
+  // Measure and place before paint, then whenever the button or the viewport moves.
   useLayoutEffect(() => {
     if (!open) {
       setPos(null);
       return;
     }
+    let last = '';
     const place = () => {
       const t = trigger.current;
       const m = menu.current;
       if (!t || !m) return;
+      const r = t.getBoundingClientRect();
+      // clientWidth leaves out a classic scrollbar; jsdom reports 0, so fall back.
+      const vw = document.documentElement.clientWidth || window.innerWidth;
+      const vh = document.documentElement.clientHeight || window.innerHeight;
+      const key = `${r.top},${r.left},${r.bottom},${r.right},${vw},${vh}`;
+      if (key === last) return;
+      last = key;
+      if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) {
+        close(true);
+        return;
+      }
       // Natural height, even while a previous placement caps it.
       const border = m.offsetHeight - m.clientHeight;
-      setPos(
-        placeMenu(
-          t.getBoundingClientRect(),
-          { width: m.offsetWidth, height: m.scrollHeight + border },
-          { width: window.innerWidth, height: window.innerHeight },
-          window.matchMedia?.('(max-width:720px)').matches ? 'start' : 'end',
-        ),
+      const next = placeMenu(
+        r,
+        { width: m.offsetWidth, height: m.scrollHeight + border },
+        { width: vw, height: vh },
+        // Same breakpoint as the phone layout in index.html (@media (max-width:720px)), where
+        // the "⋯" button sits at the left of its row, so the menu opens rightward from it.
+        window.matchMedia?.('(max-width:720px)').matches ? 'start' : 'end',
+      );
+      setPos((prev) =>
+        prev &&
+        prev.top === next.top &&
+        prev.left === next.left &&
+        prev.above === next.above &&
+        prev.maxHeight === next.maxHeight
+          ? prev
+          : next,
       );
     };
     place();
+    let frame = 0;
+    const tick = () => {
+      place();
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (trigger.current?.contains(target) || menu.current?.contains(target)) return;
@@ -619,13 +655,15 @@ function MoreMenu({
     };
     // Scrolling inside a capped menu doesn't move the button — don't re-place on it.
     const onScroll = (e: Event) => {
-      if (!menu.current?.contains(e.target as Node)) place();
+      const t = e.target;
+      if (!(t instanceof Node && menu.current?.contains(t))) place();
     };
     document.addEventListener('mousedown', onDown);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('resize', place);
     window.addEventListener('scroll', onScroll, true);
     return () => {
+      cancelAnimationFrame(frame);
       document.removeEventListener('mousedown', onDown);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('resize', place);
@@ -684,6 +722,7 @@ function MoreMenu({
     <span className="fh-more-menu">
       <button
         ref={trigger}
+        id={triggerId}
         className="fh-icon-btn"
         aria-haspopup="menu"
         aria-expanded={open}
@@ -704,7 +743,8 @@ function MoreMenu({
             id={menuId}
             className="fh-menu"
             role="menu"
-            aria-label={label}
+            aria-labelledby={triggerId}
+            tabIndex={-1}
             onKeyDown={onMenuKeyDown}
             style={
               pos

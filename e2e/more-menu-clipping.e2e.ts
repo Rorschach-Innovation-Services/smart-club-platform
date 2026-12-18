@@ -16,10 +16,10 @@ import { approveAndRelease, createSeries, fixture, ground } from './fixtures-hel
 
 /**
  * The fixtures hub "⋯" menu on the LAST row of a list. The lists (`ul.fh-results`,
- * `ul.fh-lines`) clip with overflow:hidden for their rounded corners, so the menu used to be
- * cut off there ("Remove" unreachable) and opening it scrolled the clipped list. The menu is
- * now portaled and fixed-positioned: every item must be on screen, unobscured and clickable,
- * and opening it must not move the card — on a desktop window and at phone width (390px).
+ * `ul.fh-lines`, the All fixtures table) clip with overflow:hidden for their rounded corners,
+ * so the menu used to be cut off there ("Remove" unreachable) and opening it scrolled the
+ * clipped list. The menu is now portaled and fixed-positioned: every item must be on screen,
+ * unobscured and clickable, and opening it must not move the card — on a desktop window and at phone width (390px).
  *
  * Results only arrive through the medicoach puller, so the spec serves two results from the
  * same signed stub the match-week spec uses and turns `medicoachSync` on (restored after).
@@ -174,12 +174,15 @@ async function lastItemReachable(page: Page, card: Locator, shot: string, testIn
   // Let the page settle (late-loading rows above can still nudge it) before measuring.
   let prev = '';
   await expect
-    .poll(async () => {
-      const now = JSON.stringify(await card.boundingBox());
-      const same = now === prev;
-      prev = now;
-      return same;
-    })
+    .poll(
+      async () => {
+        const now = JSON.stringify([await card.boundingBox(), await scrollOffsets(card)]);
+        const same = now === prev;
+        prev = now;
+        return same;
+      },
+      { intervals: [300] },
+    )
     .toBe(true);
   const before = await scrollOffsets(card);
   await more.click();
@@ -239,6 +242,14 @@ async function lastWeekLine(page: Page) {
   return page.locator('section.fh-day').last().locator('ul.fh-lines > li').last();
 }
 
+async function lastTableRow(page: Page) {
+  await page.goto('/admin/fixtures?tab=fixtures');
+  await page.getByRole('searchbox', { name: 'Search fixtures' }).fill(seriesName);
+  const rows = page.getByRole('table', { name: 'Fixtures' }).locator('tbody > tr');
+  await expect(rows).toHaveCount(3);
+  return rows.last();
+}
+
 test.describe('desktop', () => {
   test('Results: the last card’s ⋯ menu is whole and clickable', async ({ page }, testInfo) => {
     await lastItemReachable(page, await lastResultCard(page), 'results-desktop', testInfo);
@@ -246,6 +257,10 @@ test.describe('desktop', () => {
 
   test('This week: the last line’s ⋯ menu is whole and clickable', async ({ page }, testInfo) => {
     await lastItemReachable(page, await lastWeekLine(page), 'week-desktop', testInfo);
+  });
+
+  test('All fixtures: the last row’s ⋯ menu is whole and clickable', async ({ page }, testInfo) => {
+    await lastItemReachable(page, await lastTableRow(page), 'all-desktop', testInfo);
   });
 });
 
@@ -258,5 +273,9 @@ test.describe('phone width (390px)', () => {
 
   test('This week: the last line’s ⋯ menu is whole and clickable', async ({ page }, testInfo) => {
     await lastItemReachable(page, await lastWeekLine(page), 'week-mobile', testInfo);
+  });
+
+  test('All fixtures: the last row’s ⋯ menu is whole and clickable', async ({ page }, testInfo) => {
+    await lastItemReachable(page, await lastTableRow(page), 'all-mobile', testInfo);
   });
 });

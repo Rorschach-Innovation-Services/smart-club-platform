@@ -6,7 +6,7 @@
  * result medicoach changed — keep the dialog open with the reason.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { AdminFixtures } from './admin';
 import { ApiError } from './api';
@@ -692,36 +692,56 @@ describe('All fixtures, Venues and the editor', () => {
 });
 
 describe('the ⋯ menu', () => {
-  // jsdom has no layout: give the "⋯" button a place on screen and the menu a size.
-  const layout = (button: HTMLElement, top: number) => {
-    vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({
-      top,
-      bottom: top + 28,
-      left: 900,
-      right: 928,
+  // jsdom has no layout: give the "⋯" button a (movable) place on screen, and the menu — only
+  // the menu — a size.
+  const rect = { top: 100, left: 900 };
+  const layout = (button: HTMLElement) => {
+    vi.spyOn(button, 'getBoundingClientRect').mockImplementation(() => ({
+      top: rect.top,
+      bottom: rect.top + 28,
+      left: rect.left,
+      right: rect.left + 28,
       width: 28,
       height: 28,
-      x: 900,
-      y: top,
+      x: rect.left,
+      y: rect.top,
       toJSON: () => ({}),
+    }));
+    const isMenu = (el: HTMLElement) => el.getAttribute('role') === 'menu';
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return isMenu(this) ? 220 : 0;
     });
-    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(220);
-    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(120);
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return isMenu(this) ? 120 : 0;
+    });
   };
+  beforeEach(() => {
+    rect.top = 100;
+    rect.left = 900;
+  });
   afterEach(() => vi.restoreAllMocks());
 
-  const openFor = async (user: ReturnType<typeof userEvent.setup>, top: number) => {
+  const buttonFor = () => {
     renderHub();
     const day = screen.getByRole('region', { name: 'Saturday 3 October' });
     const button = within(day).getByRole('button', { name: /more for ilembe cc v spartan/i });
-    layout(button, top);
+    layout(button);
+    return { day, button };
+  };
+  const openFor = async (user: ReturnType<typeof userEvent.setup>, top = 100) => {
+    rect.top = top;
+    const { day, button } = buttonFor();
     await user.click(button);
     return { day, button, menu: screen.getByRole('menu') };
   };
 
   it('renders outside the clipping list, fixed below the button, with focus on the first item', async () => {
     const user = userEvent.setup();
-    const { day, menu } = await openFor(user, 100);
+    const { day, button, menu } = await openFor(user);
     // Portaled to <body>: no overflow:hidden ancestor between it and the page.
     expect(day.contains(menu)).toBe(false);
     expect(menu.parentElement).toBe(document.body);
@@ -729,6 +749,11 @@ describe('the ⋯ menu', () => {
     expect(menu.style.left).toBe('708px'); // right edges line up: 928 - 220
     expect(menu.style.visibility).toBe('');
     expect(document.activeElement).toBe(within(menu).getAllByRole('menuitem')[0]);
+    // Wired to its button both ways.
+    expect(button.getAttribute('aria-expanded')).toBe('true');
+    expect(button.getAttribute('aria-controls')).toBe(menu.id);
+    expect(menu.getAttribute('aria-labelledby')).toBe(button.id);
+    expect(screen.getByRole('menu', { name: /more for ilembe cc v spartan/i })).toBe(menu);
   });
 
   it('opens upward when the button is near the bottom of the window', async () => {
@@ -739,9 +764,63 @@ describe('the ⋯ menu', () => {
     expect(menu.style.maxHeight).toBe('');
   });
 
-  it('arrows move through the items; Escape closes it and focus goes back to "⋯"', async () => {
+  it('at phone width it opens rightward from the button (left edges lined up)', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation(
+      (query: string) =>
+        ({ matches: query === '(max-width:720px)', media: query }) as unknown as MediaQueryList,
+    );
+    rect.left = 100;
     const user = userEvent.setup();
-    const { button, menu } = await openFor(user, 100);
+    const { menu } = await openFor(user);
+    expect(menu.style.left).toBe('100px');
+  });
+
+  it('follows the button on a page scroll and on resize', async () => {
+    const user = userEvent.setup();
+    const { menu } = await openFor(user);
+    rect.top = 300;
+    act(() => {
+      window.dispatchEvent(new Event('scroll'));
+    });
+    expect(menu.style.top).toBe('332px');
+    rect.top = 200;
+    act(() => {
+      window.dispatchEvent(new Event('resize'));
+    });
+    expect(menu.style.top).toBe('232px');
+  });
+
+  it('ignores scrolling inside the menu itself', async () => {
+    const user = userEvent.setup();
+    const { menu } = await openFor(user);
+    rect.top = 300;
+    act(() => {
+      menu.dispatchEvent(new Event('scroll'));
+    });
+    expect(menu.style.top).toBe('132px');
+  });
+
+  it('follows the button when it moves with no scroll or resize (rows above it grew)', async () => {
+    const user = userEvent.setup();
+    const { menu } = await openFor(user);
+    rect.top = 250;
+    await waitFor(() => expect(menu.style.top).toBe('282px'));
+  });
+
+  it('closes when the button leaves the viewport, focus back on "⋯"', async () => {
+    const user = userEvent.setup();
+    const { button } = await openFor(user);
+    rect.top = -200;
+    act(() => {
+      window.dispatchEvent(new Event('scroll'));
+    });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('arrows move through the items, Home/End jump; Escape closes it and focus goes back to "⋯"', async () => {
+    const user = userEvent.setup();
+    const { button, menu } = await openFor(user);
     const items = within(menu).getAllByRole('menuitem');
     await user.keyboard('{ArrowDown}');
     expect(document.activeElement).toBe(items[1]);
@@ -749,14 +828,47 @@ describe('the ⋯ menu', () => {
     expect(document.activeElement).toBe(items[items.length - 1]);
     await user.keyboard('{ArrowDown}');
     expect(document.activeElement).toBe(items[0]);
+    await user.keyboard('{ArrowUp}');
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    await user.keyboard('{Home}');
+    expect(document.activeElement).toBe(items[0]);
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(button);
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    expect(button.getAttribute('aria-controls')).toBeNull();
+  });
+
+  it('Tab closes it and puts focus back on "⋯"', async () => {
+    const user = userEvent.setup();
+    const { button } = await openFor(user);
+    await user.tab();
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('ArrowUp on "⋯" opens it on the last item', async () => {
+    const user = userEvent.setup();
+    const { button } = buttonFor();
+    button.focus();
+    await user.keyboard('{ArrowUp}');
+    const items = within(screen.getByRole('menu')).getAllByRole('menuitem');
+    expect(document.activeElement).toBe(items[items.length - 1]);
+  });
+
+  it('choosing an item closes it, and focus comes back to "⋯" after the dialog', async () => {
+    const user = userEvent.setup();
+    const { button } = await openFor(user);
+    await user.click(screen.getByRole('menuitem', { name: /remove ilembe cc v spartan/i }));
+    expect(screen.queryByRole('menu')).toBeNull();
+    const dlg = screen.getByRole('dialog', { name: /remove this fixture/i });
+    await user.click(within(dlg).getByRole('button', { name: 'Keep it' }));
     expect(document.activeElement).toBe(button);
   });
 
   it('a click outside closes it', async () => {
     const user = userEvent.setup();
-    await openFor(user, 100);
+    await openFor(user);
     await user.click(screen.getByRole('tab', { name: 'This week' }));
     expect(screen.queryByRole('menu')).toBeNull();
   });
