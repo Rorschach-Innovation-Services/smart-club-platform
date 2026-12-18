@@ -285,10 +285,12 @@ before(async () => {
     req.on('data', (chunk) => (raw += chunk));
     req.on('end', async () => {
       const url = req.url ?? '';
+      // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+      // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
       const signed = contract.verifySignature({
         secret: SECRET,
         method: req.method ?? 'GET',
-        pathAndQuery: url,
+        pathAndQuery: contract.medicoachVerifiedPathAndQuery(url),
         body: raw,
         timestampHeader: req.headers['x-sync-timestamp'] as string,
         signatureHeader: req.headers['x-sync-signature'] as string,
@@ -482,6 +484,42 @@ describe('guards', () => {
 
 /* ───────────────────────────── Prefill ───────────────────────────── */
 
+describe('a fixture ref smart club cannot send literally', () => {
+  test('is 500 fixture_ref_unsendable on the prefill and the submit; medicoach is never called', async () => {
+    // A ref with a space would need percent-encoding, which deployed medicoach (verifying the
+    // decoded path) could never match: refused before anything is sent.
+    await repo.putSeries(
+      T,
+      series('s-badref', {
+        fixtures: [
+          {
+            id: 'f1',
+            round: 1,
+            date: sastDate(-1),
+            time: '10:00',
+            home: 'a',
+            away: 'b',
+            syncRef: `${T}:s bad:f1`,
+          },
+        ],
+      } as unknown as Partial<Series>),
+    );
+    for (const [m, b] of [
+      ['GET', undefined],
+      ['POST', draftBody(K('key-badref-01'))],
+    ] as const) {
+      const body = await json<{ code: string; error: string }>(
+        call(m, correctionPath('f1', 's-badref'), b),
+        500,
+      );
+      assert.equal(body.code, 'fixture_ref_unsendable', m);
+      assert.match(body.error, /nothing was changed/);
+    }
+    assert.equal(seen.length, 0);
+    assert.equal(lambdaMock.commandCalls(InvokeCommand).length, 0);
+  });
+});
+
 describe('the prefill', () => {
   test("is medicoach's answer, asked for with a signed GET naming the tenant and the fixture ref", async () => {
     const ref = `smartclub:${T}:fixture:s-cor:f1`;
@@ -502,7 +540,8 @@ describe('the prefill', () => {
     assert.equal(seen[0].signed, true);
     assert.equal(
       seen[0].url,
-      `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction?tenant=${T}`,
+      // The ref is a literal path segment: ':' is sent (and signed) as ':'.
+      `/integrations/smartclub/fixtures/${ref}/summary-correction?tenant=${T}`,
     );
   });
 
@@ -599,10 +638,7 @@ describe('submitting a correction', () => {
     const ref = `smartclub:${T}:fixture:s-cor:f1`;
     assert.equal(seen[0].method, 'POST');
     assert.equal(seen[0].signed, true);
-    assert.equal(
-      seen[0].url,
-      `/integrations/smartclub/fixtures/${encodeURIComponent(ref)}/summary-correction`,
-    );
+    assert.equal(seen[0].url, `/integrations/smartclub/fixtures/${ref}/summary-correction`);
     assert.deepEqual(JSON.parse(seen[0].body), {
       tenant: T,
       rev: 3,
@@ -1786,7 +1822,7 @@ describe('the reconcile sweep: corrections whose answer never reached smart club
     assert.equal(asked[0].signed, true);
     assert.equal(
       asked[0].url,
-      `/integrations/smartclub/fixtures/${encodeURIComponent(`smartclub:${T}:fixture:s-rc-app:f1`)}/summary-correction/reconcile`,
+      `/integrations/smartclub/fixtures/smartclub:${T}:fixture:s-rc-app:f1/summary-correction/reconcile`,
     );
     assert.deepEqual(JSON.parse(asked[0].body), { tenant: T, idempotencyKey: K('key-rc-app-01') });
 

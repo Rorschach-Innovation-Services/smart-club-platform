@@ -33,6 +33,7 @@ import {
   scorecardPathAndQuery,
   signRequest,
   signingString,
+  UnsafePathSegmentError,
   verifySignature,
 } from '../src/medicoach-sync-contract.js';
 
@@ -225,7 +226,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      'a2870804483098b0e4652a090505bd78ed723e2b21ccddb7b6df2377028d938c',
+      'c04f981e212a00fffbf17a0969aa1aa9dc9b73fe6507c03890dfe8327238a707',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
@@ -527,10 +528,16 @@ describe('scorecard contract', () => {
     assert.equal(ChangesResponseSchema.safeParse(empty).success, true);
   });
 
-  test('scorecard path: match id encoded, tournamentId then tenant always in the query', () => {
+  test('scorecard path: match id literal, tournamentId then tenant always in the query', () => {
+    // A match id is a literal path segment (`:` stays `:`); one that would need
+    // percent-encoding is refused before anything is sent.
     assert.equal(
-      scorecardPathAndQuery('pma 1/2', 'tour-9', 'dolphins'),
-      '/integrations/smartclub/matches/pma%201%2F2/scorecard?tournamentId=tour-9&tenant=dolphins',
+      scorecardPathAndQuery('csa:pma-1', 'tour-9', 'dolphins'),
+      '/integrations/smartclub/matches/csa:pma-1/scorecard?tournamentId=tour-9&tenant=dolphins',
+    );
+    assert.throws(
+      () => scorecardPathAndQuery('pma 1/2', 'tour-9', 'dolphins'),
+      UnsafePathSegmentError,
     );
     // Values are URL-encoded; the order never changes (it is part of the signed string).
     assert.equal(

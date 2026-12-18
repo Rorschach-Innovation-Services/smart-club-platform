@@ -533,6 +533,7 @@ import {
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
+  UnsafePathSegmentError,
   verifySignature as verifySyncSignature,
 } from './medicoach-sync-contract.js';
 import { SCORECARD_ANSWER_PROBLEM, submissionProblems } from '../../engine/src/captainsReport.js';
@@ -9422,8 +9423,23 @@ app.get('/series/:id/fixtures/:fixtureId/result', requireAdmin, async (c) => {
   return c.json(view ? { recordedAt: view.recordedAt, summary: view.summary } : null);
 });
 
-/** Medicoach's refusal → the same status and code; anything else → 502. */
+/**
+ * Medicoach's refusal → the same status and code; a ref smart club cannot send → 500; anything
+ * else → 502.
+ */
 function correctionHttpError(err: unknown): never {
+  if (err instanceof UnsafePathSegmentError) {
+    // Our data, never the admin's doing: the fixture's ref needs percent-encoding, which
+    // medicoach cannot verify. Nothing was sent. Page us (no ref in the event: ids only).
+    Sentry.captureException(err, { level: 'error', tags: { feature: 'result-correction' } });
+    throw new HttpError(
+      500,
+      "this fixture's reference can't be sent to medicoach — nothing was changed",
+      {
+        code: 'fixture_ref_unsendable',
+      },
+    );
+  }
   if (err instanceof MedicoachCorrectionAuthError) {
     // Never the admin's doing, and every correction fails until the secret is fixed: page us.
     Sentry.captureException(err, {

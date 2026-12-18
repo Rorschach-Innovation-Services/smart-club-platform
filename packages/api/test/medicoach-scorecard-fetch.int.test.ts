@@ -50,10 +50,12 @@ let dropScorecards = false;
 function startStub(): Promise<void> {
   stub = createServer((req, res) => {
     const pathAndQuery = req.url ?? '';
+    // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+    // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
     const check = contract.verifySignature({
       secret: SECRET,
       method: req.method ?? 'GET',
-      pathAndQuery,
+      pathAndQuery: contract.medicoachVerifiedPathAndQuery(pathAndQuery),
       body: '',
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,

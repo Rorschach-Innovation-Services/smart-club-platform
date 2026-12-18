@@ -4,6 +4,7 @@ import {
   LIVE_PATH,
   MATCHES_PATH,
   SUMMARY_CORRECTION_PATH_PREFIX,
+  medicoachVerifiedPathAndQuery,
   verifySignature,
   type FixtureChange,
   type SyncResult,
@@ -159,10 +160,12 @@ export function startMedicoachStub(opts: {
   const contract = async (req: IncomingMessage, res: ServerResponse, raw: string) => {
     const pathAndQuery = req.url ?? '';
     const url = new URL(pathAndQuery, 'http://stub.local');
+    // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
+    // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
     const check = verifySignature({
       secret: opts.secret,
       method: req.method ?? 'GET',
-      pathAndQuery,
+      pathAndQuery: medicoachVerifiedPathAndQuery(pathAndQuery),
       body: raw,
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,

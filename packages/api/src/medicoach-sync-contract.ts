@@ -678,6 +678,70 @@ export function livePathAndQuery(tenant: string, date: string): string {
   return `${LIVE_PATH}?${new URLSearchParams({ tenant, date }).toString()}`;
 }
 
+/* ─────────────────────────── Path segments ─────────────────────────── */
+
+/**
+ * A dynamic path segment (a fixture ref, a match id) that would need percent-encoding. Smart
+ * club refuses to send it: deployed medicoach (API Gateway → Lambda) verifies the signature
+ * against the DECODED path, so an encoded segment can never verify while smart club signs
+ * exactly what it sends. Thrown before any network call.
+ */
+export class UnsafePathSegmentError extends Error {
+  readonly code = 'UNSAFE_PATH_SEGMENT';
+  constructor() {
+    super('a medicoach path segment needs percent-encoding, so it cannot be signed as sent');
+    this.name = 'UnsafePathSegmentError';
+  }
+}
+
+/** RFC 3986 `pchar`: unreserved, sub-delims, `:` and `@`. Everything else is percent-encoded. */
+const PCHAR = /^[A-Za-z0-9\-._~!$&'()*+,;=:@]$/;
+
+/**
+ * One path segment, percent-encoded only where RFC 3986 requires (`:` and `@` stay literal,
+ * unlike `encodeURIComponent`). UTF-8 for non-ASCII.
+ */
+export function encodePathSegment(value: string): string {
+  let out = '';
+  for (const ch of value) out += PCHAR.test(ch) ? ch : encodeURIComponent(ch);
+  return out;
+}
+
+/**
+ * `value` as a path segment, sent and signed literally. Throws {@link UnsafePathSegmentError}
+ * when it would need ANY percent-encoding (or is empty): the wire path, the signed path and the
+ * path medicoach decodes must all be the same string.
+ */
+export function literalPathSegment(value: string): string {
+  // Every character must be a pchar; a lone surrogate (which `encodePathSegment` cannot encode)
+  // fails the same check.
+  if (!value || ![...value].every((ch) => PCHAR.test(ch))) throw new UnsafePathSegmentError();
+  return value;
+}
+
+/**
+ * The `pathAndQuery` a receiver verifies the way DEPLOYED medicoach does: API Gateway hands the
+ * Lambda an already-decoded `rawPath`, so medicoach's `signedPathAndQuery(c.req.path, c.req.url)`
+ * signs the percent-decoded path (Hono's own `decodeURI` alone would keep `%3A`) plus the raw
+ * query string. For test stubs of medicoach; `rawPathAndQuery` is the request line's target.
+ */
+export function medicoachVerifiedPathAndQuery(rawPathAndQuery: string): string {
+  const q = rawPathAndQuery.indexOf('?');
+  const path = q === -1 ? rawPathAndQuery : rawPathAndQuery.slice(0, q);
+  const query = q === -1 ? '' : rawPathAndQuery.slice(q);
+  const decoded = path
+    .split('/')
+    .map((s) => {
+      try {
+        return decodeURIComponent(s);
+      } catch {
+        return s;
+      }
+    })
+    .join('/');
+  return `${decoded}${query}`;
+}
+
 /**
  * The exact path + query the scorecard fetch sends (and signs) for one medicoach match.
  * `tournamentId` and `tenant` are both required (medicoach resolves a match within its
@@ -693,7 +757,7 @@ export function scorecardPathAndQuery(
     ['tournamentId', tournamentId],
     ['tenant', tenant],
   ]);
-  return `${MATCHES_PATH}/${encodeURIComponent(matchId)}/scorecard?${q.toString()}`;
+  return `${MATCHES_PATH}/${literalPathSegment(matchId)}/scorecard?${q.toString()}`;
 }
 
 /* ─────────────────────────── Signing ─────────────────────────── */
@@ -844,9 +908,13 @@ export type FixtureSquadResponse = z.infer<typeof FixtureSquadResponseSchema>;
  */
 export const SUMMARY_CORRECTION_PATH_PREFIX = '/integrations/smartclub/fixtures';
 
-/** The exact path (no query) of a §9 request for one fixture ref (URL-encoded). */
+/**
+ * The exact path (no query) of a §9 request for one fixture ref. The ref is a literal path
+ * segment (`:` stays `:`): a ref that would need percent-encoding throws
+ * {@link UnsafePathSegmentError} before anything is sent.
+ */
 export function summaryCorrectionPath(externalRef: string): string {
-  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${encodeURIComponent(externalRef)}/summary-correction`;
+  return `${SUMMARY_CORRECTION_PATH_PREFIX}/${literalPathSegment(externalRef)}/summary-correction`;
 }
 
 /**

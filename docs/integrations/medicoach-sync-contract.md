@@ -800,7 +800,14 @@ exactly as a scorer's confirm would be, and the corrected result reaches smart c
 `/changes` like any other result (the POST also answers it, see `result` below).
 
 Same HMAC signing as every route here. `externalRef` is smart club's fixture ref (the value sent in
-§2 `POST /schedule`), URL-encoded in the path.
+§2 `POST /schedule`), sent as ONE literal path segment: a ref is made only of RFC 3986 `pchar`
+characters (unreserved, `!$&'()*+,;=`, `:` and `@`), so it is never percent-encoded and `:` stays
+`:` (e.g. `/integrations/smartclub/fixtures/dolphins:s-1:f1/summary-correction`). Smart club refuses
+to send a ref that would need any percent-encoding (and so does the §3 scorecard `matchId`
+segment). Why: smart club signs exactly the path it sends, while the deployed medicoach
+(API Gateway → Lambda) sees the DECODED path (API Gateway hands the Lambda an already-decoded
+`rawPath`) and verifies the signature against it plus the raw query string. A literal pchar
+segment is the same string on the wire, in the signature and after decoding.
 
 **Trust.** The `actor` (name + email) is ASSERTED by smart club inside the HMAC-signed body.
 Medicoach does not authenticate the person: it trusts smart club, which holds the shared secret, to
