@@ -128,10 +128,14 @@ superseded, which would be a smart club bug) shows the generic message and repor
 `FIXTURE_RESULT_STALE` comes from medicoach's override path, not this route; it is mapped
 defensively to **Load the latest**. A refusal that a resend cannot fix (`CRICKET_SUMMARY_REV_CONFLICT`,
 `IDEMPOTENCY_KEY_REUSED`, `FIXTURE_RESULT_STALE`, a closed window, `NO_MC_TEAM`,
-`FIXTURE_NOT_FOUND`, the sync off or not configured) holds **Confirm correction** disabled
-until the admin acts on it (**Reload latest**, **Load the latest**); editing the card does not
+`FIXTURE_NOT_FOUND`, the sync off or not configured, and every fatal refusal that offers only
+Close) holds **Confirm correction** disabled until the admin acts on it (**Reload latest**,
+**Load the latest**, or for the sync off / not configured **Check again**, which refetches the
+prefill keeping the edits and lifts the hold when medicoach answers); editing the card does not
 lift it. **Keep my changes** keeps the edits on screen, not the right to send them over a card
-that moved: the fence stays until the latest card is loaded.
+that moved: the fence stays until the latest card is loaded. A reload that fails says so in the
+error box, keeps the hold, and keeps the admin's stashed draft (it is dropped only once the
+latest card has loaded).
 
 A replay whose card a scorer has since replaced carries `currentRev`; smart club reads its absence
 as null, and the success toast adds "A newer version has since been saved in Medicoach".
@@ -192,12 +196,17 @@ config, so the 20:00 gate and "never twice" apply unchanged.
   of the tenant's `FIXRESULT#` row, admins only) 3, 6, 12 and 24 s apart (45 s in all), and
   refetches the series once when the stamped result, or a later one, is there. If it is not
   there by then, the card says "Saved in Medicoach" with **Sync now** until it is. Meanwhile the
-  card does not show the old result: on the 2xx the SPA writes medicoach's corrected result
-  (§9 `result`, confirmed for the admin) into its cached series list at once
+  card does not show the old result: on the 2xx the SPA lays medicoach's corrected result
+  (§9 `result`, confirmed for the admin, marked pending) over the card at once
   (`src/result-correction/optimistic.ts`), unless a newer version has since replaced it
-  (`currentRev`). It is a stand-in: the poll's refetch replaces it, and a poll that gives up
-  refetches too, so the card then shows what smart club holds, with the notice. If the invoke
-  fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute cron still brings it.
+  (`currentRev`). It is an overlay held in app state, never a write into the query cache, so no
+  refetch meanwhile (window focus, navigation, a request already in flight, which the SPA also
+  cancels) can put the old result back. It stops applying as soon as the series data holds the
+  corrected result or a later one; a poll that gives up drops it, so the card then shows what
+  smart club holds, with the notice, even if that refetch fails; a sign-out or tenant switch
+  drops it too. While pending, the card offers no **Undo** (there is no stored confirmation to
+  withdraw yet). If the invoke fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute
+  cron still brings it.
 
 ### Validation: medicoach's own module, vendored
 

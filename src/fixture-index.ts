@@ -45,6 +45,11 @@ export interface FixtureResult {
   } | null;
   /** The office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed?: boolean;
+  /**
+   * Client-side only: a stand-in for a correction medicoach accepted that has not synced back
+   * yet (result-correction/optimistic.ts). Nothing on it can be acted on (no "Undo").
+   */
+  pending?: boolean;
 }
 
 interface RawFixture {

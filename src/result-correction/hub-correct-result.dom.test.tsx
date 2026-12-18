@@ -525,6 +525,37 @@ describe('a corrected result on its card', () => {
     expect(text).not.toMatch(/Confirmed by/);
   });
 
+  it('a correction still syncing back (the pending stand-in) offers no "Undo"', async () => {
+    const conf = {
+      confirmedAt: '2026-12-14T08:00:00.000Z',
+      confirmedBy: '',
+      confirmedByLabel: 'thandi@example.org',
+      note: 'Corrected in Smart Club',
+      corrected: { at: '2026-12-14T08:00:00.000Z' },
+    };
+    const s = withConfirmation(conf);
+    const f1 = (s.fixtures as unknown as Array<{ result: Record<string, unknown> }>)[0];
+    f1.result = { ...f1.result, pending: true };
+    expect(await cardText(s)).toMatch(/✓ Corrected by thandi/);
+    expect(
+      screen.queryByRole('button', { name: /Withdraw confirmation of Spartan Sporting CC/ }),
+    ).toBeNull();
+  });
+
+  it('once synced (not pending) the corrected result can be withdrawn as before', async () => {
+    await cardText(
+      withConfirmation({
+        confirmedAt: '2026-12-14T08:00:00.000Z',
+        confirmedBy: 'sub-1',
+        confirmedByLabel: 'thandi@example.org',
+        corrected: { at: '2026-12-14T08:00:00.000Z' },
+      }),
+    );
+    expect(
+      screen.getByRole('button', { name: /Withdraw confirmation of Spartan Sporting CC/ }),
+    ).toBeTruthy();
+  });
+
   it('an ordinary confirmation (or an older API with no `corrected`) still reads "Confirmed by …"', async () => {
     const text = await cardText(
       withConfirmation({

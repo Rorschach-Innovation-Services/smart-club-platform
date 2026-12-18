@@ -463,7 +463,8 @@ function ConfirmControl({ r, manage }: { r: FixtureRow; manage?: HubManage }) {
         {conf.corrected
           ? `✓ Corrected by ${confirmerShort(conf)} · ${stamp(conf.corrected.at)}`
           : `✓ Confirmed by ${confirmerShort(conf)} · ${stamp(conf.confirmedAt)}`}
-        {manage.onUnconfirmResult && (
+        {/* A correction still syncing back (a stand-in): nothing to withdraw yet. */}
+        {manage.onUnconfirmResult && !res.pending && (
           <button
             className="fh-link"
             disabled={busy}
