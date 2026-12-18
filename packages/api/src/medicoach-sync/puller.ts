@@ -15,7 +15,8 @@
  *                   never does; a newly stored clear calls `onResultCleared` (voids them).
  *                   Except scores arriving on a stored no-result with nothing else changed
  *                   (`isNoResultScoresOnlyUpdate`): stored with the office's confirmation
- *                   carried forward, and no marker, hook or inline scorecard fetch.
+ *                   carried forward and no inline scorecard fetch; for an abandoned match
+ *                   also no marker or hook (a plain no-result runs the idempotent hook).
  *   - teams       → a knockout slot (`pos:`/`win:` placeholder) takes the resolved team when
  *                   the team ref names one of that series' own team ids (version-checked).
  *   - schedule    → a difference is counted + listed in SYNCLOG and handed to
@@ -55,6 +56,7 @@
  * prints a fixture change, only counts and fixture refs.
  */
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { isSlotRef } from '../../../engine/src/formats.js';
 import {
   captainsReportClearedHook,
@@ -308,26 +310,15 @@ function resultItem(
   };
 }
 
-/** JSON with sorted keys: equal values give equal text, whatever their key order. Pure. */
-function stableJson(v: unknown): string {
-  if (v === undefined || v === null) return 'null';
-  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
-  if (typeof v === 'object')
-    return `{${Object.keys(v as object)
-      .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
-      .sort()
-      .map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`)
-      .join(',')}}`;
-  return JSON.stringify(v);
-}
-
 /**
  * A newer version of a stored no-result that differs from it ONLY in its innings scores
  * (medicoach once nulled a no-result's scores in §1 and may send them later). Both versions are
- * no-results, and the winner, method, summary, source and `play` are unchanged; at least one
- * score differs. Such scores decide nothing (no winner, no points, no NRR), so the update is
- * stored quietly: the office's confirmation is carried to it, and no captain's-report marker or
- * hook (nor any other notice) fires. Anything else is an ordinary newer result. Pure.
+ * no-results, and the winner, method, summary, source, scoring side and `play` are unchanged;
+ * at least one score differs. Such scores decide nothing (no winner, no points, no NRR), so the
+ * office's confirmation is carried to the new version and no scorecard is fetched for it; an
+ * abandoned match's is fully quiet (no captain's-report marker or hook), a plain no-result's
+ * still runs the idempotent hook (see the result step in `runMedicoachSync`). Anything else is
+ * an ordinary newer result. Pure.
  */
 export function isNoResultScoresOnlyUpdate(
   prior: StoredFixtureResult | null | undefined,
@@ -342,7 +333,9 @@ export function isNoResultScoresOnlyUpdate(
     !same(prior.method, incoming.method) ||
     !same(prior.summary, incoming.summary) ||
     !same(prior.resultSource, incoming.source) ||
-    stableJson(prior.play) !== stableJson(incoming.play)
+    // Which side scored decides whose captain the report asks (captain's-report ladder).
+    !same(prior.scoringSide, incoming.scoringSide) ||
+    !isDeepStrictEqual(prior.play ?? null, incoming.play ?? null)
   )
     return false;
   return !same(prior.homeScore, incoming.homeScore) || !same(prior.awayScore, incoming.awayScore);
@@ -526,13 +519,18 @@ export async function runMedicoachSync(
         // ── Result ──
         if (change.result) {
           const prior = await repo.getFixtureResult(tenant, seriesId, fixtureId);
-          // Scores arriving on a stored no-result, nothing else changed: stored quietly (no
-          // marker, no captain's-report hook; the confirmation carried forward).
+          // Scores arriving on a stored no-result, nothing else changed: stored with the
+          // office's confirmation carried forward, and no inline scorecard fetch.
           const scoresOnly = isNoResultScoresOnlyUpdate(prior, change.result);
+          // Of those, an ABANDONED match's is fully quiet: its pending reports were voided on the
+          // first version and none can open, so no marker and no hook. A plain no-result's
+          // still goes through the marker and the (idempotent) captain's-report hook, exactly as
+          // any newer result: a captain named only now re-addresses the pending report, and
+          // nobody already notified is notified again (NOTIFY# ledger).
+          const quiet = scoresOnly && isAbandonedResult(change.result);
           // Only a result that can be newer gets a marker (a replay writes nothing extra).
           const mayStore =
-            !scoresOnly &&
-            (!prior || Date.parse(change.result.recordedAt) > Date.parse(prior.orderAt));
+            !quiet && (!prior || Date.parse(change.result.recordedAt) > Date.parse(prior.orderAt));
           if (mayStore)
             await repo.putReportOpenMarker(tenant, {
               ref: change.ref,
@@ -557,20 +555,7 @@ export async function runMedicoachSync(
           const stored = scoresOnly
             ? await repo.putNoResultScoresCarryingConfirmation(tenant, item, prior!.recordedAt!)
             : await repo.putFixtureResultIfNewer(tenant, item);
-          if (stored && scoresOnly) {
-            counts.resultsStored++;
-            // Nothing to tell anyone: no captain's-report marker or hook (the reports opened, or
-            // were voided, on the first version), and no inline scorecard fetch (a no-result's
-            // card feeds no post or notice). A correction awaiting this very stamp still
-            // confirms: it is the admin's own act, not a notice.
-            try {
-              await applyPendingCorrectionConfirmation(repo, tenant, item, now());
-            } catch (err) {
-              log(
-                `[medicoach-sync] ${tenant}: correction confirmation for ${seriesId}/${fixtureId} failed — ${err instanceof Error ? err.message : 'error'}`,
-              );
-            }
-          } else if (stored) {
+          if (stored) {
             counts.resultsStored++;
             // A result corrected from smart club (§9) is confirmed for the correcting admin
             // when it lands. Best-effort: never fails the run (the office can still confirm).
@@ -581,6 +566,8 @@ export async function runMedicoachSync(
                 `[medicoach-sync] ${tenant}: correction confirmation for ${seriesId}/${fixtureId} failed — ${err instanceof Error ? err.message : 'error'}`,
               );
             }
+          }
+          if (stored && !quiet) {
             // An abandoned match sends nothing (its pending reports are voided), so the notice
             // gate does not apply: the hook runs now and the marker is deleted, not queued.
             if (
@@ -619,7 +606,9 @@ export async function runMedicoachSync(
                 );
               }
             }
-            if (change.result.source !== 'import') {
+            // Not for scores arriving on a no-result: its card is not `played` (resultPosts.ts
+            // `buildCard`), so no BAT/BOWL line, post or notice reads a scorecard for it.
+            if (change.result.source !== 'import' && !scoresOnly) {
               // The scorecard behind it (never for migrations/backfills), within the page's
               // inline budget. Never throws: a failed or deferred fetch is the sweep's.
               if (
@@ -639,7 +628,8 @@ export async function runMedicoachSync(
                 else if (outcome !== 'skipped') scorecardFailuresInARow = 0;
               }
             }
-          } else {
+          }
+          if (!stored) {
             counts.resultsStale++;
             if (mayStore) await repo.deleteReportOpenMarker(tenant, change.ref);
           }

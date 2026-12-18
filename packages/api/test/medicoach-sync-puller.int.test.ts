@@ -544,6 +544,73 @@ describe('medicoach sync puller', () => {
       );
     });
 
+    // A plain no-result (not abandoned) still has captain's reports: the idempotent hook runs as
+    // for any newer result, so a captain medicoach names only now re-addresses the pending one.
+    const CAPTAIN = `smartclub:dolphins:player:${'1'.repeat(64)}`;
+    const plainNoResult = { method: 'no-result', summary: 'No result' };
+
+    test('plain no-result, scores only, captain first named now: the hook gets the captain; the confirmation is still carried', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: NR0,
+        confirmedAt: '2026-10-04T16:00:00.000Z',
+        confirmedBy: 'sub-office',
+      });
+      const seen: Array<{ first: boolean; captainRef: string | null }> = [];
+      requests.length = 0;
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', captainRef: CAPTAIN })];
+      const summary = await run({
+        onResultStored: async (e) => {
+          seen.push({ first: e.first, captainRef: e.result.captainRef ?? null });
+        },
+      });
+      assert.equal(summary.counts.resultsStored, 1);
+      assert.deepEqual(seen, [{ first: false, captainRef: CAPTAIN }]);
+      // The hook succeeded: its marker is gone, as on the ordinary path.
+      assert.deepEqual(await repo.listReportOpenMarkers('dolphins'), []);
+      assert.ok(!requests.some((r) => r.pathAndQuery.includes('/scorecard')));
+      const r = await resultOf();
+      assert.equal(r.homeScore, '6/0 (1)');
+      assert.equal(r.changedSinceConfirmed, false);
+    });
+
+    test('plain no-result, scores only, outside the notice window: the queued marker carries the newly named captain', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', captainRef: CAPTAIN })];
+      // Out of time: the hook is not called and the marker IS the queue.
+      await run({ deadlineMs: Date.now() - 1 });
+      const markers = await repo.listReportOpenMarkers('dolphins');
+      assert.equal(markers.length, 1);
+      assert.equal(markers[0].captainRef, CAPTAIN);
+      assert.equal(markers[0].recordedAt, NR1);
+    });
+
+    test('plain no-result with scores and a scoringSide flip is an ordinary newer result', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: NR0,
+        confirmedAt: '2026-10-04T16:00:00.000Z',
+        confirmedBy: 'sub-office',
+      });
+      hookCalls.length = 0;
+      requests.length = 0;
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', scoringSide: 'away' })];
+      assert.equal((await run()).counts.resultsStored, 1);
+      assert.deepEqual(hookCalls, [{ fixtureId: `${SID}/f3`, first: false, source: 'live' }]);
+      const r = await resultOf();
+      assert.equal(r.changedSinceConfirmed, true);
+      assert.equal((await repo.getResultConfirmation('dolphins', SID, 'f3'))?.recordedAt, NR0);
+      // The ordinary path fetches the scorecard too.
+      assert.ok(requests.some((q) => q.pathAndQuery.includes('/scorecard')));
+    });
+
     test('a first-arrival no-result behaves as before: stored, hook fired as first', async () => {
       const counting = countingRepo();
       pages = [noResultPage(NR0, { homeScore: '6/0 (1)' })];

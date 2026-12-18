@@ -43,6 +43,7 @@ const prior: StoredFixtureResult = {
   noResult: true,
   resultSource: 'live',
   recordedAt: R0,
+  scoringSide: 'home',
   storedAt: R0,
 };
 const incoming = (over: Record<string, unknown> = {}) =>
@@ -91,6 +92,7 @@ describe('isNoResultScoresOnlyUpdate', () => {
       ['winner changed', prior, { winner: 'tie' }],
       ['summary changed', prior, { summary: 'No result' }],
       ['source changed', prior, { source: 'manual' }],
+      ['scoring side changed', prior, { scoringSide: 'away' }],
       [
         'play arrived',
         prior,
@@ -176,9 +178,43 @@ describe('putNoResultScoresCarryingConfirmation: the TransactWriteItems path', (
     assert.equal(ddb.commandCalls(PutCommand).length, 1);
   });
 
-  test('any other cancellation is thrown', async () => {
+  test('a TransactionConflict is retried (re-reading the confirmation) and can then succeed', async () => {
     ddb.on(GetCommand).resolves(confirmed(R0));
+    ddb
+      .on(TransactWriteCommand)
+      .rejectsOnce(cancelled(['TransactionConflict', 'None']))
+      .resolves({});
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(ddb.commandCalls(TransactWriteCommand).length, 2);
+    assert.equal(ddb.commandCalls(GetCommand).length, 2);
+    assert.equal(ddb.commandCalls(PutCommand).length, 0);
+  });
+
+  test('still conflicting after two retries: the result is stored plainly, not thrown', async () => {
+    ddb.on(GetCommand).resolves(confirmed(R0));
+    ddb.on(TransactWriteCommand).rejects(cancelled(['None', 'TransactionConflict']));
+    ddb.on(PutCommand).resolves({});
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(ddb.commandCalls(TransactWriteCommand).length, 3);
+    assert.equal(ddb.commandCalls(PutCommand).length, 1);
+  });
+
+  test('a retry that finds the confirmation withdrawn stores plainly', async () => {
+    ddb.on(GetCommand).resolvesOnce(confirmed(R0)).resolves({});
     ddb.on(TransactWriteCommand).rejects(cancelled(['TransactionConflict', 'None']));
+    ddb.on(PutCommand).resolves({});
+    assert.equal(await repo.putNoResultScoresCarryingConfirmation(T, item, R0), true);
+    assert.equal(ddb.commandCalls(TransactWriteCommand).length, 1);
+    assert.equal(ddb.commandCalls(PutCommand).length, 1);
+  });
+
+  test('any other cancellation, or a non-cancellation error, is thrown', async () => {
+    ddb.on(GetCommand).resolves(confirmed(R0));
+    ddb.on(TransactWriteCommand).rejects(cancelled(['ThrottlingError', 'None']));
     await assert.rejects(() => repo.putNoResultScoresCarryingConfirmation(T, item, R0));
+    ddb.reset();
+    ddb.on(GetCommand).resolves(confirmed(R0));
+    ddb.on(TransactWriteCommand).rejects(new Error('network'));
+    await assert.rejects(() => repo.putNoResultScoresCarryingConfirmation(T, item, R0), /network/);
   });
 });

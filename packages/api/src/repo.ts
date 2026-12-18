@@ -1727,9 +1727,6 @@ export async function putNoResultScoresCarryingConfirmation(
   result: StoredFixtureResult,
   previousRecordedAt: string,
 ): Promise<boolean> {
-  const conf = await getResultConfirmation(tenant, result.seriesId, result.fixtureId);
-  if (!conf || conf.recordedAt !== previousRecordedAt)
-    return putFixtureResultIfNewer(tenant, result);
   const { captainRef: _playerRef, ...rest } = result as StoredFixtureResult & {
     captainRef?: unknown;
   };
@@ -1747,34 +1744,47 @@ export async function putNoResultScoresCarryingConfirmation(
     ConditionExpression: 'attribute_exists(pk) AND recordedAt = :old',
     ExpressionAttributeValues: { ':new': item.recordedAt, ':old': previousRecordedAt },
   };
-  if (localEndpoint) {
-    // dynalite has no TransactWriteItems: the result (conditional), then the carry (conditional).
-    try {
-      await ddb.send(new PutCommand(put));
-    } catch (err) {
-      if (isCcf(err)) return false;
-      throw err;
+  // A TransactionConflict (another write to either item in flight: the office confirming, a
+  // second sync run) is retried, re-reading the confirmation, at most twice more.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const conf = await getResultConfirmation(tenant, result.seriesId, result.fixtureId);
+    if (!conf || conf.recordedAt !== previousRecordedAt)
+      return putFixtureResultIfNewer(tenant, result);
+    if (localEndpoint) {
+      // dynalite has no TransactWriteItems: the result (conditional), then the carry
+      // (conditional).
+      try {
+        await ddb.send(new PutCommand(put));
+      } catch (err) {
+        if (isCcf(err)) return false;
+        throw err;
+      }
+      try {
+        await ddb.send(new UpdateCommand(carry));
+      } catch (err) {
+        if (!isCcf(err)) throw err;
+      }
+      return true;
     }
     try {
-      await ddb.send(new UpdateCommand(carry));
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Put: put }, { Update: carry }] }),
+      );
+      return true;
     } catch (err) {
-      if (!isCcf(err)) throw err;
+      const reasons = cancellationCodes(err);
+      if (!reasons) throw err;
+      // Not newer after all (a later result is already stored): nothing to write.
+      if (reasons[0] === 'ConditionalCheckFailed') return false;
+      // The confirmation moved on meanwhile (withdrawn, or the office confirmed again): store
+      // the result as any newer one, leaving the confirmation as the office left it.
+      if (reasons[1] === 'ConditionalCheckFailed') return putFixtureResultIfNewer(tenant, result);
+      if (!reasons.some((code) => code === 'TransactionConflict')) throw err;
     }
-    return true;
   }
-  try {
-    await ddb.send(new TransactWriteCommand({ TransactItems: [{ Put: put }, { Update: carry }] }));
-    return true;
-  } catch (err) {
-    const reasons = cancellationCodes(err);
-    if (!reasons) throw err;
-    // Not newer after all (a later result is already stored): nothing to write.
-    if (reasons[0] === 'ConditionalCheckFailed') return false;
-    // The confirmation moved on meanwhile (withdrawn, or the office confirmed again): store
-    // the result as any newer one, leaving the confirmation as the office left it.
-    if (reasons[1] === 'ConditionalCheckFailed') return putFixtureResultIfNewer(tenant, result);
-    throw err;
-  }
+  // Still conflicting: the scores matter more than the carry. Store them plainly (the office
+  // may have to confirm this version again).
+  return putFixtureResultIfNewer(tenant, result);
 }
 
 /** Scrub a player ref a pre-POPIA-fix result item may still carry (idempotent). */
