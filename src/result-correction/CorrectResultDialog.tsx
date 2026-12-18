@@ -14,8 +14,8 @@
  * key per opening, so a retried submit is never applied twice.
  *
  * The review step asks for the admin's name (required, prefilled from their profile's
- * `displayName`, else the name last used in this browser for this union): medicoach records it as
- * who made the correction, and the API keeps it on the profile for next time.
+ * `displayName`): medicoach records it as who made the correction, and the API keeps it on the
+ * profile for next time.
  *
  * "Was" is the result smart club holds (`recordedSummary`); only when it holds none does the
  * review fall back to medicoach's current result, labelled "Was (in Medicoach)".
@@ -58,7 +58,6 @@ import {
   type SummaryConfirmBlockerStep,
   type SummaryDraftCard,
 } from '../vendor/medicoach-cricket-summary';
-import { rememberActorName, rememberedActorName } from './actor-name';
 import {
   LIVE_UNFINISHED_TEXT,
   UNDATED,
@@ -103,10 +102,7 @@ export interface CorrectResultDialogProps {
    * result line exactly as medicoach stores it (`summaryWireResult`), null if undecided.
    */
   onCorrected: (res: ResultCorrectionResponse, summary: string | null) => void;
-  /**
-   * The admin's saved `displayName` (from /me): prefills "Your name". Without one, the name last
-   * used in this browser for this union does.
-   */
+  /** The admin's saved `displayName` (from /me): prefills "Your name". */
   defaultActorName?: string;
   /**
    * The result smart club holds for the fixture (its stored summary line), for the review's
@@ -208,7 +204,7 @@ export function CorrectResultDialog({
   const lastSent = useRef<ResultCorrectionSubmitBody | null>(null);
   // Set synchronously, so a second click in the same frame never sends twice.
   const busyRef = useRef(false);
-  const [actorName, setActorName] = useState(() => defaultActorName || rememberedActorName() || '');
+  const [actorName, setActorName] = useState(defaultActorName ?? '');
   const actorTouched = useRef(false);
   // The profile may arrive after the dialog opened: take it unless the admin already typed.
   useEffect(() => {
@@ -287,20 +283,31 @@ export function CorrectResultDialog({
     setFocusTo(null);
   }, [focusTo]);
 
-  async function fetchPrefill(discardStash = false) {
+  /**
+   * Load (or reload) medicoach's prefill. `discardStash`: start from medicoach's card ("Reload
+   * latest", "Load the latest"); the admin's draft is dropped only once the reload succeeded.
+   * `keepDraft`: keep the card on screen as edited ("Check again"). A reload that fails says so
+   * in the error box, keeping whatever hold the refusal it answers had.
+   */
+  async function fetchPrefill(discardStash = false, keepDraft = false) {
     setLoading(true);
     setLoadErr(null);
-    if (discardStash && stash) stash.current = null;
-    if (discardStash) setUnfinishedHold(false);
+    const reloading = !!prefill;
     try {
       const p = await load(seriesId, fixtureId);
       const d = normalizeSummaryDraft(p.draft as SummaryDraftCard);
-      const resumed = stash?.current ?? null;
+      if (discardStash) {
+        if (stash) stash.current = null;
+        setUnfinishedHold(false);
+      }
+      const resumed = discardStash
+        ? null
+        : ((keepDraft ? draftRef.current : null) ?? stash?.current ?? null);
       setPrefill(p);
       setInitial(d);
       setDraft(resumed ?? d);
       draftRef.current = resumed ?? d;
-      setStep((resumed ?? d).battedFirst ? 'innings-0' : 'setup');
+      if (!keepDraft) setStep((resumed ?? d).battedFirst ? 'innings-0' : 'setup');
       setReviewing(false);
       setErr(null);
       setEditErr(false);
@@ -309,7 +316,22 @@ export function CorrectResultDialog({
       setReplaceLive(false);
       setLiveHold(null);
     } catch (e) {
-      setLoadErr(explainCorrectionError(e));
+      const view = explainCorrectionError(e);
+      if (!reloading) setLoadErr(view);
+      // The editor is up: say the reload failed in its error box, keeping the buttons and the
+      // hold of the refusal it was answering (a stale card is still stale).
+      else {
+        setAskReload(false);
+        setErr((prev) => ({
+          ...view,
+          text: `Couldn't load Medicoach's latest card: ${view.text}`,
+          reload: prev?.reload,
+          loadLatest: prev?.loadLatest,
+          checkAgain: prev?.checkAgain,
+          blocked: !!(prev?.blocked || view.blocked),
+        }));
+        setFocusTo('error');
+      }
     } finally {
       setLoading(false);
     }
@@ -450,7 +472,6 @@ export function CorrectResultDialog({
     if (!retry) setErr(null);
     try {
       const res = await submit(seriesId, fixtureId, body);
-      if (body.actorName) rememberActorName(body.actorName);
       onCorrected(res, wireSummary);
       onClose();
     } catch (e) {
@@ -543,6 +564,20 @@ export function CorrectResultDialog({
       // Focusable so a submit's error takes focus (the button that sent it may have gone).
       <div data-testid="rc-error" id="rc-error-box" ref={errorRef} tabIndex={-1}>
         <ErrorBox err={{ text: e.text, clashes: e.list }} />
+        {e.checkAgain && (
+          <div className="fm-actions">
+            <Btn
+              tone="ink"
+              size="sm"
+              type="button"
+              // Ask medicoach again, keeping the card as edited: if it answers now, the block lifts.
+              onClick={() => void fetchPrefill(false, true)}
+              disabled={loading}
+            >
+              {loading ? 'Checking…' : 'Check again'}
+            </Btn>
+          </div>
+        )}
         {e.loadLatest && (
           <div className="fm-actions">
             <Btn tone="ink" size="sm" type="button" onClick={loadLatest} disabled={loading}>

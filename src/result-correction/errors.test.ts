@@ -217,6 +217,13 @@ describe('blocksConfirm: refusals a resend cannot fix hold Confirm', () => {
     ['medicoach_sync_off', 409],
     ['fixture_not_synced', 409],
     ['medicoach_not_configured', 409],
+    // Fatal: only Close is offered, and an edit must not bring Confirm back either.
+    ['medicoach_auth_failed', 502],
+    ['fixture_ref_unsendable', 409],
+    ['FIXTURE_RESULT_OVERRIDDEN', 409],
+    ['FIXTURE_SCORED_BY_OTHER_TEAM', 409],
+    ['CRICKET_SCORING_MODE_CONFLICT', 409],
+    ['CANNOT_LINK_SHADOW_MATCH', 409],
   ])('%s holds it', (code, status) => {
     expect(blocksConfirm(view(code, status))).toBe(true);
   });
@@ -228,7 +235,25 @@ describe('blocksConfirm: refusals a resend cannot fix hold Confirm', () => {
     ['PLAYOFF_NO_SUPER_OVER', 409],
     ['CRICKET_SUMMARY_SHEET_CHECK_FAILED', 503],
     ['medicoach_unreachable', 502],
+    ['invalid_actor_name', 400],
+    ['BAD_REQUEST', 400],
   ])('%s does not (the card, a tick or a retry can fix it)', (code, status) => {
     expect(blocksConfirm(view(code, status))).toBe(false);
   });
+});
+
+describe('checkAgain: only for a connection that is off right now', () => {
+  it.each(['medicoach_sync_off', 'medicoach_not_configured'])('%s offers it', (code) => {
+    expect(explainCorrectionError(new ApiError(409, 'x', code), null, 'submit').checkAgain).toBe(
+      true,
+    );
+  });
+  it.each(['NO_MC_TEAM', 'fixture_not_synced', 'CORRECTION_WINDOW_CLOSED'])(
+    '%s does not',
+    (code) => {
+      expect(
+        explainCorrectionError(new ApiError(409, 'x', code), null, 'submit').checkAgain,
+      ).toBeFalsy();
+    },
+  );
 });

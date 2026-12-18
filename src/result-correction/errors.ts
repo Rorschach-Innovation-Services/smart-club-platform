@@ -46,15 +46,20 @@ export interface CorrectionErrorView {
    * fixture or its team is gone from medicoach, the sync is off): Confirm stays disabled.
    */
   blocked?: boolean;
+  /**
+   * Smart club's connection to medicoach is off right now (the sync off, not configured): offer
+   * "Check again", which refetches the prefill keeping the card; an answer lifts the block.
+   */
+  checkAgain?: boolean;
 }
 
 /**
  * Whether this refusal holds Confirm: a resend would be refused the same way until the admin
  * reloads the prefill (`reload`), loads the latest with a new key (`loadLatest`), or never
- * (`blocked`). Editing the card does not lift it.
+ * (`blocked`, `fatal`). Editing the card does not lift it.
  */
 export function blocksConfirm(view: CorrectionErrorView): boolean {
-  return !!(view.reload || view.loadLatest || view.blocked);
+  return !!(view.reload || view.loadLatest || view.blocked || view.fatal);
 }
 
 /** A submit that may or may not have been applied. */
@@ -169,6 +174,7 @@ export function explainCorrectionError(
       return {
         text: 'Results come from Medicoach, and the Medicoach sync is off for this union, so they cannot be corrected here.',
         blocked: true,
+        checkAgain: true,
       };
     case 'fixture_not_synced':
       return {
@@ -179,6 +185,7 @@ export function explainCorrectionError(
       return {
         text: "This site isn't connected to Medicoach, so results can't be corrected here.",
         blocked: true,
+        checkAgain: true,
       };
     case 'medicoach_unreachable':
       return {

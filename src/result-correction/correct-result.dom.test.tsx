@@ -86,7 +86,6 @@ const capture = vi.mocked(Sentry.captureMessage);
 beforeEach(() => {
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   capture.mockClear();
-  // "Your name" is remembered per browser: no test inherits another's.
   localStorage.clear();
 });
 afterEach(() => vi.restoreAllMocks());
@@ -1048,6 +1047,71 @@ describe('end-to-end review fixes (Dec 2026)', () => {
     expect(screen.queryByTestId('rc-error')).toBeNull();
   });
 
+  it('a "Reload latest" that fails says so, keeps the hold, and keeps the stashed draft', async () => {
+    const user = userEvent.setup();
+    const stash = { current: null as unknown };
+    const load = vi
+      .fn()
+      .mockResolvedValueOnce(testPrefill())
+      .mockRejectedValueOnce(new ApiError(502, 'x', 'medicoach_unreachable'))
+      .mockResolvedValue(testPrefill({ draft: balancedTestDraft(0), rev: 9 }));
+    const submit = vi
+      .fn()
+      .mockRejectedValue(new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', {}));
+    render(
+      <CorrectResultDialog
+        seriesId="s1"
+        fixtureId="f1"
+        matchLabel="Alpha CC v Beta CC"
+        load={load}
+        submit={submit}
+        onClose={vi.fn()}
+        onCorrected={vi.fn()}
+        defaultActorName="Thandi Mokoena"
+        stash={stash as never}
+      />,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await balance(user);
+    const edited = stash.current;
+    expect(edited).toBeTruthy();
+    await user.click(reviewBtn());
+    await user.click(confirmBtn());
+    await screen.findByTestId('rc-error');
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and reload' }));
+    await waitFor(() =>
+      expect(screen.getByTestId('rc-error').textContent).toContain(
+        "Couldn't load Medicoach's latest card: Medicoach couldn't be reached.",
+      ),
+    );
+    // Still stale: Confirm held, Reload still offered, the admin's draft still stashed.
+    expect(confirmBtn()).toBeDisabled();
+    expect(stash.current).toBe(edited);
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and reload' }));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+    expect(stash.current).toBeNull();
+  });
+
+  it.each(['medicoach_sync_off', 'medicoach_not_configured'])(
+    '%s on confirm: "Check again" refetches, keeps the edits, and lifts the hold when it answers',
+    async (code) => {
+      const { user, h } = await conflicted(new ApiError(409, 'x', code));
+      expect(confirmBtn()).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: 'Check again' }));
+      await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+      // The 1st innings is still the admin's 31, not the reloaded card's.
+      await user.click(pill(/^1st innings/));
+      expect(within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs')).toHaveValue(
+        '31',
+      );
+      await user.click(reviewBtn());
+      expect(confirmBtn()).toBeEnabled();
+    },
+  );
+
   it('a blocker in the list takes you to its step and its field: an innings card', async () => {
     const user = userEvent.setup();
     open(testPrefill());
@@ -1081,46 +1145,16 @@ describe('end-to-end review fixes (Dec 2026)', () => {
     expect(blockerField({ id: 'innings-0:x', step: 'innings-0' })).toBeNull();
   });
 
-  it('"Your name" is prefilled from the last name used in this browser, still editable and required', async () => {
-    const user = userEvent.setup();
-    const { rememberActorName } = await import('./actor-name');
-    rememberActorName('Sipho Dlamini');
-    open(testPrefill({ draft: balancedTestDraft(0) }), vi.fn(), null);
-    await screen.findByText(/Summary scorecard/);
-    await user.click(reviewBtn());
-    const name = screen.getByLabelText('Your name (shown in Medicoach’s records)');
-    expect(name).toHaveValue('Sipho Dlamini');
-    expect(name).toBeRequired();
-    await user.clear(name);
-    expect(confirmBtn()).toBeDisabled();
-  });
-
-  it('the profile’s name beats the remembered one', async () => {
-    const user = userEvent.setup();
-    const { rememberActorName } = await import('./actor-name');
-    rememberActorName('Sipho Dlamini');
-    open(testPrefill({ draft: balancedTestDraft(0) }), vi.fn(), 'Thandi Mokoena');
-    await screen.findByText(/Summary scorecard/);
-    await user.click(reviewBtn());
-    expect(screen.getByLabelText('Your name (shown in Medicoach’s records)')).toHaveValue(
-      'Thandi Mokoena',
-    );
-  });
-
-  it('a confirmed correction remembers the name for next time', async () => {
+  it('"Your name" is never carried over from another session in this browser (no local memory)', async () => {
     const user = userEvent.setup();
     const submit = vi.fn().mockResolvedValue(okResponse);
     open(testPrefill({ draft: balancedTestDraft(0) }), submit, null);
     await screen.findByText(/Summary scorecard/);
     await user.click(reviewBtn());
-    await user.type(
-      screen.getByLabelText('Your name (shown in Medicoach’s records)'),
-      ' Sipho  D ',
-    );
+    await user.type(screen.getByLabelText('Your name (shown in Medicoach’s records)'), 'Sipho D');
     await user.click(confirmBtn());
     await waitFor(() => expect(submit).toHaveBeenCalled());
-    const { rememberedActorName } = await import('./actor-name');
-    expect(rememberedActorName()).toBe('Sipho D');
+    expect(localStorage.length).toBe(0);
   });
 
   it('the card headings spell the arithmetic out: batters + extras, bowlers + byes/leg byes', async () => {
