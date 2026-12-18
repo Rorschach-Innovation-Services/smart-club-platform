@@ -46,6 +46,9 @@ export function parseSmokeArgs(argv: string[]): SmokeArgs {
   const out: Partial<SmokeArgs> = { ref: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
+    // Never echoed: a stray positional may be a pasted secret or URL.
+    if (!arg.startsWith('--'))
+      throw new Error('unexpected argument (flags only: --stage, --tenant, --ref)');
     const eq = arg.indexOf('=');
     const flag = eq >= 0 ? arg.slice(0, eq) : arg;
     const value = (eq >= 0 ? arg.slice(eq + 1) : (argv[++i] ?? '')).trim();

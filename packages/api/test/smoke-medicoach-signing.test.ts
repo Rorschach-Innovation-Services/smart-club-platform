@@ -119,6 +119,19 @@ describe('parseSmokeArgs', () => {
     assert.throws(() => parseSmokeArgs(['--tenant', 't']), /--stage is required/);
     assert.throws(() => parseSmokeArgs(['--stage', 'dev']), /--tenant is required/);
   });
+  test('a stray positional argument is refused without being echoed', () => {
+    for (const argv of [
+      ['--stage', 'dev', '--tenant', 't', 's3cr3t-value'],
+      ['https://user:pw@mc.example.test', '--stage', 'dev', '--tenant', 't'],
+    ])
+      assert.throws(
+        () => parseSmokeArgs(argv),
+        (err: Error) =>
+          /unexpected argument/.test(err.message) &&
+          !err.message.includes('s3cr3t') &&
+          !err.message.includes('mc.example'),
+      );
+  });
   test('--ref must be one of this tenant’s refs', () => {
     assert.throws(
       () =>

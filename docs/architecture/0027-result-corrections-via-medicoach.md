@@ -208,6 +208,30 @@ config, so the 20:00 gate and "never twice" apply unchanged.
   withdraw yet). If the invoke fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute
   cron still brings it.
 
+### Scores arriving on a stored no-result
+
+Medicoach nulled a no-result's innings scores in §1 and will start sending them (for display, as
+a corrected no-result shows them). On a fixture already stored, they arrive as a newer version
+that differs only in `homeScore` / `awayScore`. The puller treats that update
+(`isNoResultScoresOnlyUpdate`: both versions no-results; winner, method, summary, source,
+scoring side and `play` unchanged; a score differs) as something nobody needs to act on:
+
+- **The confirmation is carried.** `putNoResultScoresCarryingConfirmation` stores the result and
+  moves the office's `RESULTCONF#` to the new `recordedAt` in one transaction, only if it still
+  names the previous stamp (confirmer, time, note and `correctedAt` kept), so the card does not
+  read "changed since confirmed". A confirmation withdrawn or re-made meanwhile is left as the
+  office left it; a transaction conflict is retried twice, then the result is stored plainly.
+- **No captain's-report noise.** An abandoned match's update writes no `REPORTOPEN#` marker and
+  runs no hook (its reports were voided on the first version). A plain no-result's runs the
+  idempotent hook as any newer result: nobody already notified is notified again, and a captain
+  named only now re-addresses the pending report.
+- **No scorecard fetch** (the card is not `played`), and **no result-posts notice**: a quiet
+  card's side gaining a score is not a notify-worthy change (`resultPostsDiff.ts`, the quiet
+  slide hash; docs/api/result-posts.md).
+
+Any other newer version (an outcome, summary, scoring-side or `play` change) is an ordinary
+result. A first arrival behaves as before.
+
 ### Validation: medicoach's own module, vendored
 
 The editor judges the card with medicoach's pure `packages/types/src/cricket-summary` module,
