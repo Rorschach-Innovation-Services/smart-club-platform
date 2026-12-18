@@ -11,6 +11,7 @@ import {
   MIN_BALLS_FACED,
   isOut,
   dismissalKind,
+  phaseSplit,
   spreadLabels,
 } from './scouting';
 import { eventFromMatches } from './scouting-build';
@@ -189,5 +190,26 @@ describe('worm chart end labels', () => {
   it('keeps nudged labels inside the plot', () => {
     expect(spreadLabels([226, 228], GAP, 25, 228)).toEqual([215, 228]);
     expect(spreadLabels([25, 26], GAP, 25, 228)).toEqual([25, 38]);
+  });
+  it('shrinks the gap rather than leave the plot when the labels cannot all fit', () => {
+    const ys = spreadLabels(Array(17).fill(100), GAP, 25, 228);
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(25);
+    expect(Math.max(...ys)).toBeLessThanOrEqual(228);
+  });
+});
+
+describe('phases', () => {
+  const inn = { perOver: [[1, 7, 1]] } as unknown as Parameters<typeof phaseSplit>[0];
+  it('counts a one-over allotment’s over once', () => {
+    const phases = phaseSplit(inn, 1);
+    expect(phases.reduce((n, p) => n + p.runs, 0)).toBe(7);
+    expect(phases.reduce((n, p) => n + p.wkts, 0)).toBe(1);
+  });
+  it('keeps the usual split on 20 overs', () => {
+    expect(phaseSplit(inn, 20).map((p) => [p.from, p.to])).toEqual([
+      [1, 6],
+      [7, 16],
+      [17, 20],
+    ]);
   });
 });

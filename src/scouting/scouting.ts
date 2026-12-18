@@ -350,7 +350,8 @@ export function performanceLine(l: PlayerMatchLine) {
  */
 export function phaseSplit(inn: ScoutInnings, allocated: number) {
   const pp = Math.max(1, Math.round(allocated * 0.3));
-  const death = allocated - Math.max(1, Math.round(allocated * 0.2));
+  // Never before the powerplay ends, so a one-over allotment counts its over once.
+  const death = Math.max(pp, allocated - Math.max(1, Math.round(allocated * 0.2)));
   const phases = [
     { key: 'Powerplay', from: 1, to: pp },
     { key: 'Middle', from: pp + 1, to: death },
@@ -390,9 +391,11 @@ export function worm(inn: ScoutInnings) {
  * Vertical positions for end-of-line labels (the worm chart's "PIE 90"): each label as close to
  * its wanted y as it can be, no two nearer than `gap` (one label height), all within [lo, hi].
  * Labels that would collide are spread evenly around the middle of where they want to be; their
- * order top to bottom is kept. Returned in the input's order.
+ * order top to bottom is kept. Returned in the input's order. Bounds win over the gap: when
+ * the labels cannot all fit `gap` apart, the gap shrinks to `(hi - lo) / (n - 1)`.
  */
-export function spreadLabels(wanted: number[], gap: number, lo: number, hi: number): number[] {
+export function spreadLabels(wanted: number[], want: number, lo: number, hi: number): number[] {
+  const gap = wanted.length > 1 ? Math.min(want, (hi - lo) / (wanted.length - 1)) : want;
   const order = wanted.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y || a.i - b.i);
   // Blocks of labels stacked `gap` apart; a block sits centred on its labels' wanted mean.
   type Block = { ids: number[]; sum: number; top: number };

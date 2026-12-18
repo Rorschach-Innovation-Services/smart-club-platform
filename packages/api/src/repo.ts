@@ -11423,6 +11423,9 @@ export async function deleteUser(sub: string): Promise<void> {
     KeyConditionExpression: 'pk = :p',
     ExpressionAttributeValues: { ':p': userKey(sub).pk },
     ProjectionExpression: 'pk, sk',
+    // Strongly consistent: a profile written just before (signup rollback) must be seen and
+    // deleted, not missed by an eventually consistent read.
+    ConsistentRead: true,
   });
   await Promise.all(
     rows.map((i) =>
