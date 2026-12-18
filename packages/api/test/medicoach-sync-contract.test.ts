@@ -422,12 +422,11 @@ describe('stored result view', () => {
     assert.equal(view.winner, 'none');
   });
 
-  // CURRENT BEHAVIOUR, pinned (Dec 2026 review): medicoach nulls a no-result's scores in §1
-  // (changes.ts). If it starts sending them, a fixture already stored only takes them with a
-  // NEWER recordedAt (the puller stores only newer results), and that bump alone makes an office
-  // confirmation stale: the confirmation names the recordedAt it checked, and nothing compares
-  // the result's content. So "scores now shown" would ask the office to confirm again.
-  test('CURRENT: a confirmed no-result re-sent with scores (a newer recordedAt) reads changed since confirmed', async () => {
+  // A confirmation names the stamp it checked, so a newer version reads changed since
+  // confirmed. For scores arriving on a no-result the puller carries the confirmation to the
+  // new stamp (repo.putNoResultScoresCarryingConfirmation), so it stays current; any other
+  // newer version (an outcome or summary change) is not carried and still flips.
+  test('a no-result confirmation carried to the new stamp stays current; one left behind flips', async () => {
     const { toResultView } = await import('../src/medicoach-sync/series-results.js');
     const noResult = {
       ...stored,
@@ -443,17 +442,19 @@ describe('stored result view', () => {
       recordedAt: stored.recordedAt,
       confirmedAt: '2026-10-03T10:05:00.000Z',
       confirmedBy: 'sub-1',
+      note: 'Corrected in Smart Club',
+      correctedAt: '2026-10-03T10:00:00.000Z',
     };
-    assert.equal(toResultView(noResult, conf)!.changedSinceConfirmed, false);
-    const withScores = toResultView(
-      { ...noResult, homeScore: '6/0 (1)', recordedAt: '2026-10-05T08:00:00.000Z' },
-      conf,
-    )!;
-    assert.equal(withScores.changedSinceConfirmed, true);
-    assert.equal(withScores.confirmation, null);
-    // Same outcome, same summary: only the scores (and the stamp) differ.
-    assert.equal(withScores.summary, 'Match abandoned');
-    assert.equal(withScores.noResult, true);
+    const NEW = '2026-10-05T08:00:00.000Z';
+    const withScores = { ...noResult, homeScore: '6/0 (1)', recordedAt: NEW };
+    const carried = toResultView(withScores, { ...conf, recordedAt: NEW })!;
+    assert.equal(carried.changedSinceConfirmed, false);
+    assert.equal(carried.homeScore, '6/0 (1)');
+    assert.deepEqual(carried.confirmation?.corrected, { at: '2026-10-03T10:00:00.000Z' });
+    assert.equal(carried.confirmation?.note, 'Corrected in Smart Club');
+    const leftBehind = toResultView(withScores, conf)!;
+    assert.equal(leftBehind.changedSinceConfirmed, true);
+    assert.equal(leftBehind.confirmation, null);
   });
 
   test('a confirmation made by a correction reads as one (corrected.at); an ordinary one does not', async () => {

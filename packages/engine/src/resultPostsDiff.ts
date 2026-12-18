@@ -215,8 +215,18 @@ function slideRefs(posts: WeekendPosts) {
 }
 
 /**
+ * A no-result's (or an abandoned match's) innings scores are kept for display only: they decide
+ * nothing (no winner, no log points, no NRR). So they are left out of what a download is
+ * compared on, and scores arriving on a no-result later (medicoach once nulled them in §1) never
+ * reads as a change. Anything that does decide (the status, a winner) still does. Pure.
+ */
+const scoresDecideNothing = (status: CardStatus) =>
+  status === 'no-result' || status === 'abandoned';
+
+/**
  * A slide's content as drawn: a results card's office confirmation, source, summary and bonus
- * verdict are not on the slide (templates: src/result-posts/templates/), so they don't count.
+ * verdict are not on the slide (templates: src/result-posts/templates/), so they don't count;
+ * nor do a no-result's scores (`scoresDecideNothing`).
  */
 function drawnContent(s: WeekendPosts['slides'][number]): unknown {
   const { index: _index, ...content } = s;
@@ -231,17 +241,33 @@ function drawnContent(s: WeekendPosts['slides'][number]): unknown {
         summary: _summary,
         bonus: _bonus,
         ...drawn
-      }) => drawn,
+      }) =>
+        scoresDecideNothing(drawn.status)
+          ? {
+              ...drawn,
+              // Everything read off the scores, as a scoreless no-result has it.
+              sides: drawn.sides.map((side) => ({
+                ...side,
+                score: null,
+                overs: null,
+                runs: null,
+                wickets: null,
+                balls: null,
+                allOut: false,
+              })),
+            }
+          : drawn,
     ),
   };
 }
 
-function sideFingerprint(s: CardSide): FingerprintSide {
+function sideFingerprint(s: CardSide, status: CardStatus): FingerprintSide {
+  const quiet = scoresDecideNothing(status);
   return {
     id: s.teamId,
     name: s.name,
-    score: s.score,
-    overs: s.overs,
+    score: quiet ? null : s.score,
+    overs: quiet ? null : s.overs,
     bat: s.bat ? postsHash(`bat:${s.bat.text}`) : null,
     bowl: s.bowl ? postsHash(`bowl:${s.bowl.text}`) : null,
   };
@@ -261,7 +287,7 @@ export function fingerprintPosts(posts: WeekendPosts): PostsFingerprint {
         cards[c.key] = {
           label: cardLabel(c),
           status: c.status,
-          sides: [sideFingerprint(c.sides[0]), sideFingerprint(c.sides[1])],
+          sides: [sideFingerprint(c.sides[0], c.status), sideFingerprint(c.sides[1], c.status)],
           winner: c.winnerName,
           margin: c.margin,
           confirmed: c.confirmed,

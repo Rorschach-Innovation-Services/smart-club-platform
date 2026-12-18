@@ -13,6 +13,9 @@
  *                   stored item; a `resultClearedAt` newer than it leaves a tombstone. A NEW
  *                   store calls `onResultStored` (opens captain's reports) — a replay
  *                   never does; a newly stored clear calls `onResultCleared` (voids them).
+ *                   Except scores arriving on a stored no-result with nothing else changed
+ *                   (`isNoResultScoresOnlyUpdate`): stored with the office's confirmation
+ *                   carried forward, and no marker, hook or inline scorecard fetch.
  *   - teams       → a knockout slot (`pos:`/`win:` placeholder) takes the resolved team when
  *                   the team ref names one of that series' own team ids (version-checked).
  *   - schedule    → a difference is counted + listed in SYNCLOG and handed to
@@ -305,6 +308,46 @@ function resultItem(
   };
 }
 
+/** JSON with sorted keys: equal values give equal text, whatever their key order. Pure. */
+function stableJson(v: unknown): string {
+  if (v === undefined || v === null) return 'null';
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (typeof v === 'object')
+    return `{${Object.keys(v as object)
+      .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`)
+      .join(',')}}`;
+  return JSON.stringify(v);
+}
+
+/**
+ * A newer version of a stored no-result that differs from it ONLY in its innings scores
+ * (medicoach once nulled a no-result's scores in §1 and may send them later). Both versions are
+ * no-results, and the winner, method, summary, source and `play` are unchanged; at least one
+ * score differs. Such scores decide nothing (no winner, no points, no NRR), so the update is
+ * stored quietly: the office's confirmation is carried to it, and no captain's-report marker or
+ * hook (nor any other notice) fires. Anything else is an ordinary newer result. Pure.
+ */
+export function isNoResultScoresOnlyUpdate(
+  prior: StoredFixtureResult | null | undefined,
+  incoming: SyncResult,
+): boolean {
+  if (!prior || prior.cleared === true || !prior.recordedAt) return false;
+  if (prior.noResult !== true || incoming.noResult !== true) return false;
+  if (Date.parse(incoming.recordedAt) <= Date.parse(prior.orderAt)) return false;
+  const same = (a: unknown, b: unknown) => (a ?? null) === (b ?? null);
+  if (
+    !same(prior.winner, incoming.winner) ||
+    !same(prior.method, incoming.method) ||
+    !same(prior.summary, incoming.summary) ||
+    !same(prior.resultSource, incoming.source) ||
+    stableJson(prior.play) !== stableJson(incoming.play)
+  )
+    return false;
+  return !same(prior.homeScore, incoming.homeScore) || !same(prior.awayScore, incoming.awayScore);
+}
+
 /**
  * Pull and apply every page of changes for one tenant. Never throws for a disabled tenant
  * or a dry run; throws `MedicoachSyncError` for an HTTP/contract failure AFTER recording it
@@ -483,9 +526,13 @@ export async function runMedicoachSync(
         // ── Result ──
         if (change.result) {
           const prior = await repo.getFixtureResult(tenant, seriesId, fixtureId);
+          // Scores arriving on a stored no-result, nothing else changed: stored quietly (no
+          // marker, no captain's-report hook; the confirmation carried forward).
+          const scoresOnly = isNoResultScoresOnlyUpdate(prior, change.result);
           // Only a result that can be newer gets a marker (a replay writes nothing extra).
           const mayStore =
-            !prior || Date.parse(change.result.recordedAt) > Date.parse(prior.orderAt);
+            !scoresOnly &&
+            (!prior || Date.parse(change.result.recordedAt) > Date.parse(prior.orderAt));
           if (mayStore)
             await repo.putReportOpenMarker(tenant, {
               ref: change.ref,
@@ -507,8 +554,23 @@ export async function runMedicoachSync(
             change.result,
             now().toISOString(),
           );
-          const stored = await repo.putFixtureResultIfNewer(tenant, item);
-          if (stored) {
+          const stored = scoresOnly
+            ? await repo.putNoResultScoresCarryingConfirmation(tenant, item, prior!.recordedAt!)
+            : await repo.putFixtureResultIfNewer(tenant, item);
+          if (stored && scoresOnly) {
+            counts.resultsStored++;
+            // Nothing to tell anyone: no captain's-report marker or hook (the reports opened, or
+            // were voided, on the first version), and no inline scorecard fetch (a no-result's
+            // card feeds no post or notice). A correction awaiting this very stamp still
+            // confirms: it is the admin's own act, not a notice.
+            try {
+              await applyPendingCorrectionConfirmation(repo, tenant, item, now());
+            } catch (err) {
+              log(
+                `[medicoach-sync] ${tenant}: correction confirmation for ${seriesId}/${fixtureId} failed — ${err instanceof Error ? err.message : 'error'}`,
+              );
+            }
+          } else if (stored) {
             counts.resultsStored++;
             // A result corrected from smart club (§9) is confirmed for the correcting admin
             // when it lands. Best-effort: never fails the run (the office can still confirm).

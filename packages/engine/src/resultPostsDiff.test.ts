@@ -225,11 +225,9 @@ describe('diffPosts', () => {
     expect(lines(moved)).toContain('Chatsworth United v Delta: no longer in the posts');
   });
 
-  // CURRENT BEHAVIOUR, pinned (Dec 2026 review): the fingerprint keeps every card side's score,
-  // whatever the card's status, so a no-result that later gains scores (were medicoach to start
-  // sending them, with a newer recordedAt) reads as a score change: a "changed since download"
-  // notice to everyone who downloaded the weekend.
-  it('CURRENT: a no-result card gaining scores reads as a score change', () => {
+  // A no-result's scores decide nothing (no winner, no points, no NRR): medicoach sending them
+  // later, on a no-result already downloaded, must not tell everyone the posts changed.
+  describe('a no-result gaining scores', () => {
     const abandoned = {
       homeScore: null,
       awayScore: null,
@@ -237,13 +235,64 @@ describe('diffPosts', () => {
       method: 'abandoned',
       noResult: true,
     } as const;
-    const before = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', abandoned)));
-    const after = buildWeekendPosts(
-      withResult('s-prem-w', 'f2', { ...abandoned, homeScore: '6/0 (1)' }),
-    );
-    const d = diffPosts(before, after);
-    expect(d.changes.map((c) => c.kind)).toContain('score');
-    expect(lines(d)).toContain('Chatsworth Sporting v Rhythm DHSOB: score no score → 6/0');
+    const downloaded = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', abandoned)));
+
+    it('is no change at all: no line, no affected slide, the empty signature', () => {
+      const d = diffPosts(
+        downloaded,
+        buildWeekendPosts(
+          withResult('s-prem-w', 'f2', { ...abandoned, homeScore: '6/0 (1)', awayScore: '0/0' }),
+        ),
+      );
+      expect(d.changes).toEqual([]);
+      expect(d.affectedSlides).toEqual([]);
+      expect(d.signature).toBe(EMPTY_POSTS_DIFF_SIGNATURE);
+    });
+
+    it('nor for a no-result (not abandoned)', () => {
+      const nr = { ...abandoned, method: 'no-result' } as const;
+      const fp1 = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', nr)));
+      const d = diffPosts(
+        fp1,
+        buildWeekendPosts(withResult('s-prem-w', 'f2', { ...nr, homeScore: '6/0 (1)' })),
+      );
+      expect(d.changes).toEqual([]);
+    });
+
+    it('a no-result that becomes a result still flags', () => {
+      const d = diffPosts(
+        downloaded,
+        buildWeekendPosts(
+          withResult('s-prem-w', 'f2', {
+            homeScore: '120/4 (20)',
+            awayScore: '100/9 (20)',
+            winner: 'home',
+            method: 'normal',
+            noResult: false,
+          }),
+        ),
+      );
+      expect(d.changes.map((c) => c.kind)).toContain('status');
+      expect(d.signature).not.toBe(EMPTY_POSTS_DIFF_SIGNATURE);
+    });
+
+    it('abandoned → no result (a status change) still flags', () => {
+      const d = diffPosts(
+        downloaded,
+        buildWeekendPosts(
+          withResult('s-prem-w', 'f2', { ...abandoned, method: 'no-result', homeScore: '6/0 (1)' }),
+        ),
+      );
+      expect(lines(d)).toContain('Chatsworth Sporting v Rhythm DHSOB: now no result');
+    });
+
+    it('a played result’s score change still flags', () => {
+      expect(
+        diffAgainst(withResult('s-prem-g1', 'f12', { awayScore: '68/1 (5.2)' })).changes.map(
+          (c) => c.kind,
+        ),
+      ).toContain('score');
+    });
   });
 
   it('a card that moves to another page is mapped onto the CURRENT slide ids', () => {
