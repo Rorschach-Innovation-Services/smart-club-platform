@@ -643,10 +643,11 @@ Passwords never appear in the console, dry-run samples (•••), the manifest
 
 ---
 
-## Appendix — `result_posts_changed_v1` (results posts changed) — NOT YET SUBMITTED
+## Appendix — `result_posts_changed_v1` (results posts changed) — APPROVED
 
-**Email-only until this template is approved in Meta and its registry entry says
-`'registered'`.** Nothing needs doing for the email: it works as soon as the code deploys.
+**Approved by Meta on 18 Dec 2026** (Utility, English, Medicoach WABA, template id
+`1865577001139733`). Its registry entry says `'registered'` with that `metaId`, so admins with a
+cell get the WhatsApp as well as the email.
 
 After an admin downloads a weekend's results posts (admin console, **Results posts**), the
 medicoach sync run and office result confirmations re-check that weekend for 7 days. When

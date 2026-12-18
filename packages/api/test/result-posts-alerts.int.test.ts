@@ -7,7 +7,8 @@
  *  - quiet hours (before 07:00 / from 20:00 SAST) hold the notice, and a later in-window run
  *    with NO new data sends it; the 12-hour per-recipient throttle holds a second notice;
  *  - the real sender (dry-run: NOTIFY_DRY_RUN=1, nothing leaves the process) skips WhatsApp as
- *    template-pending while `result_posts_changed_v1` is pending, `no-cell` without a cell and
+ *    template-pending while the template is pending (forced here: Meta approved
+ *    `result_posts_changed_v1` on 18 Dec 2026), sends it once registered, `no-cell` without a cell and
  *    `no-link` without an origin — the email always goes;
  *  - an admin removed since the download is skipped (`not-admin`);
  *  - a loader failure never fails `runTenantSync`; a check out of time flags `checkDue` and the
@@ -374,12 +375,12 @@ describe('results posts alerts: who gets a notice, and when', () => {
 });
 
 describe('results posts alerts: the real sender (dry-run)', () => {
-  test('template pending: WhatsApp skipped, email sent; no cell → no-cell', async () => {
+  test('template pending: WhatsApp skipped, email sent; registered: sent; no cell → no-cell', async () => {
     const T = 't-pending';
     await seed(T);
     await changeScore(T, 178);
-    // The registry's own status (pending until Meta approves it) and the real dry-run sender.
-    const s = await check(T, SYNC_CHANGED, IN, { whatsappTemplateStatus: undefined });
+    // A pending template (forced: the registry now says registered) and the real dry-run sender.
+    const s = await check(T, SYNC_CHANGED, IN, { whatsappTemplateStatus: () => 'pending' });
     assert.equal(s.notified, 2);
     const rows = (await repo.getResultPostsWatch(T, FROM))!.notices!;
     for (const sub of [`${T}-a1`, `${T}-a2`]) {
@@ -391,8 +392,8 @@ describe('results posts alerts: the real sender (dry-run)', () => {
       assert.match(mine.find((r) => r.channel === 'email')!.messageId!, /^dry-run-/);
     }
 
-    // Once registered: a1 (cell) gets a WhatsApp attempt — which the real sender still refuses
-    // while the registry says pending — and a2 (no cell) is skipped no-cell.
+    // The registry's own status (registered since Meta approved it): a recipient with a cell gets
+    // the WhatsApp (dry-run here), and one with no cell is skipped no-cell.
     const results = await watch.sendResultPostsNotice({
       tenant: T,
       from: FROM,
@@ -409,7 +410,7 @@ describe('results posts alerts: the real sender (dry-run)', () => {
       results.map((r) => [r.channel, r.status, r.reason ?? '']),
       [
         ['email', 'sent', ''],
-        ['whatsapp', 'skipped', 'template-pending'],
+        ['whatsapp', 'sent', ''],
       ],
     );
     const noCell = await watch.sendResultPostsNotice({

@@ -585,7 +585,9 @@ export const WHATSAPP_TEMPLATES = {
       'Number of changes: {{4}}\n\n' +
       'Review the changes and download the updated slides here: {{5}}\n\n' +
       'This is an automated service message.',
-    status: 'pending',
+    // Approved by Meta (Utility, English) on 18 Dec 2026 on the Medicoach WABA.
+    status: 'registered',
+    metaId: '1865577001139733',
   },
 } as const satisfies Record<string, WhatsAppTemplateDefinition>;
 
