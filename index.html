@@ -2500,8 +2500,10 @@
     background:none;border:1px solid transparent;border-radius:8px;cursor:pointer}
   .fh-icon-btn:hover,.fh-icon-btn[aria-expanded=true]{border-color:var(--line);background:var(--paper)}
   .fh-more-menu{position:relative;display:inline-flex}
-  .fh-menu{position:absolute;right:0;top:calc(100% + 4px);z-index:30;min-width:200px;background:var(--white);border:1px solid var(--line);
-    border-radius:10px;box-shadow:0 10px 30px rgba(10,15,20,0.12);padding:4px;display:flex;flex-direction:column}
+  /* Portaled to <body> + fixed (src/FixturesHub.tsx MoreMenu): the lists clip with overflow:hidden. */
+  .fh-menu{position:fixed;z-index:1200;min-width:200px;max-width:calc(100vw - 16px);background:var(--white);border:1px solid var(--line);
+    border-radius:10px;box-shadow:0 10px 30px rgba(10,15,20,0.12);padding:4px;display:flex;flex-direction:column;
+    overflow-y:auto;overscroll-behavior:contain}
   .fh-menu button{font:inherit;font-size:13px;text-align:left;background:none;border:0;border-radius:7px;padding:8px 10px;cursor:pointer;color:var(--ink)}
   .fh-menu button:hover{background:var(--paper)}
   .fh-menu button.danger{color:#B42318}
@@ -2787,7 +2789,6 @@
     .fh-side-col{grid-column:1 / -1;flex-direction:row;flex-wrap:wrap;align-items:center;justify-content:flex-start;text-align:left}
     .fh-confirm-wrap{align-items:flex-start;max-width:none}
     .fh-side-top{justify-content:flex-start}
-    .fh-menu{left:0;right:auto}
     .fh-confirm-note{text-align:left}
     .fh-result{grid-template-columns:1fr}
     .fh-chips{justify-content:flex-start}

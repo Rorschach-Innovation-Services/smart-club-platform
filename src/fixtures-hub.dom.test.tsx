@@ -690,3 +690,74 @@ describe('All fixtures, Venues and the editor', () => {
     expect(screen.getByRole('button', { name: '+ Create league' })).toBeTruthy();
   });
 });
+
+describe('the ⋯ menu', () => {
+  // jsdom has no layout: give the "⋯" button a place on screen and the menu a size.
+  const layout = (button: HTMLElement, top: number) => {
+    vi.spyOn(button, 'getBoundingClientRect').mockReturnValue({
+      top,
+      bottom: top + 28,
+      left: 900,
+      right: 928,
+      width: 28,
+      height: 28,
+      x: 900,
+      y: top,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(220);
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(120);
+  };
+  afterEach(() => vi.restoreAllMocks());
+
+  const openFor = async (user: ReturnType<typeof userEvent.setup>, top: number) => {
+    renderHub();
+    const day = screen.getByRole('region', { name: 'Saturday 3 October' });
+    const button = within(day).getByRole('button', { name: /more for ilembe cc v spartan/i });
+    layout(button, top);
+    await user.click(button);
+    return { day, button, menu: screen.getByRole('menu') };
+  };
+
+  it('renders outside the clipping list, fixed below the button, with focus on the first item', async () => {
+    const user = userEvent.setup();
+    const { day, menu } = await openFor(user, 100);
+    // Portaled to <body>: no overflow:hidden ancestor between it and the page.
+    expect(day.contains(menu)).toBe(false);
+    expect(menu.parentElement).toBe(document.body);
+    expect(menu.style.top).toBe('132px'); // 100 + 28 + 4
+    expect(menu.style.left).toBe('708px'); // right edges line up: 928 - 220
+    expect(menu.style.visibility).toBe('');
+    expect(document.activeElement).toBe(within(menu).getAllByRole('menuitem')[0]);
+  });
+
+  it('opens upward when the button is near the bottom of the window', async () => {
+    const user = userEvent.setup();
+    const { menu } = await openFor(user, window.innerHeight - 40);
+    // Ends 4px above the button's top.
+    expect(menu.style.top).toBe(`${window.innerHeight - 40 - 4 - 120}px`);
+    expect(menu.style.maxHeight).toBe('');
+  });
+
+  it('arrows move through the items; Escape closes it and focus goes back to "⋯"', async () => {
+    const user = userEvent.setup();
+    const { button, menu } = await openFor(user, 100);
+    const items = within(menu).getAllByRole('menuitem');
+    await user.keyboard('{ArrowDown}');
+    expect(document.activeElement).toBe(items[1]);
+    await user.keyboard('{End}');
+    expect(document.activeElement).toBe(items[items.length - 1]);
+    await user.keyboard('{ArrowDown}');
+    expect(document.activeElement).toBe(items[0]);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('a click outside closes it', async () => {
+    const user = userEvent.setup();
+    await openFor(user, 100);
+    await user.click(screen.getByRole('tab', { name: 'This week' }));
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+});

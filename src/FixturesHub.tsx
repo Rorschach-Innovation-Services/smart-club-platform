@@ -11,7 +11,19 @@
  * scorers, confirm the result — through the same server paths as the series editor
  * (FixtureManage.tsx). Seasons, stages, allocation and release stay in Leagues & tournaments.
  */
-import { Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Suspense,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { placeMenu, type MenuPlacement } from './menu-position';
 import { ApiError, type OfficialsNotifyStatusRow } from './api';
 import type {
   ResultCorrectionPrefill,
@@ -541,7 +553,19 @@ const ExternalIcon = () => (
   </svg>
 );
 
-/** "⋯" — the rarely used row actions, out of the way of the officials and the result. */
+/**
+ * "⋯" — the rarely used row actions, out of the way of the officials and the result.
+ *
+ * The menu is portaled to <body> and anchored with position:fixed (like the client switcher):
+ * the lists it sits in (`.fh-results`, `.fh-lines`, the All fixtures table) clip with
+ * overflow:hidden for their rounded corners, so an absolutely positioned menu on the last row
+ * was cut off — and opening it scrolled the clipped list. It opens below the button, or above
+ * when there isn't room, and stays inside the viewport ({@link placeMenu}).
+ *
+ * Keyboard (WAI-ARIA menu button): opening focuses the first item (ArrowUp on the button: the
+ * last); ArrowUp/ArrowDown cycle, Home/End jump; Escape or Tab closes and returns focus to the
+ * button. A click outside closes it.
+ */
 function MoreMenu({
   items,
   label,
@@ -550,55 +574,163 @@ function MoreMenu({
   label: string;
 }) {
   const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLSpanElement>(null);
+  const [pos, setPos] = useState<MenuPlacement | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent | KeyboardEvent) => {
-      if (
-        e instanceof KeyboardEvent ? e.key === 'Escape' : !ref.current?.contains(e.target as Node)
-      )
-        setOpen(false);
+  const menu = useRef<HTMLDivElement>(null);
+  const focusEdge = useRef<'first' | 'last'>('first');
+  const menuId = useId();
+
+  const close = (refocus: boolean) => {
+    setOpen(false);
+    if (refocus) trigger.current?.focus({ preventScroll: true });
+  };
+
+  // Measure and place before paint, then whenever the page scrolls or resizes.
+  useLayoutEffect(() => {
+    if (!open) {
+      setPos(null);
+      return;
+    }
+    const place = () => {
+      const t = trigger.current;
+      const m = menu.current;
+      if (!t || !m) return;
+      // Natural height, even while a previous placement caps it.
+      const border = m.offsetHeight - m.clientHeight;
+      setPos(
+        placeMenu(
+          t.getBoundingClientRect(),
+          { width: m.offsetWidth, height: m.scrollHeight + border },
+          { width: window.innerWidth, height: window.innerHeight },
+          window.matchMedia?.('(max-width:720px)').matches ? 'start' : 'end',
+        ),
+      );
     };
-    document.addEventListener('mousedown', close);
-    document.addEventListener('keydown', close);
+    place();
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (trigger.current?.contains(target) || menu.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      e.stopImmediatePropagation();
+      close(true);
+    };
+    // Scrolling inside a capped menu doesn't move the button — don't re-place on it.
+    const onScroll = (e: Event) => {
+      if (!menu.current?.contains(e.target as Node)) place();
+    };
+    document.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('resize', place);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
-      document.removeEventListener('mousedown', close);
-      document.removeEventListener('keydown', close);
+      document.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('resize', place);
+      window.removeEventListener('scroll', onScroll, true);
     };
+    // close() reads live refs; deps intentionally just [open].
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
+
+  // Once placed, move focus in — without scrolling anything.
+  const placed = pos !== null;
+  useEffect(() => {
+    if (!open || !placed) return;
+    const all = menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+    if (!all?.length) return;
+    (focusEdge.current === 'last' ? all[all.length - 1] : all[0]).focus({ preventScroll: true });
+  }, [open, placed]);
+
+  const onTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    focusEdge.current = e.key === 'ArrowUp' ? 'last' : 'first';
+    if (open) {
+      const all = menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
+      if (all?.length)
+        (focusEdge.current === 'last' ? all[all.length - 1] : all[0]).focus({
+          preventScroll: true,
+        });
+      return;
+    }
+    setOpen(true);
+  };
+
+  const onMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      close(true);
+      return;
+    }
+    const all = Array.from(
+      menu.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? [],
+    );
+    if (all.length === 0) return;
+    const i = all.indexOf(document.activeElement as HTMLButtonElement);
+    let next: number | null = null;
+    if (e.key === 'ArrowDown') next = i < 0 ? 0 : (i + 1) % all.length;
+    else if (e.key === 'ArrowUp') next = i < 0 ? all.length - 1 : (i - 1 + all.length) % all.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = all.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    all[next].focus({ preventScroll: true });
+  };
+
   return (
-    <span className="fh-more-menu" ref={ref}>
+    <span className="fh-more-menu">
       <button
         ref={trigger}
         className="fh-icon-btn"
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
         aria-label={label}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          focusEdge.current = 'first';
+          setOpen(!open);
+        }}
+        onKeyDown={onTriggerKeyDown}
       >
         <MoreIcon />
       </button>
-      {open && (
-        <span className="fh-menu" role="menu">
-          {items.map(([text, run, tone]) => (
-            <button
-              key={text}
-              role="menuitem"
-              className={tone ?? ''}
-              onClick={() => {
-                // The item goes with the menu: the "⋯" button holds focus while an action's
-                // dialog is open, so the dialog hands focus back to it when it closes.
-                trigger.current?.focus();
-                setOpen(false);
-                run();
-              }}
-            >
-              {text}
-            </button>
-          ))}
-        </span>
-      )}
+      {open &&
+        createPortal(
+          <div
+            ref={menu}
+            id={menuId}
+            className="fh-menu"
+            role="menu"
+            aria-label={label}
+            onKeyDown={onMenuKeyDown}
+            style={
+              pos
+                ? { top: pos.top, left: pos.left, maxHeight: pos.maxHeight }
+                : // First pass: laid out off-screen to be measured, then placed before paint.
+                  { top: 0, left: 0, visibility: 'hidden' }
+            }
+          >
+            {items.map(([text, run, tone]) => (
+              <button
+                key={text}
+                role="menuitem"
+                className={tone ?? ''}
+                onClick={() => {
+                  // The item goes with the menu: the "⋯" button holds focus while an action's
+                  // dialog is open, so the dialog hands focus back to it when it closes.
+                  close(true);
+                  run();
+                }}
+              >
+                {text}
+              </button>
+            ))}
+          </div>,
+          document.body,
+        )}
     </span>
   );
 }
