@@ -29,6 +29,11 @@ export interface PendingCorrection {
   corrected: CorrectedResult;
   /** Who corrected it (their label, as GET /series labels confirmers) and when. */
   by: { label: string; at: string };
+  /**
+   * Set (ms, client clock) once the poll saw the result stored: the next successful series
+   * fetch from then on settles the entry even if its own refetch failed.
+   */
+  arrivedAt?: number;
 }
 
 /** `<seriesId>:<fixtureId>` → its pending correction. */
@@ -50,7 +55,7 @@ export function correctedResultView(
     // As medicoach derives it for §1 /changes (medicoach
     // apps/api/src/domains/integrations-smartclub/services/changes.ts): a no-result is winner
     // 'none' (method no-result or abandoned); an abandoned tie is winner 'tie', not a no-result.
-    noResult: corrected.winner === 'none' || corrected.method === 'no-result',
+    noResult: corrected.winner === 'none',
     source: prev?.source ?? 'manual',
     recordedAt: corrected.recordedAt,
     confirmation: {
@@ -65,29 +70,49 @@ export function correctedResultView(
   };
 }
 
+/** The fixture a pending correction is about, in the series list (undefined: not there). */
+function fixtureOf(
+  list: Array<{ id: string; fixtures?: unknown }>,
+  p: PendingCorrection,
+): Record<string, unknown> | undefined {
+  const s = list.find((x) => x.id === p.seriesId);
+  return Array.isArray(s?.fixtures)
+    ? ((s!.fixtures as Array<Record<string, unknown> | null>).find(
+        (x) => !!x && String(x.id) === p.fixtureId,
+      ) ?? undefined)
+    : undefined;
+}
+
 /** Has the server's data for this fixture caught up with the correction (or moved past it)? */
 function serverReached(
   list: Array<{ id: string; fixtures?: unknown }>,
   p: PendingCorrection,
 ): boolean {
-  const s = list.find((x) => x.id === p.seriesId);
-  const f = Array.isArray(s?.fixtures)
-    ? (s!.fixtures as Array<Record<string, unknown> | null>).find(
-        (x) => !!x && String(x.id) === p.fixtureId,
-      )
-    : undefined;
-  const r = f?.result as FixtureResult | null | undefined;
+  const r = fixtureOf(list, p)?.result as FixtureResult | null | undefined;
   return resultReached(r?.recordedAt, p.corrected.recordedAt);
 }
 
-/** The keys whose correction the server's data now holds: their overlay can go. Pure. */
+/**
+ * The keys whose overlay can go. Pure:
+ *  - the server's data holds the corrected result, or a later one;
+ *  - the poll saw it stored (`arrivedAt`) and a series fetch has succeeded since
+ *    (`dataUpdatedAt`, the query's), so the stand-in never outlives a refetch that failed;
+ *  - its fixture is no longer in the series (moved, deleted): nothing to lay it over.
+ * No list yet (undefined): nothing goes.
+ */
 export function settledCorrections(
   list: Array<{ id: string; fixtures?: unknown }> | undefined,
   pending: PendingCorrections,
+  dataUpdatedAt = 0,
 ): string[] {
   if (!Array.isArray(list)) return [];
   return Object.entries(pending)
-    .filter(([, p]) => serverReached(list, p))
+    .filter(
+      ([, p]) =>
+        serverReached(list, p) ||
+        (p.arrivedAt !== undefined && dataUpdatedAt >= p.arrivedAt) ||
+        !fixtureOf(list, p),
+    )
     .map(([k]) => k);
 }
 
@@ -133,7 +158,13 @@ export interface ReconcileDeps {
   /** The fixture's stored result stamp (GET …/result), for the poll. */
   getStamp: () => Promise<string | null | undefined>;
   addPending: (key: string, p: PendingCorrection) => void;
-  dropPending: (key: string) => void;
+  /**
+   * Drop the key's entry ONLY if it is still this correction's (its `corrected.recordedAt`):
+   * a later correction of the same fixture may have replaced it.
+   */
+  dropPending: (key: string, recordedAt: string) => void;
+  /** Mark the key's entry (if still this correction's) as seen stored: see `arrivedAt`. */
+  markArrived: (key: string, recordedAt: string) => void;
   /** The card's "Saved in Medicoach — Sync now" notice: shown / cleared. */
   markAwaiting: (key: string, expected: string) => void;
   clearAwaiting: (key: string) => void;
@@ -153,6 +184,8 @@ export type ReconcileOutcome = 'no-result' | 'superseded' | 'arrived' | 'gave-up
 export async function reconcileCorrection(d: ReconcileDeps): Promise<ReconcileOutcome> {
   const key = `${d.seriesId}:${d.fixtureId}`;
   const corrected = d.res.corrected.result;
+  // The session ended while the request was in flight: leave nothing behind.
+  if (d.signal.aborted) return 'aborted';
   d.clearAwaiting(key);
   // Medicoach would report no result (e.g. a cleared card): nothing to show or wait for.
   if (!corrected) {
@@ -175,17 +208,19 @@ export async function reconcileCorrection(d: ReconcileDeps): Promise<ReconcileOu
     },
   );
   if (d.signal.aborted) {
-    d.dropPending(key);
+    d.dropPending(key, corrected.recordedAt);
     return 'aborted';
   }
   if (arrived) {
-    // The overlay stops applying by itself once the refetched data holds the result.
+    // The overlay stops applying by itself once the refetched data holds the result; if this
+    // refetch fails, the next successful one settles it (`arrivedAt`).
+    if (!superseded) d.markArrived(key, corrected.recordedAt);
     await d.refetchSeries().catch(() => {});
     return superseded ? 'superseded' : 'arrived';
   }
   // Not back yet: drop the stand-in and say so on the card (with "Sync now"), whatever the
   // refetch does.
-  d.dropPending(key);
+  d.dropPending(key, corrected.recordedAt);
   d.markAwaiting(key, corrected.recordedAt);
   await d.refetchSeries().catch(() => {});
   return 'gave-up';

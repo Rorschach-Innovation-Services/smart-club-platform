@@ -325,11 +325,12 @@ export function CorrectResultDialog({
         setErr((prev) => ({
           ...view,
           text: `Couldn't load Medicoach's latest card: ${view.text}`,
-          reload: prev?.reload,
-          loadLatest: prev?.loadLatest,
-          checkAgain: prev?.checkAgain,
+          reload: prev?.reload ?? view.reload,
+          loadLatest: prev?.loadLatest ?? view.loadLatest,
+          checkAgain: prev?.checkAgain ?? view.checkAgain,
           blocked: !!(prev?.blocked || view.blocked),
         }));
+        // Say it where focus is: the error box, as for a refused submit.
         setFocusTo('error');
       }
     } finally {

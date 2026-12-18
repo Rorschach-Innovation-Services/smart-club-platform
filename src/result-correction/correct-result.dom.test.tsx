@@ -1085,6 +1085,8 @@ describe('end-to-end review fixes (Dec 2026)', () => {
         "Couldn't load Medicoach's latest card: Medicoach couldn't be reached.",
       ),
     );
+    // Said where focus is.
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('rc-error')));
     // Still stale: Confirm held, Reload still offered, the admin's draft still stashed.
     expect(confirmBtn()).toBeDisabled();
     expect(stash.current).toBe(edited);

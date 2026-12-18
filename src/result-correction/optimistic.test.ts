@@ -118,6 +118,13 @@ describe('overlayPendingCorrections', () => {
     expect(row.result?.pending).toBe(true);
   });
 
+  it('a correction whose fixture left the series is pruned; no list yet prunes nothing', () => {
+    const gone = { 's1:f9': { seriesId: 's1', fixtureId: 'f9', corrected, by } };
+    expect(settledCorrections(serverList(), gone)).toEqual(['s1:f9']);
+    expect(settledCorrections(undefined, gone)).toEqual([]);
+    expect(settledCorrections(serverList(), pendingFor())).toEqual([]);
+  });
+
   it('a fixture with no result yet ("Enter result") gets one; no pending ⇒ the same list', () => {
     const before = serverList();
     expect(resultOf(overlayPendingCorrections(before, pendingFor('f2')), 'f2')?.summary).toBe(
@@ -158,8 +165,9 @@ describe('reconcileCorrection', () => {
     res: ResultCorrectionResponse,
     stamps: Array<string | null>,
     refetch: () => Promise<unknown> = async () => {},
+    start: PendingCorrections = {},
   ) {
-    let pending: PendingCorrections = {};
+    let pending: PendingCorrections = { ...start };
     const awaiting: Record<string, string> = {};
     const seen: Array<PendingCorrections> = [];
     const ctrl = new AbortController();
@@ -176,10 +184,16 @@ describe('reconcileCorrection', () => {
         pending = { ...pending, [k]: p };
         seen.push(pending);
       },
-      dropPending: (k: string) => {
+      // As main.tsx: only this correction's own entry.
+      dropPending: (k: string, recordedAt: string) => {
+        if (pending[k]?.corrected.recordedAt !== recordedAt) return;
         const next = { ...pending };
         delete next[k];
         pending = next;
+      },
+      markArrived: (k: string, recordedAt: string) => {
+        if (pending[k]?.corrected.recordedAt !== recordedAt) return;
+        pending = { ...pending, [k]: { ...pending[k], arrivedAt: 1_000 } };
       },
       markAwaiting: (k: string, e: string) => void (awaiting[k] = e),
       clearAwaiting: (k: string) => void delete awaiting[k],
@@ -234,6 +248,42 @@ describe('reconcileCorrection', () => {
     expect(await run).toBe('aborted');
     expect(h.get().pending).toEqual({});
     expect(h.get().awaiting).toEqual({});
+  });
+
+  it('arrived but its refetch failed: the stand-in stays only until the next successful fetch', async () => {
+    const h = harness(response(), [corrected.recordedAt], () =>
+      Promise.reject(new Error('offline')),
+    );
+    expect(await reconcileCorrection(h.deps)).toBe('arrived');
+    // Still laid (the cache is old), but marked as seen stored.
+    expect(h.get().pending['s1:f1']?.arrivedAt).toBe(1_000);
+    expect(settledCorrections(serverList(), h.get().pending, 999)).toEqual([]);
+    // A fetch that succeeded since (even one still showing the old result) settles it.
+    expect(settledCorrections(serverList(), h.get().pending, 1_000)).toEqual(['s1:f1']);
+  });
+
+  it('overlapping corrections: the first one giving up never drops the second one’s stand-in', async () => {
+    const second: PendingCorrection = {
+      seriesId: 's1',
+      fixtureId: 'f1',
+      corrected: { ...corrected, recordedAt: '2026-12-15T09:30:00Z', summary: 'Second' },
+      by,
+    };
+    // The first correction's poll is still running when a second one (a later stamp) has
+    // replaced its entry: the state already holds the second, and the first's add is spent.
+    const run = harness(response(), [OLD_AT], undefined, { 's1:f1': second });
+    expect(await reconcileCorrection({ ...run.deps, addPending: () => {} })).toBe('gave-up');
+    // The second correction's stand-in is untouched; the notice is the first one's.
+    expect(run.get().pending['s1:f1']).toBe(second);
+    expect(run.get().awaiting).toEqual({ 's1:f1': corrected.recordedAt });
+  });
+
+  it('a request answered after the session ended (aborted signal) lays nothing', async () => {
+    const h = harness(response(), [corrected.recordedAt]);
+    h.ctrl.abort();
+    expect(await reconcileCorrection(h.deps)).toBe('aborted');
+    expect(h.get().seen).toHaveLength(0);
+    expect(h.deps.getStamp).not.toHaveBeenCalled();
   });
 
   it('no corrected result (a cleared card): nothing laid, one refetch', async () => {

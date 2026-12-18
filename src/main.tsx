@@ -1139,6 +1139,7 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                   clubs,
                   users,
                   allSeries,
+                  seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
                   allCalendars,
@@ -1211,6 +1212,7 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                 {...{
                   clubs,
                   allSeries,
+                  seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
                   allCalendars,
@@ -1299,6 +1301,9 @@ function Shell({
   clubs,
   users = [],
   allSeries,
+  // When GET /series last succeeded (the query's dataUpdatedAt): settles corrections whose
+  // result arrived while their own refetch failed.
+  seriesUpdatedAt = 0,
   allLeagues,
   allDistricts = DISTRICTS,
   allCalendars = [],
@@ -1612,14 +1617,14 @@ function Shell({
     [allSeries, pendingCorrections],
   );
   useEffect(() => {
-    const done = settledCorrections(allSeries, pendingCorrections);
+    const done = settledCorrections(allSeries, pendingCorrections, seriesUpdatedAt);
     if (!done.length) return;
     setPendingCorrections((m) => {
       const next = { ...m };
       for (const k of done) delete next[k];
       return next;
     });
-  }, [allSeries, pendingCorrections, setPendingCorrections]);
+  }, [allSeries, pendingCorrections, seriesUpdatedAt, setPendingCorrections]);
   // "Sync now" from a Results card: the medicoach page's pull, then the series refetched.
   async function syncNowForResults() {
     const r = await api.medicoachSyncNow();
@@ -1636,6 +1641,9 @@ function Shell({
     fixtureId: string,
     body: ResultCorrectionSubmitBody,
   ) {
+    // Captured BEFORE the request: a sign-out or tenant switch while it is in flight aborts it,
+    // so a late answer never lays a stand-in over another session's data.
+    const signal = correctionPollAbort.current.signal;
     const res = await api.submitResultCorrection(seriesId, fixtureId, body);
     invalidate(qk.audit());
     // The API keeps the name given as the admin's displayName: prefill it next time.
@@ -1657,11 +1665,17 @@ function Shell({
       refetchSeries: () => invalidate(qk.series()),
       getStamp: async () => (await api.getFixtureResultStamp(seriesId, fixtureId))?.recordedAt,
       addPending: (k, p) => setPendingCorrections((m) => ({ ...m, [k]: p })),
-      dropPending: (k) => setPendingCorrections(omit(k)),
+      dropPending: (k, recordedAt) =>
+        setPendingCorrections((m) => (m[k]?.corrected.recordedAt === recordedAt ? omit(k)(m) : m)),
+      markArrived: (k, recordedAt) =>
+        setPendingCorrections((m) =>
+          m[k]?.corrected.recordedAt === recordedAt
+            ? { ...m, [k]: { ...m[k], arrivedAt: Date.now() } }
+            : m,
+        ),
       markAwaiting: (k, expected) => setCorrectionsAwaitingSync((m) => ({ ...m, [k]: expected })),
       clearAwaiting: (k) => setCorrectionsAwaitingSync(omit(k)),
-      // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
-      signal: correctionPollAbort.current.signal,
+      signal,
     });
     return res;
   }
