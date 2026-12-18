@@ -31,17 +31,21 @@
   li { margin: 0 0 1mm; }
   b, strong { font-weight: 700; }
   .ui { font-weight: 700; }
-  table { width: 100%; border-collapse: collapse; margin: 1mm 0 3mm; font-size: 9pt; break-inside: avoid; }
+  table { width: 100%; border-collapse: collapse; margin: 1mm 0 3mm; font-size: 9pt; }
+  table.keep { break-inside: avoid; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; }
   th { background: var(--green); color: #fff; text-align: left; padding: 1.6mm 2.4mm; font-weight: 700; }
   td { padding: 1.6mm 2.4mm; border-bottom: 1px solid var(--rule-soft); vertical-align: top; }
   .note { background: var(--green-tint); border-left: 3px solid var(--green-mid); padding: 2.5mm 3.5mm; margin: 2mm 0 3mm; break-inside: avoid; }
   .warn { background: var(--amber-tint); border-left: 3px solid var(--amber); padding: 2.5mm 3.5mm; margin: 2mm 0 3mm; break-inside: avoid; }
   figure { margin: 2mm 0 3mm; break-inside: avoid; }
   h2 { break-before: auto; }
-  figure img { width: 100%; border: 1px solid var(--rule); border-radius: 2mm; display: block; }
+  figure img { max-width: 100%; width: 100%; border: 1px solid var(--rule); border-radius: 2mm; display: block; }
   figcaption { font-size: 8pt; color: var(--ink-3); margin-top: 1.2mm; }
   .two { display: grid; grid-template-columns: 1fr 1fr; gap: 6mm; align-items: start; break-inside: avoid; }
   .page-break { break-before: page; }
+  .keep-with { break-inside: avoid; }
   .foot { margin-top: 6mm; padding-top: 2mm; border-top: 1px solid var(--rule); font-size: 8pt; color: var(--ink-3); }
 </style>
 </head>
@@ -49,14 +53,15 @@
 
 <div class="eyebrow">Smart Club · Admin guide · December 2026</div>
 <h1>Correcting a result</h1>
-<p class="lead">When a scorer gets a scorecard wrong, you can now fix it yourself from the Results tab.
-You enter the corrected scorecard, Smart Club checks that it adds up, and Medicoach records it
-as the official result. The log, standings and Smart Club all follow from there.</p>
+<p class="lead">When a scorer gets a scorecard wrong, you can fix it yourself from
+Fixtures &amp; Venues. You enter the corrected scorecard, Smart Club checks that it adds up, and
+Medicoach records it as the official result. The log, standings and Smart Club all follow from
+there.</p>
 
-<table>
-  <tr><th style="width:38%">What</th><th>Where</th></tr>
-  <tr><td>Correct a result</td><td><span class="ui">Fixtures &amp; Venues → Results</span> → <span class="ui">···</span> on the result card → <span class="ui">Correct result</span></td></tr>
-  <tr><td>Enter a result that never arrived</td><td><span class="ui">Result missing</span> → <span class="ui">Enter result</span> on the card</td></tr>
+<table class="keep">
+  <thead><tr><th style="width:38%">What</th><th>Where</th></tr></thead>
+  <tr><td>Correct a result</td><td><span class="ui">Fixtures &amp; Venues</span>, on the <span class="ui">This week</span>, <span class="ui">All fixtures</span> or <span class="ui">Results</span> tab → <span class="ui">···</span> on the fixture → <span class="ui">Correct result</span></td></tr>
+  <tr><td>Enter a result that never arrived</td><td>The same <span class="ui">···</span> menu → <span class="ui">Enter result</span>, or the <span class="ui">Enter result</span> button on a <span class="ui">Result missing</span> card</td></tr>
   <tr><td>See who corrected what</td><td><span class="ui">Activity</span> (the audit trail), and the confirmed card itself</td></tr>
 </table>
 
@@ -73,17 +78,20 @@ as the official result. The log, standings and Smart Club all follow from there.
       still to be confirmed can't be corrected.</li>
 </ul>
 <figure>
-  <img src="assets/correcting-a-result/menu.png" alt="A result card on the Results tab">
-  <figcaption>A result card on the Results tab. <b>Correct result</b> is in the <b>···</b> menu next to Edit.</figcaption>
+  <img src="assets/correcting-a-result/menu.png" alt="A played fixture on the This week tab with its ··· menu open">
+  <figcaption>A played fixture on the This week tab. <b>Correct result</b> is in the <b>···</b> menu next to Edit.
+  The same menu is on the All fixtures and Results tabs.</figcaption>
 </figure>
-<div class="note">After the window closes the button disappears. If you need a change after that,
+<div class="note"><b>Where to find it.</b> Open the <b>···</b> menu on the fixture, on whichever tab
+you're on. A fixture with a result shows <b>Correct result</b>. One whose result is missing shows
+<b>Enter result</b>. After the window closes, neither appears. If you need a change after that,
 ask the Medicoach team to set the result for you.</div>
 
 <h2 class="page-break"><span class="n">2</span>The four steps</h2>
 <p>The correction window opens with the scorecard Medicoach already holds, so you usually only
 change what is wrong. Work through the four tabs at the top:</p>
-<table>
-  <tr><th style="width:22%">Step</th><th>What you do</th></tr>
+<table class="keep">
+  <thead><tr><th style="width:22%">Step</th><th>What you do</th></tr></thead>
   <tr><td><span class="ui">Setup</span></td><td>Who batted first, the toss (optional), overs per side, and the team sheets: tick who played. Opposition players can be typed in with <span class="ui">Add</span>.</td></tr>
   <tr><td><span class="ui">1st innings</span></td><td>The innings total (runs, wickets, overs, how it ended), the batting card in batting order and the bowling card in order of first use.</td></tr>
   <tr><td><span class="ui">2nd innings</span></td><td>The same for the side batting second.</td></tr>
@@ -92,21 +100,33 @@ change what is wrong. Work through the four tabs at the top:</p>
 <div class="two">
   <figure>
     <img src="assets/correcting-a-result/setup.png" alt="The Setup step">
-    <figcaption>Setup: batting order, format and team sheets.</figcaption>
+    <figcaption>Setup: who batted first, the format and the team sheets.</figcaption>
   </figure>
   <figure>
     <img src="assets/correcting-a-result/innings.png" alt="The 1st innings step with a problem">
-    <figcaption>An innings that doesn't add up yet: the runs on the cards are 9 short of the total.</figcaption>
+    <figcaption>An innings that doesn't add up yet: the cards make 31 but the total says 40.
+    The list at the bottom says what's wrong.</figcaption>
   </figure>
 </div>
+<div class="note"><b>The sums beside each card.</b> The batting card's heading shows
+<i>Batters 30 + extras 1 = 31</i>, and the bowling card's shows
+<i>Bowlers 31 + byes/leg byes 0 = 31</i>. Both should come to the innings total. If one doesn't,
+that's the card to look at.</div>
+
+<div class="keep-with">
 <p>When everything balances, click <span class="ui">Review correction</span>. The bottom of the window
 shows what changes, for example <i>Was: Phoenix CC won by 20 runs · Now: Phoenix CC won by 11 runs</i>.
-Check it, then click <span class="ui">Confirm correction</span>. <span class="ui">Back to the scorecard</span>
-takes you back to edit.</p>
+<b>Was</b> is the result Smart Club holds now. If Smart Club has no result for the match yet,
+it shows Medicoach's instead, labelled <i>Was (in Medicoach)</i>.</p>
+<p><span class="ui">Your name (shown in Medicoach's records)</span> is filled in from your
+profile. Check it, then click <span class="ui">Confirm correction</span>. If you change it, the
+name you type is saved as your profile name once Medicoach accepts the correction. <span class="ui">Back to the scorecard</span> takes you
+back to edit.</p>
 <figure>
-  <img style="width:78%" src="assets/correcting-a-result/review.png" alt="The review before confirming">
-  <figcaption>The review: the new scorecard at the top, and the old and new result at the bottom.</figcaption>
+  <img src="assets/correcting-a-result/review.png" alt="The review before confirming">
+  <figcaption>The review at the bottom of the window: the old and new result, your name, and Confirm.</figcaption>
 </figure>
+</div>
 <div class="note"><b>Cancel</b> changes nothing. Nothing is saved until you confirm, so if you
 close the window your edits are lost and Medicoach is untouched.</div>
 
@@ -115,6 +135,9 @@ close the window your edits are lost and Medicoach is untouched.</div>
 the window shows either <span class="ui">Balanced — ready to review</span> or
 <span class="ui">N things to fix before confirming</span>. Click <span class="ui">Show what's left</span>
 to see the list. A small number on a step's tab shows how many problems are in that step.</p>
+<div class="note"><b>Click a problem to go to it.</b> Each item in the list is a link. Click it
+and Smart Club opens the right step, scrolls to the field and puts your cursor in it, ready to
+fix.</div>
 <p>Typical things to fix:</p>
 <ul>
   <li><b>Runs don't add up:</b> the batting scores plus extras don't match the innings total.</li>
@@ -144,21 +167,39 @@ scorer to finish first, or tick the box to replace their draft with your correct
 <p><b>Results set by the union office.</b> If the result was set by an administrator in Medicoach,
 you will see <i>“This result was set by the union office.”</i> Confirming your correction replaces
 that result, and from then on your scorecard is the result.</p>
-<p><b>A missing result.</b> On a <span class="ui">Result missing</span> card inside the window, use
-<span class="ui">Enter result</span> to enter the scorecard from scratch.</p>
+<p><b>A result entered as totals only.</b> If the result was typed in as scores only, with no
+batting or bowling cards, the window opens with <i>“This result was entered as totals only — add
+the batting and bowling cards to correct it.”</i> The innings totals are filled in for you. Add
+the batters and bowlers until each innings balances, then review as usual.</p>
+<figure>
+  <img src="assets/correcting-a-result/totals-only.png" alt="The totals-only banner">
+  <figcaption>A totals-only result: the totals are there, and the cards still need to be added.</figcaption>
+</figure>
+<p><b>A missing result.</b> Inside the window, use <span class="ui">Enter result</span> (on the
+<span class="ui">Result missing</span> card, or in the <span class="ui">···</span> menu) to enter
+the scorecard from scratch.</p>
+<p><b>No result or abandoned.</b> Choose it under <span class="ui">How it was decided</span> on the
+Result step. If some overs were bowled, keep the innings scores: a no-result or abandoned match now
+shows them on its card.</p>
 <p><b>A revised target.</b> When the game was decided on a revised target, choose <span class="ui">DLS / revised target</span>, enter the target and overs, and pick the <span class="ui">Revision method</span> (DLS, Manual, ARR or Other). Only a DLS revision shows “(DLS)” in the result.</p>
 
 <h2><span class="n">5</span>After you confirm</h2>
 <ul>
   <li><b>Medicoach updates straight away.</b> The match scorecard, the log and any knockout that
       depends on the result follow from it.</li>
-  <li><b>Smart Club catches up, usually within a minute.</b> You'll see
-      <i>“Result corrected — …”</i> at once, and the Results tab refreshes when the new result
-      arrives. At worst it arrives with the next 15-minute sync.</li>
-  <li><b>It is confirmed in your name.</b> The corrected result moves to <span class="ui">Confirmed</span>,
-      marked as corrected in Smart Club. The card shows the email address you sign in with; if
-      your account is later removed, it shows <i>Former staff member</i>. If a scorer changes the result again later, it comes back
-      to <span class="ui">To check and confirm</span> as usual.</li>
+  <li><b>The card updates straight away.</b> You'll see <i>“Result corrected — …”</i>, and the
+      card moves to <span class="ui">Confirmed</span> with the new result and
+      <i>✓ Corrected by &lt;you&gt; · &lt;time&gt;</i>. <i>&lt;you&gt;</i> is the start of the email
+      address you sign in with (the part before the @). If your account is later removed, it
+      shows <i>Former staff member</i>.</li>
+  <li><b>Then Smart Club catches up, usually within a minute.</b> Until the corrected result
+      has synced back from Medicoach, the card has no <span class="ui">Undo</span> link, because
+      there is nothing to withdraw yet. Once it lands, <span class="ui">Undo</span> appears. If it
+      hasn't arrived after about 45 seconds, the card says <i>“Saved in Medicoach — Smart Club
+      will show it within a few minutes.”</i> Click <span class="ui">Sync now</span> to fetch it,
+      or leave it: the next 15-minute sync brings it.</li>
+  <li><b>It stays confirmed in your name.</b> If a scorer changes the result again later, it comes
+      back to <span class="ui">To check and confirm</span> as usual.</li>
   <li><b>Standings follow</b> the corrected result.</li>
   <li><b>No WhatsApp or news.</b> Medicoach does not send the full-time WhatsApp or publish a news
       article for a correction. Captain's-report notices follow their normal rules, as for any
@@ -171,35 +212,50 @@ that result, and from then on your scorecard is the result.</p>
       clicked <span class="ui">Try again</span>; Activity marks it
       <i>Recorded later by the Medicoach sync</i>. If it didn't, nothing changed.</li>
 </ul>
+<div class="keep-with">
 <figure>
-  <img src="assets/correcting-a-result/after-sync.png" alt="The corrected result, confirmed">
-  <figcaption>The corrected result after the sync, confirmed for the admin who corrected it.</figcaption>
+  <img src="assets/correcting-a-result/corrected-pending.png" alt="The corrected card straight after confirming">
+  <figcaption>Straight after confirming: the new result, marked <b>Corrected by</b>, with no Undo yet.</figcaption>
 </figure>
+<figure>
+  <img src="assets/correcting-a-result/after-sync.png" alt="The corrected result after the sync">
+  <figcaption>Once the result has synced back from Medicoach, <b>Undo</b> appears.</figcaption>
+</figure>
+</div>
 
-<section style="break-inside: avoid">
 <h2><span class="n">6</span>If something goes wrong</h2>
-<p>Nothing is changed when a correction is refused. These are the messages you are most likely to see:</p>
+<p>Nothing is changed when a correction is refused.</p>
+<div class="warn"><b>When Confirm stays greyed out.</b> Some refusals can't be fixed by sending
+again, for example when the scorecard changed in Medicoach while you were editing. After one of
+these, <span class="ui">Confirm correction</span> stays greyed out until you act on the message:
+click <span class="ui">Reload latest</span>, <span class="ui">Load the latest</span> or
+<span class="ui">Check again</span>, whichever the message offers. Editing the card doesn't unlock
+it. <span class="ui">Keep my changes</span> keeps your edits on screen, but Confirm stays greyed out
+until the latest card has loaded. If the reload itself fails, the message box says
+<i>“Couldn't load Medicoach's latest card: …”</i> and your edits are kept. Wait a moment and click
+the button again.</div>
+<p>These are the messages you are most likely to see:</p>
 <table>
-  <tr><th style="width:44%">Message</th><th>What to do</th></tr>
+  <thead><tr><th style="width:44%">Message</th><th>What to do</th></tr></thead>
   <tr><td>Results can be corrected from the match day until 7 days after it. This fixture is outside that window.</td><td>The window has closed (or the match hasn't been played yet). Ask the Medicoach team.</td></tr>
-  <tr><td>This scorecard changed in Medicoach since you opened it — reload to see the latest.</td><td>Someone else saved a change. Click <span class="ui">Reload latest</span> and check your edits again.</td></tr>
-  <tr><td>Balls were scored in Medicoach since you opened this — reload to see the latest.</td><td>The match is still being scored live. Wait until scoring stops, then reload.</td></tr>
+  <tr><td>This scorecard changed in Medicoach since you opened it — reload to see the latest.</td><td>Someone else saved a change. Click <span class="ui">Reload latest</span> and check your edits again. Confirm stays greyed out until you do.</td></tr>
+  <tr><td>Balls were scored in Medicoach since you opened this — reload to see the latest.</td><td>The match is still being scored live. Wait until scoring stops, then click <span class="ui">Reload latest</span>. Confirm stays greyed out until you do.</td></tr>
   <tr><td>A scorer has an unsaved draft of this scorecard in Medicoach. Tick “overwrite it” above …</td><td>See <i>An open scorer draft</i> above.</td></tr>
   <tr><td>Medicoach says the scorecard doesn't add up: / Medicoach didn't accept the scorecard:</td><td>Fix the items listed under the message, then confirm again.</td></tr>
   <tr><td>The next round has already been played from this result, so the winner can't change.</td><td>You can still correct the scores, but not the winner. For a winner change, ask the Medicoach team.</td></tr>
   <tr><td>We couldn't confirm whether Medicoach saved this. Try again to find out — it's safe, it won't be applied twice.</td><td>Smart Club lost touch with Medicoach while confirming, so the scorecard is locked as you sent it. Click <span class="ui">Try again</span>: it sends exactly the same correction, which Medicoach never applies twice. If you close the window instead, Smart Club finds out within about 20 minutes and records it if Medicoach saved it.</td></tr>
   <tr><td>Neither side plays on Medicoach, so there's no scorecard to correct for this fixture.</td><td>Neither club is set up on Medicoach, so this result can't be corrected here.</td></tr>
-  <tr><td>An earlier version of this correction was already saved in Medicoach. Load the latest …</td><td>Click <span class="ui">Load the latest</span> to see what was saved, then change it from there if you need to.</td></tr>
+  <tr><td>An earlier version of this correction was already saved in Medicoach. Load the latest …</td><td>Click <span class="ui">Load the latest</span> to see what was saved, then change it from there if you need to. Confirm stays greyed out until you do.</td></tr>
+  <tr><td>Couldn't load Medicoach's latest card: …</td><td>The reload didn't work. Your edits are kept. Wait a moment and click the reload button again.</td></tr>
   <tr><td>Something went wrong and the correction wasn't accepted. Try again, or contact support …</td><td>Try again. If it keeps happening, contact support: the details have been reported.</td></tr>
   <tr><td>Being scored live in Medicoach — last update … You can correct it once scoring has been idle for 2 hours, from …</td><td>A scorer is still scoring the match. Wait until the time shown (or until they finish), then click <span class="ui">Check again</span>. Your edits are kept.</td></tr>
   <tr><td>An administrator changed this result in Medicoach since you opened it. …</td><td>Click <span class="ui">Reload latest</span> to see the ruling, then check your edits again.</td></tr>
   <tr><td>Medicoach couldn't check the team sheet just now, so nothing was saved. Try again in a moment.</td><td>Click <span class="ui">Try again</span>.</td></tr>
   <tr><td>In this playoff a tie is decided on sixes, then fours — not by a Super Over. …</td><td>On the Result step, set the Super Over winner to None, then confirm again.</td></tr>
   <tr><td>… Ask the Medicoach team to sort it out.</td><td>Something about how this match is set up in Medicoach stops a correction from here. Close the window and contact the Medicoach team.</td></tr>
-  <tr><td>Use just your name: it can't contain @, &lt;, &gt;, brackets or a web address.</td><td>Type your name only (for example <i>Thandi Mokoena</i>). Your email is recorded beside it anyway.</td></tr>
+  <tr><td>Use just your name: it can't contain @, &lt;, &gt;, brackets or a web address.</td><td>Type your name only (for example <i>Sam Sampleton</i>). Your email is recorded beside it anyway.</td></tr>
   <tr><td>Only union administrators can correct results.</td><td>Ask a union administrator to make the change.</td></tr>
 </table>
-</section>
 
 <div class="foot">Smart Club Platform · Correcting a result · December 2026</div>
 </body>
