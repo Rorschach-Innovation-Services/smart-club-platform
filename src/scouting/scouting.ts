@@ -350,7 +350,8 @@ export function performanceLine(l: PlayerMatchLine) {
  */
 export function phaseSplit(inn: ScoutInnings, allocated: number) {
   const pp = Math.max(1, Math.round(allocated * 0.3));
-  const death = allocated - Math.max(1, Math.round(allocated * 0.2));
+  // Never before the powerplay ends, so a one-over allotment counts its over once.
+  const death = Math.max(pp, allocated - Math.max(1, Math.round(allocated * 0.2)));
   const phases = [
     { key: 'Powerplay', from: 1, to: pp },
     { key: 'Middle', from: pp + 1, to: death },
@@ -384,6 +385,43 @@ export function worm(inn: ScoutInnings) {
     total += r;
     return { over: o, total, wkts: w };
   });
+}
+
+/**
+ * Vertical positions for end-of-line labels (the worm chart's "PIE 90"): each label as close to
+ * its wanted y as it can be, no two nearer than `gap` (one label height), all within [lo, hi].
+ * Labels that would collide are spread evenly around the middle of where they want to be; their
+ * order top to bottom is kept. Returned in the input's order. Bounds win over the gap: when
+ * the labels cannot all fit `gap` apart, the gap shrinks to `(hi - lo) / (n - 1)`.
+ */
+export function spreadLabels(wanted: number[], want: number, lo: number, hi: number): number[] {
+  const gap = wanted.length > 1 ? Math.min(want, (hi - lo) / (wanted.length - 1)) : want;
+  const order = wanted.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y || a.i - b.i);
+  // Blocks of labels stacked `gap` apart; a block sits centred on its labels' wanted mean.
+  type Block = { ids: number[]; sum: number; top: number };
+  const blocks: Block[] = [];
+  for (const { y, i } of order) {
+    blocks.push({ ids: [i], sum: y, top: y });
+    // Merge while the newest block runs into the one above it.
+    while (blocks.length > 1) {
+      const b = blocks[blocks.length - 1];
+      const a = blocks[blocks.length - 2];
+      if (a.top + a.ids.length * gap <= b.top) break;
+      const ids = [...a.ids, ...b.ids];
+      const sum = a.sum + b.sum;
+      // Wanted mean of the stack, less half its height, is where its first label goes.
+      const top = sum / ids.length - ((ids.length - 1) * gap) / 2;
+      blocks.splice(-2, 2, { ids, sum, top });
+    }
+  }
+  const out = new Array<number>(wanted.length);
+  const ys = blocks.flatMap((b) => b.ids.map((_, k) => b.top + k * gap));
+  // Keep the stack inside the plot: push down from the top edge, then up from the bottom one.
+  for (let k = 0; k < ys.length; k++) ys[k] = Math.max(ys[k], k ? ys[k - 1] + gap : lo);
+  for (let k = ys.length - 1; k >= 0; k--)
+    ys[k] = Math.min(ys[k], k < ys.length - 1 ? ys[k + 1] - gap : hi);
+  blocks.flatMap((b) => b.ids).forEach((id, k) => (out[id] = ys[k]));
+  return out;
 }
 
 export function innStats(inn: ScoutInnings) {

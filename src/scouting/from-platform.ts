@@ -277,6 +277,40 @@ const detailOf = (sc: SourceScorecard): 'scorecard' | 'balls' =>
     ? 'balls'
     : 'scorecard';
 
+/**
+ * The overs each side was really allotted, read conservatively from the card: the fixture's
+ * `maxOvers` is the series allotment (50 in a 50-over league), but a match in that league can
+ * be played short (T10) or reduced, and the synced scorecard carries no format of its own.
+ *
+ * The allotment is the first innings' overs N only when that innings was NOT all out (fewer
+ * than 10 wickets, and fewer than its batters minus one when the batters are listed), N is a
+ * whole number of overs below `maxOvers`, and the match has a real result (not no-result or
+ * abandoned). Otherwise it is `maxOvers` (null stays null) — never above it. A second innings
+ * never sets it: a chase ends early.
+ */
+export function playedOvers(
+  f: Pick<SourceFixture, 'maxOvers' | 'result'>,
+  sc: Pick<SourceScorecard, 'innings'> | undefined,
+): number | null {
+  const max = f.maxOvers || null;
+  const first = sc?.innings[0];
+  if (!max || !first) return max;
+  const r = f.result;
+  const decided =
+    !!r &&
+    !r.noResult &&
+    (r.winner === 'home' || r.winner === 'away' || r.winner === 'tie') &&
+    !/\babandon|\bno result\b/i.test(r.summary ?? '');
+  if (!decided) return max;
+  const batters = first.batters.length;
+  const allOut = first.wickets >= 10 || (batters > 0 && first.wickets >= batters - 1);
+  if (allOut) return max;
+  const balls = oversToBalls(first.overs);
+  if (balls <= 0 || balls % 6 !== 0) return max;
+  const n = balls / 6;
+  return n < max ? n : max;
+}
+
 /** The format word a match is filed under ("T20", "40-Over"); "" when nothing says. */
 export function formatLabel(f: SourceFixture): string {
   const o = f.maxOvers ?? null;
@@ -306,18 +340,20 @@ export function scoutMatchFrom(
   const label = (s: Side) => (s === 'home' ? f.homeName : f.awayName);
   const r = f.result;
   const winner = r?.winner === 'home' ? f.homeName : r?.winner === 'away' ? f.awayName : null;
+  const overs = playedOvers(f, sc);
   return {
     guessed,
     match: {
       id: fixtureMatchId(f),
       date: f.date,
-      event: formatLabel(f),
+      event: formatLabel({ ...f, maxOvers: overs }),
       stage: f.division || f.seriesName,
       series: f.seriesName,
       ...(f.leagueName ? { league: f.leagueName } : {}),
       ...(f.division ? { division: f.division } : {}),
-      // The allotment when the fixture records it; unknown (null), never guessed from a format.
-      overs: f.maxOvers || null,
+      // The allotment played (playedOvers: the fixture's, or a shorter one the card shows);
+      // unknown (null) when the fixture doesn't record one, never guessed from a format.
+      overs,
       venue: f.venue ?? '',
       home: f.homeName,
       away: f.awayName,
@@ -626,7 +662,8 @@ export function pathMatchesFromFixtures(
     const site = siteOf(f, settings);
     const competition = f.leagueName || f.seriesName;
     const division = f.division ?? '';
-    // Overs faced from the scorecard when there is one; the allotment from the fixture.
+    // Overs faced from the scorecard when there is one; the allotment from the fixture, or the
+    // shorter one the card shows was played (playedOvers).
     const sc = cards.get(`${f.seriesId}|${f.fixtureId}`);
     const sides = sc ? battingSides(sc, f, clubs).sides : [];
     const facedOf = (s: Side) =>
@@ -634,9 +671,10 @@ export function pathMatchesFromFixtures(
         .filter((_, k) => sides[k] === s)
         .map((i) => i.overs)
         .join(' & ') ?? '';
+    const allotment = sc ? playedOvers(f, sc) : f.maxOvers || null;
     const oversText = (s: Side) => {
       const faced = facedOf(s);
-      return f.maxOvers ? `${faced}/${f.maxOvers}` : faced;
+      return allotment ? `${faced}/${allotment}` : faced;
     };
     const pair: [ReturnType<typeof sideFromScore>, ReturnType<typeof sideFromScore>] = [
       sideFromScore(f.homeName, r.homeScore ?? '', oversText('home')),

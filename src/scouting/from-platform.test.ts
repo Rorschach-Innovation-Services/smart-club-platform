@@ -11,11 +11,13 @@ import {
   ownClubs,
   parseFiles,
   pathMatchesFromFixtures,
+  playedOvers,
   scoutMatchFrom,
   withDefaults,
 } from './from-platform';
 import { hawksPair } from './__fixtures__/pro-csv-fixtures';
 import { parseResults, tierOf } from './pathways';
+import { phaseSplit } from './scouting';
 import { hasOvers, isLegalBall } from './scouting-matches';
 import { shotsOf } from './scouting';
 import { focusEvents, focusOf } from './scouting-focus';
@@ -633,5 +635,108 @@ describe('uploaded files: ball-by-ball counted only when attached', () => {
     expect(r.notes.join(' ')).toMatch(/doesn.t add up/);
     expect(r.withBalls).toBe(0);
     expect(r.proMatches.every((m) => !m.innings?.some((i) => i.balls?.length))).toBe(true);
+  });
+});
+
+describe('the allotment really played: a short match inside a longer league', () => {
+  // A first innings of `wickets` down in `overs`, its card listing everyone who batted (the
+  // wickets plus the two at the crease, or `batters` when given: a side short of players).
+  const short = (wickets: number, overs: string, batters = Math.min(11, wickets + 2)) => {
+    const first = innings('Medicoach Mavericks', 87, ['Gus Medi', 'Hal Medi', 'Ivy River']);
+    const row = first.batters[0];
+    return scorecard([
+      {
+        ...first,
+        wickets,
+        overs,
+        batters: Array.from({ length: batters }, (_, k) => ({
+          ...row,
+          order: k + 1,
+          name: `Batter ${k + 1}`,
+        })),
+      },
+      {
+        ...innings('RCC Firsts', 80, ['Jo River', 'Kit River', 'Lou Medi']),
+        wickets: 6,
+        overs: '10.0',
+      },
+    ]);
+  };
+  const clubs = new Map(CLUBS.map((c) => [c.id, c]));
+
+  it('reads a T10 in a 50-over league as 10 overs, filed T10, phases split on 10', () => {
+    const { match } = scoutMatchFrom(fixture(), short(1, '10.0'), clubs);
+    expect(match.overs).toBe(10);
+    expect(match.event).toBe('T10');
+    // By phase on 10 overs (powerplay 1–3, death 9–10), not on the league's 50.
+    const phases = phaseSplit(match.innings![0], match.overs!);
+    expect(phases.map((p) => [p.from, p.to])).toEqual([
+      [1, 3],
+      [4, 8],
+      [9, 10],
+    ]);
+    const [path] = pathMatchesFromFixtures(
+      [fixture()],
+      [short(1, '10.0')],
+      withDefaults({}),
+      CLUBS,
+    );
+    expect(path.sides[0]).toMatchObject({ allotted: 10 });
+  });
+
+  it('keeps the league allotment for a full first innings', () => {
+    expect(playedOvers(fixture(), MEDI_FIRST)).toBe(50);
+    expect(scoutMatchFrom(fixture(), MEDI_FIRST, clubs).match.event).toBe('50-Over');
+  });
+
+  it('keeps the league allotment when the first innings was all out early', () => {
+    expect(playedOvers(fixture(), short(10, '30.0'))).toBe(50);
+    // A side of eight: seven down is all out.
+    expect(playedOvers(fixture(), short(7, '30.0', 8))).toBe(50);
+    expect(playedOvers(fixture(), short(7, '30.0', 9))).toBe(30);
+  });
+
+  it('keeps the league allotment for a no-result or abandoned match', () => {
+    const noResult = fixture({
+      result: {
+        homeScore: '87/1',
+        awayScore: null,
+        summary: 'No result',
+        winner: 'none',
+        method: null,
+        noResult: true,
+      },
+    });
+    expect(playedOvers(noResult, short(1, '10.0'))).toBe(50);
+    const abandoned = fixture({
+      result: {
+        homeScore: '87/1',
+        awayScore: null,
+        summary: 'Match abandoned',
+        winner: null,
+        method: null,
+        noResult: false,
+      },
+    });
+    expect(playedOvers(abandoned, short(1, '10.0'))).toBe(50);
+    expect(playedOvers(fixture({ result: null }), short(1, '10.0'))).toBe(50);
+  });
+
+  it('keeps null when the fixture records no allotment, and never goes above it', () => {
+    expect(playedOvers(fixture({ maxOvers: null }), short(1, '10.0'))).toBeNull();
+    expect(playedOvers(fixture({ maxOvers: 20 }), short(1, '40.0'))).toBe(20);
+  });
+
+  it('ignores a part over and a second innings that ended early', () => {
+    expect(playedOvers(fixture(), short(1, '9.4'))).toBe(50);
+    const chase = scorecard([
+      innings('Medicoach Mavericks', 201, ['Gus Medi', 'Hal Medi', 'Ivy River']),
+      {
+        ...innings('RCC Firsts', 202, ['Jo River', 'Kit River', 'Lou Medi']),
+        wickets: 2,
+        overs: '30.0',
+      },
+    ]);
+    expect(playedOvers(fixture(), chase)).toBe(50);
   });
 });

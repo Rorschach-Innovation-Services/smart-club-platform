@@ -11,6 +11,8 @@ import {
   MIN_BALLS_FACED,
   isOut,
   dismissalKind,
+  phaseSplit,
+  spreadLabels,
 } from './scouting';
 import { eventFromMatches } from './scouting-build';
 import type { ScoutMatch } from './scouting-matches';
@@ -164,5 +166,50 @@ describe('competition indices (Performance map)', () => {
     const bowls = rows.filter((r) => r.qualifiesBowl && r.bowl);
     expect(bowls.length).toBeGreaterThan(5);
     expect(bowls.every((r) => r.bowl!.idx > 0)).toBe(true);
+  });
+});
+
+describe('worm chart end labels', () => {
+  const GAP = 13;
+  it('leaves labels that already clear each other where they are', () => {
+    expect(spreadLabels([60, 200], GAP, 25, 228)).toEqual([60, 200]);
+    expect(spreadLabels([100], GAP, 25, 228)).toEqual([100]);
+  });
+  it('nudges two labels that finish level apart by a label height, around where they were', () => {
+    const [a, b] = spreadLabels([100, 102], GAP, 25, 228);
+    expect(b - a).toBe(GAP);
+    expect((a + b) / 2).toBe(101);
+    // Same wanted height: the order given is kept.
+    const [c, d] = spreadLabels([100, 100], GAP, 25, 228);
+    expect(d - c).toBe(GAP);
+  });
+  it('keeps the order top to bottom whichever innings comes first', () => {
+    const [a, b] = spreadLabels([102, 100], GAP, 25, 228);
+    expect(a - b).toBe(GAP);
+  });
+  it('keeps nudged labels inside the plot', () => {
+    expect(spreadLabels([226, 228], GAP, 25, 228)).toEqual([215, 228]);
+    expect(spreadLabels([25, 26], GAP, 25, 228)).toEqual([25, 38]);
+  });
+  it('shrinks the gap rather than leave the plot when the labels cannot all fit', () => {
+    const ys = spreadLabels(Array(17).fill(100), GAP, 25, 228);
+    expect(Math.min(...ys)).toBeGreaterThanOrEqual(25);
+    expect(Math.max(...ys)).toBeLessThanOrEqual(228);
+  });
+});
+
+describe('phases', () => {
+  const inn = { perOver: [[1, 7, 1]] } as unknown as Parameters<typeof phaseSplit>[0];
+  it('counts a one-over allotment’s over once', () => {
+    const phases = phaseSplit(inn, 1);
+    expect(phases.reduce((n, p) => n + p.runs, 0)).toBe(7);
+    expect(phases.reduce((n, p) => n + p.wkts, 0)).toBe(1);
+  });
+  it('keeps the usual split on 20 overs', () => {
+    expect(phaseSplit(inn, 20).map((p) => [p.from, p.to])).toEqual([
+      [1, 6],
+      [7, 16],
+      [17, 20],
+    ]);
   });
 });
