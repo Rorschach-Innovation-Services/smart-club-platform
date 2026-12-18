@@ -41,6 +41,20 @@ export interface CorrectionErrorView {
    * checkbox (after a fresh prefill) instead of an error.
    */
   liveUnfinished?: { lastBallAt: string | null };
+  /**
+   * Resending cannot succeed and nothing on the card can change that (the window closed, the
+   * fixture or its team is gone from medicoach, the sync is off): Confirm stays disabled.
+   */
+  blocked?: boolean;
+}
+
+/**
+ * Whether this refusal holds Confirm: a resend would be refused the same way until the admin
+ * reloads the prefill (`reload`), loads the latest with a new key (`loadLatest`), or never
+ * (`blocked`). Editing the card does not lift it.
+ */
+export function blocksConfirm(view: CorrectionErrorView): boolean {
+  return !!(view.reload || view.loadLatest || view.blocked);
 }
 
 /** A submit that may or may not have been applied. */
@@ -154,14 +168,17 @@ export function explainCorrectionError(
     case 'medicoach_sync_off':
       return {
         text: 'Results come from Medicoach, and the Medicoach sync is off for this union, so they cannot be corrected here.',
+        blocked: true,
       };
     case 'fixture_not_synced':
       return {
         text: "Medicoach doesn't keep this fixture's result, so it can't be corrected here.",
+        blocked: true,
       };
     case 'medicoach_not_configured':
       return {
         text: "This site isn't connected to Medicoach, so results can't be corrected here.",
+        blocked: true,
       };
     case 'medicoach_unreachable':
       return {
@@ -184,15 +201,17 @@ export function explainCorrectionError(
     case 'CORRECTION_WINDOW_CLOSED': {
       const w = d.window as { opensAt?: unknown; closesAt?: unknown } | undefined;
       const undated = !!w && typeof w === 'object' && w.opensAt === null && w.closesAt === null;
-      return { text: undated ? UNDATED : WINDOW_CLOSED };
+      return { text: undated ? UNDATED : WINDOW_CLOSED, blocked: true };
     }
     case 'NO_MC_TEAM':
       return {
         text: "Neither side plays on Medicoach, so there's no scorecard to correct for this fixture.",
+        blocked: true,
       };
     case 'FIXTURE_NOT_FOUND':
       return {
         text: "Medicoach doesn't have this fixture any more, so its result can't be corrected.",
+        blocked: true,
       };
     case 'SCORER_DRAFT_OPEN':
       return {

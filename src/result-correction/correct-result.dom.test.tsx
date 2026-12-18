@@ -14,7 +14,7 @@ import { Sentry } from '../sentry';
 vi.mock('../sentry', () => ({ Sentry: { captureMessage: vi.fn(), captureException: vi.fn() } }));
 import type { ResultCorrectionPrefill, ResultCorrectionResponse } from '../types';
 import { newSummaryDraft } from '../vendor/medicoach-cricket-summary';
-import { CorrectResultDialog } from './CorrectResultDialog';
+import { CorrectResultDialog, type CorrectResultDialogProps } from './CorrectResultDialog';
 import { balancedTestDraft, testPrefill } from './test-prefill';
 
 const okResponse: ResultCorrectionResponse = {
@@ -42,6 +42,7 @@ function open(
   prefills: ResultCorrectionPrefill | ResultCorrectionPrefill[],
   submit = vi.fn(),
   defaultActorName: string | null = 'Thandi Mokoena',
+  extra: Partial<CorrectResultDialogProps> = {},
 ) {
   const list = Array.isArray(prefills) ? prefills : [prefills];
   const load = vi.fn();
@@ -60,6 +61,7 @@ function open(
       onClose={onClose}
       onCorrected={onCorrected}
       defaultActorName={defaultActorName ?? undefined}
+      {...extra}
     />,
   );
   return { load, submit, onClose, onCorrected };
@@ -84,6 +86,8 @@ const capture = vi.mocked(Sentry.captureMessage);
 beforeEach(() => {
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   capture.mockClear();
+  // "Your name" is remembered per browser: no test inherits another's.
+  localStorage.clear();
 });
 afterEach(() => vi.restoreAllMocks());
 
@@ -293,7 +297,8 @@ describe('blockers', () => {
     expect(reviewBtn()).toBeEnabled();
     await user.click(reviewBtn());
     const review = screen.getByTestId('rc-review');
-    expect(review.textContent).toContain('Was: Alpha CC won by 20 runs');
+    // Smart club holds no result here (no `recordedSummary`): medicoach's, labelled as such.
+    expect(review.textContent).toContain('Was (in Medicoach): Alpha CC won by 20 runs');
     expect(review.textContent).toContain('Now: Alpha CC won by 11 runs');
     await user.click(within(review).getByRole('button', { name: 'Confirm correction' }));
     // With the line medicoach stores for this card (summaryWireResult), for the toast.
@@ -893,5 +898,242 @@ describe('an unfinished live book (§9 liveUnfinished / LIVE_BOOK_UNFINISHED)', 
     expect(reviewBtn()).toBeDisabled();
     await user.click(replaceBox());
     expect(reviewBtn()).toBeEnabled();
+  });
+});
+
+describe('end-to-end review fixes (Dec 2026)', () => {
+  it('a totals-only (manual) prefill says why the cards are empty, with its totals filled in', async () => {
+    const user = userEvent.setup();
+    const totalsOnly = balancedTestDraft(0);
+    totalsOnly.innings = totalsOnly.innings.map((inn) => ({
+      ...inn,
+      batting: [],
+      bowling: [],
+    })) as typeof totalsOnly.innings;
+    open(testPrefill({ origin: 'manual', draft: totalsOnly }));
+    expect((await screen.findByTestId('rc-manual-origin')).textContent).toBe(
+      'This result was entered as totals only — add the batting and bowling cards to correct it.',
+    );
+    await user.click(pill(/^1st innings/));
+    expect(within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs')).toHaveValue('31');
+  });
+
+  it('no banner for a card that came from a summary', async () => {
+    open(testPrefill({ origin: 'summary' }));
+    await screen.findByText(/Summary scorecard/);
+    expect(screen.queryByTestId('rc-manual-origin')).toBeNull();
+  });
+
+  it('"Was" is the result smart club holds, even after a reload brings medicoach’s newer card', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { reason: 'balls-scored' }),
+      )
+      .mockResolvedValue(okResponse);
+    open(
+      [
+        testPrefill({ draft: balancedTestDraft(0) }),
+        testPrefill({
+          draft: balancedTestDraft(0),
+          rev: 9,
+          currentResult: { summary: 'Match tied', winner: 'tie', method: 'tie' },
+        }),
+      ],
+      submit,
+      'Thandi Mokoena',
+      { recordedSummary: 'Alpha CC won by 20 runs' },
+    );
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    expect(screen.getByTestId('rc-was').textContent).toBe('Was: Alpha CC won by 20 runs');
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await screen.findByTestId('rc-error');
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+    await user.click(reviewBtn());
+    expect(screen.getByTestId('rc-was').textContent).toBe('Was: Alpha CC won by 20 runs');
+  });
+
+  it('with no result in smart club, "Was" is medicoach’s, labelled so; with neither, none yet', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ draft: balancedTestDraft(0) }), vi.fn(), 'Thandi Mokoena', {
+      recordedSummary: null,
+    });
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    expect(screen.getByTestId('rc-was').textContent).toBe(
+      'Was (in Medicoach): Alpha CC won by 20 runs',
+    );
+  });
+
+  it('"Was" with no result anywhere: no result yet', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ draft: balancedTestDraft(0), currentResult: null }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    expect(screen.getByTestId('rc-was').textContent).toBe('Was: No result yet');
+  });
+
+  async function conflicted(err: ApiError) {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockRejectedValueOnce(err).mockResolvedValue(okResponse);
+    const h = open(
+      [testPrefill(), testPrefill({ draft: balancedTestDraft(0), rev: 9, liveRev: 43 })],
+      submit,
+    );
+    await screen.findByText(/Summary scorecard/);
+    await balance(user);
+    await user.click(reviewBtn());
+    await user.click(screen.getByRole('button', { name: 'Confirm correction' }));
+    await screen.findByTestId('rc-error');
+    return { user, h, submit };
+  }
+  const confirmBtn = () => screen.getByRole('button', { name: 'Confirm correction' });
+
+  it('a REV_CONFLICT holds Confirm (it can only fail again) until the latest card is loaded', async () => {
+    const { user, h, submit } = await conflicted(
+      new ApiError(409, 'changed', 'CRICKET_SUMMARY_REV_CONFLICT', { reason: 'balls-scored' }),
+    );
+    expect(confirmBtn()).toBeDisabled();
+    expect(confirmBtn()).toHaveAttribute('aria-describedby', 'rc-error-box');
+    // "Keep my changes" keeps the edits — and the conflict: Confirm stays shut.
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await user.click(screen.getByRole('button', { name: 'Keep my changes' }));
+    expect(confirmBtn()).toBeDisabled();
+    // Editing the card doesn't lift it either.
+    await user.click(screen.getByRole('button', { name: 'Back to the scorecard' }));
+    const runs = within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs');
+    await user.clear(runs);
+    await user.type(runs, '31');
+    expect(screen.getByTestId('rc-error').textContent).toContain('Balls were scored');
+    // Reloading the latest card settles it.
+    await user.click(screen.getByRole('button', { name: 'Reload latest' }));
+    await user.click(screen.getByRole('button', { name: 'Discard and reload' }));
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+    await user.click(reviewBtn());
+    expect(confirmBtn()).toBeEnabled();
+    await user.click(confirmBtn());
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect(submit.mock.calls[1][2]).toMatchObject({ rev: 9, liveRev: 43 });
+  });
+
+  it('IDEMPOTENCY_KEY_REUSED holds Confirm until "Load the latest"', async () => {
+    const { user, h } = await conflicted(new ApiError(409, 'used', 'IDEMPOTENCY_KEY_REUSED'));
+    expect(confirmBtn()).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Load the latest' }));
+    await waitFor(() => expect(h.load).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId('rc-error')).toBeNull());
+  });
+
+  it.each([
+    ['NO_MC_TEAM', 409],
+    ['FIXTURE_NOT_FOUND', 404],
+    ['CORRECTION_WINDOW_CLOSED', 409],
+    ['correction_window_closed', 409],
+  ])('%s on confirm holds Confirm (nothing on the card can fix it)', async (code, status) => {
+    await conflicted(new ApiError(status, 'x', code));
+    expect(confirmBtn()).toBeDisabled();
+  });
+
+  it('a refusal the card can fix (DOWNSTREAM_PLAYED) leaves Confirm to the edit', async () => {
+    const { user } = await conflicted(new ApiError(409, 'x', 'CRICKET_SUMMARY_DOWNSTREAM_PLAYED'));
+    expect(confirmBtn()).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Back to the scorecard' }));
+    const runs = within(screen.getByTestId('rc-block-total-0')).getByLabelText('Runs');
+    await user.clear(runs);
+    await user.type(runs, '31');
+    expect(screen.queryByTestId('rc-error')).toBeNull();
+  });
+
+  it('a blocker in the list takes you to its step and its field: an innings card', async () => {
+    const user = userEvent.setup();
+    open(testPrefill());
+    await screen.findByText(/Summary scorecard/);
+    await user.click(screen.getByRole('button', { name: /thing to fix before confirming/ }));
+    const list = screen.getByTestId('rc-blockers');
+    await user.click(within(list).getByRole('button', { name: /runs don't add up/ }));
+    const block = screen.getByTestId('rc-block-batting-0');
+    await waitFor(() => expect(block.contains(document.activeElement)).toBe(true));
+  });
+
+  it('a Result-step blocker takes you to the Result step and focuses "How it was decided"', async () => {
+    const user = userEvent.setup();
+    const tie = { ...balancedTestDraft(0), result: { method: 'tie' as const } };
+    open(testPrefill({ draft: tie as unknown as ReturnType<typeof balancedTestDraft> }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(screen.getByRole('button', { name: /to fix before confirming/ }));
+    const list = screen.getByTestId('rc-blockers');
+    await user.click(within(list).getByRole('button', { name: /^Result:/ }));
+    await waitFor(() => expect(screen.getByLabelText('How it was decided')).toHaveFocus());
+  });
+
+  it('every blocker names a field to focus (blockerField)', async () => {
+    const { blockerField } = await import('./CorrectResultDialog');
+    expect(blockerField({ id: 'result:result', step: 'result' })).toBe('result:method');
+    expect(blockerField({ id: 'setup:batted-first', step: 'setup' })).toBe('setup:batted-first');
+    expect(blockerField({ id: 'setup:overs-reason', step: 'setup' })).toBe('setup:overs-reason');
+    expect(blockerField({ id: 'innings-1:runs', step: 'innings-1', block: 'batting' })).toBe(
+      'innings-1:batting',
+    );
+    expect(blockerField({ id: 'innings-0:x', step: 'innings-0' })).toBeNull();
+  });
+
+  it('"Your name" is prefilled from the last name used in this browser, still editable and required', async () => {
+    const user = userEvent.setup();
+    const { rememberActorName } = await import('./actor-name');
+    rememberActorName('Sipho Dlamini');
+    open(testPrefill({ draft: balancedTestDraft(0) }), vi.fn(), null);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    const name = screen.getByLabelText('Your name (shown in Medicoach’s records)');
+    expect(name).toHaveValue('Sipho Dlamini');
+    expect(name).toBeRequired();
+    await user.clear(name);
+    expect(confirmBtn()).toBeDisabled();
+  });
+
+  it('the profile’s name beats the remembered one', async () => {
+    const user = userEvent.setup();
+    const { rememberActorName } = await import('./actor-name');
+    rememberActorName('Sipho Dlamini');
+    open(testPrefill({ draft: balancedTestDraft(0) }), vi.fn(), 'Thandi Mokoena');
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    expect(screen.getByLabelText('Your name (shown in Medicoach’s records)')).toHaveValue(
+      'Thandi Mokoena',
+    );
+  });
+
+  it('a confirmed correction remembers the name for next time', async () => {
+    const user = userEvent.setup();
+    const submit = vi.fn().mockResolvedValue(okResponse);
+    open(testPrefill({ draft: balancedTestDraft(0) }), submit, null);
+    await screen.findByText(/Summary scorecard/);
+    await user.click(reviewBtn());
+    await user.type(
+      screen.getByLabelText('Your name (shown in Medicoach’s records)'),
+      ' Sipho  D ',
+    );
+    await user.click(confirmBtn());
+    await waitFor(() => expect(submit).toHaveBeenCalled());
+    const { rememberedActorName } = await import('./actor-name');
+    expect(rememberedActorName()).toBe('Sipho D');
+  });
+
+  it('the card headings spell the arithmetic out: batters + extras, bowlers + byes/leg byes', async () => {
+    const user = userEvent.setup();
+    open(testPrefill({ draft: balancedTestDraft(0) }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(pill(/^1st innings/));
+    // 10 + 20 off the bat, 1 extra (a wide); the bowler went for 31, no byes or leg byes.
+    expect(screen.getByTestId('rc-block-batting-0').textContent).toContain(
+      'Batters 30 + extras 1 = 31',
+    );
+    expect(screen.getByTestId('rc-block-bowling-0').textContent).toContain(
+      'Bowlers 31 + byes/leg byes 0 = 31',
+    );
   });
 });

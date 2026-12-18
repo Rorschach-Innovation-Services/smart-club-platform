@@ -10,6 +10,7 @@ import {
   GENERIC_FAILURE,
   UNDATED,
   UNKNOWN_OUTCOME,
+  blocksConfirm,
   explainCorrectionError,
   LIVE_UNFINISHED_TEXT,
   liveInProgressText,
@@ -199,5 +200,35 @@ describe('explainCorrectionError', () => {
         extra: { message: 'liveRev is required when superseding a live book' },
       }),
     );
+  });
+});
+
+describe('blocksConfirm: refusals a resend cannot fix hold Confirm', () => {
+  const view = (code: string, status = 409, details: Record<string, unknown> = {}) =>
+    explainCorrectionError(new ApiError(status, 'x', code, details), null, 'submit');
+  it.each([
+    ['CRICKET_SUMMARY_REV_CONFLICT', 409],
+    ['IDEMPOTENCY_KEY_REUSED', 409],
+    ['FIXTURE_RESULT_STALE', 409],
+    ['CORRECTION_WINDOW_CLOSED', 409],
+    ['correction_window_closed', 409],
+    ['NO_MC_TEAM', 409],
+    ['FIXTURE_NOT_FOUND', 404],
+    ['medicoach_sync_off', 409],
+    ['fixture_not_synced', 409],
+    ['medicoach_not_configured', 409],
+  ])('%s holds it', (code, status) => {
+    expect(blocksConfirm(view(code, status))).toBe(true);
+  });
+  it.each([
+    ['SCORER_DRAFT_OPEN', 409],
+    ['CRICKET_SUMMARY_DOWNSTREAM_PLAYED', 409],
+    ['CRICKET_SUMMARY_UNBALANCED', 422],
+    ['CRICKET_SUMMARY_INVALID', 422],
+    ['PLAYOFF_NO_SUPER_OVER', 409],
+    ['CRICKET_SUMMARY_SHEET_CHECK_FAILED', 503],
+    ['medicoach_unreachable', 502],
+  ])('%s does not (the card, a tick or a retry can fix it)', (code, status) => {
+    expect(blocksConfirm(view(code, status))).toBe(false);
   });
 });

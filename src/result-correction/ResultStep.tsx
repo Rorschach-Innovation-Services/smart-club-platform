@@ -103,7 +103,7 @@ export function ResultStep({
         Derived from the totals · change it if the game was decided by DLS, run rate, a tie or no
         result
       </p>
-      <label className="fm-field rc-method">
+      <label className="fm-field rc-method" data-rc-focus="result:method">
         How it was decided
         <select
           value={r.method}
