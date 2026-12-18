@@ -65,12 +65,17 @@ url:               https://xxxx.cloudfront.net
 >   --stage dev --tenant dolphins [--ref smartclub:dolphins:fixture:<seriesId>:<fixtureId>]
 > ```
 >
-> `signed-ok` (exit 0) is a 2xx, or a coded refusal such as `NO_MC_TEAM` or
-> `CORRECTION_WINDOW_CLOSED` (medicoach verified the signature before refusing). `auth-failed`
-> (exit 1, a 401/403) means the secret or the signing is wrong: corrections and the sync will fail
-> until `MedicoachSyncSecret` matches on both sides. `not-configured` (exit 1) means the stage has
-> no medicoach URL or secret; `inconclusive` (exit 2) means medicoach was unreachable or failed.
-> It changes nothing and prints no body, name or secret.
+> `signed-ok` (exit 0) is a 2xx that passes the contract (a §1 page must echo the tenant), or one
+> of §9's own refusals such as `NO_MC_TEAM` or `CORRECTION_WINDOW_CLOSED` (medicoach verified the
+> signature before refusing); any other coded answer is `inconclusive`. `auth-failed` (exit 1, a
+> 401/403) means the secret or the signing is wrong: corrections and the sync will fail until
+> `MedicoachSyncSecret` matches on both sides. `sync-disabled` (exit 1, medicoach's 503
+> `SYNC_DISABLED`) means medicoach has no Smart Club secret on its stage (only the no-`--ref` run
+> can tell this apart). `not-configured` (exit 1) means this stage has no medicoach URL or
+> secret; `inconclusive` (exit 2) means medicoach was unreachable, failed, or answered outside the
+> contract. `--ref` must be one of `--tenant`'s refs. It changes nothing and prints no body, name,
+> ref, URL or secret; it does say where the URL and secret came from (an env override or the
+> linked resource), since an override shadowing the linked secret is the usual cause.
 
 > **Spike outcome (resolved):** Essentials tier deploys fine, but `EMAIL_OTP` as a first
 > auth factor (`Policies.SignInPolicy.AllowedFirstAuthFactors`) **cannot** be set via SST —

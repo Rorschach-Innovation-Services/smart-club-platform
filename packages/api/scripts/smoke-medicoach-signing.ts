@@ -7,24 +7,30 @@
  * Makes ONE signed GET with the API's own client code and the stage's linked
  * `MedicoachSyncUrl` / `MedicoachSyncSecret` (env.ts: MEDICOACH_SYNC_URL / _SECRET first, then
  * the sst shell resources):
- *  - with `--ref` (a fixture's `smartclub:<tenant>:fixture:<seriesId>:<fixtureId>`): the §9
- *    prefill, `getCorrectionPrefill` — the call the "Correct result" dialog makes;
- *  - without: one §1 `/changes` page (limit 1) from a cursor an hour back — the puller's call.
+ *  - with `--ref` (a fixture's `smartclub:<tenant>:fixture:<seriesId>:<fixtureId>`, of the same
+ *    tenant): the §9 prefill, `getCorrectionPrefill` — the call the "Correct result" dialog makes;
+ *  - without: one §1 `/changes` page (limit 1) from a cursor an hour back — the puller's call,
+ *    signed and checked as the puller does (the page must pass the §1 schema and echo the
+ *    tenant). The puller's fetch is inline in its run loop, so it is mirrored here, not shared.
  * Neither changes anything in medicoach or smart club.
  *
  * Verdicts (exit status):
- *  - `signed-ok` (0): a 2xx, or a coded business refusal (§9 409 `NO_MC_TEAM`,
- *    `CORRECTION_WINDOW_CLOSED` …): medicoach verified the signature before it refused;
+ *  - `signed-ok` (0): a 2xx that passes the contract, or one of §9's own business refusals
+ *    (409 `NO_MC_TEAM`, `CORRECTION_WINDOW_CLOSED` …, an allowlist): medicoach verified the
+ *    signature before it refused. Any other coded answer is inconclusive;
  *  - `auth-failed` (1): 401/403 (or `medicoach_auth_failed`): the secret or the signing is wrong;
- *  - `not-configured` (1): the stage has no medicoach URL or secret (every call is a dry run);
+ *  - `sync-disabled` (1): 503 `SYNC_DISABLED`: medicoach has no Smart Club secret on this stage;
+ *  - `not-configured` (1): this stage has no medicoach URL or secret (every call is a dry run);
  *  - `inconclusive` (2): unreachable, a timeout, a 5xx or an answer outside the contract;
- *  - a bad flag or a stage mismatch exits 1.
+ *  - a bad flag, a ref of another tenant, or a stage mismatch exits 1.
  *
- * Prints the verdict, the HTTP status and medicoach's error code only: never the secret, the
- * URL's credentials, a body, or any name (the prefill carries players' names).
+ * Prints the verdict, the HTTP status, medicoach's error code, and WHERE the URL and secret came
+ * from (env override or linked resource) only: never the secret, the URL, a body, the ref, or any
+ * name (the prefill carries players' names).
  */
 import { pathToFileURL } from 'node:url';
 import { medicoachSyncSecret, medicoachSyncUrl, sstStage } from '../src/env.js';
+import type { MedicoachCorrectionErrorCode } from '../src/result-correction-types.js';
 
 const USAGE =
   'usage: smoke-medicoach-signing --stage <stage> --tenant <tenant> [--ref <externalRef>]';
@@ -51,10 +57,18 @@ export function parseSmokeArgs(argv: string[]): SmokeArgs {
   }
   if (!out.stage) throw new Error('--stage is required');
   if (!out.tenant) throw new Error('--tenant is required');
+  // A ref of another tenant would be signed for this tenant's path and judged on its answer.
+  if (out.ref && !out.ref.startsWith(`smartclub:${out.tenant}:`))
+    throw new Error(`--ref must be one of this tenant's refs (smartclub:${out.tenant}:…)`);
   return out as SmokeArgs;
 }
 
-export type SmokeVerdict = 'signed-ok' | 'auth-failed' | 'not-configured' | 'inconclusive';
+export type SmokeVerdict =
+  | 'signed-ok'
+  | 'auth-failed'
+  | 'sync-disabled'
+  | 'not-configured'
+  | 'inconclusive';
 
 export interface SmokeOutcome {
   verdict: SmokeVerdict;
@@ -65,12 +79,32 @@ export interface SmokeOutcome {
 export const SMOKE_EXIT: Record<SmokeVerdict, number> = {
   'signed-ok': 0,
   'auth-failed': 1,
+  'sync-disabled': 1,
   'not-configured': 1,
   inconclusive: 2,
 };
 
 /** Smart club's own code for a refused signature or secret (summary-correction.ts → the route). */
 const AUTH_CODES = new Set(['medicoach_auth_failed']);
+
+/**
+ * §9's business refusals of a prefill GET: medicoach reaches these only past its signature check.
+ * Any other code (a proxy's, a generic BAD_REQUEST, a 5xx's) proves nothing.
+ */
+const SIGNED_BUSINESS_CODES = new Set<MedicoachCorrectionErrorCode>([
+  'FIXTURE_NOT_FOUND',
+  'CORRECTION_WINDOW_CLOSED',
+  'NO_MC_TEAM',
+  'SCORER_DRAFT_OPEN',
+  'LIVE_BOOK_IN_PROGRESS',
+  'LIVE_BOOK_UNFINISHED',
+  'PLAYOFF_NO_SUPER_OVER',
+  'FIXTURE_RESULT_OVERRIDDEN',
+  'FIXTURE_SCORED_BY_OTHER_TEAM',
+  'CRICKET_SCORING_MODE_CONFLICT',
+  'CANNOT_LINK_SHADOW_MATCH',
+  'CRICKET_SUMMARY_DOWNSTREAM_PLAYED',
+]);
 
 /**
  * One answer from medicoach, judged. `code` is medicoach's error code when its body had one.
@@ -80,9 +114,16 @@ export function classifyAnswer(status: number, code: string | null): SmokeOutcom
   const detail = `HTTP ${status}${code ? ` ${code}` : ''}`;
   if (status === 401 || status === 403 || (code !== null && AUTH_CODES.has(code)))
     return { verdict: 'auth-failed', detail };
+  if (status === 503 && code === 'SYNC_DISABLED') return { verdict: 'sync-disabled', detail };
   if (status >= 200 && status < 300) return { verdict: 'signed-ok', detail };
-  // A coded refusal is medicoach judging the request itself: the signature passed to get there.
-  if (status >= 400 && status < 500 && code) return { verdict: 'signed-ok', detail };
+  // One of §9's own refusals is medicoach judging the request itself: the signature passed.
+  if (
+    status >= 400 &&
+    status < 500 &&
+    code &&
+    SIGNED_BUSINESS_CODES.has(code as MedicoachCorrectionErrorCode)
+  )
+    return { verdict: 'signed-ok', detail };
   return { verdict: 'inconclusive', detail };
 }
 
@@ -97,6 +138,9 @@ export function classifyCorrectionError(err: unknown): SmokeOutcome {
     case 'MedicoachCorrectionUnreachableError':
       return { verdict: 'inconclusive', detail: 'medicoach unreachable or timed out' };
     case 'MedicoachCorrectionUnavailableError':
+      // Medicoach's 503 SYNC_DISABLED comes in its generic envelope (`{ error: { code } }`), not
+      // a §9 body, so the client reports it as "answered HTTP 503" with no code: inconclusive
+      // here. Run without --ref (the /changes check reads the envelope) to tell it apart.
       // Technical text only (no body): "answered HTTP 502", "failed the §9 contract" …
       return { verdict: 'inconclusive', detail: e.message ?? 'unavailable' };
     case 'UnsafePathSegmentError':
@@ -106,9 +150,14 @@ export function classifyCorrectionError(err: unknown): SmokeOutcome {
   }
 }
 
-/** Medicoach's error code from a body, if it has one (the body itself is never printed). */
-function codeOf(body: unknown): string | null {
-  const c = (body as { code?: unknown } | null)?.code;
+/**
+ * Medicoach's error code from a body, if it has one (the body itself is never printed): a §9
+ * body's top-level `code`, or medicoach's generic envelope `{ error: { code } }` (its signature
+ * middleware's 503 SYNC_DISABLED). Pure.
+ */
+export function codeOf(body: unknown): string | null {
+  const b = body as { code?: unknown; error?: { code?: unknown } } | null;
+  const c = b?.code ?? (b?.error && typeof b.error === 'object' ? b.error.code : undefined);
   return typeof c === 'string' && c ? c : null;
 }
 
@@ -133,7 +182,8 @@ export async function runSmoke(
       return classifyCorrectionError(err);
     }
   }
-  const { changesPathAndQuery, signRequest } = await import('../src/medicoach-sync-contract.js');
+  const { ChangesResponseSchema, changesPathAndQuery, signRequest } =
+    await import('../src/medicoach-sync-contract.js');
   const since = new Date((deps.now ?? (() => new Date()))().getTime() - 3600_000).toISOString();
   const pq = changesPathAndQuery(args.tenant, since, 1);
   let res: Response;
@@ -150,11 +200,29 @@ export async function runSmoke(
     return { verdict: 'inconclusive', detail: 'medicoach unreachable or timed out' };
   }
   const body: unknown = await res.json().catch(() => null);
-  const out = classifyAnswer(res.status, res.ok ? null : codeOf(body));
-  return res.ok ? { ...out, detail: `${out.detail} §1 /changes` } : out;
+  if (!res.ok) return classifyAnswer(res.status, codeOf(body));
+  // A 2xx counts only if it is medicoach's §1 page for this tenant (as the puller checks it):
+  // anything else (a captive portal, a proxy's 200) proves nothing about the signature.
+  const parsed = ChangesResponseSchema.safeParse(body);
+  if (!parsed.success)
+    return { verdict: 'inconclusive', detail: `HTTP ${res.status}, not a §1 /changes page` };
+  if (parsed.data.tenant !== args.tenant)
+    return { verdict: 'inconclusive', detail: `HTTP ${res.status}, answered for another tenant` };
+  return { verdict: 'signed-ok', detail: `HTTP ${res.status} §1 /changes` };
 }
 
-export async function main(argv: string[]): Promise<number> {
+/** Where a setting came from: the env override, the stage's linked resource, or nowhere. Pure. */
+export function settingSource(
+  envName: string,
+  resourceName: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (env[envName] !== undefined) return `env ${envName}`;
+  if (env[`SST_RESOURCE_${resourceName}`]) return `linked resource ${resourceName}`;
+  return 'unset';
+}
+
+export async function main(argv: string[], deps: { fetch?: typeof fetch } = {}): Promise<number> {
   let args: SmokeArgs;
   try {
     args = parseSmokeArgs(argv);
@@ -167,12 +235,24 @@ export async function main(argv: string[]): Promise<number> {
     console.error(`REFUSED: --stage=${args.stage} but sst shell stage is ${actual ?? '(none)'}`);
     return 1;
   }
-  const out = await runSmoke(args, { url: medicoachSyncUrl(), secret: medicoachSyncSecret() });
+  const out = await runSmoke(args, {
+    url: medicoachSyncUrl(),
+    secret: medicoachSyncSecret(),
+    fetch: deps.fetch,
+  });
   const what = args.ref ? '§9 prefill' : '§1 /changes';
   console.log(`medicoach signing smoke (${args.stage}, ${args.tenant}, ${what}): ${out.verdict}`);
   console.log(`  ${out.detail}`);
+  // Where they came from, never what they are: an env override shadowing the linked secret is
+  // the usual cause of a stage that signs wrong.
+  console.log(
+    `  url from ${settingSource('MEDICOACH_SYNC_URL', 'MedicoachSyncUrl')}; ` +
+      `secret from ${settingSource('MEDICOACH_SYNC_SECRET', 'MedicoachSyncSecret')}`,
+  );
   if (out.verdict === 'auth-failed')
     console.log('  Medicoach refused the signature: check MedicoachSyncSecret on both sides.');
+  if (out.verdict === 'sync-disabled')
+    console.log("  Medicoach has no Smart Club sync secret on this stage: set medicoach's side.");
   return SMOKE_EXIT[out.verdict];
 }
 
