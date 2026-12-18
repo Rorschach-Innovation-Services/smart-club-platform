@@ -395,6 +395,101 @@ describe('stored result view', () => {
       'https://live.medicoach.co.za/m/1',
     );
   });
+
+  const stored = {
+    seriesId: 's1',
+    fixtureId: 'f1',
+    ref: 'smartclub:t:fixture:s1:f1',
+    orderAt: '2026-10-03T00:00:00.000Z',
+    recordedAt: '2026-10-03T00:00:00.000Z',
+    storedAt: '2026-10-03T00:00:00.000Z',
+    summary: 'Match abandoned',
+  };
+
+  test('a no-result keeps the innings scores medicoach sent, for display; it still reads as a no-result', async () => {
+    const { toResultView } = await import('../src/medicoach-sync/series-results.js');
+    const view = toResultView({
+      ...stored,
+      homeScore: '6/0 (1)',
+      awayScore: null,
+      winner: 'none',
+      method: 'abandoned',
+      noResult: true,
+    })!;
+    assert.equal(view.homeScore, '6/0 (1)');
+    assert.equal(view.awayScore, null);
+    assert.equal(view.noResult, true);
+    assert.equal(view.winner, 'none');
+  });
+
+  // A confirmation names the stamp it checked, so a newer version reads changed since
+  // confirmed. For scores arriving on a no-result the puller carries the confirmation to the
+  // new stamp (repo.putNoResultScoresCarryingConfirmation), so it stays current; any other
+  // newer version (an outcome or summary change) is not carried and still flips.
+  test('a no-result confirmation carried to the new stamp stays current; one left behind flips', async () => {
+    const { toResultView } = await import('../src/medicoach-sync/series-results.js');
+    const noResult = {
+      ...stored,
+      homeScore: null,
+      awayScore: null,
+      winner: 'none' as const,
+      method: 'abandoned',
+      noResult: true,
+    };
+    const conf = {
+      seriesId: 's1',
+      fixtureId: 'f1',
+      recordedAt: stored.recordedAt,
+      confirmedAt: '2026-10-03T10:05:00.000Z',
+      confirmedBy: 'sub-1',
+      note: 'Corrected in Smart Club',
+      correctedAt: '2026-10-03T10:00:00.000Z',
+    };
+    const NEW = '2026-10-05T08:00:00.000Z';
+    const withScores = { ...noResult, homeScore: '6/0 (1)', recordedAt: NEW };
+    const carried = toResultView(withScores, { ...conf, recordedAt: NEW })!;
+    assert.equal(carried.changedSinceConfirmed, false);
+    assert.equal(carried.homeScore, '6/0 (1)');
+    assert.deepEqual(carried.confirmation?.corrected, { at: '2026-10-03T10:00:00.000Z' });
+    assert.equal(carried.confirmation?.note, 'Corrected in Smart Club');
+    const leftBehind = toResultView(withScores, conf)!;
+    assert.equal(leftBehind.changedSinceConfirmed, true);
+    assert.equal(leftBehind.confirmation, null);
+  });
+
+  test('a confirmation made by a correction reads as one (corrected.at); an ordinary one does not', async () => {
+    const { toResultView } = await import('../src/medicoach-sync/series-results.js');
+    const conf = {
+      seriesId: 's1',
+      fixtureId: 'f1',
+      recordedAt: stored.recordedAt,
+      confirmedAt: '2026-10-03T10:05:00.000Z',
+      confirmedBy: 'sub-1',
+    };
+    const users = new Map([['sub-1', { email: 'thandi@example.org' }]]);
+    // Written by correction-confirm.ts now: when the correction was made.
+    const corrected = toResultView(
+      stored,
+      { ...conf, note: 'Corrected in Smart Club', correctedAt: '2026-10-03T10:00:00.000Z' },
+      users,
+    )!.confirmation!;
+    assert.deepEqual(corrected.corrected, { at: '2026-10-03T10:00:00.000Z' });
+    assert.equal(corrected.confirmedByLabel, 'thandi@example.org');
+    // A row written before `correctedAt` existed: the note says so; the confirmation's time.
+    const legacy = toResultView(stored, { ...conf, note: 'Corrected in Smart Club' }, users)!;
+    assert.deepEqual(legacy.confirmation!.corrected, { at: '2026-10-03T10:05:00.000Z' });
+    // The office's own check: no `corrected` key at all (additive).
+    const plain = toResultView(stored, { ...conf, note: 'checked the book' }, users)!;
+    assert.equal('corrected' in plain.confirmation!, false);
+    // A correction of an EARLIER result is not this result's confirmation.
+    const changed = toResultView(
+      { ...stored, recordedAt: '2026-10-04T00:00:00.000Z' },
+      { ...conf, correctedAt: '2026-10-03T10:00:00.000Z' },
+      users,
+    )!;
+    assert.equal(changed.confirmation, null);
+    assert.equal(changed.changedSinceConfirmed, true);
+  });
 });
 
 describe('result play block (ground time and balls)', () => {

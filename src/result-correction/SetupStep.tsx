@@ -239,7 +239,12 @@ export function SetupStep({
     <div className="rc-stack" data-testid="rc-setup">
       <section className="rc-block">
         <SectionTitle n={1} title="Who batted first?" />
-        <div className="rc-choice-row" role="group" aria-label="Who batted first?">
+        <div
+          className="rc-choice-row"
+          role="group"
+          aria-label="Who batted first?"
+          data-rc-focus="setup:batted-first"
+        >
           {(['us', 'them'] as const).map((side) => (
             <button
               key={side}
@@ -343,7 +348,11 @@ export function SetupStep({
         </div>
         <p className="rc-muted rc-small">A side is all out at {draft.format.maxWickets} wickets.</p>
         {askReason && (
-          <fieldset className="rc-reason" data-testid="rc-overs-reason">
+          <fieldset
+            className="rc-reason"
+            data-testid="rc-overs-reason"
+            data-rc-focus="setup:overs-reason"
+          >
             <legend>
               {SHORTER_GAME_QUESTION}
               {reasonRequired && <span aria-hidden="true"> *</span>}

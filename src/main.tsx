@@ -4,7 +4,12 @@ import { awaitingCarryNotice } from './medicoachAwaitingCarry';
 import { useState as useStateApp, useMemo as useMemoApp, useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 import type { ResultCorrectionSubmitBody, Scorer, Umpire } from './types';
-import { CORRECTION_POLL_DELAYS_MS, pollUntil, resultReached } from './result-correction/poll';
+import {
+  overlayPendingCorrections,
+  reconcileCorrection,
+  type PendingCorrections,
+} from './result-correction/optimistic';
+import { useSettledCorrections } from './result-correction/useSettledCorrections';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -1134,6 +1139,8 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                   clubs,
                   users,
                   allSeries,
+                  seriesData: seriesQuery.data,
+                  seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
                   allCalendars,
@@ -1206,6 +1213,8 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
                 {...{
                   clubs,
                   allSeries,
+                  seriesData: seriesQuery.data,
+                  seriesUpdatedAt: seriesQuery.dataUpdatedAt,
                   allLeagues,
                   allDistricts,
                   allCalendars,
@@ -1294,6 +1303,11 @@ function Shell({
   clubs,
   users = [],
   allSeries,
+  // When GET /series last succeeded (the query's dataUpdatedAt): settles corrections whose
+  // result arrived while their own refetch failed.
+  seriesUpdatedAt = 0,
+  // GET /series's data as the query holds it (undefined while none), for settling corrections.
+  seriesData = undefined,
   allLeagues,
   allDistricts = DISTRICTS,
   allCalendars = [],
@@ -1591,60 +1605,78 @@ function Shell({
   const [correctionsAwaitingSync, setCorrectionsAwaitingSync] = useStateApp<Record<string, string>>(
     {},
   );
+  // Corrections medicoach accepted whose result smart club may not hold yet: laid over the
+  // series on the Fixtures hub (result-correction/optimistic.ts), so no refetch meanwhile can
+  // show the old result. Each goes once the data holds it, the poll gives up, or the session ends.
+  const [pendingCorrections, setPendingCorrections] = useStateApp<PendingCorrections>({});
   useEffect(() => {
     const ctrl = new AbortController();
     correctionPollAbort.current = ctrl;
     setCorrectionsAwaitingSync({});
+    setPendingCorrections({});
     return () => ctrl.abort();
-  }, [hostTenantId, userEmail, setCorrectionsAwaitingSync]);
+  }, [hostTenantId, userEmail, setCorrectionsAwaitingSync, setPendingCorrections]);
+  const seriesWithCorrections = useMemoApp(
+    () => overlayPendingCorrections(allSeries, pendingCorrections),
+    [allSeries, pendingCorrections],
+  );
+  // Settled against the query's own data (undefined while there is none), never `allSeries`'
+  // `?? []`: an empty stand-in would prune every pending correction as "left the series".
+  useSettledCorrections(seriesData, pendingCorrections, setPendingCorrections, seriesUpdatedAt);
   // "Sync now" from a Results card: the medicoach page's pull, then the series refetched.
   async function syncNowForResults() {
     const r = await api.medicoachSyncNow();
     await invalidate(qk.series());
     return r;
   }
-  // Result correction (contract §9): the dialog shows refusals itself. On success the API has
-  // queued a sync run; poll the fixture's result alone (3, 6, 12, 24 s apart: 45 s in all)
-  // until it carries the result medicoach stamped, then refetch the series ONCE, so the
-  // Results tab shows the correction without a reload or a refetch of every series per tick.
+  // Result correction (contract §9): the dialog shows refusals itself. On success the corrected
+  // result is laid over the card at once (confirmed for this admin, as the API will show it),
+  // while the API's queued sync run brings it back: `reconcileCorrection` polls the fixture's
+  // result alone (3, 6, 12, 24 s apart: 45 s in all), then refetches the series once. If it is
+  // not back by then, the stand-in goes and the card says "Saved in Medicoach" with Sync now.
   async function submitResultCorrection(
     seriesId: string,
     fixtureId: string,
     body: ResultCorrectionSubmitBody,
   ) {
+    // Captured BEFORE the request: a sign-out or tenant switch while it is in flight aborts it,
+    // so a late answer never lays a stand-in over another session's data.
+    const signal = correctionPollAbort.current.signal;
     const res = await api.submitResultCorrection(seriesId, fixtureId, body);
     invalidate(qk.audit());
     // The API keeps the name given as the admin's displayName: prefill it next time.
     invalidate(qk.me());
-    const expected = res.corrected.result?.recordedAt;
-    const key = `${seriesId}:${fixtureId}`;
-    setCorrectionsAwaitingSync((m) => {
-      if (!(key in m)) return m;
-      const next = { ...m };
-      delete next[key];
-      return next;
+    const omit =
+      (k: string) =>
+      <T,>(m: Record<string, T>) => {
+        if (!(k in m)) return m;
+        const next = { ...m };
+        delete next[k];
+        return next;
+      };
+    void reconcileCorrection({
+      seriesId,
+      fixtureId,
+      res,
+      by: { label: userEmail || 'Admin', at: new Date().toISOString() },
+      cancelSeries: () => queryClient.cancelQueries({ queryKey: qk.series() }),
+      refetchSeries: () => invalidate(qk.series()),
+      getStamp: async () => (await api.getFixtureResultStamp(seriesId, fixtureId))?.recordedAt,
+      addPending: (k, p) => setPendingCorrections((m) => ({ ...m, [k]: p })),
+      dropPending: (k, recordedAt) =>
+        setPendingCorrections((m) => (m[k]?.corrected.recordedAt === recordedAt ? omit(k)(m) : m)),
+      // After `cancelSeries` (reconcile): no fetch begun before this stamp can still land, so
+      // the next `dataUpdatedAt` past it is from a fetch that started after the result stored.
+      markArrived: (k, recordedAt) =>
+        setPendingCorrections((m) =>
+          m[k]?.corrected.recordedAt === recordedAt
+            ? { ...m, [k]: { ...m[k], arrivedAt: Date.now() } }
+            : m,
+        ),
+      markAwaiting: (k, expected) => setCorrectionsAwaitingSync((m) => ({ ...m, [k]: expected })),
+      clearAwaiting: (k) => setCorrectionsAwaitingSync(omit(k)),
+      signal,
     });
-    // Captured now: a later sign-out, tenant switch or unmount aborts this poll.
-    const signal = correctionPollAbort.current.signal;
-    void (async () => {
-      // Medicoach would report no result (e.g. a cleared card): nothing to wait for.
-      if (!expected) return void invalidate(qk.series());
-      const arrived = await pollUntil(
-        async () =>
-          // The stamped result, or a later one (a scorer saved since): either way the card
-          // no longer shows the result the correction replaced.
-          resultReached(
-            (await api.getFixtureResultStamp(seriesId, fixtureId))?.recordedAt,
-            expected,
-          ),
-        { delaysMs: CORRECTION_POLL_DELAYS_MS, timeoutMs: 45_000, signal },
-      );
-      if (signal.aborted) return;
-      if (arrived) await invalidate(qk.series());
-      // Not back yet: say so on the card (with "Sync now") rather than leave the old result
-      // looking current.
-      else setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
-    })();
     return res;
   }
   function unconfirmResult(seriesId: string, fixtureId: string) {
@@ -3170,7 +3202,8 @@ function Shell({
             leaguesCatalogue={leaguesCatalogue(true)}
             onCompetitionsChanged={() => invalidate(qk.series())}
             clubs={clubs}
-            allSeries={allSeries}
+            // With any correction still syncing back laid over its card.
+            allSeries={seriesWithCorrections}
             onUpdateSeries={updateSeries}
             onDeleteSeries={deleteSeries}
             onDuplicateSeries={duplicateSeries}

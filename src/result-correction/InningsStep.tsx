@@ -120,16 +120,19 @@ function Block({
   title,
   aside,
   testId,
+  focusKey,
   children,
 }: {
   n: number;
   title: string;
   aside?: React.ReactNode;
   testId: string;
+  /** `innings-<i>:<block>`: where a blocker about this block takes focus. */
+  focusKey: string;
   children: React.ReactNode;
 }) {
   return (
-    <section className="rc-block" data-testid={testId} aria-label={title}>
+    <section className="rc-block" data-testid={testId} aria-label={title} data-rc-focus={focusKey}>
       <div className="rc-block-head">
         <h3 className="rc-section-h">
           <span className="rc-step-n" aria-hidden="true">
@@ -201,11 +204,25 @@ export function InningsStep({
   const e = inn.extras;
   const totalDerived = deriveExtrasTotal(e) !== undefined;
   const fow = inn.fallOfWickets ?? [];
+  // The card's arithmetic, spelled out beside each card (presentation only: the balance checks
+  // are medicoach's): batters + extras, and bowlers + byes and leg byes, each = what they make.
+  const extrasTotal = e.total ?? deriveExtrasTotal(e);
+  const battingSum =
+    extrasTotal === undefined
+      ? `Batters ${batterTotal} + extras –`
+      : `Batters ${batterTotal} + extras ${extrasTotal} = ${batterTotal + extrasTotal}`;
+  const byesLegByes = (e.byes ?? 0) + (e.legByes ?? 0);
+  const bowlingSum = `Bowlers ${bowlerRuns} + byes/leg byes ${byesLegByes} = ${bowlerRuns + byesLegByes}`;
   const tag = i === 0 ? '1st innings' : '2nd innings';
 
   return (
     <div className="rc-stack" data-testid={`rc-innings-${i}`}>
-      <Block n={1} title="Innings total" testId={`rc-block-total-${i}`}>
+      <Block
+        n={1}
+        title="Innings total"
+        testId={`rc-block-total-${i}`}
+        focusKey={`innings-${i}:total`}
+      >
         <div className="rc-grid4">
           <CountInput
             label="Runs"
@@ -276,8 +293,9 @@ export function InningsStep({
       <Block
         n={2}
         title="Batting card in batting order"
-        aside={`${batterTotal} card total`}
+        aside={battingSum}
         testId={`rc-block-batting-${i}`}
+        focusKey={`innings-${i}:batting`}
       >
         <div className="rc-table-wrap">
           <table className="rc-table rc-batting">
@@ -471,8 +489,9 @@ export function InningsStep({
       <Block
         n={3}
         title="Bowling card in order of first use"
-        aside={`${bowlerRuns} card total`}
+        aside={bowlingSum}
         testId={`rc-block-bowling-${i}`}
+        focusKey={`innings-${i}:bowling`}
       >
         <div className="rc-table-wrap">
           <table className="rc-table rc-bowling">
@@ -600,6 +619,7 @@ export function InningsStep({
           title="Extras"
           aside={`Total ${e.total ?? '–'}`}
           testId={`rc-block-extras-${i}`}
+          focusKey={`innings-${i}:extras`}
         >
           <div className="rc-grid6">
             <CountInput
@@ -651,7 +671,13 @@ export function InningsStep({
           )}
         </Block>
 
-        <Block n={5} title="Fall of wickets" aside="optional" testId={`rc-block-fow-${i}`}>
+        <Block
+          n={5}
+          title="Fall of wickets"
+          aside="optional"
+          testId={`rc-block-fow-${i}`}
+          focusKey={`innings-${i}:fall-of-wickets`}
+        >
           {fow.length === 0 && <p className="rc-muted rc-small">Not recorded</p>}
           {fow.map((w, j) => (
             <div key={j} className="rc-fow-row">

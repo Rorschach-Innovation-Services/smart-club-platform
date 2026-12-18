@@ -110,6 +110,62 @@ describe('all out', () => {
 });
 
 describe('computeStandings', () => {
+  it('a no-result or abandoned game that carries innings scores stays a no-result: same points, same NRR', () => {
+    // Medicoach may send the scores of a game called off part-way ("6/0 (1)") for display.
+    // Standings must read it exactly as the same game without scores: N for both, no bonus,
+    // and kept out of the net run rate.
+    const played = [
+      fx('f1', 'A', 'B', { homeScore: '160/5 (20)', awayScore: '140/8 (20)', winner: 'home' }),
+      fx('f2', 'C', 'D', { homeScore: '120/9 (20)', awayScore: '121/2 (15)', winner: 'away' }),
+    ];
+    const calledOff = (scored: boolean) => [
+      fx('f3', 'A', 'C', {
+        homeScore: scored ? '6/0 (1)' : null,
+        awayScore: scored ? '0/0 (0)' : null,
+        winner: 'none',
+        method: 'no-result',
+        noResult: true,
+      }),
+      fx('f4', 'B', 'D', {
+        homeScore: scored ? '88/2 (10)' : null,
+        awayScore: scored ? '12/3 (3)' : null,
+        winner: 'none',
+        method: 'abandoned',
+        noResult: true,
+      }),
+    ];
+    const points: PointsRules = {
+      win: 4,
+      tie: 2,
+      noResult: 2,
+      loss: 0,
+      bonus: { minRunRateRatio: 1.25, points: 1 },
+    };
+    const table = (scored: boolean) =>
+      computeStandings({
+        teams,
+        maxOvers: 20,
+        points,
+        fixtures: [...played, ...calledOff(scored)],
+      });
+    const withScores = table(true);
+    expect(withScores).toEqual(table(false));
+    expect(withScores.map((r) => [r.teamId, r.played, r.noResult, r.form.at(-1)])).toEqual(
+      expect.arrayContaining([
+        ['A', 2, 1, 'N'],
+        ['B', 2, 1, 'N'],
+        ['C', 2, 1, 'N'],
+        ['D', 2, 1, 'N'],
+      ]),
+    );
+    // Only the two decided games are in the run rate: A's is 160/20 − 140/20 = 1.
+    expect(withScores.find((r) => r.teamId === 'A')?.nrr).toBe(1);
+    expect(withScores.find((r) => r.teamId === 'A')).toMatchObject({
+      runsFor: 160,
+      ballsFaced: 120,
+    });
+  });
+
   it('awards points, counts W/L/T/NR, ranks on points then net run rate', () => {
     const rows = computeStandings({
       teams,

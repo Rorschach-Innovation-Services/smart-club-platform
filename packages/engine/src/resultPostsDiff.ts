@@ -17,6 +17,16 @@
  * line has no slide ids). Fingerprints stored before this rule hash those fields too, so their
  * results slides read as changed once (a one-time hash mismatch) until the next download.
  *
+ * One drawn change is deliberately NOT notify-worthy: a no-result's (or an abandoned match's)
+ * side gaining a score it did not have (null → a score). Medicoach once sent no-results without
+ * their innings scores and may send them later; those scores decide nothing (no winner, no
+ * points, no NRR). So each slide also carries a QUIET hash `q` (the drawn content with such
+ * cards' scores blanked), a slide whose normal hash differs but whose quiet hash matches is
+ * unchanged, and no score/overs line is written for a quiet card side whose stored score was
+ * null. The slide's normal hash `h` is exactly what was always hashed, so a fingerprint stored
+ * before `q` existed still matches unchanged content; it compares `h` alone, so a weekend
+ * downloaded before then whose no-result later gains scores reads as changed once.
+ *
  * Pure and synchronous (no node:crypto) so the SPA and the API share it. The hash is cyrb53
  * run with two seeds (≈106 bits, 28 hex chars): change detection, not security.
  */
@@ -80,6 +90,12 @@ export interface FingerprintLog {
 export interface FingerprintSlide {
   /** Hash of the slide's content (its position `index` excluded). */
   h: string;
+  /**
+   * The same with every quiet card's (no-result / abandoned) scores blanked: a slide whose `h`
+   * differs but whose `q` matches changed only by such a card gaining scores. Absent from
+   * fingerprints stored before it existed (those compare `h` alone).
+   */
+  q?: string;
   /** "Premier League · Results · Group 1" — a slide title, never a player. */
   t: string;
 }
@@ -215,10 +231,17 @@ function slideRefs(posts: WeekendPosts) {
 }
 
 /**
+ * A no-result's (or an abandoned match's) innings scores decide nothing (no winner, no log
+ * points, no NRR): a side gaining one is drawn but not notify-worthy (see the header). Pure.
+ */
+const quietStatus = (status: CardStatus) => status === 'no-result' || status === 'abandoned';
+
+/**
  * A slide's content as drawn: a results card's office confirmation, source, summary and bonus
  * verdict are not on the slide (templates: src/result-posts/templates/), so they don't count.
+ * `quiet`: also blank every quiet card's scores and what is read off them (the `q` hash).
  */
-function drawnContent(s: WeekendPosts['slides'][number]): unknown {
+function drawnContent(s: WeekendPosts['slides'][number], quiet = false): unknown {
   const { index: _index, ...content } = s;
   if (content.kind !== 'results') return content;
   return {
@@ -231,7 +254,21 @@ function drawnContent(s: WeekendPosts['slides'][number]): unknown {
         summary: _summary,
         bonus: _bonus,
         ...drawn
-      }) => drawn,
+      }) =>
+        quiet && quietStatus(drawn.status)
+          ? {
+              ...drawn,
+              sides: drawn.sides.map((side) => ({
+                ...side,
+                score: null,
+                overs: null,
+                runs: null,
+                wickets: null,
+                balls: null,
+                allOut: false,
+              })),
+            }
+          : drawn,
     ),
   };
 }
@@ -252,7 +289,11 @@ export function fingerprintPosts(posts: WeekendPosts): PostsFingerprint {
   const refs = slideRefs(posts);
   const slides: Record<string, FingerprintSlide> = {};
   for (const s of posts.slides)
-    slides[s.id] = { h: postsHash(canonical(drawnContent(s))), t: slideTitle(s) };
+    slides[s.id] = {
+      h: postsHash(canonical(drawnContent(s))),
+      q: postsHash(canonical(drawnContent(s, true))),
+      t: slideTitle(s),
+    };
   const cards: Record<string, FingerprintCard> = {};
   const logs: Record<string, FingerprintLog> = {};
   for (const l of posts.leagues)
@@ -348,7 +389,14 @@ export function isPostsFingerprint(x: unknown): x is PostsFingerprint {
   if (!isObj(x) || x.v !== POSTS_FINGERPRINT_VERSION) return false;
   if (typeof x.from !== 'string' || !ISO_DATE.test(x.from)) return false;
   if (typeof x.to !== 'string' || !ISO_DATE.test(x.to)) return false;
-  if (!isRecordOf(x.slides, L.maxSlides, (s) => isHash(s.h) && isText(s.t))) return false;
+  if (
+    !isRecordOf(
+      x.slides,
+      L.maxSlides,
+      (s) => isHash(s.h) && (s.q === undefined || isHash(s.q)) && isText(s.t),
+    )
+  )
+    return false;
   if (
     !isRecordOf(
       x.cards,
@@ -447,9 +495,15 @@ export function diffPosts(fp: PostsFingerprint, current: WeekendPosts): PostsDif
 
   // Slides whose content differs from the download. A card's own results slide always counts
   // for its change; a round-up / performances slide only when it really changed.
-  const changedSlides = current.slides
-    .filter((s) => fp.slides[s.id]?.h !== now.slides[s.id].h)
-    .map((s) => s.id);
+  // A slide that differs only by quiet cards gaining scores (equal `q`) is unchanged; a
+  // fingerprint without `q` (stored before it) compares `h` alone.
+  const slideChanged = (id: string) => {
+    const was = fp.slides[id];
+    const cur = now.slides[id];
+    if (was?.h === cur.h) return false;
+    return !(was?.q !== undefined && was.q === cur.q);
+  };
+  const changedSlides = current.slides.filter((s) => slideChanged(s.id)).map((s) => s.id);
   const changedSet = new Set(changedSlides);
   const cardSlides = (ids: string[]) =>
     ids.filter((id) => id.startsWith('results:') || changedSet.has(id));
@@ -492,7 +546,15 @@ export function diffPosts(fp: PostsFingerprint, current: WeekendPosts): PostsDif
       const curSide = cur.sides[i];
       const old = was.sides.find((s) => s.id === curSide.id) ?? was.sides[i];
       const k = `card:${key}:${curSide.id}`;
-      if (old.score !== curSide.score)
+      // A quiet card (no-result / abandoned, before and now) gaining a score it lacked: not a
+      // change worth a notice (header). Its value changing or going is still one.
+      const gainedQuietScore =
+        old.score === null && quietStatus(was.status) && quietStatus(c.status);
+      // The status line already says what happened; "score 120/4 → no score" beside it misleads.
+      const lostWithStatus = was.status !== c.status && curSide.score === null;
+      if (gainedQuietScore || lostWithStatus) {
+        /* no score/overs line */
+      } else if (old.score !== curSide.score)
         push(
           `${k}:score`,
           'score',

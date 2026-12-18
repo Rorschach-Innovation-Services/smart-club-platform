@@ -259,7 +259,12 @@ const resultOf = async (fixtureId: string) => {
   return all.find((s) => s.id === 's-cor')!.fixtures.find((f) => f.id === fixtureId)!.result as
     | {
         summary: string;
-        confirmation: { confirmedBy: string; confirmedByLabel: string; note?: string } | null;
+        confirmation: {
+          confirmedBy: string;
+          confirmedByLabel: string;
+          note?: string;
+          corrected?: { at: string };
+        } | null;
         changedSinceConfirmed: boolean;
       }
     | undefined;
@@ -715,6 +720,11 @@ describe('submitting a correction', () => {
     // Confirmed by the admin's opaque id, never their email (ADR 0027).
     assert.equal(r.confirmation?.confirmedBy, 'sub-admin');
     assert.equal(r.confirmation?.note, confirmMod.CORRECTION_CONFIRM_NOTE);
+    // GET /series says it was a correction, timed when the correction was made (the card
+    // reads "Corrected by …").
+    const pendingRow = await repo.getPendingCorrection(T, 's-cor', 'f1');
+    assert.ok(pendingRow?.correctedAt);
+    assert.deepEqual(r.confirmation?.corrected, { at: pendingRow.correctedAt });
     assert.equal(r.changedSinceConfirmed, false);
     // A later result from medicoach (somebody else's change) reads as changed again.
     await pull('f1', '2026-12-14T11:00:00.000Z', 'Beta CC won by 3 runs');

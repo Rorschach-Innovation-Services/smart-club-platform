@@ -186,7 +186,7 @@ last day. Source: `packages/engine/src/resultPostsDiff.ts` (`fingerprintPosts`, 
 ```ts
 {
   v: 1; from; to;
-  slides: { [slideId]: { h: hash, t: 'Premier League · Results · Group 1' } }; // content hash; `index` excluded
+  slides: { [slideId]: { h: hash, q?: hash, t: 'Premier League · Results · Group 1' } }; // content hash; `index` excluded; q: quiet hash
   cards:  { [`${seriesId}:${fixtureId}`]: {
     label: 'Delta v Chatsworth United', status,
     sides: [{ id: teamId, name, score, overs, bat: hash | null, bowl: hash | null }, …],
@@ -207,6 +207,15 @@ last day. Source: `packages/engine/src/resultPostsDiff.ts` (`fingerprintPosts`, 
   left out of the slide hash: an office confirmation alone changes no slide. (Fingerprints
   stored before this rule hashed them, so their results slides read as changed once, until the
   next download.)
+- **A no-result gaining scores is not a change.** A no-result's or abandoned match's side
+  gaining a score it lacked (null → a score) is drawn, but deliberately not notify-worthy: those
+  scores decide nothing (no winner, no points, no NRR), and medicoach once sent no-results
+  without them. Each slide also carries `q`, its hash with every such card's scores (and what is
+  read off them) blanked; a slide whose `h` differs but whose `q` matches is unchanged, and no
+  `score`/`overs` line is written for such a side. A score that changes or goes still is one,
+  and so is any status change. `h` is exactly what it always was, so a fingerprint stored before
+  `q` existed still matches unchanged content; it compares `h` alone, so a weekend downloaded
+  before then whose no-result later gains scores reads as changed once.
 - **Limits** (`POSTS_FINGERPRINT_LIMITS`, enforced by `isPostsFingerprint`): at most 256 KiB
   once serialised (UTF-8 JSON), 300 slides, 600 cards and 200 logs. Every label, title, score
   and id is at most 200 characters, and a card or log lists at most 20 slide ids. These caps
@@ -231,6 +240,8 @@ equal to `text` for every other kind). Only `stored` lines are ever persisted:
 | `slide-changed` / `slide-added` / `slide-removed`            | `Weekend round-up · Log leaders: slide updated` (only when no line above explains it) |
 
 - Sides are matched by team, so a batting order that only became known later doesn't count as a change.
+- A status change carries no "score … → no score" line for the scores it took away: the status
+  line says what happened.
 - A new player name appears only from the **current** data ("now …"), and only in `text`. The
   fingerprint has no names to show.
 - `confirmed` / `unconfirmed` lines touch no slide (`slideIds: []`): the confirmation isn't drawn.

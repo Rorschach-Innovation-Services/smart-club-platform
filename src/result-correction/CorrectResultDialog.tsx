@@ -17,6 +17,13 @@
  * `displayName`): medicoach records it as who made the correction, and the API keeps it on the
  * profile for next time.
  *
+ * "Was" is the result smart club holds (`recordedSummary`); only when it holds none does the
+ * review fall back to medicoach's current result, labelled "Was (in Medicoach)".
+ *
+ * A refusal that resending cannot fix (a stale prefill, a used key, a closed window …) holds
+ * Confirm until the admin acts on it ("Reload latest", "Load the latest"): editing the card does
+ * not clear it, since the resend would be refused the same way.
+ *
  * Robustness: every edit runs its updater at once (with the event still alive) on the current
  * draft; an updater that throws leaves the draft as it was and says so in the dialog. A step that
  * fails to render is caught by its own boundary, so the draft (held here) survives; anything
@@ -54,6 +61,7 @@ import {
 import {
   LIVE_UNFINISHED_TEXT,
   UNDATED,
+  blocksConfirm,
   explainCorrectionError,
   liveInProgressText,
   type CorrectionErrorView,
@@ -96,6 +104,12 @@ export interface CorrectResultDialogProps {
   onCorrected: (res: ResultCorrectionResponse, summary: string | null) => void;
   /** The admin's saved `displayName` (from /me): prefills "Your name". */
   defaultActorName?: string;
+  /**
+   * The result smart club holds for the fixture (its stored summary line), for the review's
+   * "Was". Null/absent: smart club holds none, so medicoach's current result is shown instead,
+   * labelled as medicoach's.
+   */
+  recordedSummary?: string | null;
   /**
    * `enter`: the fixture has no result yet ("Result missing"), so the dialog is titled "Enter
    * result"; `correct` (the default): "Correct result". The editor is the same.
@@ -159,6 +173,16 @@ function scoreLine(draft: SummaryDraftCard, i: number): string {
   return `${score}${ov}`;
 }
 
+/**
+ * The field a blocker is about (`data-rc-focus` on the steps): the innings block it names, the
+ * Result step's "How it was decided", or Setup's own question. Null: just the step.
+ */
+export function blockerField(b: Pick<SummaryConfirmBlocker, 'id' | 'step' | 'block'>) {
+  if (b.step === 'result') return 'result:method';
+  if (b.step === 'setup') return b.id.startsWith('setup:') ? b.id : null;
+  return b.block ? `${b.step}:${b.block}` : null;
+}
+
 export function CorrectResultDialog({
   seriesId,
   fixtureId,
@@ -169,6 +193,7 @@ export function CorrectResultDialog({
   onClose,
   onCorrected,
   defaultActorName,
+  recordedSummary,
   mode = 'correct',
   stash,
 }: CorrectResultDialogProps) {
@@ -224,6 +249,25 @@ export function CorrectResultDialog({
   const reviewHeadingRef = useRef<HTMLHeadingElement>(null);
   const stepHeadingRef = useRef<HTMLHeadingElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
+  // A blocker or check picked from the list: the field (`data-rc-focus`) to take focus once its
+  // step has rendered.
+  const [focusField, setFocusField] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusField) return;
+    const target = bodyRef.current?.querySelector<HTMLElement>(`[data-rc-focus="${focusField}"]`);
+    setFocusField(null);
+    if (!target) return void stepHeadingRef.current?.focus();
+    const control =
+      target.querySelector<HTMLElement>('[aria-invalid="true"]:not(:disabled)') ??
+      (target.matches('input, select, textarea, button')
+        ? target
+        : target.querySelector<HTMLElement>(
+            'input:not(:disabled):not([readonly]), select:not(:disabled), textarea:not(:disabled), button:not(:disabled)',
+          ));
+    (control ?? target).focus();
+    (control ?? target).scrollIntoView?.({ block: 'center' });
+  }, [focusField]);
   useEffect(() => {
     if (!focusTo) return;
     (focusTo === 'review'
@@ -239,20 +283,31 @@ export function CorrectResultDialog({
     setFocusTo(null);
   }, [focusTo]);
 
-  async function fetchPrefill(discardStash = false) {
+  /**
+   * Load (or reload) medicoach's prefill. `discardStash`: start from medicoach's card ("Reload
+   * latest", "Load the latest"); the admin's draft is dropped only once the reload succeeded.
+   * `keepDraft`: keep the card on screen as edited ("Check again"). A reload that fails says so
+   * in the error box, keeping whatever hold the refusal it answers had.
+   */
+  async function fetchPrefill(discardStash = false, keepDraft = false) {
     setLoading(true);
     setLoadErr(null);
-    if (discardStash && stash) stash.current = null;
-    if (discardStash) setUnfinishedHold(false);
+    const reloading = !!prefill;
     try {
       const p = await load(seriesId, fixtureId);
       const d = normalizeSummaryDraft(p.draft as SummaryDraftCard);
-      const resumed = stash?.current ?? null;
+      if (discardStash) {
+        if (stash) stash.current = null;
+        setUnfinishedHold(false);
+      }
+      const resumed = discardStash
+        ? null
+        : ((keepDraft ? draftRef.current : null) ?? stash?.current ?? null);
       setPrefill(p);
       setInitial(d);
       setDraft(resumed ?? d);
       draftRef.current = resumed ?? d;
-      setStep((resumed ?? d).battedFirst ? 'innings-0' : 'setup');
+      if (!keepDraft) setStep((resumed ?? d).battedFirst ? 'innings-0' : 'setup');
       setReviewing(false);
       setErr(null);
       setEditErr(false);
@@ -261,7 +316,23 @@ export function CorrectResultDialog({
       setReplaceLive(false);
       setLiveHold(null);
     } catch (e) {
-      setLoadErr(explainCorrectionError(e));
+      const view = explainCorrectionError(e);
+      if (!reloading) setLoadErr(view);
+      // The editor is up: say the reload failed in its error box, keeping the buttons and the
+      // hold of the refusal it was answering (a stale card is still stale).
+      else {
+        setAskReload(false);
+        setErr((prev) => ({
+          ...view,
+          text: `Couldn't load Medicoach's latest card: ${view.text}`,
+          reload: prev?.reload ?? view.reload,
+          loadLatest: prev?.loadLatest ?? view.loadLatest,
+          checkAgain: prev?.checkAgain ?? view.checkAgain,
+          blocked: !!(prev?.blocked || view.blocked),
+        }));
+        // Say it where focus is: the error box, as for a refused submit.
+        setFocusTo('error');
+      }
     } finally {
       setLoading(false);
     }
@@ -368,6 +439,9 @@ export function CorrectResultDialog({
   const dirty = draft !== initial;
   // A submit's outcome is unknown: the card is frozen until "Try again" finds out.
   const locked = !!err?.retrySame;
+  // Medicoach refused in a way a resend can't fix (a stale prefill, a used key, a closed
+  // window): Confirm waits until the admin acts on it (reload / load the latest).
+  const confirmHeld = !!err && blocksConfirm(err);
 
   const edit = (fn: (d: SummaryDraftCard) => SummaryDraftCard) => {
     const cur = draftRef.current;
@@ -384,7 +458,8 @@ export function CorrectResultDialog({
     }
     draftRef.current = next;
     if (stash) stash.current = next;
-    setErr(null);
+    // An edit can't lift a refusal that only a reload settles: keep that one up.
+    setErr((e) => (e && blocksConfirm(e) ? e : null));
     setEditErr(false);
     setDraft(next);
   };
@@ -431,7 +506,16 @@ export function CorrectResultDialog({
   }
 
   function confirm() {
-    if (busyRef.current || locked || !prefill || !draft || !canReview || !actorNameClean) return;
+    if (
+      busyRef.current ||
+      locked ||
+      confirmHeld ||
+      !prefill ||
+      !draft ||
+      !canReview ||
+      !actorNameClean
+    )
+      return;
     void send({
       draft: draftForSave(draft),
       rev: prefill.rev,
@@ -479,8 +563,22 @@ export function CorrectResultDialog({
   const errorBox = (e: CorrectionErrorView | null) =>
     e && (
       // Focusable so a submit's error takes focus (the button that sent it may have gone).
-      <div data-testid="rc-error" ref={errorRef} tabIndex={-1}>
+      <div data-testid="rc-error" id="rc-error-box" ref={errorRef} tabIndex={-1}>
         <ErrorBox err={{ text: e.text, clashes: e.list }} />
+        {e.checkAgain && (
+          <div className="fm-actions">
+            <Btn
+              tone="ink"
+              size="sm"
+              type="button"
+              // Ask medicoach again, keeping the card as edited: if it answers now, the block lifts.
+              onClick={() => void fetchPrefill(false, true)}
+              disabled={loading}
+            >
+              {loading ? 'Checking…' : 'Check again'}
+            </Btn>
+          </div>
+        )}
         {e.loadLatest && (
           <div className="fm-actions">
             <Btn tone="ink" size="sm" type="button" onClick={loadLatest} disabled={loading}>
@@ -562,7 +660,11 @@ export function CorrectResultDialog({
   ];
   const n = blockers.length;
   const k = checks.length;
-  const was = prefill.currentResult?.summary || 'No result yet';
+  // What smart club holds; medicoach's current result only when smart club holds none.
+  const recorded = recordedSummary?.trim() || null;
+  const mcWas = prefill.currentResult?.summary || null;
+  const wasLabel = !recorded && mcWas ? 'Was (in Medicoach):' : 'Was:';
+  const was = recorded ?? mcWas ?? 'No result yet';
   const now = wireSummary ?? '—';
   // Older medicoach leaves these out: no ruling details, no stale lock.
   const override = prefill.override ?? null;
@@ -579,9 +681,11 @@ export function CorrectResultDialog({
     ...(prefill.openScorerDraft ? ['discard the scorer’s draft'] : []),
   ];
   const openList = () => setListOpen((o) => !o);
-  const goTo = (s: Step) => {
+  const goTo = (s: Step, field?: string | null) => {
     setStep(s);
     setReviewing(false);
+    setFocusField(field ?? null);
+    if (!field) setFocusTo('step');
   };
 
   const footer = reviewing ? (
@@ -596,8 +700,8 @@ export function CorrectResultDialog({
         </p>
       )}
       <div className="rc-foot-hint">
-        <span className="rc-was">
-          Was: <strong>{was}</strong>
+        <span className="rc-was" data-testid="rc-was">
+          {wasLabel} <strong>{was}</strong>
         </span>
         <span aria-hidden="true"> · </span>
         <span className="rc-now">
@@ -665,7 +769,8 @@ export function CorrectResultDialog({
             tone="ink"
             type="button"
             onClick={confirm}
-            disabled={!canReview || !actorNameClean}
+            disabled={!canReview || !actorNameClean || confirmHeld}
+            aria-describedby={confirmHeld ? 'rc-error-box' : undefined}
             // Busy: still focusable (focus stays here while it sends), but clicks are ignored.
             aria-disabled={busy || undefined}
           >
@@ -684,7 +789,7 @@ export function CorrectResultDialog({
         >
           {blockers.map((b) => (
             <li key={b.id}>
-              <button type="button" onClick={() => goTo(b.step)}>
+              <button type="button" onClick={() => goTo(b.step, blockerField(b))}>
                 <span className="rc-blocker-t">{b.title}</span>
                 <span className="rc-blocker-d">{b.detail}</span>
               </button>
@@ -821,7 +926,7 @@ export function CorrectResultDialog({
           </div>
         </div>
       )}
-      <div className="rc-dialog">
+      <div className="rc-dialog" ref={bodyRef}>
         <div className="rc-hero">
           <div className="rc-hero-k">
             Summary scorecard
@@ -903,6 +1008,12 @@ export function CorrectResultDialog({
         {prefill.origin === 'live' && (
           <div className="insights-callout" role="note">
             Scored ball by ball — confirming replaces the live book.
+          </div>
+        )}
+        {prefill.origin === 'manual' && (
+          <div className="insights-callout" role="note" data-testid="rc-manual-origin">
+            This result was entered as totals only — add the batting and bowling cards to correct
+            it.
           </div>
         )}
         {staleLock && (

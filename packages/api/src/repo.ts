@@ -1709,6 +1709,91 @@ export async function putFixtureResultIfNewer(
   }
 }
 
+/**
+ * Store a newer result that only adds scores to a no-result (puller,
+ * `isNoResultScoresOnlyUpdate`), carrying the office's confirmation of the previous version
+ * forward to it, atomically: in one transaction the result is put (only if newer, as
+ * `putFixtureResultIfNewer`) and the confirmation's `recordedAt` moves from the previous stamp to
+ * the new one (only if it still names the previous stamp). Its confirmer, time, note and
+ * `correctedAt` are kept. So no read ever sees the new result with a confirmation of the old one.
+ *
+ * No confirmation of the previous stamp (none, withdrawn, or of another version): a plain
+ * `putFixtureResultIfNewer`. If the confirmation changed between the read and the write
+ * (withdrawn or re-confirmed meanwhile), the result is stored plainly, as without one.
+ * Returns whether the result was stored.
+ */
+export async function putNoResultScoresCarryingConfirmation(
+  tenant: string,
+  result: StoredFixtureResult,
+  previousRecordedAt: string,
+  /** The wait before a conflict retry: 25–100 ms, jittered. Tests pass `() => 0`. */
+  retryDelayMs: () => number = () => 25 + Math.floor(Math.random() * 76),
+): Promise<boolean> {
+  const { captainRef: _playerRef, ...rest } = result as StoredFixtureResult & {
+    captainRef?: unknown;
+  };
+  const item = { ...rest, orderAt: isoInstant(rest.orderAt) };
+  const put = {
+    TableName: TABLE,
+    Item: { ...item, ...fixtureResultKey(tenant, result.seriesId, result.fixtureId) },
+    ConditionExpression: 'attribute_not_exists(pk) OR orderAt < :o',
+    ExpressionAttributeValues: { ':o': item.orderAt },
+  };
+  const carry = {
+    TableName: TABLE,
+    Key: resultConfirmationKey(tenant, result.seriesId, result.fixtureId),
+    UpdateExpression: 'SET recordedAt = :new',
+    ConditionExpression: 'attribute_exists(pk) AND recordedAt = :old',
+    ExpressionAttributeValues: { ':new': item.recordedAt, ':old': previousRecordedAt },
+  };
+  // A TransactionConflict (another write to either item in flight: the office confirming, a
+  // second sync run) is retried, re-reading the confirmation, at most twice more.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Back off before a retry, jittered so two racing writers do not collide again in step.
+    if (attempt > 0) {
+      const wait = retryDelayMs();
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    }
+    const conf = await getResultConfirmation(tenant, result.seriesId, result.fixtureId);
+    if (!conf || conf.recordedAt !== previousRecordedAt)
+      return putFixtureResultIfNewer(tenant, result);
+    if (localEndpoint) {
+      // dynalite has no TransactWriteItems: the result (conditional), then the carry
+      // (conditional).
+      try {
+        await ddb.send(new PutCommand(put));
+      } catch (err) {
+        if (isCcf(err)) return false;
+        throw err;
+      }
+      try {
+        await ddb.send(new UpdateCommand(carry));
+      } catch (err) {
+        if (!isCcf(err)) throw err;
+      }
+      return true;
+    }
+    try {
+      await ddb.send(
+        new TransactWriteCommand({ TransactItems: [{ Put: put }, { Update: carry }] }),
+      );
+      return true;
+    } catch (err) {
+      const reasons = cancellationCodes(err);
+      if (!reasons) throw err;
+      // Not newer after all (a later result is already stored): nothing to write.
+      if (reasons[0] === 'ConditionalCheckFailed') return false;
+      // The confirmation moved on meanwhile (withdrawn, or the office confirmed again): store
+      // the result as any newer one, leaving the confirmation as the office left it.
+      if (reasons[1] === 'ConditionalCheckFailed') return putFixtureResultIfNewer(tenant, result);
+      if (!reasons.some((code) => code === 'TransactionConflict')) throw err;
+    }
+  }
+  // Still conflicting: the scores matter more than the carry. Store them plainly (the office
+  // may have to confirm this version again).
+  return putFixtureResultIfNewer(tenant, result);
+}
+
 /** Scrub a player ref a pre-POPIA-fix result item may still carry (idempotent). */
 export async function removeFixtureResultCaptainRef(
   tenant: string,

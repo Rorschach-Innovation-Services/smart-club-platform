@@ -126,7 +126,16 @@ again** with the identical body and key. `CRICKET_SUMMARY_INVALID` also covers a
 key that is not the match's own. A `BAD_REQUEST` (including a missing `liveRev` when a live book is
 superseded, which would be a smart club bug) shows the generic message and reports to Sentry.
 `FIXTURE_RESULT_STALE` comes from medicoach's override path, not this route; it is mapped
-defensively to **Load the latest**.
+defensively to **Load the latest**. A refusal that a resend cannot fix (`CRICKET_SUMMARY_REV_CONFLICT`,
+`IDEMPOTENCY_KEY_REUSED`, `FIXTURE_RESULT_STALE`, a closed window, `NO_MC_TEAM`,
+`FIXTURE_NOT_FOUND`, the sync off or not configured, and every fatal refusal that offers only
+Close) holds **Confirm correction** disabled until the admin acts on it (**Reload latest**,
+**Load the latest**, or for the sync off / not configured **Check again**, which refetches the
+prefill keeping the edits and lifts the hold when medicoach answers); editing the card does not
+lift it. **Keep my changes** keeps the edits on screen, not the right to send them over a card
+that moved: the fence stays until the latest card is loaded. A reload that fails says so in the
+error box, keeps the hold, and keeps the admin's stashed draft (it is dropped only once the
+latest card has loaded).
 
 A replay whose card a scorer has since replaced carries `currentRev`; smart club reads its absence
 as null, and the success toast adds "A newer version has since been saved in Medicoach".
@@ -173,7 +182,11 @@ config, so the 20:00 gate and "never twice" apply unchanged.
   row is claimed conditionally, so concurrent sync runs confirm once; the puller applies it as
   results land, and the route applies it immediately in case the cron got there first. An
   unapplied row older than 7 days is deleted when a different result lands (garbage collection
-  only).
+  only). That confirmation also stores `correctedAt` (the pending row's), and GET /series shows
+  it as `confirmation.corrected: { at }` (additive; a row written before, with only the note,
+  uses `confirmedAt`): the Results card reads "Corrected by …" instead of "Confirmed by …". The
+  name is the same `confirmedByLabel` as any confirmation (the profile's email, never the typed
+  name), so nothing new is stored to scrub on erasure.
 - **Async sync invoke.** After a correction the route queues one tenant run of the existing sync
   Lambda (`InvocationType: 'Event'`, `sync-trigger.ts`), never a pull inside the request: a pull
   can outlast API Gateway's 30 s, and the cron Lambda holds the notice config. The function's
@@ -182,8 +195,42 @@ config, so the 20:00 gate and "never twice" apply unchanged.
   polls `GET /series/:id/fixtures/:fixtureId/result` (`{ recordedAt, summary } | null`, one read
   of the tenant's `FIXRESULT#` row, admins only) 3, 6, 12 and 24 s apart (45 s in all), and
   refetches the series once when the stamped result, or a later one, is there. If it is not
-  there by then, the card says "Saved in Medicoach" with **Sync now** until it is. If the invoke
-  fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute cron still brings it.
+  there by then, the card says "Saved in Medicoach" with **Sync now** until it is. Meanwhile the
+  card does not show the old result: on the 2xx the SPA lays medicoach's corrected result
+  (§9 `result`, confirmed for the admin, marked pending) over the card at once
+  (`src/result-correction/optimistic.ts`), unless a newer version has since replaced it
+  (`currentRev`). It is an overlay held in app state, never a write into the query cache, so no
+  refetch meanwhile (window focus, navigation, a request already in flight, which the SPA also
+  cancels) can put the old result back. It stops applying as soon as the series data holds the
+  corrected result or a later one; a poll that gives up drops it, so the card then shows what
+  smart club holds, with the notice, even if that refetch fails; a sign-out or tenant switch
+  drops it too. While pending, the card offers no **Undo** (there is no stored confirmation to
+  withdraw yet). If the invoke fails, or `MEDICOACH_SYNC_FUNCTION_NAME` is unset, the 15-minute
+  cron still brings it.
+
+### Scores arriving on a stored no-result
+
+Medicoach nulled a no-result's innings scores in §1 and will start sending them (for display, as
+a corrected no-result shows them). On a fixture already stored, they arrive as a newer version
+that differs only in `homeScore` / `awayScore`. The puller treats that update
+(`isNoResultScoresOnlyUpdate`: both versions no-results; winner, method, summary, source,
+scoring side and `play` unchanged; a score differs) as something nobody needs to act on:
+
+- **The confirmation is carried.** `putNoResultScoresCarryingConfirmation` stores the result and
+  moves the office's `RESULTCONF#` to the new `recordedAt` in one transaction, only if it still
+  names the previous stamp (confirmer, time, note and `correctedAt` kept), so the card does not
+  read "changed since confirmed". A confirmation withdrawn or re-made meanwhile is left as the
+  office left it; a transaction conflict is retried twice, then the result is stored plainly.
+- **No captain's-report noise.** An abandoned match's update writes no `REPORTOPEN#` marker and
+  runs no hook (its reports were voided on the first version). A plain no-result's runs the
+  idempotent hook as any newer result: nobody already notified is notified again, and a captain
+  named only now re-addresses the pending report.
+- **No scorecard fetch** (the card is not `played`), and **no result-posts notice**: a quiet
+  card's side gaining a score is not a notify-worthy change (`resultPostsDiff.ts`, the quiet
+  slide hash; docs/api/result-posts.md).
+
+Any other newer version (an outcome, summary, scoring-side or `play` change) is an ordinary
+result. A first arrival behaves as before.
 
 ### Validation: medicoach's own module, vendored
 

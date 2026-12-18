@@ -262,6 +262,26 @@ beforeEach(async () => {
   failWith = null;
 });
 
+/** The example page with its one result made a no-result (abandoned, no scores) at `recordedAt`. */
+const NR0 = '2026-10-04T14:31:58.000Z';
+const NR1 = '2026-10-04T18:00:00.000Z';
+function noResultPage(recordedAt: string, over: Record<string, unknown> = {}, cursor?: string) {
+  const page = example('changes-live-result');
+  if (cursor) page.nextCursor = cursor;
+  else if (recordedAt !== NR0) page.nextCursor = '2026-10-04T18:00:10.000Z';
+  Object.assign(page.fixtures[0].result, {
+    homeScore: null,
+    awayScore: null,
+    summary: 'Match abandoned',
+    winner: 'none',
+    method: 'abandoned',
+    noResult: true,
+    recordedAt,
+    ...over,
+  });
+  return page;
+}
+
 describe('medicoach sync puller', () => {
   test('dry run when the secret is empty: no HTTP request, no writes', async () => {
     const { repo: counted, writes } = countingRepo();
@@ -393,6 +413,212 @@ describe('medicoach sync puller', () => {
     const f3 = fixtureOf(await getSeries(), 's-planb-premier-men-t20-g1', 'f3');
     assert.equal((f3.result as { homeScore: string }).homeScore, '184/6 (20)');
     assert.equal(hookCalls.length, 1);
+  });
+
+  test('a stored no-result re-sent with scores at the same recordedAt is still a replay (ignored)', async () => {
+    pages = [noResultPage(NR0)];
+    assert.equal((await run()).counts.resultsStored, 1);
+    pages = [noResultPage(NR0, { homeScore: '6/0 (1)' }, '2026-10-04T15:00:00.000Z')];
+    const summary = await run();
+    assert.equal(summary.counts.resultsStored, 0);
+    assert.equal(summary.counts.resultsStale, 1);
+    const f3 = fixtureOf(await getSeries(), 's-planb-premier-men-t20-g1', 'f3');
+    assert.equal((f3.result as { homeScore: string | null }).homeScore, null);
+  });
+
+  describe('scores arriving on a stored no-result (medicoach once nulled them)', () => {
+    const SID = 's-planb-premier-men-t20-g1';
+    /** First arrival, then the office confirms it (as a correction would, note + correctedAt). */
+    async function storedAndConfirmed() {
+      pages = [noResultPage(NR0)];
+      assert.equal((await run()).counts.resultsStored, 1);
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: NR0,
+        confirmedAt: '2026-10-04T16:00:00.000Z',
+        confirmedBy: 'sub-office',
+        note: 'Corrected in Smart Club',
+        correctedAt: '2026-10-04T15:55:00.000Z',
+      });
+      hookCalls.length = 0;
+      requests.length = 0;
+    }
+    const resultOf = async () =>
+      fixtureOf(await getSeries(), SID, 'f3').result as Record<string, unknown> & {
+        confirmation: Record<string, unknown> | null;
+      };
+
+    test('a newer version that only adds scores: stored, confirmation carried, no marker, no hook', async () => {
+      await storedAndConfirmed();
+      const counting = countingRepo();
+      pages = [noResultPage(NR1, { homeScore: '6/0 (1)', awayScore: '0/0 (0.1)' })];
+      const summary = await run({ repo: counting.repo });
+      assert.equal(summary.counts.resultsStored, 1);
+      // No captain's-report marker or hook, no scorecard fetch.
+      assert.equal(hookCalls.length, 0);
+      assert.ok(!counting.writes.includes('putReportOpenMarker'), counting.writes.join(','));
+      assert.deepEqual(await repo.listReportOpenMarkers('dolphins'), []);
+      assert.ok(!requests.some((r) => r.pathAndQuery.includes('/scorecard')));
+      const r = await resultOf();
+      assert.equal(r.homeScore, '6/0 (1)');
+      assert.equal(r.awayScore, '0/0 (0.1)');
+      assert.equal(r.recordedAt, NR1);
+      assert.equal(r.changedSinceConfirmed, false);
+      assert.equal(r.confirmation?.confirmedAt, '2026-10-04T16:00:00.000Z');
+      assert.equal(r.confirmation?.note, 'Corrected in Smart Club');
+      assert.deepEqual(r.confirmation?.corrected, { at: '2026-10-04T15:55:00.000Z' });
+      const conf = await repo.getResultConfirmation('dolphins', SID, 'f3');
+      assert.equal(conf?.recordedAt, NR1);
+      assert.equal(conf?.confirmedBy, 'sub-office');
+    });
+
+    test('unconfirmed: the scores are stored, still quietly (no marker, no hook)', async () => {
+      pages = [noResultPage(NR0)];
+      await run();
+      hookCalls.length = 0;
+      pages = [noResultPage(NR1, { homeScore: '6/0 (1)' })];
+      assert.equal((await run()).counts.resultsStored, 1);
+      assert.equal(hookCalls.length, 0);
+      const r = await resultOf();
+      assert.equal(r.homeScore, '6/0 (1)');
+      assert.equal(r.confirmation, null);
+      assert.equal(r.changedSinceConfirmed, false);
+      assert.equal(await repo.getResultConfirmation('dolphins', SID, 'f3'), null);
+    });
+
+    const flips: Array<[string, Record<string, unknown>]> = [
+      ['an outcome change (abandoned → no result, winner unchanged)', { method: 'no-result' }],
+      ['a summary change', { summary: 'No result (rain)' }],
+      [
+        'a no-result that becomes a result',
+        {
+          homeScore: '120/4 (20)',
+          awayScore: '100/9 (20)',
+          winner: 'home',
+          method: 'normal',
+          noResult: false,
+          summary: 'Umzinto won by 20 runs',
+        },
+      ],
+      [
+        'a play change',
+        {
+          play: {
+            startedAt: '2026-10-04T09:00:00.000Z',
+            endedAt: '2026-10-04T09:20:00.000Z',
+            legalBalls: 6,
+            deliveries: 7,
+          },
+        },
+      ],
+    ];
+    for (const [what, over] of flips)
+      test(`${what} with scores is an ordinary newer result: the confirmation goes stale and the hook fires`, async () => {
+        await storedAndConfirmed();
+        pages = [noResultPage(NR1, { homeScore: '6/0 (1)', ...over })];
+        assert.equal((await run()).counts.resultsStored, 1);
+        assert.deepEqual(hookCalls, [{ fixtureId: `${SID}/f3`, first: false, source: 'live' }]);
+        const r = await resultOf();
+        assert.equal(r.changedSinceConfirmed, true);
+        assert.equal(r.confirmation, null);
+        // The office's row is untouched: it still names the version it checked.
+        assert.equal((await repo.getResultConfirmation('dolphins', SID, 'f3'))?.recordedAt, NR0);
+      });
+
+    test('a confirmation of another version is not carried (the scores still store quietly)', async () => {
+      await storedAndConfirmed();
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: '2026-10-01T00:00:00.000Z',
+        confirmedAt: '2026-10-01T01:00:00.000Z',
+        confirmedBy: 'sub-office',
+      });
+      pages = [noResultPage(NR1, { homeScore: '6/0 (1)' })];
+      assert.equal((await run()).counts.resultsStored, 1);
+      assert.equal(hookCalls.length, 0);
+      assert.equal(
+        (await repo.getResultConfirmation('dolphins', SID, 'f3'))?.recordedAt,
+        '2026-10-01T00:00:00.000Z',
+      );
+    });
+
+    // A plain no-result (not abandoned) still has captain's reports: the idempotent hook runs as
+    // for any newer result, so a captain medicoach names only now re-addresses the pending one.
+    const CAPTAIN = `smartclub:dolphins:player:${'1'.repeat(64)}`;
+    const plainNoResult = { method: 'no-result', summary: 'No result' };
+
+    test('plain no-result, scores only, captain first named now: the hook gets the captain; the confirmation is still carried', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: NR0,
+        confirmedAt: '2026-10-04T16:00:00.000Z',
+        confirmedBy: 'sub-office',
+      });
+      const seen: Array<{ first: boolean; captainRef: string | null }> = [];
+      requests.length = 0;
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', captainRef: CAPTAIN })];
+      const summary = await run({
+        onResultStored: async (e) => {
+          seen.push({ first: e.first, captainRef: e.result.captainRef ?? null });
+        },
+      });
+      assert.equal(summary.counts.resultsStored, 1);
+      assert.deepEqual(seen, [{ first: false, captainRef: CAPTAIN }]);
+      // The hook succeeded: its marker is gone, as on the ordinary path.
+      assert.deepEqual(await repo.listReportOpenMarkers('dolphins'), []);
+      assert.ok(!requests.some((r) => r.pathAndQuery.includes('/scorecard')));
+      const r = await resultOf();
+      assert.equal(r.homeScore, '6/0 (1)');
+      assert.equal(r.changedSinceConfirmed, false);
+    });
+
+    test('plain no-result, scores only, outside the notice window: the queued marker carries the newly named captain', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', captainRef: CAPTAIN })];
+      // Out of time: the hook is not called and the marker IS the queue.
+      await run({ deadlineMs: Date.now() - 1 });
+      const markers = await repo.listReportOpenMarkers('dolphins');
+      assert.equal(markers.length, 1);
+      assert.equal(markers[0].captainRef, CAPTAIN);
+      assert.equal(markers[0].recordedAt, NR1);
+    });
+
+    test('plain no-result with scores and a scoringSide flip is an ordinary newer result', async () => {
+      pages = [noResultPage(NR0, plainNoResult)];
+      await run();
+      await repo.putResultConfirmation('dolphins', {
+        seriesId: SID,
+        fixtureId: 'f3',
+        recordedAt: NR0,
+        confirmedAt: '2026-10-04T16:00:00.000Z',
+        confirmedBy: 'sub-office',
+      });
+      hookCalls.length = 0;
+      requests.length = 0;
+      pages = [noResultPage(NR1, { ...plainNoResult, homeScore: '6/0 (1)', scoringSide: 'away' })];
+      assert.equal((await run()).counts.resultsStored, 1);
+      assert.deepEqual(hookCalls, [{ fixtureId: `${SID}/f3`, first: false, source: 'live' }]);
+      const r = await resultOf();
+      assert.equal(r.changedSinceConfirmed, true);
+      assert.equal((await repo.getResultConfirmation('dolphins', SID, 'f3'))?.recordedAt, NR0);
+      // The ordinary path fetches the scorecard too.
+      assert.ok(requests.some((q) => q.pathAndQuery.includes('/scorecard')));
+    });
+
+    test('a first-arrival no-result behaves as before: stored, hook fired as first', async () => {
+      const counting = countingRepo();
+      pages = [noResultPage(NR0, { homeScore: '6/0 (1)' })];
+      assert.equal((await run({ repo: counting.repo })).counts.resultsStored, 1);
+      assert.deepEqual(hookCalls, [{ fixtureId: `${SID}/f3`, first: true, source: 'live' }]);
+      assert.ok(counting.writes.includes('putReportOpenMarker'));
+      assert.equal((await resultOf()).homeScore, '6/0 (1)');
+    });
   });
 
   test('a clear is honoured only when newer than the stored result; hasMore pages are followed', async () => {

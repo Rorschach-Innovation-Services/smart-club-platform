@@ -37,9 +37,19 @@ export interface FixtureResult {
     confirmedBy: string;
     confirmedByLabel?: string;
     note?: string;
+    /**
+     * Set when this confirmation came from the office's own correction (§9): the card then
+     * reads "Corrected by …" at `at`, when the correction was made. Absent on an older API.
+     */
+    corrected?: { at: string } | null;
   } | null;
   /** The office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed?: boolean;
+  /**
+   * Client-side only: a stand-in for a correction medicoach accepted that has not synced back
+   * yet (result-correction/optimistic.ts). Nothing on it can be acted on (no "Undo").
+   */
+  pending?: boolean;
 }
 
 interface RawFixture {

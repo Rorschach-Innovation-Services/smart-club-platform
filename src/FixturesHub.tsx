@@ -404,6 +404,8 @@ function useDialogs(rows: FixtureRow[], manage?: HubManage) {
                 )
               }
               defaultActorName={manage.myDisplayName}
+              // "Was": the result smart club holds (medicoach's only when it holds none).
+              recordedSummary={resultLines(open.row)?.summary ?? null}
               stash={correctionStash}
             />
           </Suspense>
@@ -457,8 +459,12 @@ function ConfirmControl({ r, manage }: { r: FixtureRow; manage?: HubManage }) {
   if (conf)
     return (
       <span className="fh-confirmed" title={conf.note ?? undefined}>
-        ✓ Confirmed by {confirmerShort(conf)} · {stamp(conf.confirmedAt)}
-        {manage.onUnconfirmResult && (
+        {/* The office's own correction counts as its confirmation: say it was a correction. */}
+        {conf.corrected
+          ? `✓ Corrected by ${confirmerShort(conf)} · ${stamp(conf.corrected.at)}`
+          : `✓ Confirmed by ${confirmerShort(conf)} · ${stamp(conf.confirmedAt)}`}
+        {/* A correction still syncing back (a stand-in): nothing to withdraw yet. */}
+        {manage.onUnconfirmResult && !res.pending && (
           <button
             className="fh-link"
             disabled={busy}
@@ -597,21 +603,41 @@ function MoreMenu({
   );
 }
 
+/**
+ * The menu's result-correction item, on every tab: "Correct result" for a fixture with a result,
+ * "Enter result" for one whose result is missing — wherever {@link canCorrectResult} allows it.
+ * `enterShown`: the line already has an "Enter result" button, so the menu leaves it out.
+ */
+function correctionItem(
+  r: FixtureRow,
+  manage: HubManage | undefined,
+  onDialog: (d: Dialog) => void,
+  enterShown: boolean,
+): [string, () => void] | null {
+  if (!canCorrectResult(r, manage)) return null;
+  if (r.result)
+    return ['Correct result', () => onDialog({ kind: 'correct-result', row: r, mode: 'correct' })];
+  if (r.state === 'awaiting-result' && !enterShown)
+    return ['Enter result', () => onDialog({ kind: 'correct-result', row: r, mode: 'enter' })];
+  return null;
+}
+
 /** Edit (the common one) as a button, the rest behind "⋯". */
 function RowActions({
   r,
   onOpenSeries,
   manage,
   onDialog,
-  correctable = false,
+  enterShown = false,
 }: {
   r: FixtureRow;
   onOpenSeries: (id: string) => void;
   manage?: HubManage;
   onDialog: (d: Dialog) => void;
-  /** Offer "Correct result" in the menu (Results cards inside the correction window). */
-  correctable?: boolean;
+  /** The line shows "Enter result" as a button: keep it out of the menu. */
+  enterShown?: boolean;
 }) {
+  const correction = correctionItem(r, manage, onDialog, enterShown);
   const label = `${r.home} v ${r.away}`;
   if (!manage)
     return (
@@ -637,14 +663,7 @@ function RowActions({
       <MoreMenu
         label={`More for ${label}`}
         items={[
-          ...(correctable
-            ? ([
-                [
-                  'Correct result',
-                  () => onDialog({ kind: 'correct-result', row: r, mode: 'correct' }),
-                ],
-              ] as Array<[string, () => void]>)
-            : []),
+          ...(correction ? [correction] : []),
           [`Open ${r.seriesName}`, () => onOpenSeries(r.seriesId)],
           [`Remove ${label}`, () => onDialog({ kind: 'remove', row: r }), 'danger'],
         ]}
@@ -784,7 +803,13 @@ function FixtureLine({
       <div className="fh-side-col">
         <div className="fh-side-top">
           <span className={`fh-state state-${r.state}`}>{STATE_LABEL[r.state]}</span>
-          <RowActions r={r} onOpenSeries={onOpenSeries} manage={manage} onDialog={onDialog} />
+          <RowActions
+            r={r}
+            onOpenSeries={onOpenSeries}
+            manage={manage}
+            onDialog={onDialog}
+            enterShown={offerCorrection}
+          />
         </div>
         {/* The state already says "Result missing". */}
         <IssueChips
@@ -1285,13 +1310,7 @@ function ResultCard({
         {awaitingStamp && !resultReached(r.result?.recordedAt, awaitingStamp) && (
           <CorrectionAwaitingSync onSyncNow={manage?.onSyncNow} />
         )}
-        <RowActions
-          r={r}
-          onOpenSeries={onOpenSeries}
-          manage={manage}
-          onDialog={onDialog}
-          correctable={canCorrectResult(r, manage)}
-        />
+        <RowActions r={r} onOpenSeries={onOpenSeries} manage={manage} onDialog={onDialog} />
       </div>
       <div className="fh-result-side">
         <ConfirmControl r={r} manage={manage} />

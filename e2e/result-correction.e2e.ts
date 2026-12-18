@@ -44,6 +44,10 @@ let liveScoringAt: string | null = null;
 let unfinishedBook = false;
 /** Whether the prefill says so (an older medicoach, or a race, may not). */
 let advertiseUnfinished = false;
+/** The live-book revision the prefill hands out: one behind makes the POST a REV_CONFLICT. */
+let prefillLiveRev = LIVE_REV;
+/** Medicoach's current result line in the prefill (as if its card moved on since the sync). */
+let prefillCurrentSummary = 'Phoenix CC won by 20 runs';
 const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
 let priorFeatures: Record<string, boolean> | undefined;
 let priorIntegrations: unknown;
@@ -145,12 +149,12 @@ function startStub(): Promise<void> {
           sides: { us: 'Phoenix CC', them: 'Verulam CC' },
           draft: balancedTestDraft(9),
           rev: 3,
-          liveRev: LIVE_REV,
+          liveRev: prefillLiveRev,
           origin: 'live',
           liveInProgress: liveScoringAt !== null,
           lastBallAt: liveScoringAt,
           liveUnfinished: unfinishedBook && advertiseUnfinished,
-          currentResult: { summary: 'Phoenix CC won by 20 runs', winner: 'home', method: 'normal' },
+          currentResult: { summary: prefillCurrentSummary, winner: 'home', method: 'normal' },
         }),
       });
     const body = JSON.parse(raw) as Record<string, unknown>;
@@ -356,6 +360,15 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
 
   await expect(page.getByText('Result corrected — Phoenix CC won by 11 runs')).toBeVisible();
   await expect(dialog).toHaveCount(0);
+  // At once, before any sync (the local stack has none queued): the card has left "to
+  // confirm" and shows the corrected result as the admin's correction.
+  await expect(toConfirm.getByText('Phoenix CC won by 20 runs')).toHaveCount(0, {
+    timeout: 2_000,
+  });
+  const confirmed = page.getByRole('region', { name: 'Confirmed results' });
+  await confirmed.getByRole('button', { name: 'Show' }).click();
+  await expect(confirmed.getByText('Phoenix CC won by 11 runs')).toBeVisible({ timeout: 2_000 });
+  await expect(confirmed.getByText(/✓ Corrected by /)).toBeVisible({ timeout: 2_000 });
 
   // What reached medicoach: the corrected card, the prefill's revisions, one key, the admin.
   expect(posts).toHaveLength(1);
@@ -384,17 +397,21 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   // The corrected result comes back through the sync (the local stack has no sync Lambda to
   // queue, so pull it here); the open Results tab polls and shows it without a reload.
   await syncNow(request, 1);
-  // Confirmed in the admin's name (their own correction), so it leaves "to confirm"…
+  // Confirmed in the admin's name (their own correction): still out of "to confirm", now as
+  // the API holds it, and still marked as a correction.
   await expect(toConfirm.getByText('Phoenix CC won by 20 runs')).toHaveCount(0, {
     timeout: 20_000,
   });
-  const confirmed = page.getByRole('region', { name: 'Confirmed results' });
-  await confirmed.getByRole('button', { name: 'Show' }).click();
   await expect(confirmed.getByText('Phoenix CC won by 11 runs')).toBeVisible();
+  await expect(confirmed.getByText(/✓ Corrected by /)).toBeVisible();
   const fx = (await getSeries(request, s.id)).fixtures[0] as unknown as {
     result?: {
       summary?: string;
-      confirmation?: { confirmedBy?: string; confirmedByLabel?: string } | null;
+      confirmation?: {
+        confirmedBy?: string;
+        confirmedByLabel?: string;
+        corrected?: { at: string };
+      } | null;
     };
   };
   expect(fx.result?.summary).toBe('Phoenix CC won by 11 runs');
@@ -404,6 +421,7 @@ test('correct a result: fix the totals, review, confirm — medicoach gets the c
   expect(fx.result?.confirmation?.confirmedBy).toBeTruthy();
   expect(fx.result?.confirmation?.confirmedBy).not.toMatch(/@/);
   expect(fx.result?.confirmation?.confirmedByLabel).toBeTruthy();
+  expect(fx.result?.confirmation?.corrected?.at).toBeTruthy();
 
   // The name is remembered: the next correction prefills it (saved on the profile, read by /me).
   await confirmed.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
@@ -588,4 +606,87 @@ test('an 8-day-old fixture offers no correction, and the API refuses one', async
   expect(res.status()).toBe(409);
   expect(((await res.json()) as { code: string }).code).toBe('correction_window_closed');
   expect(posts.length).toBe(before);
+});
+
+test('"Was" is the result smart club holds; a REV_CONFLICT holds Confirm until the latest card is loaded', async ({
+  page,
+  request,
+}) => {
+  const name = `E2E Correction conflict ${RUN}`;
+  await seedPlayed(request, name, sastDay(-1));
+  // Medicoach's card moved on (its line now differs from smart club's), and balls were scored
+  // since this prefill: the POST is refused.
+  prefillCurrentSummary = 'Match tied';
+  prefillLiveRev = LIVE_REV - 1;
+  const before = posts.length;
+  try {
+    await page.goto('/admin/fixtures?tab=results');
+    await page.getByPlaceholder('Search a team, ground or series').fill(name);
+    const toConfirm = page.getByRole('region', { name: 'Results to confirm' });
+    await toConfirm.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+    await page.getByRole('menuitem', { name: 'Correct result' }).click();
+    const dialog = page.getByRole('dialog', { name: /Correct result · Phoenix CC v Verulam CC/ });
+    const steps = dialog.getByRole('navigation', { name: 'Scorecard steps' });
+    await steps.getByRole('button', { name: /^1st innings/ }).click();
+    await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+    await dialog.getByRole('button', { name: 'Review correction' }).click();
+    // "Was": smart club's result, not medicoach's newer line.
+    await expect(dialog.getByTestId('rc-was')).toHaveText('Was: Phoenix CC won by 20 runs');
+    await dialog.getByLabel('Your name (shown in Medicoach’s records)').fill('E2E Office Admin');
+    const confirmBtn = dialog.getByRole('button', { name: 'Confirm correction' });
+    await confirmBtn.click();
+
+    await expect(dialog.getByTestId('rc-error')).toContainText(
+      'Balls were scored in Medicoach since you opened this.',
+    );
+    // Sending again can only fail: Confirm is held, and "Keep my changes" keeps it held.
+    await expect(confirmBtn).toBeDisabled();
+    await dialog.getByRole('button', { name: 'Reload latest' }).click();
+    await dialog.getByRole('button', { name: 'Keep my changes' }).click();
+    await expect(confirmBtn).toBeDisabled();
+
+    // Reload the latest card: the hold lifts; "Was" is still smart club's result.
+    prefillLiveRev = LIVE_REV;
+    await dialog.getByRole('button', { name: 'Reload latest' }).click();
+    await dialog.getByRole('button', { name: 'Discard and reload' }).click();
+    await expect(dialog.getByTestId('rc-error')).toHaveCount(0);
+    await steps.getByRole('button', { name: /^1st innings/ }).click();
+    await dialog.getByTestId('rc-block-total-0').getByLabel('Runs').fill('31');
+    await dialog.getByRole('button', { name: 'Review correction' }).click();
+    await expect(dialog.getByTestId('rc-was')).toHaveText('Was: Phoenix CC won by 20 runs');
+    await expect(confirmBtn).toBeEnabled();
+    await confirmBtn.click();
+    await expect(page.getByText('Result corrected — Phoenix CC won by 11 runs')).toBeVisible();
+    expect(posts.slice(before).map((p) => p.body.liveRev)).toEqual([LIVE_REV - 1, LIVE_REV]);
+  } finally {
+    prefillCurrentSummary = 'Phoenix CC won by 20 runs';
+    prefillLiveRev = LIVE_REV;
+  }
+});
+
+test('"Correct result" is in the ⋯ menu on This week and All fixtures too', async ({
+  page,
+  request,
+}) => {
+  const name = `E2E Correction tabs ${RUN}`;
+  const s = await seedPlayed(request, name, sastDay(-1));
+
+  // This week, landed on the fixture's own week by its deep link.
+  await page.goto(`/admin/fixtures?fixture=${encodeURIComponent(`${s.id}:f1`)}`);
+  const line = page.locator(`[data-fixture-key="${s.id}:f1"]`);
+  await line.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+  await page.getByRole('menuitem', { name: 'Correct result' }).click();
+  const dialog = page.getByRole('dialog', { name: /Correct result · Phoenix CC v Verulam CC/ });
+  await expect(dialog.getByTestId('rc-blocker-summary')).toContainText('1 thing to fix');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
+
+  // All fixtures.
+  await page.goto('/admin/fixtures?tab=fixtures');
+  await page.getByPlaceholder(/Search a team, ground, series, umpire/).fill(name);
+  await page.getByRole('button', { name: 'More for Phoenix CC v Verulam CC' }).click();
+  await page.getByRole('menuitem', { name: 'Correct result' }).click();
+  await expect(dialog.getByTestId('rc-blocker-summary')).toContainText('1 thing to fix');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(dialog).toHaveCount(0);
 });
