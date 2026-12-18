@@ -37,6 +37,11 @@ export interface FixtureResult {
     confirmedBy: string;
     confirmedByLabel?: string;
     note?: string;
+    /**
+     * Set when this confirmation came from the office's own correction (§9): the card then
+     * reads "Corrected by …" at `at`, when the correction was made. Absent on an older API.
+     */
+    corrected?: { at: string } | null;
   } | null;
   /** The office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed?: boolean;

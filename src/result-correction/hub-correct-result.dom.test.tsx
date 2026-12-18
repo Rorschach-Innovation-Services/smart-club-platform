@@ -402,11 +402,138 @@ describe('"Correct result" in the Results tab', () => {
     });
   });
 
+  it('"Was" in the review is the result smart club holds, not medicoach’s current one', async () => {
+    const user = userEvent.setup();
+    renderHub();
+    const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+    await screen.findByText(/Summary scorecard/);
+    await user.click(screen.getByRole('button', { name: 'Review correction' }));
+    // The prefill's currentResult is "Alpha CC won by 20 runs"; smart club holds this one.
+    expect(screen.getByTestId('rc-was').textContent).toBe('Was: Spartan Sporting CC won by 1 run');
+  });
+
   it('is never offered to a non-admin (no correction handlers)', async () => {
     const user = userEvent.setup();
     renderHub(false);
     const menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
     expect(within(menu).queryByRole('menuitem', { name: 'Correct result' })).toBeNull();
     expect(screen.queryByRole('button', { name: /^Enter the result of/ })).toBeNull();
+  });
+});
+
+describe('"Correct result" on the other tabs', () => {
+  it.each([
+    ['week', 'This week'],
+    ['fixtures', 'All fixtures'],
+  ])('?tab=%s (%s): the ⋯ menu offers it wherever the Results tab does', async (tab) => {
+    window.history.replaceState(null, '', `/admin/fixtures?tab=${tab}`);
+    const user = userEvent.setup();
+    const h = renderHub();
+    let menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    expect(within(menu).getByRole('menuitem', { name: 'Correct result' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    // A synced game with its result missing: "Enter result".
+    menu = await menuOf(user, 'Tongaat CC v Ilembe CC');
+    expect(within(menu).queryByRole('menuitem', { name: 'Correct result' })).toBeNull();
+    expect(within(menu).getByRole('menuitem', { name: 'Enter result' })).toBeTruthy();
+    await user.keyboard('{Escape}');
+    // Not synced, or (All fixtures only: it is in no week) a placeholder date: never.
+    const never = ['Phoenix CC v Spartan Sporting CC'];
+    if (tab === 'fixtures') never.push('Spartan Sporting CC v Ilembe CC');
+    for (const match of never) {
+      menu = await menuOf(user, match);
+      expect(
+        within(menu).queryByRole('menuitem', { name: /Correct result|Enter result/ }),
+      ).toBeNull();
+      await user.keyboard('{Escape}');
+    }
+    menu = await menuOf(user, 'Spartan Sporting CC v Tongaat CC');
+    await user.click(within(menu).getByRole('menuitem', { name: 'Correct result' }));
+    await screen.findByText(/Summary scorecard/);
+    expect(h.onLoadCorrection).toHaveBeenCalledWith('s1', 'f1');
+    expect(
+      screen.getByRole('dialog', { name: /^Correct result · Spartan Sporting CC v Tongaat CC/ }),
+    ).toBeTruthy();
+  });
+
+  it('the Results tab’s "Result missing" line keeps its button and no duplicate menu item', async () => {
+    const user = userEvent.setup();
+    renderHub();
+    const missing = screen.getByRole('region', { name: /without a result/i });
+    await user.click(
+      within(missing).getByRole('button', { name: 'More for Tongaat CC v Ilembe CC' }),
+    );
+    expect(
+      within(screen.getByRole('menu')).queryByRole('menuitem', { name: 'Enter result' }),
+    ).toBeNull();
+  });
+});
+
+describe('a corrected result on its card', () => {
+  const withConfirmation = (confirmation: Record<string, unknown>) => {
+    const s = series();
+    const f1 = (s.fixtures as unknown as Array<{ result: Record<string, unknown> }>)[0];
+    f1.result = { ...f1.result, confirmation };
+    return s;
+  };
+  async function cardText(s: Series) {
+    const user = userEvent.setup();
+    renderWithProviders(
+      <AdminFixtures
+        defaultTab="results"
+        clubs={clubs}
+        allSeries={[s]}
+        onUpdateSeries={vi.fn()}
+        onDeleteSeries={vi.fn()}
+        onDuplicateSeries={vi.fn()}
+        onSetReleased={vi.fn()}
+        onReveal={vi.fn()}
+        onSetApproved={vi.fn()}
+        toast={vi.fn()}
+        allVenues={[]}
+        allSeasonRuns={[]}
+        allLeagues={[]}
+        tenantConfig={{ structures: [], calendars: [] } as unknown as TenantConfig}
+        onSaveVenue={vi.fn()}
+        onDeleteVenue={vi.fn()}
+        onAllocateVenues={vi.fn()}
+        onCreateSeasonRun={vi.fn()}
+        onPatchSeasonRun={vi.fn()}
+        onDeleteSeasonRun={vi.fn()}
+        onGenerateStageSeries={vi.fn()}
+        onConfirmResult={vi.fn()}
+        onUnconfirmResult={vi.fn()}
+      />,
+    );
+    const confirmed = screen.getByRole('region', { name: 'Confirmed results' });
+    await user.click(within(confirmed).getByRole('button', { name: 'Show' }));
+    return confirmed.textContent ?? '';
+  }
+
+  it('reads "Corrected by …" at the time of the correction', async () => {
+    const text = await cardText(
+      withConfirmation({
+        confirmedAt: '2026-12-14T08:00:00.000Z',
+        confirmedBy: 'sub-1',
+        confirmedByLabel: 'thandi@example.org',
+        note: 'Corrected in Smart Club',
+        corrected: { at: '2026-12-13T16:30:00.000Z' },
+      }),
+    );
+    expect(text).toMatch(/✓ Corrected by thandi · /);
+    expect(text).not.toMatch(/Confirmed by/);
+  });
+
+  it('an ordinary confirmation (or an older API with no `corrected`) still reads "Confirmed by …"', async () => {
+    const text = await cardText(
+      withConfirmation({
+        confirmedAt: '2026-12-14T08:00:00.000Z',
+        confirmedBy: 'sub-1',
+        confirmedByLabel: 'thandi@example.org',
+      }),
+    );
+    expect(text).toMatch(/✓ Confirmed by thandi · /);
+    expect(text).not.toMatch(/Corrected by/);
   });
 });

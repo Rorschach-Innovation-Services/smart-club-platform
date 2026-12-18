@@ -87,6 +87,7 @@ export async function applyPendingCorrectionConfirmation(
     confirmedAt: at,
     confirmedBy: pending.correctedBy,
     note: CORRECTION_CONFIRM_NOTE,
+    correctedAt: pending.correctedAt,
   });
   const claimed = await repo.markPendingCorrectionApplied(
     tenant,

@@ -1526,6 +1526,13 @@ export interface ResultConfirmation {
    */
   confirmedBy: string;
   note?: string;
+  /**
+   * Set only on a confirmation made by the office's own correction (§9,
+   * `correction-confirm.ts`): when the correction was made (the pending row's `correctedAt`).
+   * GET /series shows such a confirmation as "Corrected by …". Absent on rows written before it
+   * existed (those carry the note "Corrected in Smart Club").
+   */
+  correctedAt?: string;
 }
 
 /**
@@ -1774,6 +1781,12 @@ export interface FixtureResultView {
      */
     confirmedByLabel: string;
     note?: string;
+    /**
+     * Present when this confirmation came from the office's own correction (§9): `at` is when
+     * the correction was made. The Results card reads "Corrected by …" instead of "Confirmed
+     * by …". Additive: absent on an ordinary confirmation.
+     */
+    corrected?: { at: string };
   } | null;
   /** True when the office confirmed an earlier version of this result: check it again. */
   changedSinceConfirmed: boolean;

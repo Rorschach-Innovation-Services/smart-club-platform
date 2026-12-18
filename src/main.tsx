@@ -5,6 +5,7 @@ import { useState as useStateApp, useMemo as useMemoApp, useEffect, useRef } fro
 import type { ReactNode } from 'react';
 import type { ResultCorrectionSubmitBody, Scorer, Umpire } from './types';
 import { CORRECTION_POLL_DELAYS_MS, pollUntil, resultReached } from './result-correction/poll';
+import { withCorrectedResult } from './result-correction/optimistic';
 import { ErrorBoundary } from 'react-error-boundary';
 import { createRoot } from 'react-dom/client';
 import { createPortal } from 'react-dom';
@@ -1603,10 +1604,13 @@ function Shell({
     await invalidate(qk.series());
     return r;
   }
-  // Result correction (contract §9): the dialog shows refusals itself. On success the API has
-  // queued a sync run; poll the fixture's result alone (3, 6, 12, 24 s apart: 45 s in all)
-  // until it carries the result medicoach stamped, then refetch the series ONCE, so the
-  // Results tab shows the correction without a reload or a refetch of every series per tick.
+  // Result correction (contract §9): the dialog shows refusals itself. On success the corrected
+  // result goes into the cached series at once (confirmed for this admin, as the API will show
+  // it), so the card doesn't show the old result meanwhile. The API has queued a sync run; poll
+  // the fixture's result alone (3, 6, 12, 24 s apart: 45 s in all) until it carries the result
+  // medicoach stamped, then refetch the series ONCE, so the Results tab shows what the API holds
+  // without a reload or a refetch of every series per tick. A poll that gives up refetches too:
+  // the stand-in never outlives the poll.
   async function submitResultCorrection(
     seriesId: string,
     fixtureId: string,
@@ -1618,6 +1622,16 @@ function Shell({
     invalidate(qk.me());
     const expected = res.corrected.result?.recordedAt;
     const key = `${seriesId}:${fixtureId}`;
+    // Not when a newer version has since replaced this card in medicoach (a replay's
+    // `currentRev`): the corrected result is no longer the current one.
+    const corrected = res.corrected.result;
+    if (corrected && res.corrected.currentRev == null)
+      queryClient.setQueryData(qk.series(), (old: Array<{ id: string }> | undefined) =>
+        withCorrectedResult(old, seriesId, fixtureId, corrected, {
+          label: userEmail || 'Admin',
+          at: new Date().toISOString(),
+        }),
+      );
     setCorrectionsAwaitingSync((m) => {
       if (!(key in m)) return m;
       const next = { ...m };
@@ -1641,9 +1655,12 @@ function Shell({
       );
       if (signal.aborted) return;
       if (arrived) await invalidate(qk.series());
-      // Not back yet: say so on the card (with "Sync now") rather than leave the old result
-      // looking current.
-      else setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
+      else {
+        // Not back yet: say so on the card (with "Sync now"), and refetch so the card shows
+        // the result smart club really holds, not the stand-in written above.
+        setCorrectionsAwaitingSync((m) => ({ ...m, [key]: expected }));
+        await invalidate(qk.series());
+      }
     })();
     return res;
   }

@@ -14,6 +14,7 @@ import { isRecipeKnockoutSeries } from '../medicoach-bundle.js';
 import { httpUrlOrNull } from '../medicoach-sync-contract.js';
 import { recipesForTenant } from '../medicoach-recipes/index.js';
 import { confirmerLabel, type ConfirmerDisplays } from '../confirmer-label.js';
+import { CORRECTION_CONFIRM_NOTE } from './correction-confirm.js';
 import type {
   FixtureResultView,
   ResultConfirmation,
@@ -40,6 +41,9 @@ export {
  * it checked (same `recordedAt`); one for an earlier result reads as `changedSinceConfirmed`.
  * `users` labels the confirmer (`confirmedByLabel`, the profile's email); an id with no profile
  * reads "Former staff member", and `null` (the profiles could not be read) reads "Admin".
+ * A confirmation the office's own correction made carries `corrected: { at }` (when it was
+ * corrected): its `correctedAt`, or on a row written before that existed (note "Corrected in
+ * Smart Club" only) its `confirmedAt`.
  */
 export function toResultView(
   r: StoredFixtureResult,
@@ -65,6 +69,9 @@ export function toResultView(
           confirmedBy: conf!.confirmedBy,
           confirmedByLabel: confirmerLabel(conf!.confirmedBy, users),
           ...(conf!.note ? { note: conf!.note } : {}),
+          ...(conf!.correctedAt || conf!.note === CORRECTION_CONFIRM_NOTE
+            ? { corrected: { at: conf!.correctedAt ?? conf!.confirmedAt } }
+            : {}),
         }
       : null,
     changedSinceConfirmed: !!conf && !current,
