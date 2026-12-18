@@ -154,7 +154,18 @@ describe('synced scorecards → the professional team', () => {
   });
 
   it('files a match by the allotment: 50 overs is one-day; two innings a side is multi-day', () => {
-    const fifty = derive([{ ...SYNCED_BALL_FIXTURE, maxOvers: 50 }], [SYNCED_BALL_CARD]);
+    // The card's first innings is 3 complete overs, not all out: in a 50-over league that is a
+    // short match (playedOvers), filed by the 3 overs played, not the league's 50.
+    const short = derive([{ ...SYNCED_BALL_FIXTURE, maxOvers: 50 }], [SYNCED_BALL_CARD]);
+    expect(short.matches[0].overs).toBe(3);
+    expect(proMatchFromSynced(short.matches[0]).format).toBe('T20');
+    // All out in its 3 overs, the league's 50 stands.
+    const [first, ...rest] = SYNCED_BALL_CARD.innings;
+    const fifty = derive(
+      [{ ...SYNCED_BALL_FIXTURE, maxOvers: 50 }],
+      [{ ...SYNCED_BALL_CARD, innings: [{ ...first, wickets: 10 }, ...rest] }],
+    );
+    expect(fifty.matches[0].overs).toBe(50);
     expect(proMatchFromSynced(fifty.matches[0]).format).toBe('One-Day');
     const four = derive(
       [{ ...SYNCED_BALL_FIXTURE, maxOvers: undefined }],
