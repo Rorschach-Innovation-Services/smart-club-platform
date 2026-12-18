@@ -226,8 +226,9 @@ describe('diffPosts', () => {
   });
 
   // A no-result's scores decide nothing (no winner, no points, no NRR): medicoach sending them
-  // later, on a no-result already downloaded, must not tell everyone the posts changed.
-  describe('a no-result gaining scores', () => {
+  // later, on a no-result already downloaded, must not tell everyone the posts changed. Slide
+  // hashes stay exactly what they always were (`h`); the quiet hash `q` is what tolerates it.
+  describe('quiet cards (no result / abandoned) and their scores', () => {
     const abandoned = {
       homeScore: null,
       awayScore: null,
@@ -235,14 +236,44 @@ describe('diffPosts', () => {
       method: 'abandoned',
       noResult: true,
     } as const;
-    const downloaded = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', abandoned)));
+    /** A fingerprint as stored before `q` existed. */
+    const legacy = (f: PostsFingerprint): PostsFingerprint => ({
+      ...f,
+      slides: Object.fromEntries(Object.entries(f.slides).map(([id, { h, t }]) => [id, { h, t }])),
+    });
+    const posts = (over: Partial<PostsResultInput>) =>
+      buildWeekendPosts(withResult('s-prem-w', 'f2', over));
 
-    it('is no change at all: no line, no affected slide, the empty signature', () => {
+    it('a legacy fingerprint of a SCORED abandoned tie, content unchanged: no change', () => {
+      // Medicoach sends an abandoned tie with its real scores, noResult false.
+      const tie = {
+        homeScore: '88/3 (12)',
+        awayScore: '88/6 (14)',
+        winner: 'tie',
+        method: 'abandoned',
+        noResult: false,
+      } as const;
+      const fp1 = legacy(fingerprintPosts(posts(tie)));
+      expect(isPostsFingerprint(fp1)).toBe(true);
+      const d = diffPosts(fp1, posts(tie));
+      expect(d.changes).toEqual([]);
+      expect(d.affectedSlides).toEqual([]);
+    });
+
+    it('a legacy fingerprint of a scoreless no-result, content unchanged: no change', () => {
+      const d = diffPosts(legacy(fingerprintPosts(posts(abandoned))), posts(abandoned));
+      expect(d.changes).toEqual([]);
+      expect(d.signature).toBe(EMPTY_POSTS_DIFF_SIGNATURE);
+    });
+
+    it('the whole legacy KZN weekend, unchanged: no change', () => {
+      expect(diffPosts(legacy(fp), base).changes).toEqual([]);
+    });
+
+    it('new fingerprint, a no-result gaining scores: no line, no affected slide, the empty signature', () => {
       const d = diffPosts(
-        downloaded,
-        buildWeekendPosts(
-          withResult('s-prem-w', 'f2', { ...abandoned, homeScore: '6/0 (1)', awayScore: '0/0' }),
-        ),
+        fingerprintPosts(posts(abandoned)),
+        posts({ ...abandoned, homeScore: '6/0 (1)', awayScore: '0/0' }),
       );
       expect(d.changes).toEqual([]);
       expect(d.affectedSlides).toEqual([]);
@@ -251,39 +282,67 @@ describe('diffPosts', () => {
 
     it('nor for a no-result (not abandoned)', () => {
       const nr = { ...abandoned, method: 'no-result' } as const;
-      const fp1 = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', nr)));
-      const d = diffPosts(
-        fp1,
-        buildWeekendPosts(withResult('s-prem-w', 'f2', { ...nr, homeScore: '6/0 (1)' })),
-      );
+      const d = diffPosts(fingerprintPosts(posts(nr)), posts({ ...nr, homeScore: '6/0 (1)' }));
       expect(d.changes).toEqual([]);
+    });
+
+    it('a legacy fingerprint (no q) whose no-result gains scores reads as changed once (accepted)', () => {
+      const d = diffPosts(
+        legacy(fingerprintPosts(posts(abandoned))),
+        posts({ ...abandoned, homeScore: '6/0 (1)' }),
+      );
+      // No misleading score line; the slide reads as updated.
+      expect(d.changes.map((c) => c.kind)).toEqual(['slide-changed']);
+    });
+
+    it('a quiet score that changes or goes still flags', () => {
+      const scored = { ...abandoned, homeScore: '6/0 (1)' };
+      const fp1 = fingerprintPosts(posts(scored));
+      expect(lines(diffPosts(fp1, posts({ ...scored, homeScore: '8/0 (1.2)' })))).toContain(
+        'Chatsworth Sporting v Rhythm DHSOB: score 6/0 → 8/0',
+      );
+      expect(lines(diffPosts(fp1, posts(abandoned)))).toContain(
+        'Chatsworth Sporting v Rhythm DHSOB: score 6/0 → no score',
+      );
     });
 
     it('a no-result that becomes a result still flags', () => {
       const d = diffPosts(
-        downloaded,
-        buildWeekendPosts(
-          withResult('s-prem-w', 'f2', {
-            homeScore: '120/4 (20)',
-            awayScore: '100/9 (20)',
-            winner: 'home',
-            method: 'normal',
-            noResult: false,
-          }),
-        ),
+        fingerprintPosts(posts(abandoned)),
+        posts({
+          homeScore: '120/4 (20)',
+          awayScore: '100/9 (20)',
+          winner: 'home',
+          method: 'normal',
+          noResult: false,
+        }),
       );
       expect(d.changes.map((c) => c.kind)).toContain('status');
       expect(d.signature).not.toBe(EMPTY_POSTS_DIFF_SIGNATURE);
     });
 
-    it('abandoned → no result (a status change) still flags', () => {
+    it('abandoned → no result (a status change) still flags, with no score line for the gained score', () => {
       const d = diffPosts(
-        downloaded,
-        buildWeekendPosts(
-          withResult('s-prem-w', 'f2', { ...abandoned, method: 'no-result', homeScore: '6/0 (1)' }),
-        ),
+        fingerprintPosts(posts(abandoned)),
+        posts({ ...abandoned, method: 'no-result', homeScore: '6/0 (1)' }),
       );
-      expect(lines(d)).toContain('Chatsworth Sporting v Rhythm DHSOB: now no result');
+      expect(lines(d)).toEqual(['Chatsworth Sporting v Rhythm DHSOB: now no result']);
+    });
+
+    it('a result that becomes abandoned (scores gone) says so, with no "→ no score" lines', () => {
+      const d = diffAgainst(
+        withResult('s-prem-g1', 'f12', {
+          homeScore: null,
+          awayScore: null,
+          winner: 'none',
+          method: 'abandoned',
+          noResult: true,
+        }),
+      );
+      const mine = d.changes.filter((c) => c.subject === 'Chatsworth United v Delta');
+      expect(mine.map((c) => c.text)).toContain('Chatsworth United v Delta: match now abandoned');
+      expect(mine.some((c) => /no score/.test(c.text))).toBe(false);
+      expect(mine.some((c) => c.kind === 'score' || c.kind === 'overs')).toBe(false);
     });
 
     it('a played result’s score change still flags', () => {
