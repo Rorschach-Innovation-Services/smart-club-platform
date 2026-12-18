@@ -11407,28 +11407,30 @@ export async function pruneAdminMembership(user: UserProfile, tenant: string): P
 }
 
 /**
- * Delete a user fully: the META record AND every TENANT# marker (so an offboarded user
- * leaves no listable trace in any tenant). Their Cognito account is removed separately.
- * (eraseTenantData deletes a single tenant's marker without touching META — different
- * intent; this is the whole-user delete.)
+ * Delete a user fully: every row in their `USER#<sub>` partition — the META record, every
+ * TENANT# roster marker and the PLATFORM#OPERATOR marker — so an offboarded user leaves no
+ * listable trace in any tenant roster or in the operators index. Their Cognito account is
+ * removed separately. (eraseTenantData deletes a single tenant's marker without touching
+ * META — different intent; this is the whole-user delete.)
+ *
+ * The whole partition goes because every row in it exists only to describe this user (see
+ * keys.ts: userKey, userTenantMarkerKey, operatorMarkerKey), and every caller is a full
+ * offboard with no membership left to keep.
  */
 export async function deleteUser(sub: string): Promise<void> {
-  const markers = await ddb.send(
-    new QueryCommand({
-      TableName: TABLE,
-      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
-      ExpressionAttributeValues: { ':p': userKey(sub).pk, ':s': 'TENANT#' },
-      ProjectionExpression: 'pk, sk',
-    }),
-  );
-  await Promise.all([
-    ddb.send(new DeleteCommand({ TableName: TABLE, Key: userKey(sub) })),
-    ...(markers.Items ?? []).map((i) =>
+  const rows = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p',
+    ExpressionAttributeValues: { ':p': userKey(sub).pk },
+    ProjectionExpression: 'pk, sk',
+  });
+  await Promise.all(
+    rows.map((i) =>
       ddb.send(
         new DeleteCommand({ TableName: TABLE, Key: { pk: i.pk as string, sk: i.sk as string } }),
       ),
     ),
-  ]);
+  );
 }
 
 /** List a tenant's users for offboarding/erasure (via the marker items). */
