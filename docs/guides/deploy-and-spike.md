@@ -54,6 +54,24 @@ userPoolClientId:  xxxxxxxxxxxxxxxxxxxxxxxxxx
 url:               https://xxxx.cloudfront.net
 ```
 
+> **Post-deploy smoke (medicoach signing).** After every deploy of a stage connected to
+> medicoach, prove medicoach still accepts this stage's signed requests (the shared
+> `MedicoachSyncSecret` and the path signing) before anyone corrects a result:
+>
+> ```bash
+> # One signed READ-ONLY GET: the §9 prefill of a recent fixture (its ref is
+> # smartclub:<tenant>:fixture:<seriesId>:<fixtureId>), or with no --ref one §1 /changes page.
+> npx sst shell --stage dev -- npx tsx packages/api/scripts/smoke-medicoach-signing.ts \
+>   --stage dev --tenant dolphins [--ref smartclub:dolphins:fixture:<seriesId>:<fixtureId>]
+> ```
+>
+> `signed-ok` (exit 0) is a 2xx, or a coded refusal such as `NO_MC_TEAM` or
+> `CORRECTION_WINDOW_CLOSED` (medicoach verified the signature before refusing). `auth-failed`
+> (exit 1, a 401/403) means the secret or the signing is wrong: corrections and the sync will fail
+> until `MedicoachSyncSecret` matches on both sides. `not-configured` (exit 1) means the stage has
+> no medicoach URL or secret; `inconclusive` (exit 2) means medicoach was unreachable or failed.
+> It changes nothing and prints no body, name or secret.
+
 > **Spike outcome (resolved):** Essentials tier deploys fine, but `EMAIL_OTP` as a first
 > auth factor (`Policies.SignInPolicy.AllowedFirstAuthFactors`) **cannot** be set via SST —
 > it only exists in pulumi-aws 7.x and SST 3.x bundles 6.x, so the IaC silently dropped it.
