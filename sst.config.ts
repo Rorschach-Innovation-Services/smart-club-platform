@@ -24,6 +24,12 @@ export default $config({
   },
 
   async run() {
+    // Every Lambda runs on Node 22. SST still defaults to nodejs20.x, and AWS SDK v3
+    // releases from January 2027 require Node >= 22. A function can still override this.
+    $transform(sst.aws.Function, (args) => {
+      args.runtime ??= 'nodejs22.x';
+    });
+
     // ── Prod custom domains ──
     // medicoach.co.za is on external DNS (no Route53 zone), so SST uses dns:false +
     // pre-issued ACM certs; the apex/api/www CNAMEs are created manually after deploy.
