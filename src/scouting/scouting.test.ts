@@ -11,6 +11,7 @@ import {
   MIN_BALLS_FACED,
   isOut,
   dismissalKind,
+  spreadLabels,
 } from './scouting';
 import { eventFromMatches } from './scouting-build';
 import type { ScoutMatch } from './scouting-matches';
@@ -164,5 +165,29 @@ describe('competition indices (Performance map)', () => {
     const bowls = rows.filter((r) => r.qualifiesBowl && r.bowl);
     expect(bowls.length).toBeGreaterThan(5);
     expect(bowls.every((r) => r.bowl!.idx > 0)).toBe(true);
+  });
+});
+
+describe('worm chart end labels', () => {
+  const GAP = 13;
+  it('leaves labels that already clear each other where they are', () => {
+    expect(spreadLabels([60, 200], GAP, 25, 228)).toEqual([60, 200]);
+    expect(spreadLabels([100], GAP, 25, 228)).toEqual([100]);
+  });
+  it('nudges two labels that finish level apart by a label height, around where they were', () => {
+    const [a, b] = spreadLabels([100, 102], GAP, 25, 228);
+    expect(b - a).toBe(GAP);
+    expect((a + b) / 2).toBe(101);
+    // Same wanted height: the order given is kept.
+    const [c, d] = spreadLabels([100, 100], GAP, 25, 228);
+    expect(d - c).toBe(GAP);
+  });
+  it('keeps the order top to bottom whichever innings comes first', () => {
+    const [a, b] = spreadLabels([102, 100], GAP, 25, 228);
+    expect(a - b).toBe(GAP);
+  });
+  it('keeps nudged labels inside the plot', () => {
+    expect(spreadLabels([226, 228], GAP, 25, 228)).toEqual([215, 228]);
+    expect(spreadLabels([25, 26], GAP, 25, 228)).toEqual([25, 38]);
   });
 });

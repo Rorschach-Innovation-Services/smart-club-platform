@@ -386,6 +386,41 @@ export function worm(inn: ScoutInnings) {
   });
 }
 
+/**
+ * Vertical positions for end-of-line labels (the worm chart's "PIE 90"): each label as close to
+ * its wanted y as it can be, no two nearer than `gap` (one label height), all within [lo, hi].
+ * Labels that would collide are spread evenly around the middle of where they want to be; their
+ * order top to bottom is kept. Returned in the input's order.
+ */
+export function spreadLabels(wanted: number[], gap: number, lo: number, hi: number): number[] {
+  const order = wanted.map((y, i) => ({ y, i })).sort((a, b) => a.y - b.y || a.i - b.i);
+  // Blocks of labels stacked `gap` apart; a block sits centred on its labels' wanted mean.
+  type Block = { ids: number[]; sum: number; top: number };
+  const blocks: Block[] = [];
+  for (const { y, i } of order) {
+    blocks.push({ ids: [i], sum: y, top: y });
+    // Merge while the newest block runs into the one above it.
+    while (blocks.length > 1) {
+      const b = blocks[blocks.length - 1];
+      const a = blocks[blocks.length - 2];
+      if (a.top + a.ids.length * gap <= b.top) break;
+      const ids = [...a.ids, ...b.ids];
+      const sum = a.sum + b.sum;
+      // Wanted mean of the stack, less half its height, is where its first label goes.
+      const top = sum / ids.length - ((ids.length - 1) * gap) / 2;
+      blocks.splice(-2, 2, { ids, sum, top });
+    }
+  }
+  const out = new Array<number>(wanted.length);
+  const ys = blocks.flatMap((b) => b.ids.map((_, k) => b.top + k * gap));
+  // Keep the stack inside the plot: push down from the top edge, then up from the bottom one.
+  for (let k = 0; k < ys.length; k++) ys[k] = Math.max(ys[k], k ? ys[k - 1] + gap : lo);
+  for (let k = ys.length - 1; k >= 0; k--)
+    ys[k] = Math.min(ys[k], k < ys.length - 1 ? ys[k + 1] - gap : hi);
+  blocks.flatMap((b) => b.ids).forEach((id, k) => (out[id] = ys[k]));
+  return out;
+}
+
 export function innStats(inn: ScoutInnings) {
   const balls = ballsOf(inn.overs);
   const fours = inn.batting.reduce((n, r) => n + r.f4, 0);

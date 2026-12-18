@@ -9,6 +9,7 @@ import {
   phaseSplit,
   partnerships,
   worm,
+  spreadLabels,
   innStats,
   dotPct,
   isOut,
@@ -57,6 +58,15 @@ function WormChart({ match }: { match: ScoutMatch }) {
   const sy = (r: number) => H - pad.b - (r / yMax) * (H - pad.t - pad.b);
   const xTicks = Array.from({ length: 6 }, (_, k) => Math.round((maxOver * k) / 5));
   const yTicks = Array.from({ length: 5 }, (_, k) => (yMax * k) / 4);
+  // End labels (11px, .mx-end) on their line's last point, nudged apart when two lines finish
+  // level so neither covers the other; baselines kept inside the plot.
+  const LABEL_H = 13;
+  const labelY = spreadLabels(
+    series.map((s) => sy(s[s.length - 1]?.total ?? 0) + 4),
+    LABEL_H,
+    pad.t + LABEL_H,
+    H - pad.b,
+  );
   return (
     <div className="sc-scatter">
       <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Cumulative runs by over">
@@ -107,7 +117,7 @@ function WormChart({ match }: { match: ScoutMatch }) {
                   onMouseLeave={() => setHover(null)}
                 />
               ))}
-              <text className="mx-end" x={sx(last.over) + 8} y={sy(last.total) + 4}>
+              <text className="mx-end" x={sx(last.over) + 8} y={labelY[i]}>
                 {match.innings![i].bat} {match.innings![i].total}
               </text>
             </g>
