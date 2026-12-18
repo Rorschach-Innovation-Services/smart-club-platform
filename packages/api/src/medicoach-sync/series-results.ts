@@ -69,6 +69,9 @@ export function toResultView(
           confirmedBy: conf!.confirmedBy,
           confirmedByLabel: confirmerLabel(conf!.confirmedBy, users),
           ...(conf!.note ? { note: conf!.note } : {}),
+          // `correctedAt` marks a confirmation a correction armed. Confirmations written before
+          // it existed (the first §9 release, 17 Dec 2026) carry only the note: read that as the
+          // marker too, dated at the confirmation itself.
           ...(conf!.correctedAt || conf!.note === CORRECTION_CONFIRM_NOTE
             ? { corrected: { at: conf!.correctedAt ?? conf!.confirmedAt } }
             : {}),

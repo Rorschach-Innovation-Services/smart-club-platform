@@ -422,6 +422,40 @@ describe('stored result view', () => {
     assert.equal(view.winner, 'none');
   });
 
+  // CURRENT BEHAVIOUR, pinned (Dec 2026 review): medicoach nulls a no-result's scores in §1
+  // (changes.ts). If it starts sending them, a fixture already stored only takes them with a
+  // NEWER recordedAt (the puller stores only newer results), and that bump alone makes an office
+  // confirmation stale: the confirmation names the recordedAt it checked, and nothing compares
+  // the result's content. So "scores now shown" would ask the office to confirm again.
+  test('CURRENT: a confirmed no-result re-sent with scores (a newer recordedAt) reads changed since confirmed', async () => {
+    const { toResultView } = await import('../src/medicoach-sync/series-results.js');
+    const noResult = {
+      ...stored,
+      homeScore: null,
+      awayScore: null,
+      winner: 'none' as const,
+      method: 'abandoned',
+      noResult: true,
+    };
+    const conf = {
+      seriesId: 's1',
+      fixtureId: 'f1',
+      recordedAt: stored.recordedAt,
+      confirmedAt: '2026-10-03T10:05:00.000Z',
+      confirmedBy: 'sub-1',
+    };
+    assert.equal(toResultView(noResult, conf)!.changedSinceConfirmed, false);
+    const withScores = toResultView(
+      { ...noResult, homeScore: '6/0 (1)', recordedAt: '2026-10-05T08:00:00.000Z' },
+      conf,
+    )!;
+    assert.equal(withScores.changedSinceConfirmed, true);
+    assert.equal(withScores.confirmation, null);
+    // Same outcome, same summary: only the scores (and the stamp) differ.
+    assert.equal(withScores.summary, 'Match abandoned');
+    assert.equal(withScores.noResult, true);
+  });
+
   test('a confirmation made by a correction reads as one (corrected.at); an ordinary one does not', async () => {
     const { toResultView } = await import('../src/medicoach-sync/series-results.js');
     const conf = {

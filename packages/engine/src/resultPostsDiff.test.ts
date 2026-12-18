@@ -225,6 +225,27 @@ describe('diffPosts', () => {
     expect(lines(moved)).toContain('Chatsworth United v Delta: no longer in the posts');
   });
 
+  // CURRENT BEHAVIOUR, pinned (Dec 2026 review): the fingerprint keeps every card side's score,
+  // whatever the card's status, so a no-result that later gains scores (were medicoach to start
+  // sending them, with a newer recordedAt) reads as a score change: a "changed since download"
+  // notice to everyone who downloaded the weekend.
+  it('CURRENT: a no-result card gaining scores reads as a score change', () => {
+    const abandoned = {
+      homeScore: null,
+      awayScore: null,
+      winner: 'none',
+      method: 'abandoned',
+      noResult: true,
+    } as const;
+    const before = fingerprintPosts(buildWeekendPosts(withResult('s-prem-w', 'f2', abandoned)));
+    const after = buildWeekendPosts(
+      withResult('s-prem-w', 'f2', { ...abandoned, homeScore: '6/0 (1)' }),
+    );
+    const d = diffPosts(before, after);
+    expect(d.changes.map((c) => c.kind)).toContain('score');
+    expect(lines(d)).toContain('Chatsworth Sporting v Rhythm DHSOB: score no score → 6/0');
+  });
+
   it('a card that moves to another page is mapped onto the CURRENT slide ids', () => {
     const small = { ...KZN_WEEKEND, options: { cardsPerSlide: 1 } };
     const fp1 = fingerprintPosts(buildWeekendPosts(small));

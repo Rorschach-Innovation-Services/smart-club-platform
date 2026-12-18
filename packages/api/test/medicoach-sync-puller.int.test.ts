@@ -395,6 +395,41 @@ describe('medicoach sync puller', () => {
     assert.equal(hookCalls.length, 1);
   });
 
+  // CURRENT BEHAVIOUR, pinned (Dec 2026 review): medicoach nulls a no-result's scores in §1. If
+  // it started filling them for a no-result already stored, at the SAME recordedAt, smart club
+  // would keep the stored (scoreless) copy: a replay is never re-read. Only a recordedAt bump
+  // brings the scores, and that bump re-opens the office confirmation (see the
+  // medicoach-sync-contract toResultView test).
+  test('CURRENT: a stored no-result re-sent with scores at the same recordedAt is ignored (scores never arrive)', async () => {
+    const first = example('changes-live-result');
+    Object.assign(first.fixtures[0].result, {
+      homeScore: null,
+      awayScore: null,
+      summary: 'Match abandoned',
+      winner: 'none',
+      method: 'abandoned',
+      noResult: true,
+    });
+    pages = [first];
+    assert.equal((await run()).counts.resultsStored, 1);
+    const again = example('changes-live-result');
+    again.nextCursor = '2026-10-04T15:00:00.000Z';
+    Object.assign(again.fixtures[0].result, {
+      homeScore: '6/0 (1)',
+      awayScore: null,
+      summary: 'Match abandoned',
+      winner: 'none',
+      method: 'abandoned',
+      noResult: true,
+    });
+    pages = [again];
+    const summary = await run();
+    assert.equal(summary.counts.resultsStored, 0);
+    assert.equal(summary.counts.resultsStale, 1);
+    const f3 = fixtureOf(await getSeries(), 's-planb-premier-men-t20-g1', 'f3');
+    assert.equal((f3.result as { homeScore: string | null }).homeScore, null);
+  });
+
   test('a clear is honoured only when newer than the stored result; hasMore pages are followed', async () => {
     // g2:f1 already has a result recorded BEFORE the clear (07:00 < 07:58) → cleared.
     await repo.putFixtureResultIfNewer('dolphins', {
