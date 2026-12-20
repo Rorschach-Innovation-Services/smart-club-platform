@@ -446,7 +446,8 @@ describe('POST /clubs/:id/roster/commit', () => {
       ],
     );
     assert.equal(body.results[0].sheet, 'Players');
-    assert.equal(body.results[2].fromClubName, 'Source CC');
+    // A rep is not told the source club until it accepts (security plan Task 2.2).
+    assert.equal(body.results[2].fromClubName, undefined);
     assert.match(body.results[4].error ?? '', /dob does not match the id number/);
     assert.match(body.results[5].error ?? '', /idNumber is required/);
     assert.deepEqual(body.summary, {

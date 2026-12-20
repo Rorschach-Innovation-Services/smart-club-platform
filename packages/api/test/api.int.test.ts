@@ -2210,7 +2210,7 @@ describe('veterans second-club affiliations', () => {
       veteransClubId: 'vt',
     });
     assert.equal(reg.status, 201);
-    assert.equal(((await reg.json()) as { clearance?: unknown }).clearance !== undefined, true);
+    assert.equal(((await reg.json()) as { clearanceRequired?: boolean }).clearanceRequired, true);
 
     const pending = (await repo.listPlayers('dolphins', 'vp')).find(
       (p) => p.idNumber === 'VET0002',
@@ -2685,11 +2685,9 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       body: JSON.stringify(body(linkKey, extra)),
     });
   const rosterIds = async (clubId: string) =>
-    (
-      (await (
-        await app.request(`/clubs/${clubId}/players`, { headers: headers(ADMIN) })
-      ).json()) as { idNumber?: string }[]
-    ).map((p) => p.idNumber);
+    ((await repo.listPlayers('dolphins', clubId)) as { idNumber?: string }[]).map(
+      (p) => p.idNumber,
+    );
   const reviewByName = async (name: string) =>
     (await repo.listAllReviews('dolphins')).find((r) => r.playerName === name);
 
@@ -2809,12 +2807,17 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClub: '  reg dest cc ',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'Reg Dest CC', 'clearance opened to the typed club');
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
+    const typed = (await repo.listAllClearances('dolphins')).find(
+      (c) => c.playerName === 'TypedExact Transfer',
+    );
+    assert.equal(typed?.fromClubName, 'Reg Dest CC', 'clearance opened to the typed club');
 
-    const row = (await (
-      await app.request('/clubs/rlink/players', { headers: headers(ADMIN) })
-    ).json()) as { idNumber?: string; status?: string; lastClub?: string }[];
+    const row = (await repo.listPlayers('dolphins', 'rlink')) as {
+      idNumber?: string;
+      status?: string;
+      lastClub?: string;
+    }[];
     const stored = row.find((p) => p.idNumber === 'RVTE1');
     assert.equal(stored?.status, 'clearance-pending', 'held pending like a dropdown transfer');
     assert.equal(stored?.lastClub, 'Reg Dest CC', 'canonical club name, not the typed variant');
@@ -2846,9 +2849,11 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     });
     assert.equal(res.status, 201);
     // Landed active on the link club's own roster, with the link club recorded as history.
-    const players = (await (
-      await app.request('/clubs/rlink/players', { headers: headers(ADMIN) })
-    ).json()) as { idNumber?: string; lastClub?: string; status?: string }[];
+    const players = (await repo.listPlayers('dolphins', 'rlink')) as {
+      idNumber?: string;
+      lastClub?: string;
+      status?: string;
+    }[];
     const stored = players.find((p) => p.idNumber === 'RVH');
     assert.equal(stored?.status ?? 'active', 'active');
     assert.equal(stored?.lastClub, 'Reg Link CC');
@@ -2880,7 +2885,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClubId: 'rprev',
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     assert.equal(await reviewByName('Trans Fer'), undefined, 'no registration review created');
 
     // A registration-origin clearance rprev → rdest exists; the dest row is clearance-pending.
@@ -2891,7 +2897,7 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     assert.equal(clr?.toClubId, 'rdest');
     assert.equal(clr?.origin, 'registration');
     const destRow = (
-      (await (await app.request('/clubs/rdest/players', { headers: headers(ADMIN) })).json()) as {
+      (await repo.listPlayers('dolphins', 'rdest')) as {
         idNumber?: string;
         status?: string;
       }[]
@@ -2919,7 +2925,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     });
     assert.equal(res.status, 201);
     // Routed to rprev (where they ACTUALLY are), NOT the named rlink.
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const clr = (await repo.listAllClearances('dolphins')).find(
       (c) => c.playerName === 'Miss Match',
     );
@@ -2929,7 +2936,7 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     assert.match(clr?.note ?? '', /Reg Prev CC/); // and where they actually are
     // Not double-rostered: the destination row is clearance-pending, not a second active row.
     const destRow = (
-      (await (await app.request('/clubs/rdest/players', { headers: headers(ADMIN) })).json()) as {
+      (await repo.listPlayers('dolphins', 'rdest')) as {
         idNumber?: string;
         status?: string;
       }[]
@@ -2947,7 +2954,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClub: 'Ghost CC', // off-system name
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     // A real transfer was detected, so NO off-system alert is raised.
     assert.equal(await reviewByName('Off Route'), undefined);
     const clr = (await repo.listAllClearances('dolphins')).find(
@@ -4158,8 +4166,10 @@ describe('Player clearances (inter-club transfer + move)', () => {
       body: JSON.stringify({ fromClubId: 'pp-src', idNumber: ' a1234567 ' }),
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { playerNaturalKey: string };
-    assert.equal(body.playerNaturalKey, 'passport-mover');
+    // The response names nothing (security plan Task 2.2); the stored row shows the match.
+    assert.deepEqual(await res.json(), { status: 'requested' });
+    const opened = await repo.listClearancesForSource('dolphins', 'pp-src');
+    assert.equal(opened[0]?.playerNaturalKey, 'passport-mover');
   });
 
   const create = (auth: string, body: unknown) =>
@@ -4451,8 +4461,8 @@ describe('registration-origin clearances (previous-club dropdown on the public f
       lastClubId: 'rc-a',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { ok: boolean; clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'RC Alpha CC');
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
 
     const source = await repo.listPlayers('dolphins', 'rc-a');
     const srcRow = source.find((p) => p.idNumber === 'RC9001');
@@ -4522,12 +4532,11 @@ describe('registration-origin clearances (previous-club dropdown on the public f
       lastClubId: 'rc-a',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(
-      body.clearance?.fromClubName,
-      'RC Alpha CC',
-      'clearance opened to the claimed club',
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
+    const claimedClr = (await repo.listClearancesForSource('dolphins', 'rc-a')).find(
+      (x) => x.idNumber === 'RC9002',
     );
+    assert.equal(claimedClr?.fromClubName, 'RC Alpha CC', 'clearance opened to the claimed club');
 
     const row = (await repo.listPlayers('dolphins', 'rc-b')).find((p) => p.idNumber === 'RC9002');
     assert.equal(row?.status, 'clearance-pending', 'destination row held pending');
@@ -6641,8 +6650,11 @@ describe('club directory (operator-entered previous clubs → real pending clear
       lastClubId: 'pinetown-cc',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'Pinetown CC', 'clearance success variant fires');
+    assert.deepEqual(
+      await res.json(),
+      { ok: true, clearanceRequired: true },
+      'clearance success variant fires',
+    );
 
     const dest = (await repo.listPlayers('dolphins', 'kd-dest')).find(
       (p) => p.idNumber === 'KD9001',
@@ -6691,11 +6703,11 @@ describe('club directory (operator-entered previous clubs → real pending clear
       lastClubId: 'pinetown-cc',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'KD Source CC', 'routed to the REAL club');
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const clr = (await repo.listClearancesForSource('dolphins', 'kd-src')).find(
       (x) => x.idNumber === 'KD9002',
     );
+    assert.equal(clr?.fromClubName, 'KD Source CC', 'routed to the REAL club');
     assert.equal(clr?.fromClubDirectory, undefined);
     assert.match(clr?.note ?? '', /Pinetown CC/, 'mismatch note names the directory entry');
     assert.equal(await directoryClearanceFor('pinetown-cc', 'KD9002'), undefined);
@@ -6882,15 +6894,12 @@ describe('club directory (operator-entered previous clubs → real pending clear
     // kloof-cc is a REAL club now, so the clearance opens against the club, not the shadowed
     // directory entry — worth asserting: the entry is shadowed server-side too.
     assert.equal(reg2.status, 201);
-    assert.equal(
-      ((await reg2.json()) as { clearance?: { fromClubName: string } }).clearance?.fromClubName,
-      'Kloof CC',
-      'a real club with the slug wins at POST time',
-    );
+    assert.deepEqual(await reg2.json(), { ok: true, clearanceRequired: true });
     const claimed = (await repo.listClearancesForSource('dolphins', 'kloof-cc')).find(
       (x) => x.idNumber === 'KD9006',
     );
     assert.equal(claimed?.status, 'pending');
+    assert.equal(claimed?.fromClubName, 'Kloof CC', 'a real club with the slug wins at POST time');
     assert.equal(
       claimed?.fromClubDirectory,
       undefined,
@@ -7161,7 +7170,10 @@ describe('Clearance chairman notice (comm log + channels)', () => {
       body: JSON.stringify({ fromClubId: 'ntc-src', playerNaturalKey: 'notice-mover' }),
     });
     assert.equal(res.status, 201);
-    const clearance = (await res.json()) as { id: string };
+    // The create response is `{status:'requested'}` only (security plan Task 2.2).
+    const clearance = (await repo.listClearancesForSource('dolphins', 'ntc-src')).find(
+      (c) => c.playerNaturalKey === 'notice-mover',
+    )!;
     const stored = await repo.getClub('dolphins', 'ntc-src');
     const events = (stored?.commLog ?? []).filter((e) => e.kind === 'clearance');
     assert.equal(events.length, 2, 'one comm event per channel');

@@ -123,7 +123,12 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
   }
-  for (const k of ['GET /clubs/:id/players', 'GET /clubs']) {
+  for (const k of [
+    'GET /clubs/:id/players',
+    'GET /clubs',
+    'GET /clubs/:id/players/:nk',
+    'GET /admin/clubs/:id/players/export',
+  ]) {
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
   }
@@ -138,7 +143,12 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
       .map(([k]) => k)
       .filter((k) => k.startsWith('GET '))
       .sort(),
-    ['GET /clubs', 'GET /clubs/:id/players'],
+    [
+      'GET /admin/clubs/:id/players/export',
+      'GET /clubs',
+      'GET /clubs/:id/players',
+      'GET /clubs/:id/players/:nk',
+    ],
   );
 });
 

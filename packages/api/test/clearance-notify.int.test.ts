@@ -134,6 +134,24 @@ const openClearance = (src: string, dst: string, player: PlayerRegistration) =>
     body: JSON.stringify({ fromClubId: src, playerNaturalKey: player.naturalKey }),
   });
 
+/**
+ * Open a clearance and return the stored row. The create response carries only
+ * `{status:'requested'}` (security plan Task 2.2), so the row is read back from the source club.
+ */
+async function openedClearance(
+  src: string,
+  dst: string,
+  player: PlayerRegistration,
+): Promise<PlayerClearance> {
+  const res = await openClearance(src, dst, player);
+  assert.equal(res.status, 201);
+  const row = (await repo.listClearancesForSource(TENANT, src)).find(
+    (c) => c.playerNaturalKey === player.naturalKey && c.toClubId === dst && c.status === 'pending',
+  );
+  assert.ok(row, 'the clearance was stored');
+  return row;
+}
+
 const commLog = async (clubId: string): Promise<ClubCommEvent[]> =>
   (await repo.getClub(TENANT, clubId))?.commLog ?? [];
 
@@ -247,9 +265,7 @@ describe('listTenantAdminEmails', () => {
 describe('clearance creation fan-out', () => {
   test('source chair (clearance), destination chair (clearance-inbound) and every admin are notified', async () => {
     const { src, dst, player } = await seedPair('fan');
-    const res = await openClearance(src, dst, player);
-    assert.equal(res.status, 201);
-    const clearance = (await res.json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const srcLog = await commLog(src);
     assert.deepEqual(srcLog.map((e) => `${e.kind}/${e.channel}/${e.status}`).sort(), [
@@ -578,7 +594,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
 
   test('re-sends to the source chair once per day, logs clearance-reminder, and never consumes the cap', async () => {
     const { src, dst, player } = await seedPair('rem');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const first = await remind(clearance.id, src);
     assert.equal(first.status, 200);
@@ -627,7 +643,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
     const { src, dst, player } = await seedPair('remskip', {
       exco: { chair: { name: 'Nobody', email: '', cell: '' } },
     } as Partial<Club>);
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const skipped = await remind(clearance.id, src);
     assert.equal(skipped.status, 200);
@@ -662,7 +678,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
 
   test('404 unknown, 409 resolved, 422 off-system source, 400 missing fromClubId, 403 for a rep', async () => {
     const { src, dst, player } = await seedPair('remerr');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     assert.equal((await remind('nope', src)).status, 404);
     assert.equal((await remind(clearance.id, '')).status, 400);
@@ -734,7 +750,7 @@ describe('clearance deep links', () => {
 
   test('manual remind links the source chair to the clearance in their club portal', async () => {
     const { src, dst, player } = await seedPair('lnkremind');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
     logged = [];
     const res = await post(
       `/admin/clearances/${clearance.id}/remind`,
@@ -766,7 +782,7 @@ describe('clearance deep links', () => {
   ].entries()) {
     test(`manual remind with Origin ${origin} carries no link and skips WhatsApp`, async () => {
       const { src, dst, player } = await seedPair(`lnkremind-none-${i}`);
-      const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+      const clearance = await openedClearance(src, dst, player);
       logged = [];
       const res = await post(
         `/admin/clearances/${clearance.id}/remind`,
@@ -789,7 +805,7 @@ describe('clearance deep links', () => {
 
   test('reject then reopen link EACH chair to the clearance on their own club page', async () => {
     const { src, dst, player } = await seedPair('lnkresolve');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
     const linkFor = (club: string) =>
       `(link: ${DEV_ORIGIN}/club/${club}/clearances?clearance=${clearance.id})`;
 

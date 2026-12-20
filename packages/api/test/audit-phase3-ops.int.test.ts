@@ -343,13 +343,17 @@ describe('club delete strips player mentions of that club', () => {
   test('a clearance X → Y for a player at X: deleting X removes the name; Y keeps its player', async () => {
     const p = await addPlayer('club-x', body('Xolani', 'Xabanisa'));
     const q = await addPlayer('club-y', body('Yusuf', 'Yengwa'));
-    const opened = await json<{ id: string }>(
+    await json(
       call('POST', '/clubs/club-y/clearances', {
         fromClubId: 'club-x',
         playerNaturalKey: p.naturalKey,
       }),
       201,
     );
+    // The create response is `{status:'requested'}` only (security plan Task 2.2).
+    const opened = (await repo.listClearancesForSource(T, 'club-x')).find(
+      (c) => c.playerNaturalKey === p.naturalKey && c.status === 'pending',
+    )!;
     // The player mention carries the club the player was on (the source, X).
     const create = latest(await history('clearance', opened.id), 'clearance.create');
     const m = (await entryOf(create)).detail!.mentions.find((x) => x.type === 'player')!;
@@ -995,13 +999,17 @@ describe('club delete scrubs players who exist nowhere else (review I1)', () => 
     await repo.createClub(T, club('club-q', 'Quebec CC'));
     // The mover: registered at P, then cleared to Q (no row left at P).
     const mover = await addPlayer('club-p', body('Movina', 'Mthembu'));
-    const opened = await json<{ id: string }>(
+    await json(
       call('POST', '/clubs/club-q/clearances', {
         fromClubId: 'club-p',
         playerNaturalKey: mover.naturalKey,
       }),
       201,
     );
+    // The create response is `{status:'requested'}` only (security plan Task 2.2).
+    const opened = (await repo.listClearancesForSource(T, 'club-p')).find(
+      (c) => c.playerNaturalKey === mover.naturalKey && c.status === 'pending',
+    )!;
     await json(
       call('PATCH', `/clubs/club-p/clearances/${opened.id}`, {
         feesCleared: true,

@@ -39,6 +39,9 @@ const devAuthAs = (sub: string, email: string, memberships: unknown) =>
 const REP_HOME = devAuthAs('rep-home', 'chair@home.test', [
   { tenantId: TENANT, role: 'rep', clubIds: ['home'] },
 ]);
+const ADMIN = devAuthAs('admin-chairreg', 'admin@union.test', [
+  { tenantId: TENANT, role: 'admin', clubIds: [] },
+]);
 const REP_OTHER = devAuthAs('rep-other', 'chair@other.test', [
   { tenantId: TENANT, role: 'rep', clubIds: ['other'] },
 ]);
@@ -247,9 +250,12 @@ describe('POST /clubs/:id/players — single registration through the shared cor
     const body = (await res.json()) as SingleResponse;
     assert.equal(body.outcome, 'clearance-opened');
     assert.equal(body.status, 'clearance-pending');
-    assert.equal(body.lastClub, 'Source CC');
-    assert.equal(body.clearance?.fromClubId, 'src');
-    assert.equal(body.clearance?.fromClubName, 'Source CC');
+    // A rep is not told where the player is coming from until the source club accepts (security
+    // plan Task 2.2): the ID-number lookup found that club, so naming it would be an oracle.
+    assert.equal(body.lastClub, undefined);
+    assert.ok(body.clearance?.id, 'the clearance reference is returned');
+    assert.equal(body.clearance?.fromClubId, undefined);
+    assert.equal(body.clearance?.fromClubName, undefined);
 
     const srcRow = (await repo.listPlayers(TENANT, 'src')).find((p) => p.idNumber === idNumber);
     assert.equal(srcRow?.status, 'clearance-pending', 'source row flipped pending');
@@ -266,6 +272,18 @@ describe('POST /clubs/:id/players — single registration through the shared cor
     );
     assert.ok(notice, 'the source chairman was notified, as for self-registration');
     assert.equal(notice?.by, 'chair@home.test', 'attributed to the registering chair');
+  });
+
+  test('an admin registering a player active elsewhere is told the source club', async () => {
+    const idNumber = validSaId('1989-07-07', 6);
+    await seedActive(TENANT, 'src', idNumber, '1989-07-07');
+    const res = await registerSingle(fullBody({ idNumber }), ADMIN);
+    assert.equal(res.status, 201);
+    const body = (await res.json()) as SingleResponse;
+    assert.equal(body.outcome, 'clearance-opened');
+    assert.equal(body.lastClub, 'Source CC');
+    assert.equal(body.clearance?.fromClubId, 'src');
+    assert.equal(body.clearance?.fromClubName, 'Source CC');
   });
 
   test('registering the same mid-transfer identity again is a 409 (no second clearance)', async () => {
@@ -298,7 +316,10 @@ describe('POST /clubs/:id/players — single registration through the shared cor
     assert.equal(res.status, 201);
     const body = (await res.json()) as SingleResponse;
     assert.equal(body.outcome, 'clearance-opened');
-    assert.equal(body.clearance?.fromClubId, 'src');
+    const clr = (await repo.listClearancesForSource(TENANT, 'src')).find(
+      (x) => x.idNumber === idNumber,
+    );
+    assert.equal(clr?.id, body.clearance?.id, 'routed to the named on-system club');
   });
 
   test('a directory (not-yet-on-system) previous club opens a directory-flagged clearance', async () => {
@@ -307,7 +328,7 @@ describe('POST /clubs/:id/players — single registration through the shared cor
     assert.equal(res.status, 201);
     const body = (await res.json()) as SingleResponse;
     assert.equal(body.outcome, 'clearance-opened');
-    assert.equal(body.clearance?.fromClubName, 'Old Club');
+    assert.equal(body.clearance?.fromClubName, undefined, 'a rep is not told the club');
     const clr = (await repo.listClearancesForSource(TENANT, 'old-club')).find(
       (x) => x.idNumber === idNumber,
     );
@@ -391,7 +412,8 @@ describe('POST /register/:clubId — public self-registration parity (link stamp
       ),
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Source CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const row = (await repo.listPlayers(TENANT, 'other')).find((p) => p.idNumber === idNumber);
     assert.equal(row?.status, 'clearance-pending');
     assert.equal(row?.registeredVia, 'link');
@@ -443,7 +465,8 @@ describe('POST /clubs/:id/players/batch — quick-add grid', () => {
       body.results.map((r) => r.outcome),
       ['created', 'clearance-opened', 'error', 'skipped-duplicate', 'error', 'error'],
     );
-    assert.equal(body.results[1].fromClubName, 'Source CC');
+    // A rep is not told the source club (security plan Task 2.2); an admin is (see below).
+    assert.equal(body.results[1].fromClubName, undefined);
     assert.match(body.results[2].error ?? '', /not a valid RSA ID/);
     assert.match(body.results[4].error ?? '', /nationality is required/);
     assert.match(body.results[5].error ?? '', /unknown team/);
@@ -675,7 +698,10 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
     assert.equal(res.status, 201);
     const body = (await res.json()) as SingleResponse;
     assert.equal(body.outcome, 'clearance-opened');
-    assert.equal(body.clearance?.fromClubId, 'src');
+    const clr = (await repo.listClearancesForSource(TENANT, 'src')).find(
+      (x) => x.idNumber === idNumber,
+    );
+    assert.equal(clr?.id, body.clearance?.id, 'routed to the club holding the same key');
   });
 
   test('dummy detection + namespaced keys (pure)', async () => {
