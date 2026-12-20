@@ -368,6 +368,23 @@ export default $config({
     // ── API: one Hono Lambda behind a $default route ──
     // JWT is verified inside the app (aws-jwt-verify) so public routes (/tenant,
     // /register) and protected routes can coexist on one catch-all route.
+    //
+    // Throttle + concurrency ceiling (security plan Task 2.2). Change the numbers here only.
+    // Traffic shape they are sized against: tenants have tens of clubs (12-50), so the
+    // heaviest page, the admin register, fans out one roster read per club (~50 requests in a
+    // second or two), and a busy match day is a few dozen people clicking. 50 requests/second
+    // sustained with a 100-request burst is several times that peak, so real use never meets
+    // it, while a script hammering the API is capped at the gateway before it costs a Lambda
+    // run or a DynamoDB read. The per-user limiter in packages/api/src/user-rate-limit.ts is the
+    // finer, per-person cap behind this one.
+    //
+    // Reserved concurrency caps how many API Lambdas can run at once, so a flood cannot take
+    // the account's shared pool (this stack shares the AWS account with Medicoach). 50 runs
+    // at ~200 ms each is ~250 requests/second, well above the gateway rate. Other stages get
+    // 10, so dev and personal stages carve almost nothing out of that pool.
+    const API_THROTTLE_RATE_PER_SECOND = 50;
+    const API_THROTTLE_BURST = 100;
+    const API_RESERVED_CONCURRENCY = isProd ? 50 : 10;
     const api = new sst.aws.ApiGatewayV2('Api', {
       // Prod: dedicated regional custom domain so the Host header carries the tenant
       // (raw execute-api hosts resolve to null). dns:false — CNAME added manually at
@@ -381,6 +398,12 @@ export default $config({
       // Query strings (`?t=`) are never in any `$context` field this format uses.
       transform: {
         stage: (args) => {
+          // Default-route throttle: covers the one `$default` route, so every request.
+          // Over the limit, API Gateway answers 429 itself (counted by the Api4xxSpike alarm).
+          args.defaultRouteSettings = {
+            throttlingRateLimit: API_THROTTLE_RATE_PER_SECOND,
+            throttlingBurstLimit: API_THROTTLE_BURST,
+          };
           args.accessLogSettings = $output(args.accessLogSettings).apply((settings) => ({
             destinationArn: settings!.destinationArn,
             // Written as a literal (not JSON.stringify of quoted strings, as SST's default does)
@@ -649,6 +672,8 @@ export default $config({
       // Two external calls (SES + Meta), each with up to 3 backoff retries, can run long
       // on a bad day; give the handler headroom over the worst case.
       timeout: '30 seconds',
+      // See API_RESERVED_CONCURRENCY above.
+      concurrency: { reserved: API_RESERVED_CONCURRENCY },
       environment: {
         USER_POOL_ID: userPool.id,
         USER_POOL_CLIENT_ID: userPoolClient.id,
@@ -996,6 +1021,61 @@ export default $config({
       comparisonOperator: 'GreaterThanThreshold',
       ...quiet,
     });
+
+    // ── Per-user limiter + read-breadth meter (security plan Task 2.2) ──
+    // Custom metrics from packages/api/src/{user-rate-limit,read-breadth}.ts, on the same topic.
+    const securityMetricAlarm = (
+      name: string,
+      metricName: string,
+      threshold: number,
+      period: number,
+      alarmDescription: string,
+    ) =>
+      new aws.cloudwatch.MetricAlarm(name, {
+        alarmDescription,
+        namespace: 'SmartClub',
+        metricName,
+        dimensions: stageDims,
+        statistic: 'Sum',
+        period,
+        evaluationPeriods: 1,
+        threshold,
+        comparisonOperator: 'GreaterThanOrEqualToThreshold',
+        ...quiet,
+      });
+    // Signed-in people refused by the per-user limiter or a per-person daily cap: real use never
+    // gets there, so a handful in 5 minutes is one account being scripted.
+    securityMetricAlarm(
+      'UserRateLimitedSpike',
+      'UserRateLimited',
+      20,
+      300,
+      'Twenty or more requests refused by the per-user limiter in 5 minutes (a scripted account)',
+    );
+    // The limiter cannot write its counter, so it is letting everything through (fails open).
+    securityMetricAlarm(
+      'UserRateLimitError',
+      'UserRateLimitError',
+      5,
+      300,
+      'The per-user limiter failed 5 or more times in 5 minutes and is letting requests through',
+    );
+    // Someone read more players than their roster makes plausible (shadow or enforce mode).
+    securityMetricAlarm(
+      'ReadBreadthExceeded',
+      'ReadBreadthExceeded',
+      1,
+      300,
+      'A signed-in person read more players than their threshold allows (possible scraping)',
+    );
+    // The meter cannot read its config or write a counter, so it is blind (fails open).
+    securityMetricAlarm(
+      'ReadBreadthError',
+      'ReadBreadthError',
+      5,
+      300,
+      'The read-breadth meter failed 5 or more times in 5 minutes and is not counting',
+    );
 
     // ── Signup abuse alarms (security plan Task 1.2) ──
     // Custom metrics from packages/api/src/{turnstile,signup-links}.ts and POST /club-signup
