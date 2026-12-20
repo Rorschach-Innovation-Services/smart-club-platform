@@ -24,7 +24,6 @@
  */
 import { Sentry } from './instrument.js';
 import { METRICS, emitMetric } from './metrics.js';
-import * as repo from './repo.js';
 
 export const CANARY_CACHE_MS = 5 * 60 * 1000;
 
@@ -38,12 +37,15 @@ export class CanaryConfigUnavailableError extends Error {
 }
 
 type Loader = () => Promise<{ naturalKeys?: string[] } | null>;
-let loader: Loader = () => repo.getCanaryConfig();
+// repo.ts reads TABLE_NAME at import, so it is loaded on first use: modules that only
+// filter rows (the sync flush, the CLI scripts) stay importable without a table.
+const defaultLoader: Loader = async () => (await import('./repo.js')).getCanaryConfig();
+let loader: Loader = defaultLoader;
 let cache: { keys: ReadonlySet<string>; at: number } | undefined;
 
 /** Replace the config reader (tests only). Pass null to restore the repo reader. */
 export function setCanaryLoaderForTests(fn: Loader | null): void {
-  loader = fn ?? (() => repo.getCanaryConfig());
+  loader = fn ?? defaultLoader;
   cache = undefined;
 }
 
