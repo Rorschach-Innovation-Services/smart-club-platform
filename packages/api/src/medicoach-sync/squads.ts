@@ -105,7 +105,7 @@ export async function postFixtureSquad(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res));
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, body.tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();

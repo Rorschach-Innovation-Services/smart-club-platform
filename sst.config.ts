@@ -303,6 +303,9 @@ export default $config({
     // MedicoachSyncSecret (which stays the dry-run switch). A malformed value or entry is logged
     // loudly and that tenant (or every tenant, for bad JSON) falls back to legacy v1:
     //   sst secret set MedicoachSyncKeys '{"<tenant>":{"kid":"<kid>","secret":"<hex>"}}' --stage <stage>
+    // Each secret: ≥ 32 characters once trimmed, no comma (as medicoach requires). Exposure: the
+    // value also reaches both functions as the plain env var MEDICOACH_SYNC_KEYS, so a read of
+    // either function's configuration reads EVERY tenant's key (docs/runbooks/medicoach-sync-keys.md).
     const medicoachSyncKeys = new sst.Secret('MedicoachSyncKeys', '');
     // Player ref v2 pepper (contract §11): `<pepperKid>:<secret>`, the same value medicoach
     // holds. Set ⇒ player rows get a peppered v2 ref key and every player push carries `refV2`

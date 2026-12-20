@@ -272,11 +272,22 @@ export async function main(argv: string[], deps: { fetch?: typeof fetch } = {}):
       ? `  signed v2 with key ${key.kid} (keyring from ${settingSource('MEDICOACH_SYNC_KEYS', 'MedicoachSyncKeys')})`
       : '  signed legacy v1 (no MedicoachSyncKeys entry for this tenant)',
   );
-  if (out.verdict === 'auth-failed')
-    console.log('  Medicoach refused the signature: check MedicoachSyncSecret on both sides.');
+  if (out.verdict === 'auth-failed') console.log(`  ${authFailedAdvice(key?.kid ?? null)}`);
   if (out.verdict === 'sync-disabled')
     console.log("  Medicoach has no Smart Club sync secret on this stage: set medicoach's side.");
   return SMOKE_EXIT[out.verdict];
+}
+
+/**
+ * What to check after a refused signature. A keyed tenant signs v2 with its own key, so the
+ * legacy MedicoachSyncSecret is not the thing to check (contract §10).
+ */
+export function authFailedAdvice(kid: string | null): string {
+  return kid
+    ? `Medicoach refused the signature of key ${kid}: check that medicoach has registered ${kid} ` +
+        "for this tenant and that this tenant's MedicoachSyncKeys entry carries the same secret " +
+        '(at least 32 characters). MedicoachSyncSecret is not used for this tenant.'
+    : 'Medicoach refused the signature: check MedicoachSyncSecret on both sides.';
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

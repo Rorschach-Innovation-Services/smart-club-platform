@@ -17,8 +17,10 @@ import {
   SYNC_TIMESTAMP_HEADER,
   changesPathAndQuery,
   defaultSyncKeyring,
+  MIN_SYNC_KEY_SECRET_LENGTH,
   medicoachHttpErrorMessage,
   newSyncNonce,
+  parseMedicoachHttpError,
   parseSyncKeyring,
   setSyncKeyringProblemReporter,
   signRequest,
@@ -27,10 +29,12 @@ import {
   verifySignature,
   verifySignatureV2,
   verifySyncRequest,
+  validSyncKeySecret,
   type SyncKeyring,
 } from '../src/medicoach-sync-contract.js';
 import { explainSyncError } from '../src/medicoach-sync/explain.js';
-import { postPlayerBatch } from '../src/medicoach-sync/players.js';
+import { flushStopFor, postPlayerBatch } from '../src/medicoach-sync/players.js';
+import { authFailedAdvice } from '../scripts/smoke-medicoach-signing.js';
 import { runMedicoachSync } from '../src/medicoach-sync/puller.js';
 import { fetchLiveMatches } from '../src/medicoach-sync/live.js';
 import { postFixtureSquad } from '../src/medicoach-sync/squads.js';
@@ -53,6 +57,10 @@ const ring = (entries: Record<string, { kid: string; secret: string }>): SyncKey
   new Map(Object.entries(entries));
 
 const KEYS = ring({ t1: { kid: KAT.kid, secret: KAT.secret } });
+
+/** Secrets long enough for medicoach (≥ 32 characters once trimmed). */
+const SECRET32 = 'f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0';
+const TENANT_ONE_SECRET = 'tenant-one-secret-0123456789abcdef';
 
 const prevEnv = process.env.MEDICOACH_SYNC_KEYS;
 afterEach(() => {
@@ -230,9 +238,14 @@ describe('keyring (MedicoachSyncKeys)', () => {
   test('parse: empty, clean, bad JSON, not an object, and malformed entries', () => {
     assert.deepEqual(parseSyncKeyring('').problems, []);
     assert.equal(parseSyncKeyring(undefined).keyring.size, 0);
-    const clean = parseSyncKeyring('{"t1":{"kid":"sc-t1-1","secret":"abcd"}}');
+    const clean = parseSyncKeyring(
+      '{"t1":{"kid":"sc-t1-1","secret":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}',
+    );
     assert.deepEqual(clean.problems, []);
-    assert.deepEqual(clean.keyring.get('t1'), { kid: 'sc-t1-1', secret: 'abcd' });
+    assert.deepEqual(clean.keyring.get('t1'), {
+      kid: 'sc-t1-1',
+      secret: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    });
 
     const bad = parseSyncKeyring('{"t1":');
     assert.equal(bad.keyring.size, 0);
@@ -241,9 +254,9 @@ describe('keyring (MedicoachSyncKeys)', () => {
 
     const mixed = parseSyncKeyring(
       JSON.stringify({
-        good: { kid: 'sc-good-1', secret: 'ff00' },
-        badKid: { kid: 'UPPER', secret: 'ff00' },
-        shortKid: { kid: 'ab', secret: 'ff00' },
+        good: { kid: 'sc-good-1', secret: SECRET32 },
+        badKid: { kid: 'UPPER', secret: SECRET32 },
+        shortKid: { kid: 'ab', secret: SECRET32 },
         noSecret: { kid: 'sc-nosecret-1', secret: '' },
         notObject: 'sc-x',
       }),
@@ -251,9 +264,30 @@ describe('keyring (MedicoachSyncKeys)', () => {
     assert.deepEqual([...mixed.keyring.keys()], ['good']);
     assert.equal(mixed.problems.length, 4);
     // Problems name the tenant and the field, never a secret.
-    assert.ok(mixed.problems.every((p) => !p.includes('ff00')));
+    assert.ok(mixed.problems.every((p) => !p.includes(SECRET32)));
     assert.match(mixed.problems.join('\n'), /"badKid" is malformed \(kid\)/);
     assert.match(mixed.problems.join('\n'), /"noSecret" is malformed \(secret\)/);
+  });
+
+  test('secrets are validated like medicoach: trimmed, at least 32 characters, no comma', () => {
+    assert.equal(MIN_SYNC_KEY_SECRET_LENGTH, 32);
+    const parsed = parseSyncKeyring(
+      JSON.stringify({
+        padded: { kid: 'sc-padded-1', secret: `  ${SECRET32}\n` },
+        short: { kid: 'sc-short-1', secret: 'x'.repeat(31) },
+        shortPadded: { kid: 'sc-shortpad-1', secret: `   ${'x'.repeat(31)}   ` },
+        pair: { kid: 'sc-pair-1', secret: `${SECRET32},${SECRET32}` },
+        blank: { kid: 'sc-blank-1', secret: ' '.repeat(40) },
+      }),
+    );
+    // Signed with the trimmed secret, exactly the bytes medicoach verifies with.
+    assert.deepEqual(parsed.keyring.get('padded'), { kid: 'sc-padded-1', secret: SECRET32 });
+    assert.deepEqual([...parsed.keyring.keys()], ['padded']);
+    for (const t of ['short', 'shortPadded', 'pair', 'blank'])
+      assert.match(parsed.problems.join('\n'), new RegExp(`"${t}" is malformed \\(secret\\)`));
+    assert.ok(parsed.problems.every((p) => !p.includes('xxxx')));
+    assert.equal(validSyncKeySecret('x'.repeat(32)), true);
+    assert.equal(validSyncKeySecret(` ${'x'.repeat(31)} `), false);
   });
 
   test('the env keyring: a malformed value is reported once and signs legacy, never throws', () => {
@@ -268,8 +302,8 @@ describe('keyring (MedicoachSyncKeys)', () => {
       assert.match(reported[0], /not valid JSON/);
 
       process.env.MEDICOACH_SYNC_KEYS = JSON.stringify({
-        t1: { kid: 'sc-t1-1', secret: 'k' },
-        t2: { kid: 'Bad Kid', secret: 'k' },
+        t1: { kid: 'sc-t1-1', secret: SECRET32 },
+        t2: { kid: 'Bad Kid', secret: SECRET32 },
       });
       assert.equal(defaultSyncKeyring().get('t1')?.kid, 'sc-t1-1');
       const t2 = signRequest({ secret: 'legacy', tenant: 't2', method: 'GET', pathAndQuery: '/x' });
@@ -340,6 +374,43 @@ describe('403 key refusals', () => {
   });
 });
 
+describe('401 advice for a keyed tenant', () => {
+  test('a 401 names the tenant key, and the advice points at it, not the legacy secret', async () => {
+    const keyed = await medicoachHttpErrorMessage(new Response('{}', { status: 401 }), 't1', KEYS);
+    assert.equal(keyed, `medicoach answered HTTP 401 key ${KAT.kid}`);
+    const advice = explainSyncError(keyed);
+    assert.match(advice, /this union's sync key \(sc-test-1\)/);
+    assert.match(advice, /MedicoachSyncKeys/);
+    assert.doesNotMatch(advice, /MedicoachSyncSecret/);
+    // An unkeyed tenant keeps the legacy advice, and a 403 never names a key.
+    const legacy = await medicoachHttpErrorMessage(new Response('{}', { status: 401 }), 't2', KEYS);
+    assert.equal(legacy, 'medicoach answered HTTP 401');
+    assert.match(explainSyncError(legacy), /MedicoachSyncSecret/);
+    assert.equal(
+      await medicoachHttpErrorMessage(new Response('{}', { status: 403 }), 't1', KEYS),
+      'medicoach answered HTTP 403',
+    );
+    assert.deepEqual(parseMedicoachHttpError(keyed), { status: 401, code: null, kid: KAT.kid });
+    assert.equal(parseMedicoachHttpError('medicoach answered HTTP 401 key X'), null);
+  });
+
+  test('the smoke script advises on the key for a keyed tenant', () => {
+    assert.match(authFailedAdvice('sc-t1-1'), /key sc-t1-1.*MedicoachSyncKeys/);
+    assert.match(authFailedAdvice('sc-t1-1'), /MedicoachSyncSecret is not used/);
+    assert.match(authFailedAdvice(null), /check MedicoachSyncSecret on both sides/);
+  });
+
+  test('which failures stop the player flush', () => {
+    assert.equal(flushStopFor('medicoach answered HTTP 403 SYNC_KEY_SCOPE_FORBIDDEN'), 'op');
+    assert.equal(flushStopFor('medicoach answered HTTP 403 SYNC_KEY_TENANT_FORBIDDEN'), 'all');
+    assert.equal(flushStopFor('medicoach answered HTTP 401'), 'all');
+    assert.equal(flushStopFor('medicoach answered HTTP 401 key sc-t1-1'), 'all');
+    assert.equal(flushStopFor('medicoach answered HTTP 403'), null);
+    assert.equal(flushStopFor('medicoach answered HTTP 503'), null);
+    assert.equal(flushStopFor('medicoach unreachable: TimeoutError'), null);
+  });
+});
+
 /** A fetch that records each request's headers and answers `answer`. */
 function recorder(answer: () => Response) {
   const seen: Array<{ path: string; headers: Headers; body: string }> = [];
@@ -362,7 +433,7 @@ const json = (status: number, body: unknown) =>
   });
 
 describe('call sites sign with the request tenant', () => {
-  const KEYRING_ENV = JSON.stringify({ t1: { kid: 'sc-t1-1', secret: 'tenant-one-secret' } });
+  const KEYRING_ENV = JSON.stringify({ t1: { kid: 'sc-t1-1', secret: TENANT_ONE_SECRET } });
 
   test('players push: v2 for a keyed tenant, legacy for another; 403 is a config error', async () => {
     process.env.MEDICOACH_SYNC_KEYS = KEYRING_ENV;
@@ -374,7 +445,7 @@ describe('call sites sign with the request tenant', () => {
     assert.equal(a.headers.get('x-sync-key-id'), 'sc-t1-1');
     assert.deepEqual(
       verifySignatureV2({
-        secret: 'tenant-one-secret',
+        secret: TENANT_ONE_SECRET,
         method: 'POST',
         pathAndQuery: a.path,
         body: a.body,

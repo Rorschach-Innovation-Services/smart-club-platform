@@ -767,6 +767,12 @@ export function computeSignature(secret: string, payload: string): string {
 
 /** A key id as medicoach accepts it. */
 export const SYNC_KEY_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{2,63}$/;
+/**
+ * A tenant key secret must be at least this long once trimmed (32 hex characters = 128 bits),
+ * exactly as medicoach requires (`MIN_SYNC_KEY_SECRET_LENGTH` there). Medicoach drops a shorter
+ * secret, so signing with one could only ever earn a 401.
+ */
+export const MIN_SYNC_KEY_SECRET_LENGTH = 32;
 /** A nonce as medicoach accepts it. */
 export const SYNC_NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
 /** Medicoach refuses a nonce (v2) or a signature (v1) it has seen within this window. */
@@ -843,7 +849,7 @@ export function parseSyncKeyring(raw: string | null | undefined): ParsedSyncKeyr
         ? 'entry'
         : typeof e.kid !== 'string' || !SYNC_KEY_ID_PATTERN.test(e.kid)
           ? 'kid'
-          : typeof e.secret !== 'string' || !e.secret
+          : typeof e.secret !== 'string' || !validSyncKeySecret(e.secret)
             ? 'secret'
             : null;
     if (bad) {
@@ -852,9 +858,20 @@ export function parseSyncKeyring(raw: string | null | undefined): ParsedSyncKeyr
       );
       continue;
     }
-    keyring.set(tenant, { kid: e!.kid as string, secret: e!.secret as string });
+    // Trimmed, as medicoach trims the secret it verifies with.
+    keyring.set(tenant, { kid: e!.kid as string, secret: (e!.secret as string).trim() });
   }
   return { keyring, problems };
+}
+
+/**
+ * A secret medicoach would accept for this key: at least {@link MIN_SYNC_KEY_SECRET_LENGTH}
+ * characters once trimmed, and no comma (medicoach reads `a,b` as a rotation pair, so a
+ * comma-carrying secret here would never match either half there).
+ */
+export function validSyncKeySecret(secret: string): boolean {
+  const s = secret.trim();
+  return s.length >= MIN_SYNC_KEY_SECRET_LENGTH && !s.includes(',');
 }
 
 /** How a keyring problem is reported (console + Sentry by default). Swappable for tests. */
@@ -981,9 +998,15 @@ export function syncKeyRefusalCode(status: number, body: unknown): SyncKeyRefusa
 /**
  * The technical message for a non-2xx medicoach answer: `medicoach answered HTTP <status>`, with
  * the §10 refusal code appended for a key refusal (a configuration error: status and code only,
- * never a body value). Reads the body of a 403 only; never throws.
+ * never a body value). A 401 for a tenant that signed v2 names its key id (`... HTTP 401 key
+ * <kid>`; a kid is not secret), so the advice points at that tenant's key, not the legacy
+ * secret. Reads the body of a 403 only; never throws.
  */
-export async function medicoachHttpErrorMessage(res: Response): Promise<string> {
+export async function medicoachHttpErrorMessage(
+  res: Response,
+  tenant?: string,
+  keyring?: SyncKeyring | (() => SyncKeyring),
+): Promise<string> {
   let code: SyncKeyRefusalCode | null = null;
   if (res.status === 403) {
     try {
@@ -992,7 +1015,22 @@ export async function medicoachHttpErrorMessage(res: Response): Promise<string> 
       code = null;
     }
   }
-  return `medicoach answered HTTP ${res.status}${code ? ` ${code}` : ''}`;
+  const key = res.status === 401 ? syncKeyForTenant(tenant, keyring) : null;
+  return `medicoach answered HTTP ${res.status}${code ? ` ${code}` : ''}${key ? ` key ${key.kid}` : ''}`;
+}
+
+/** The parts of a `medicoach answered HTTP …` message; null for any other text. */
+export function parseMedicoachHttpError(
+  message: string,
+): { status: number; code: SyncKeyRefusalCode | null; kid: string | null } | null {
+  const m = message.match(
+    /^medicoach answered HTTP (\d{3})(?: (SYNC_KEY_[A-Z_]+))?(?: key ([a-z0-9][a-z0-9._-]{2,63}))?$/,
+  );
+  if (!m) return null;
+  const code = (SYNC_KEY_REFUSAL_CODES as readonly string[]).includes(m[2] ?? '')
+    ? (m[2] as SyncKeyRefusalCode)
+    : null;
+  return { status: Number(m[1]), code, kid: m[3] ?? null };
 }
 
 export interface VerifyInput {

@@ -373,7 +373,7 @@ export async function fetchLiveMatches(
       `medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`,
     );
   }
-  if (!res.ok) throw new MedicoachSyncError(await medicoachHttpErrorMessage(res));
+  if (!res.ok) throw new MedicoachSyncError(await medicoachHttpErrorMessage(res, tenant));
   let body: unknown;
   try {
     body = await res.json();
