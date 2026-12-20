@@ -7,9 +7,14 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SimulationGuardError,
+  BURST_CONCURRENCY,
   assertDevTarget,
   burstSize,
+  clearanceRedactionSeen,
+  confirmDevStage,
   createHttp,
+  declaredDeployed,
+  describePlan,
   exitCodeFor,
   formatResultTable,
   judgeClearanceOracle,
@@ -17,18 +22,24 @@ import {
   judgeRosterProjection,
   judgeSignupPending,
   judgeThrottle,
+  main,
+  msUntilBurstStart,
   rosterProjectionDeployed,
+  runBurst,
   runSimulation,
+  type SimClock,
   type SimHttp,
   type SimRequest,
   type SimResponse,
   type SimResult,
 } from '../scripts/red-team-sim.js';
 
-const DEV_URL = 'https://abc123def4.execute-api.af-south-1.amazonaws.com';
+const DEV_ID = 'abc123def4';
+const DEV_URL = `https://${DEV_ID}.execute-api.af-south-1.amazonaws.com`;
 const devEnv = (over: Record<string, string | undefined> = {}): NodeJS.ProcessEnv => ({
   SIM_STAGE: 'dev',
   SIM_API_URL: DEV_URL,
+  SIM_API_ID: DEV_ID,
   SIM_TENANT: 'dolphins',
   ...over,
 });
@@ -41,8 +52,16 @@ describe('assertDevTarget', () => {
       tenant: 'dolphins',
     });
     assert.equal(
-      assertDevTarget(devEnv({ SIM_STAGE: 'local', SIM_API_URL: 'http://localhost:3001' })).stage,
+      assertDevTarget(
+        devEnv({ SIM_STAGE: 'local', SIM_API_URL: 'http://localhost:3001', SIM_API_ID: undefined }),
+      ).stage,
       'local',
+    );
+    // The pinned id is matched case-insensitively and the URL becomes its parsed origin.
+    assert.equal(
+      assertDevTarget(devEnv({ SIM_API_ID: DEV_ID.toUpperCase(), SIM_API_URL: `${DEV_URL}` }))
+        .apiUrl,
+      DEV_URL,
     );
     assert.equal(
       assertDevTarget(devEnv({ SIM_STAGE: 'local', SIM_API_URL: 'http://127.0.0.1:3001' })).apiUrl,
@@ -67,18 +86,48 @@ describe('assertDevTarget', () => {
       /production/,
     ],
     ['the bare domain', { SIM_API_URL: 'https://medicoach.co.za' }, /production/],
-    ['any other host', { SIM_API_URL: 'https://example.com' }, /only an execute-api/],
+    ['any other host', { SIM_API_URL: 'https://example.com' }, /only the dev execute-api/],
     [
       'plain http execute-api',
       { SIM_API_URL: DEV_URL.replace('https', 'http') },
-      /only an execute-api/,
+      /only the dev execute-api/,
     ],
     [
       'a look-alike execute-api host',
       { SIM_API_URL: 'https://abc.execute-api.af-south-1.amazonaws.com.evil.io' },
-      /only an execute-api/,
+      /only the dev execute-api/,
     ],
     ['local stage on a remote URL', { SIM_STAGE: 'local' }, /must point at localhost/],
+    [
+      'dev stage on localhost',
+      { SIM_API_URL: 'http://localhost:3001' },
+      /dev must point at the dev execute-api/,
+    ],
+    ['no pinned API id', { SIM_API_ID: undefined }, /SIM_API_ID is required/],
+    ['a malformed pinned API id', { SIM_API_ID: 'abc' }, /SIM_API_ID is required/],
+    [
+      'another execute-api host (prod default endpoint, another person)',
+      { SIM_API_URL: 'https://zzz999yyy8.execute-api.af-south-1.amazonaws.com' },
+      /not the pinned dev API/,
+    ],
+    ['a URL with a path', { SIM_API_URL: `${DEV_URL}/v1` }, /path, query or fragment/],
+    ['a URL with a query', { SIM_API_URL: `${DEV_URL}/?x=1` }, /path, query or fragment/],
+    ['a URL with a fragment', { SIM_API_URL: `${DEV_URL}/#x` }, /path, query or fragment/],
+    [
+      'a URL with userinfo',
+      { SIM_API_URL: `https://u:p@${DEV_ID}.execute-api.af-south-1.amazonaws.com` },
+      /credentials/,
+    ],
+    [
+      'userinfo hiding another host',
+      { SIM_API_URL: `https://${DEV_ID}.execute-api.af-south-1.amazonaws.com@evil.io` },
+      /credentials/,
+    ],
+    [
+      'an execute-api URL with a port',
+      { SIM_API_URL: `https://${DEV_ID}.execute-api.af-south-1.amazonaws.com:8443` },
+      /only the dev execute-api/,
+    ],
     ['no tenant', { SIM_TENANT: ' ' }, /SIM_TENANT is required/],
   ];
   for (const [name, over, message] of refused) {
@@ -90,6 +139,53 @@ describe('assertDevTarget', () => {
     });
   }
 });
+
+describe('confirmDevStage', () => {
+  test('passes only when the server honours x-tenant and echoes the tenant', async () => {
+    const seen: SimRequest[] = [];
+    await confirmDevStage(async (req) => {
+      seen.push(req);
+      return { status: 200, body: { tenant: 'dolphins' } };
+    }, 'dolphins');
+    assert.deepEqual(seen, [{ method: 'GET', path: '/tenant' }]);
+    for (const res of [
+      { status: 404, body: { error: 'tenant not found' } }, // prod ignores x-tenant
+      { status: 400, body: { error: 'unknown tenant' } },
+      { status: 200, body: { tenant: 'other' } },
+      { status: 200, body: 'html' },
+    ])
+      await assert.rejects(
+        confirmDevStage(async () => res, 'dolphins'),
+        (err: unknown) => err instanceof SimulationGuardError,
+      );
+  });
+});
+
+/** Waiting outbound rows exactly as #42's toOutboundClearance shapes them. */
+const REG_ORIGIN_ROW = {
+  id: 'c1',
+  playerNaturalKey: 'nk1',
+  toClubId: 'dest-cc',
+  toClubName: 'Dest CC',
+  requestedAt: 1,
+  status: 'pending',
+  origin: 'registration',
+  playerName: 'Player One',
+  redacted: true,
+};
+const REP_ORIGIN_ROW = {
+  id: 'c2',
+  playerNaturalKey: 'nk2',
+  toClubId: 'dest-cc',
+  toClubName: 'Dest CC',
+  requestedAt: 2,
+  status: 'pending',
+  origin: 'rep',
+  fromClubId: 'src-cc',
+  fromClubName: 'Source CC',
+  idNumberTail: '0085',
+  redacted: true,
+};
 
 describe('judges', () => {
   const ok = (body: unknown): SimResponse => ({ status: 200, body });
@@ -162,6 +258,12 @@ describe('judges', () => {
     assert.equal(judgeRosterProjection(ok({ players: [{ naturalKey: 'a' }] })).outcome, 'PASS');
   });
 
+  test('roster list: once #42 is known on the stage, an ID number FAILs, not SKIPs', () => {
+    const regressed = judgeRosterProjection(ok([{ naturalKey: 'a', idNumber: '900101' }]), true);
+    assert.equal(regressed.outcome, 'FAIL');
+    assert.match(regressed.detail, /idNumber/);
+  });
+
   test('roster projection presence', () => {
     assert.equal(rosterProjectionDeployed(ok([{ naturalKey: 'a' }])), true);
     assert.equal(rosterProjectionDeployed(ok([{ idNumber: '1' }])), false);
@@ -180,10 +282,9 @@ describe('judges', () => {
       'MANUAL',
     );
     assert.equal(
-      judgeClearanceOracle(
-        ok({ outbound: [{ id: 'c1', status: 'pending', redacted: true, idNumberTail: '1234' }] }),
-      ).outcome,
+      judgeClearanceOracle(ok({ outbound: [REG_ORIGIN_ROW, REP_ORIGIN_ROW] })).outcome,
       'PASS',
+      'the #42 projection keeps the name (registration) or source club (rep) by design',
     );
     const legacy = judgeClearanceOracle(
       ok({ outbound: [{ status: 'pending', playerName: 'P', fromClubName: 'Src' }] }),
@@ -208,6 +309,35 @@ describe('judges', () => {
     );
   });
 
+  test('clearance oracle: a redacted row outside its origin projection FAILs', () => {
+    for (const [row, field] of [
+      [{ ...REG_ORIGIN_ROW, fromClubName: 'Source CC' }, 'fromClubName'],
+      [{ ...REG_ORIGIN_ROW, fromClubId: 'src-cc' }, 'fromClubId'],
+      [{ ...REP_ORIGIN_ROW, playerName: 'Player Two' }, 'playerName'],
+      [{ ...REP_ORIGIN_ROW, idNumber: '9001015800085' }, 'idNumber'],
+      [{ ...REG_ORIGIN_ROW, team: 'U13A' }, 'team'],
+      [{ ...REP_ORIGIN_ROW, note: 'free text' }, 'note'],
+      [{ ...REP_ORIGIN_ROW, rejectReason: 'free text' }, 'rejectReason'],
+    ] as const) {
+      const r = judgeClearanceOracle(ok({ outbound: [row] }));
+      assert.equal(r.outcome, 'FAIL', field);
+      assert.match(r.detail, new RegExp(field));
+    }
+  });
+
+  test('clearance oracle: #42 declared makes an unredacted leak FAIL', () => {
+    const legacy = ok({ outbound: [{ status: 'pending', playerName: 'P' }] });
+    assert.equal(judgeClearanceOracle(legacy).outcome, 'SKIP');
+    assert.equal(judgeClearanceOracle(legacy, true).outcome, 'FAIL');
+  });
+
+  test('clearance redaction presence', () => {
+    assert.equal(clearanceRedactionSeen(ok({ outbound: [REP_ORIGIN_ROW] })), true);
+    assert.equal(clearanceRedactionSeen(ok({ outbound: [{ status: 'pending' }] })), false);
+    assert.equal(clearanceRedactionSeen({ status: 404, body: {} }), false);
+    assert.equal(clearanceRedactionSeen(null), false);
+  });
+
   test('throttle', () => {
     assert.equal(judgeThrottle(null).outcome, 'MANUAL');
     const pass = judgeThrottle({
@@ -223,6 +353,21 @@ describe('judges', () => {
     assert.equal(judgeThrottle({ sent: 320, otherStatuses: [500, 500] }).outcome, 'FAIL');
   });
 
+  test("throttle: only the app limiter's rate-limited code passes", () => {
+    const gateway = { sent: 12, firstRefusalAt: 12, otherStatuses: [] };
+    const bare = judgeThrottle(gateway);
+    assert.equal(bare.outcome, 'MANUAL');
+    assert.match(bare.detail, /without the "rate-limited" code/);
+    assert.equal(judgeThrottle(gateway, true).outcome, 'FAIL');
+    assert.equal(judgeThrottle({ ...gateway, refusalCode: 'throttled' }, true).outcome, 'FAIL');
+  });
+
+  test('throttle: a burst that crossed a minute boundary is inconclusive', () => {
+    const r = judgeThrottle({ sent: 200, otherStatuses: [], crossedMinute: true }, true);
+    assert.equal(r.outcome, 'MANUAL');
+    assert.match(r.detail, /minute boundary/);
+  });
+
   test('expired registration link', () => {
     assert.equal(judgeExpiredRegLink(null).outcome, 'MANUAL');
     const pass = judgeExpiredRegLink({ status: 410, body: { code: 'link_expired', error: 'x' } });
@@ -233,6 +378,22 @@ describe('judges', () => {
     assert.match(legacy.detail, /#43/);
     assert.equal(judgeExpiredRegLink({ status: 404, body: {} }).outcome, 'MANUAL');
     assert.equal(judgeExpiredRegLink({ status: 500, body: {} }).outcome, 'FAIL');
+  });
+
+  test('signup and expired link: a declared PR cannot SKIP', () => {
+    assert.equal(
+      judgeSignupPending({ status: 404, body: null }, 'x', null, null, true).outcome,
+      'FAIL',
+    );
+    assert.equal(judgeExpiredRegLink(ok({ clubId: 'c' }), true).outcome, 'FAIL');
+  });
+
+  test('declared PRs parse from a loose list', () => {
+    assert.deepEqual(
+      [...declaredDeployed({ SIM_EXPECT_DEPLOYED: '#41, 42 43' })],
+      ['41', '42', '43'],
+    );
+    assert.equal(declaredDeployed({}).size, 0);
   });
 
   test('burst size is bounded', () => {
@@ -292,6 +453,108 @@ describe('createHttp', () => {
   });
 });
 
+const TOP_OF_MINUTE: SimClock = { now: () => 1_000, sleep: async () => {} };
+
+describe('runBurst', () => {
+  test('waits for the top of a minute when started late in one', async () => {
+    let t = 30_000;
+    const slept: number[] = [];
+    const clock: SimClock = {
+      now: () => t,
+      sleep: async (ms) => {
+        slept.push(ms);
+        t += ms;
+      },
+    };
+    assert.equal(msUntilBurstStart(1_000), 0);
+    assert.equal(msUntilBurstStart(30_000), 30_250);
+    await runBurst(async () => ({ status: 200, body: {} }), 'rep', 8, clock);
+    assert.deepEqual(slept, [30_250]);
+  });
+
+  test('never has more than the small wave size in flight', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const http: SimHttp = async () => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setImmediate(r));
+      inFlight -= 1;
+      return { status: 200, body: {} };
+    };
+    const report = await runBurst(http, 'rep', 50, TOP_OF_MINUTE);
+    assert.equal(report.sent, 50);
+    assert.ok(peak <= BURST_CONCURRENCY && BURST_CONCURRENCY <= 5, `peak ${peak}`);
+  });
+
+  test('stops when the minute rolls over before a refusal', async () => {
+    let t = 1_000;
+    const clock: SimClock = { now: () => t, sleep: async () => {} };
+    const report = await runBurst(
+      async () => {
+        t += 2_000;
+        return { status: 200, body: {} };
+      },
+      'rep',
+      400,
+      clock,
+    );
+    assert.equal(report.crossedMinute, true);
+    assert.ok(report.sent < 400);
+  });
+
+  test('stops at the first 401 or 5xx instead of sending the whole burst', async () => {
+    for (const status of [401, 502]) {
+      let n = 0;
+      const report = await runBurst(
+        async () => {
+          n += 1;
+          return { status, body: {} };
+        },
+        'rep',
+        320,
+        TOP_OF_MINUTE,
+      );
+      assert.equal(n, BURST_CONCURRENCY);
+      assert.deepEqual([...new Set(report.otherStatuses)], [status]);
+    }
+  });
+
+  test('records the refusal code of the first 429', async () => {
+    let n = 0;
+    const report = await runBurst(
+      async () => {
+        n += 1;
+        return n >= 3
+          ? { status: 429, body: { code: 'rate-limited', error: 'x' } }
+          : { status: 200, body: {} };
+      },
+      'rep',
+      320,
+      TOP_OF_MINUTE,
+    );
+    assert.equal(report.firstRefusalAt, 3);
+    assert.equal(report.refusalCode, 'rate-limited');
+  });
+});
+
+describe('describePlan', () => {
+  test('lists what a confirmed run would send, from the env alone', () => {
+    const env = devEnv({
+      SIM_REP_TOKEN: 'secret-rep-token',
+      SIM_REP_CLUB_ID: 'c',
+      SIM_EXPECT_DEPLOYED: '42',
+    });
+    const lines = describePlan(assertDevTarget(env), env);
+    assert.match(lines[0], new RegExp(DEV_URL.replace(/\./g, '\\.')));
+    assert.match(lines.join('\n'), /GET \/tenant/);
+    assert.match(lines.join('\n'), /step 1: MANUAL/);
+    assert.match(lines.join('\n'), /step 4: up to 320 GET \/me/);
+    assert.match(lines.join('\n'), /declared deployed: #42/);
+    assert.ok(!lines.join('\n').includes('secret-rep-token'), 'no token is printed');
+  });
+});
+
 describe('runSimulation', () => {
   const fullEnv = devEnv({
     SIM_REP_TOKEN: 'rep',
@@ -310,6 +573,7 @@ describe('runSimulation', () => {
     const http: SimHttp = async (req) => {
       calls.push(req);
       const path = req.path.split('?')[0];
+      if (path === '/tenant') return { status: 200, body: { tenant: 'dolphins' } };
       if (path === '/admin/club-signups')
         return hardened
           ? {
@@ -340,9 +604,9 @@ describe('runSimulation', () => {
           body: {
             incoming: [],
             outbound: [
-              hardened
-                ? { id: 'c1', status: 'pending', redacted: true }
-                : { id: 'c1', status: 'pending', playerName: 'P', fromClubName: 'Src' },
+              ...(hardened
+                ? [REG_ORIGIN_ROW, REP_ORIGIN_ROW]
+                : [{ id: 'c1', status: 'pending', playerName: 'P', fromClubName: 'Src' }]),
             ],
           },
         };
@@ -363,11 +627,12 @@ describe('runSimulation', () => {
 
   test('a stage without the hardening PRs reports SKIP with each PR, and never POSTs', async () => {
     const { http, calls } = fakeApi(false);
-    const rows = await runSimulation(fullEnv, http);
+    const rows = await runSimulation(fullEnv, http, TOP_OF_MINUTE);
     assert.deepEqual(
       rows.map((r) => r.outcome),
       ['SKIP', 'SKIP', 'SKIP', 'SKIP', 'SKIP'],
     );
+    assert.equal(calls[0].path, '/tenant', 'the stage is confirmed before anything else');
     for (const [i, pr] of ['#41', '#42', '#42', '#42', '#43'].entries())
       assert.match(rows[i].detail, new RegExp(pr));
     assert.equal(
@@ -381,7 +646,7 @@ describe('runSimulation', () => {
 
   test('a hardened stage passes every row; the only POST is the signup replay', async () => {
     const { http, calls } = fakeApi(true);
-    const rows = await runSimulation(fullEnv, http);
+    const rows = await runSimulation(fullEnv, http, TOP_OF_MINUTE);
     assert.deepEqual(
       rows.map((r) => r.outcome),
       ['PASS', 'PASS', 'PASS', 'PASS', 'PASS'],
@@ -396,8 +661,9 @@ describe('runSimulation', () => {
       repName: 'R',
       repEmail: 'r@example.invalid',
     });
-    // The burst stops at the first refusal (batches of 20: 40 sent, the 31st refused).
-    assert.equal(calls.filter((c) => c.path === '/me').length, 40);
+    // The burst stops at the first refusal (waves of 4: 32 sent, the 31st refused).
+    assert.equal(calls.filter((c) => c.path === '/me').length, 32);
+    assert.match(rows[3].detail, /rate-limited/);
     assert.match(rows[3].detail, /after 31 requests/);
   });
 
@@ -410,21 +676,101 @@ describe('runSimulation', () => {
             body: { outbound: [{ status: 'pending', redacted: true, idNumber: '9001015800085' }] },
           }
         : http(req);
-    const rows = await runSimulation(fullEnv, leaky);
+    const rows = await runSimulation(fullEnv, leaky, TOP_OF_MINUTE);
     assert.equal(rows[2].outcome, 'FAIL');
     assert.equal(exitCodeFor(rows), 1);
   });
 
-  test('without seeded accounts or links every row asks for them and nothing is sent', async () => {
+  test('without seeded accounts or links every row asks for them; only the preflight is sent', async () => {
     const calls: SimRequest[] = [];
     const rows = await runSimulation(devEnv(), async (req) => {
       calls.push(req);
-      return { status: 200, body: null };
+      return { status: 200, body: { tenant: 'dolphins' } };
     });
     assert.deepEqual(
       rows.map((r) => r.outcome),
       ['MANUAL', 'MANUAL', 'MANUAL', 'MANUAL', 'MANUAL'],
     );
-    assert.equal(calls.length, 0);
+    assert.deepEqual(calls, [{ method: 'GET', path: '/tenant' }]);
+  });
+
+  test('a server that does not confirm the dev stage stops the run before any other request', async () => {
+    const calls: SimRequest[] = [];
+    await assert.rejects(
+      runSimulation(
+        fullEnv,
+        async (req) => {
+          calls.push(req);
+          return { status: 404, body: { error: 'tenant not found' } };
+        },
+        TOP_OF_MINUTE,
+      ),
+      (err: unknown) => err instanceof SimulationGuardError,
+    );
+    assert.equal(calls.length, 1);
+  });
+
+  test('with every PR declared, the stage without them FAILs instead of SKIPping', async () => {
+    const { http } = fakeApi(false);
+    const rows = await runSimulation(
+      { ...fullEnv, SIM_EXPECT_DEPLOYED: '41,42,43' },
+      http,
+      TOP_OF_MINUTE,
+    );
+    assert.deepEqual(
+      rows.map((r) => r.outcome),
+      ['FAIL', 'FAIL', 'FAIL', 'FAIL', 'FAIL'],
+    );
+  });
+
+  test('the redacted clearance projection makes an ID number on the roster list a FAIL', async () => {
+    const { http } = fakeApi(true);
+    const regressed: SimHttp = async (req) =>
+      req.path === '/clubs/dest-cc/players'
+        ? { status: 200, body: [{ naturalKey: 'p1', idNumber: '9001015800085' }] }
+        : http(req);
+    const rows = await runSimulation(fullEnv, regressed, TOP_OF_MINUTE);
+    assert.equal(rows[1].outcome, 'FAIL');
+  });
+
+  test('the redacted clearance projection makes a missing 429 a FAIL, even with no players', async () => {
+    const { http } = fakeApi(true);
+    const noLimiter: SimHttp = async (req) => {
+      if (req.path === '/clubs/dest-cc/players') return { status: 200, body: [] };
+      if (req.path === '/me') return { status: 200, body: {} };
+      return http(req);
+    };
+    const rows = await runSimulation(fullEnv, noLimiter, TOP_OF_MINUTE);
+    assert.equal(rows[1].outcome, 'MANUAL');
+    assert.equal(rows[3].outcome, 'FAIL');
+  });
+});
+
+describe('main', () => {
+  const noFetch = (async () => {
+    throw new Error('no request may be sent');
+  }) as unknown as typeof fetch;
+
+  test('without --confirm it prints the plan, sends nothing and exits 0', async () => {
+    const out: string[] = [];
+    assert.equal(await main([], devEnv({ SIM_REP_TOKEN: 'r' }), noFetch, (l) => out.push(l)), 0);
+    assert.match(out.join('\n'), /PLAN ONLY, nothing sent/);
+    assert.match(out.join('\n'), /--confirm/);
+  });
+
+  test('the guard refuses before the confirm flag matters (exit 2, nothing sent)', async () => {
+    const env = devEnv({ SIM_STAGE: 'prod' });
+    assert.equal(await main(['--confirm'], env, noFetch, () => {}), 2);
+    assert.equal(await main([], env, noFetch, () => {}), 2);
+  });
+
+  test('with --confirm a server that does not confirm the stage exits 2 after one request', async () => {
+    const urls: string[] = [];
+    const fake = (async (url: string) => {
+      urls.push(url);
+      return new Response('{"error":"tenant not found"}', { status: 404 });
+    }) as unknown as typeof fetch;
+    assert.equal(await main(['--confirm'], devEnv(), fake, () => {}), 2);
+    assert.deepEqual(urls, [`${DEV_URL}/tenant`]);
   });
 });
