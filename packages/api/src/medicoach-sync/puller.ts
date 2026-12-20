@@ -76,6 +76,7 @@ import {
   isoInstant,
   parseFixtureRef,
   parseTeamRef,
+  medicoachHttpErrorMessage,
   signRequest,
   type FixtureChange,
   type SyncResult,
@@ -464,7 +465,7 @@ export async function runMedicoachSync(
           method: 'GET',
           headers: {
             accept: 'application/json',
-            ...signRequest({ secret: deps.secret, method: 'GET', pathAndQuery: pq }),
+            ...signRequest({ secret: deps.secret, tenant, method: 'GET', pathAndQuery: pq }),
           },
           signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
         });
@@ -473,7 +474,7 @@ export async function runMedicoachSync(
           `medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`,
         );
       }
-      if (!res.ok) throw new MedicoachSyncError(`medicoach answered HTTP ${res.status}`);
+      if (!res.ok) throw new MedicoachSyncError(await medicoachHttpErrorMessage(res));
       let body: unknown;
       try {
         body = await res.json();

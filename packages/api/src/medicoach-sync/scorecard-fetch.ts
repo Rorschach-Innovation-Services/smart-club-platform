@@ -37,6 +37,7 @@ import {
   UnsafePathSegmentError,
   literalPathSegment,
   scorecardPathAndQuery,
+  medicoachHttpErrorMessage,
   signRequest,
 } from '../medicoach-sync-contract.js';
 import type { StoredFixtureResult, StoredFixtureScorecard } from '../types.js';
@@ -219,7 +220,7 @@ export async function fetchAndStoreScorecard(
       method: 'GET',
       headers: {
         accept: 'application/json',
-        ...signRequest({ secret: deps.secret, method: 'GET', pathAndQuery: pq }),
+        ...signRequest({ secret: deps.secret, tenant, method: 'GET', pathAndQuery: pq }),
       },
       signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
     });
@@ -273,7 +274,7 @@ export async function fetchAndStoreScorecard(
       return 'not-found';
     }
     if (!res.ok) {
-      log(`[medicoach-sync] ${where}: medicoach answered HTTP ${res.status} — will retry`);
+      log(`[medicoach-sync] ${where}: ${await medicoachHttpErrorMessage(res)} — will retry`);
       return 'error';
     }
     const body: unknown = await res.json().catch(() => undefined);

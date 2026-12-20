@@ -297,6 +297,13 @@ export default $config({
     //   sst secret set MedicoachSyncSecret $(openssl rand -hex 32) --stage <stage>
     const medicoachSyncUrl = new sst.Secret('MedicoachSyncUrl', '');
     const medicoachSyncSecret = new sst.Secret('MedicoachSyncSecret', '');
+    // Per-tenant sync keys (sync auth v2, contract §10). JSON
+    // {"<tenant>": {"kid": "<kid>", "secret": "<hex>"}, ...}; each kid and secret is the one
+    // medicoach registered for that tenant. '' ⇒ every tenant signs legacy v1 with
+    // MedicoachSyncSecret (which stays the dry-run switch). A malformed value or entry is logged
+    // loudly and that tenant (or every tenant, for bad JSON) falls back to legacy v1:
+    //   sst secret set MedicoachSyncKeys '{"<tenant>":{"kid":"<kid>","secret":"<hex>"}}' --stage <stage>
+    const medicoachSyncKeys = new sst.Secret('MedicoachSyncKeys', '');
     // Captain's-report submit-once link HMAC key (ADR 0016, Slice 2). Defaulted to '' like
     // CandidateHandleSecret; env.ts:captainsReportLinkSecret() FAILS CLOSED on empty off-local,
     // so no link is minted (and no report notice sent) until it is set:
@@ -525,6 +532,7 @@ export default $config({
           table,
           medicoachSyncUrl,
           medicoachSyncSecret,
+          medicoachSyncKeys,
           fromEmail,
           whatsappAccessToken,
           whatsappPhoneNumberId,
@@ -541,6 +549,7 @@ export default $config({
           SENTRY_RELEASE: sentryRelease,
           MEDICOACH_SYNC_URL: medicoachSyncUrl.value,
           MEDICOACH_SYNC_SECRET: medicoachSyncSecret.value,
+          MEDICOACH_SYNC_KEYS: medicoachSyncKeys.value,
           // Player push rows per POST (deploy env; '' ⇒ the contract cap, 50). Clamped 1..50.
           MEDICOACH_SYNC_BATCH_SIZE: process.env.MEDICOACH_SYNC_BATCH_SIZE ?? '',
           // Captain's-report notices (same dry-run rules as the API: empty secrets ⇒ log only).
@@ -589,6 +598,7 @@ export default $config({
         // POST /integrations/medicoach/sync-now runs the puller in the API Lambda.
         medicoachSyncUrl,
         medicoachSyncSecret,
+        medicoachSyncKeys,
         captainsReportLinkSecret,
       ],
       // SES isn't covered by `link` (it's not an SST resource), so grant it directly.
@@ -663,6 +673,7 @@ export default $config({
         // Medicoach sync (ADR 0016) — empty ⇒ the "Sync now" route dry-runs.
         MEDICOACH_SYNC_URL: medicoachSyncUrl.value,
         MEDICOACH_SYNC_SECRET: medicoachSyncSecret.value,
+        MEDICOACH_SYNC_KEYS: medicoachSyncKeys.value,
         // Player push rows per POST (deploy env; '' ⇒ the contract cap, 50). Clamped 1..50.
         MEDICOACH_SYNC_BATCH_SIZE: process.env.MEDICOACH_SYNC_BATCH_SIZE ?? '',
         // Template names/languages come from the code registry (whatsapp-templates.ts),

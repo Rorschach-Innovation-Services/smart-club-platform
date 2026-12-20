@@ -27,6 +27,7 @@ import {
   FIXTURE_SQUAD_PATH,
   FixtureSquadResponseSchema,
   MEDICOACH_SYNC_VERSION,
+  medicoachHttpErrorMessage,
   signRequest,
   type FixtureSquadPush,
   type FixtureSquadResponse,
@@ -92,6 +93,7 @@ export async function postFixtureSquad(
         'content-type': 'application/json',
         ...signRequest({
           secret: deps.secret,
+          tenant: body.tenant,
           method: 'POST',
           pathAndQuery: FIXTURE_SQUAD_PATH,
           body: json,
@@ -103,7 +105,7 @@ export async function postFixtureSquad(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(`medicoach answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res));
   let parsed: unknown;
   try {
     parsed = await res.json();

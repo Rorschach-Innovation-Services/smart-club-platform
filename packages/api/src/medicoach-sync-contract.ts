@@ -9,14 +9,17 @@
  * Direction: smart club is always the CALLER (it pulls `GET /integrations/smartclub/changes`
  * and, from Slice 4, pushes `POST /integrations/smartclub/schedule`, and from ADR 0019
  * `POST /integrations/smartclub/players`); medicoach never calls
- * smart club. Requests are HMAC-SHA256 signed with one shared secret (smart club SST secret
+ * smart club. Requests are HMAC-SHA256 signed: with a per-tenant key from the
+ * `MedicoachSyncKeys` keyring when the tenant has one (sync auth v2, contract §10: `X-Sync-Key-Id`
+ * + `X-Sync-Nonce` signed in), else with the one legacy shared secret (smart club SST secret
  * `MedicoachSyncSecret` == medicoach `SmartClubSyncSecret`).
  *
  * PII: a player ref (`smartclub:<t>:player:<naturalKey>`) is an unsalted hash of the
  * person's ID number. Never log one, never put one on a public route.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
+import { medicoachSyncKeysRaw } from './env.js';
 
 export const MEDICOACH_SYNC_VERSION = 1;
 
@@ -32,6 +35,10 @@ export const MAX_CLOCK_SKEW_MS = 300_000;
 
 export const SYNC_TIMESTAMP_HEADER = 'X-Sync-Timestamp';
 export const SYNC_SIGNATURE_HEADER = 'X-Sync-Signature';
+/** Sync auth v2 (§10): the tenant key's id. Absent ⇒ the legacy v1 signature. */
+export const SYNC_KEY_ID_HEADER = 'X-Sync-Key-Id';
+/** Sync auth v2 (§10): a fresh nonce per request (signed in v2; sent, unsigned, on v1). */
+export const SYNC_NONCE_HEADER = 'X-Sync-Nonce';
 
 export const CHANGES_PATH = '/integrations/smartclub/changes';
 export const SCHEDULE_PATH = '/integrations/smartclub/schedule';
@@ -749,8 +756,164 @@ export function computeSignature(secret: string, payload: string): string {
   return `sha256=${createHmac('sha256', secret).update(payload, 'utf8').digest('hex')}`;
 }
 
-export interface SignInput {
+/* ── Sync auth v2 (contract §10): per-tenant keys + a nonce ── */
+
+/** A key id as medicoach accepts it. */
+export const SYNC_KEY_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{2,63}$/;
+/** A nonce as medicoach accepts it. */
+export const SYNC_NONCE_PATTERN = /^[A-Za-z0-9_-]{22,128}$/;
+/** Medicoach refuses a nonce (v2) or a signature (v1) it has seen within this window. */
+export const SYNC_REPLAY_WINDOW_MS = 600_000;
+
+/** 403 codes medicoach answers for a key it will not accept for this request (§10). */
+export const SYNC_KEY_REFUSAL_CODES = [
+  'SYNC_KEY_TENANT_FORBIDDEN',
+  'SYNC_KEY_SCOPE_FORBIDDEN',
+] as const;
+export type SyncKeyRefusalCode = (typeof SYNC_KEY_REFUSAL_CODES)[number];
+
+/** A fresh nonce: 24 random bytes, base64url (32 characters). One per request, retries too. */
+export function newSyncNonce(): string {
+  return randomBytes(24).toString('base64url');
+}
+
+/** The v2 string both sides HMAC: `v2.${kid}.${nonce}.${timestamp}.${METHOD}.${pathAndQuery}.${rawBody}`. */
+export function signingStringV2(
+  kid: string,
+  nonce: string,
+  timestamp: string,
+  method: string,
+  pathAndQuery: string,
+  rawBody: string,
+): string {
+  return `v2.${kid}.${nonce}.${timestamp}.${method.toUpperCase()}.${pathAndQuery}.${rawBody}`;
+}
+
+/** One tenant's sync key. The secret is never logged. */
+export interface SyncTenantKey {
+  kid: string;
   secret: string;
+}
+
+/** Tenant slug → its key. A tenant without an entry signs legacy v1. */
+export type SyncKeyring = ReadonlyMap<string, SyncTenantKey>;
+
+export interface ParsedSyncKeyring {
+  keyring: SyncKeyring;
+  /** What was wrong (tenant slugs and field names only, never a secret); empty when clean. */
+  problems: string[];
+}
+
+/**
+ * Parse the `MedicoachSyncKeys` value: JSON `{"<tenant>": {"kid": "<kid>", "secret": "<hex>"}}`.
+ * Empty ⇒ an empty keyring (every tenant legacy). Unparseable JSON ⇒ empty keyring plus a
+ * problem; a malformed entry ⇒ that tenant is left out (legacy) plus a problem. Never throws.
+ */
+export function parseSyncKeyring(raw: string | null | undefined): ParsedSyncKeyring {
+  const text = (raw ?? '').trim();
+  const keyring = new Map<string, SyncTenantKey>();
+  if (!text) return { keyring, problems: [] };
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return {
+      keyring,
+      problems: ['MedicoachSyncKeys is not valid JSON: every tenant signs legacy v1'],
+    };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    return {
+      keyring,
+      problems: ['MedicoachSyncKeys is not a JSON object: every tenant signs legacy v1'],
+    };
+  const problems: string[] = [];
+  for (const [tenant, entry] of Object.entries(value as Record<string, unknown>)) {
+    const e = entry as Partial<Record<'kid' | 'secret', unknown>> | null;
+    const bad = !tenant.trim()
+      ? 'tenant'
+      : !e || typeof e !== 'object' || Array.isArray(e)
+        ? 'entry'
+        : typeof e.kid !== 'string' || !SYNC_KEY_ID_PATTERN.test(e.kid)
+          ? 'kid'
+          : typeof e.secret !== 'string' || !e.secret
+            ? 'secret'
+            : null;
+    if (bad) {
+      problems.push(
+        `MedicoachSyncKeys entry for tenant "${tenant.slice(0, 64)}" is malformed (${bad}): that tenant signs legacy v1`,
+      );
+      continue;
+    }
+    keyring.set(tenant, { kid: e!.kid as string, secret: e!.secret as string });
+  }
+  return { keyring, problems };
+}
+
+/** How a keyring problem is reported (console + Sentry by default). Swappable for tests. */
+let reportKeyringProblem = (problem: string): void => {
+  console.error(`[medicoach-sync] ${problem}`);
+  // Lazy: the contract module is also loaded by test stubs and scripts that never init Sentry
+  // (capture is then a no-op). Fire-and-forget: the signer never waits on, or fails for, it.
+  void import('./instrument.js')
+    .then(({ Sentry }) =>
+      Sentry.captureException(new Error(problem), { tags: { job: 'medicoach-sync-keys' } }),
+    )
+    .catch(() => undefined);
+};
+
+/** Replace the keyring problem reporter (tests); returns the previous one. */
+export function setSyncKeyringProblemReporter(
+  report: (problem: string) => void,
+): (problem: string) => void {
+  const prev = reportKeyringProblem;
+  reportKeyringProblem = report;
+  return prev;
+}
+
+let keyringCache: { raw: string; keyring: SyncKeyring } | null = null;
+
+/**
+ * The deployed keyring (`MEDICOACH_SYNC_KEYS`, else the linked `MedicoachSyncKeys` secret),
+ * parsed once per distinct value. A problem is reported once per value, loudly; never throws.
+ */
+export function defaultSyncKeyring(): SyncKeyring {
+  try {
+    const raw = medicoachSyncKeysRaw();
+    if (keyringCache?.raw === raw) return keyringCache.keyring;
+    const parsed = parseSyncKeyring(raw);
+    keyringCache = { raw, keyring: parsed.keyring };
+    for (const p of parsed.problems) reportKeyringProblem(p);
+    return parsed.keyring;
+  } catch {
+    return new Map();
+  }
+}
+
+/** The tenant's v2 key, or null (legacy). Never throws. */
+export function syncKeyForTenant(
+  tenant: string | undefined,
+  keyring?: SyncKeyring | (() => SyncKeyring),
+): SyncTenantKey | null {
+  if (!tenant) return null;
+  try {
+    const ring = typeof keyring === 'function' ? keyring() : (keyring ?? defaultSyncKeyring());
+    return ring.get(tenant) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SignInput {
+  /** The legacy shared secret (`MedicoachSyncSecret`): signs v1 when the tenant has no key. */
+  secret: string;
+  /**
+   * The tenant the request is for. With a key for it in the keyring the request is signed v2
+   * with that key; without one (or with no tenant) it is signed legacy v1 with `secret`.
+   */
+  tenant?: string;
+  /** The keyring (or a resolver for it); defaults to {@link defaultSyncKeyring}. */
+  keyring?: SyncKeyring | (() => SyncKeyring);
   method: string;
   /** Request path + `?` + query exactly as sent, no host. */
   pathAndQuery: string;
@@ -758,18 +921,71 @@ export interface SignInput {
   body?: string;
   /** Epoch ms; defaults to now. */
   timestamp?: number;
+  /** Defaults to a fresh {@link newSyncNonce}. Tests only: a real caller never passes one. */
+  nonce?: string;
 }
 
-/** The two auth headers for a request. */
+/**
+ * The auth headers for ONE request. Call it once per send, every retry included: each call
+ * mints a fresh nonce and timestamp, and medicoach refuses a nonce (v2) or a byte-identical
+ * signature (v1) it saw within {@link SYNC_REPLAY_WINDOW_MS}.
+ */
 export function signRequest(input: SignInput): Record<string, string> {
   const timestamp = String(input.timestamp ?? Date.now());
+  const nonce = input.nonce ?? newSyncNonce();
+  const body = input.body ?? '';
+  const key = syncKeyForTenant(input.tenant, input.keyring);
+  if (key)
+    return {
+      [SYNC_TIMESTAMP_HEADER]: timestamp,
+      [SYNC_KEY_ID_HEADER]: key.kid,
+      [SYNC_NONCE_HEADER]: nonce,
+      [SYNC_SIGNATURE_HEADER]: computeSignature(
+        key.secret,
+        signingStringV2(key.kid, nonce, timestamp, input.method, input.pathAndQuery, body),
+      ),
+    };
   return {
     [SYNC_TIMESTAMP_HEADER]: timestamp,
+    [SYNC_NONCE_HEADER]: nonce,
     [SYNC_SIGNATURE_HEADER]: computeSignature(
       input.secret,
-      signingString(timestamp, input.method, input.pathAndQuery, input.body ?? ''),
+      signingString(timestamp, input.method, input.pathAndQuery, body),
     ),
   };
+}
+
+/**
+ * The §10 key refusal in a non-2xx answer: a 403 whose JSON body's `code` (top-level, or in
+ * medicoach's generic envelope `{ error: { code } }`) is `SYNC_KEY_TENANT_FORBIDDEN` or
+ * `SYNC_KEY_SCOPE_FORBIDDEN`; null otherwise.
+ */
+export function syncKeyRefusalCode(status: number, body: unknown): SyncKeyRefusalCode | null {
+  if (status !== 403 || !body || typeof body !== 'object') return null;
+  const b = body as { code?: unknown; error?: unknown };
+  const code =
+    b.code ??
+    (b.error && typeof b.error === 'object' ? (b.error as { code?: unknown }).code : undefined);
+  return (SYNC_KEY_REFUSAL_CODES as readonly unknown[]).includes(code)
+    ? (code as SyncKeyRefusalCode)
+    : null;
+}
+
+/**
+ * The technical message for a non-2xx medicoach answer: `medicoach answered HTTP <status>`, with
+ * the §10 refusal code appended for a key refusal (a configuration error: status and code only,
+ * never a body value). Reads the body of a 403 only; never throws.
+ */
+export async function medicoachHttpErrorMessage(res: Response): Promise<string> {
+  let code: SyncKeyRefusalCode | null = null;
+  if (res.status === 403) {
+    try {
+      code = syncKeyRefusalCode(res.status, JSON.parse(await res.text()));
+    } catch {
+      code = null;
+    }
+  }
+  return `medicoach answered HTTP ${res.status}${code ? ` ${code}` : ''}`;
 }
 
 export interface VerifyInput {
@@ -805,6 +1021,99 @@ export function verifySignature(input: VerifyInput): VerifyOutcome {
   return a.length === b.length && timingSafeEqual(a, b)
     ? { ok: true }
     : { ok: false, reason: 'mismatch' };
+}
+
+export interface VerifyV2Input {
+  /** The secret of the key named by `keyIdHeader`. */
+  secret: string;
+  method: string;
+  pathAndQuery: string;
+  body?: string;
+  timestampHeader: string | null | undefined;
+  signatureHeader: string | null | undefined;
+  keyIdHeader: string | null | undefined;
+  nonceHeader: string | null | undefined;
+  /** Epoch ms; defaults to now. */
+  now?: number;
+}
+
+/**
+ * Check a v2-signed request (§10): kid and nonce well-formed, timestamp within ±5 min, the v2
+ * signature equal in constant time. Replay (a nonce seen within the window) is the receiver's
+ * cache, not checked here.
+ */
+export function verifySignatureV2(input: VerifyV2Input): VerifyOutcome {
+  const ts = input.timestampHeader ?? '';
+  const sig = input.signatureHeader ?? '';
+  const kid = input.keyIdHeader ?? '';
+  const nonce = input.nonceHeader ?? '';
+  if (
+    !/^\d+$/.test(ts) ||
+    !/^sha256=[0-9a-f]{64}$/.test(sig) ||
+    !SYNC_KEY_ID_PATTERN.test(kid) ||
+    !SYNC_NONCE_PATTERN.test(nonce) ||
+    !input.secret
+  )
+    return { ok: false, reason: 'malformed' };
+  if (Math.abs((input.now ?? Date.now()) - Number(ts)) > MAX_CLOCK_SKEW_MS)
+    return { ok: false, reason: 'skew' };
+  const expected = computeSignature(
+    input.secret,
+    signingStringV2(kid, nonce, ts, input.method, input.pathAndQuery, input.body ?? ''),
+  );
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(sig, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b)
+    ? { ok: true }
+    : { ok: false, reason: 'mismatch' };
+}
+
+export interface VerifyAnyInput {
+  /** The legacy shared secret: verifies a request without a key id. */
+  secret: string;
+  /** v2 keys the receiver holds, by tenant (a test stub's view of medicoach's key store). */
+  keyring?: SyncKeyring;
+  /** The tenant the request is for: a v2 key bound to another tenant is refused. */
+  tenant?: string;
+  method: string;
+  pathAndQuery: string;
+  body?: string;
+  timestampHeader: string | null | undefined;
+  signatureHeader: string | null | undefined;
+  keyIdHeader?: string | null;
+  nonceHeader?: string | null;
+  now?: number;
+}
+
+export type VerifyAnyOutcome =
+  | { ok: true; version: 1 | 2; kid?: string }
+  | { ok: false; reason: 'malformed' | 'skew' | 'mismatch' | 'unknown-key' | 'tenant-forbidden' };
+
+/**
+ * Verify a request signed either way, like medicoach's receiver: a key id ⇒ v2 with that key
+ * (which must be bound to `tenant` when one is given), none ⇒ legacy v1 with `secret`. For test
+ * stubs and the smoke script; it keeps no replay cache.
+ */
+export function verifySyncRequest(input: VerifyAnyInput): VerifyAnyOutcome {
+  const kid = input.keyIdHeader ?? '';
+  if (!kid) {
+    const v1 = verifySignature(input);
+    return 'reason' in v1 ? { ok: false, reason: v1.reason } : { ok: true, version: 1 };
+  }
+  const bound = [...(input.keyring ?? new Map<string, SyncTenantKey>()).entries()].filter(
+    ([, k]) => k.kid === kid,
+  );
+  if (!bound.length) return { ok: false, reason: 'unknown-key' };
+  if (input.tenant !== undefined && !bound.some(([t]) => t === input.tenant))
+    return { ok: false, reason: 'tenant-forbidden' };
+  const key = input.tenant !== undefined ? bound.find(([t]) => t === input.tenant)! : bound[0];
+  const v2 = verifySignatureV2({
+    ...input,
+    secret: key[1].secret,
+    keyIdHeader: kid,
+    nonceHeader: input.nonceHeader ?? null,
+  });
+  return 'reason' in v2 ? { ok: false, reason: v2.reason } : { ok: true, version: 2, kid };
 }
 
 /* ─────────────────────────── Refs ─────────────────────────── */

@@ -96,6 +96,17 @@ export function medicoachSyncSecret(): string {
   return process.env.MEDICOACH_SYNC_SECRET ?? fromSstResource('MedicoachSyncSecret', 'value') ?? '';
 }
 
+/**
+ * The per-tenant sync keyring (contract §10), raw: JSON
+ * `{"<tenant>": {"kid": "<kid>", "secret": "<hex>"}, ...}`. Lambda: MEDICOACH_SYNC_KEYS from the
+ * `MedicoachSyncKeys` secret; CLI under `sst shell`: the linked secret. '' ⇒ every tenant signs
+ * legacy v1 with MedicoachSyncSecret. Parsed (and a malformed value reported) by the contract
+ * module's `defaultSyncKeyring`; never logged.
+ */
+export function medicoachSyncKeysRaw(): string {
+  return process.env.MEDICOACH_SYNC_KEYS ?? fromSstResource('MedicoachSyncKeys', 'value') ?? '';
+}
+
 /** True while the sync URL or secret is empty: every medicoach call is a logged no-op. */
 export function medicoachSyncDryRun(): boolean {
   return !medicoachSyncUrl() || !medicoachSyncSecret();

@@ -25,9 +25,15 @@ export function explainSyncError(technical: string | null | undefined): string {
       ? `Couldn't reach medicoach — timed out. ${RETRY}`
       : `Couldn't reach medicoach — the connection failed. Check MedicoachSyncUrl if this keeps happening. ${RETRY}`;
 
-  const http = t.match(/^medicoach answered HTTP (\d{3})$/);
+  const http = t.match(/^medicoach answered HTTP (\d{3})(?: (SYNC_KEY_[A-Z_]+))?$/);
   if (http) {
     const code = Number(http[1]);
+    // Contract §10: medicoach refused this union's sync key. A configuration error on one
+    // side or the other; retrying changes nothing until the key is fixed.
+    if (http[2] === 'SYNC_KEY_TENANT_FORBIDDEN')
+      return "medicoach refused this union's sync key: it is registered to a different union (SYNC_KEY_TENANT_FORBIDDEN). Check this union's entry in MedicoachSyncKeys against medicoach's key list. Retrying will not help until the key is fixed.";
+    if (http[2] === 'SYNC_KEY_SCOPE_FORBIDDEN')
+      return "medicoach refused this union's sync key for this kind of request (SYNC_KEY_SCOPE_FORBIDDEN). Ask the medicoach team to grant the key the missing scope. Retrying will not help until the key is fixed.";
     if (code === 401)
       return 'medicoach rejected our credentials — check the MedicoachSyncSecret matches on both sides.';
     if (code === 403)

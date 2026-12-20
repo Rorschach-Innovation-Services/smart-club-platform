@@ -32,6 +32,7 @@ import {
   PlayerPushEntrySchema,
   PlayerPushResponseSchema,
   parseTeamRef,
+  medicoachHttpErrorMessage,
   signRequest,
   type PlayerPushEntry,
   type PlayerPushResponse,
@@ -304,7 +305,13 @@ export async function postPlayerBatch(
       headers: {
         accept: 'application/json',
         'content-type': 'application/json',
-        ...signRequest({ secret: deps.secret, method: 'POST', pathAndQuery: PLAYERS_PATH, body }),
+        ...signRequest({
+          secret: deps.secret,
+          tenant,
+          method: 'POST',
+          pathAndQuery: PLAYERS_PATH,
+          body,
+        }),
       },
       body,
       signal: AbortSignal.timeout(deps.timeoutMs ?? HTTP_TIMEOUT_MS),
@@ -312,7 +319,7 @@ export async function postPlayerBatch(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(`medicoach answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res));
   let parsed: unknown;
   try {
     parsed = await res.json();

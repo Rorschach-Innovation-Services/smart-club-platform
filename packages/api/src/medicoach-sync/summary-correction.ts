@@ -12,7 +12,8 @@
  *  - 2xx with a body that matches §9 → `{ status: 'ok', data }`;
  *  - a §9 error body (`{ error, code, ...extra }`, any 4xx) → `MedicoachCorrectionError`
  *    carrying medicoach's HTTP status, code and extras, for the route to pass through;
- *  - 401/403 (medicoach refused our signature or secret) → `MedicoachCorrectionAuthError`;
+ *  - 401/403 (medicoach refused our signature or secret, or — §10 — this tenant's sync key:
+ *    `syncKeyCode`) → `MedicoachCorrectionAuthError`;
  *  - unreachable, a timeout, 5xx, or a body outside the contract →
  *    `MedicoachCorrectionUnavailableError` (technical text only). Of those, no answer at all
  *    (unreachable, a timeout) is the subclass `MedicoachCorrectionUnreachableError`: an answer
@@ -32,6 +33,8 @@ import {
   type CorrectionPrefillSchema,
   signRequest,
   summaryCorrectionPath,
+  syncKeyRefusalCode,
+  type SyncKeyRefusalCode,
   summaryCorrectionPathAndQuery,
   summaryCorrectionReconcilePath,
   type CorrectionReconcileRequest,
@@ -91,8 +94,16 @@ export class MedicoachCorrectionError extends Error {
  * no correction can work until someone fixes the connection. Nothing was changed in medicoach.
  */
 export class MedicoachCorrectionAuthError extends Error {
-  constructor(public status: number) {
-    super(`medicoach refused smart club's signature (HTTP ${status})`);
+  constructor(
+    public status: number,
+    /** Contract §10: medicoach refused this tenant's sync key (403 with this code). */
+    public syncKeyCode: SyncKeyRefusalCode | null = null,
+  ) {
+    super(
+      syncKeyCode
+        ? `medicoach refused smart club's sync key (HTTP ${status} ${syncKeyCode})`
+        : `medicoach refused smart club's signature (HTTP ${status})`,
+    );
     this.name = 'MedicoachCorrectionAuthError';
   }
 }
@@ -130,7 +141,7 @@ export async function getCorrectionPrefill(
     method: 'GET',
     headers: {
       accept: 'application/json',
-      ...signRequest({ secret: deps.secret, method: 'GET', pathAndQuery: pq }),
+      ...signRequest({ secret: deps.secret, tenant, method: 'GET', pathAndQuery: pq }),
     },
     signal: AbortSignal.timeout(deps.timeoutMs ?? PREFILL_TIMEOUT_MS),
   });
@@ -155,7 +166,13 @@ export async function submitCorrection(
     headers: {
       accept: 'application/json',
       'content-type': 'application/json',
-      ...signRequest({ secret: deps.secret, method: 'POST', pathAndQuery: path, body: json }),
+      ...signRequest({
+        secret: deps.secret,
+        tenant: request.tenant,
+        method: 'POST',
+        pathAndQuery: path,
+        body: json,
+      }),
     },
     body: json,
     signal: AbortSignal.timeout(deps.timeoutMs ?? SUBMIT_TIMEOUT_MS),
@@ -201,7 +218,13 @@ export async function reconcileCorrection(
     headers: {
       accept: 'application/json',
       'content-type': 'application/json',
-      ...signRequest({ secret: deps.secret, method: 'POST', pathAndQuery: path, body: json }),
+      ...signRequest({
+        secret: deps.secret,
+        tenant: request.tenant,
+        method: 'POST',
+        pathAndQuery: path,
+        body: json,
+      }),
     },
     body: json,
     signal: AbortSignal.timeout(deps.timeoutMs ?? RECONCILE_TIMEOUT_MS),
@@ -250,7 +273,8 @@ async function readBody(res: Response): Promise<unknown> {
   // 401/403 is our signature/secret, never the admin's doing; a 5xx is medicoach's failure,
   // except a coded refusal (§9: 503 CRICKET_SUMMARY_SHEET_CHECK_FAILED, retried with the same
   // key), which passes through like a 4xx. A 5xx with no code stays "unavailable".
-  if (res.status === 401 || res.status === 403) throw new MedicoachCorrectionAuthError(res.status);
+  if (res.status === 401 || res.status === 403)
+    throw new MedicoachCorrectionAuthError(res.status, syncKeyRefusalCode(res.status, body));
   if (res.status >= 400) {
     const err = CorrectionErrorSchema.safeParse(body);
     if (err.success) {
