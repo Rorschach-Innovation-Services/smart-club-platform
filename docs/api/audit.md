@@ -23,6 +23,7 @@ AuditEntry {
   requestId?: string;          // API Gateway request id
   actor: AuditActor;
   action: string;              // dotted, e.g. 'umpire.update', 'link.copy', 'player.erase'
+  kind?: 'read';               // a read of personal data (see "Reads"); absent on changes
   route?: { method: string; pattern: string };   // the route PATTERN, never the raw path
   status: number;              // HTTP status (0 on a 'started' headline)
   outcome: 'started' | 'ok' | 'failed';
@@ -130,13 +131,34 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
   plain refusal. Any other 4xx (a 409 conflict, say) closes the entry as `failed`, because it
   can follow a write the handler had already made; the handlers that know they wrote before a
   refusal (stage generate, an official's or a player's erase) record it explicitly too.
-- **Not recorded:** presign / view-url / parse / preview / clash-hint routes, the WhatsApp
+- **Reads** (`kind: 'read'`, see "Reads" below): club rosters, the admin club list, document
+  views and sign-ins.
+- **Not recorded:** presign / parse / preview / clash-hint routes, other reads, the WhatsApp
   status webhook, `PATCH /me`, `POST /admin/export-log` (it has its own `EXPORT#` row). The
-  full per-route list is `packages/api/src/audit-routes.ts`. Exception: viewing a clearance
-  certificate that was never issued issues it, and that view is recorded as
-  `clearance.certificate.issue`.
+  full per-route list is `packages/api/src/audit-routes.ts`. Viewing a clearance certificate
+  that was never issued issues it, and that view is recorded as `clearance.certificate.issue`
+  (a change, not a read).
 - **When the table refuses an entry** (an over-size key, say), it is retried once as the
   headline alone: no targets or detail, `truncated.rows` counting what was dropped.
+
+## Reads (live)
+
+Reads of personal data leave an entry with `kind: 'read'` and `op: 'read'` / `'view'` targets.
+They are written only on 2xx (a refused read writes nothing) and carry no values: never the
+roster's names or ID numbers, never a document key or a signed URL.
+
+| Action                       | Route                                                                                                      | Target / counts                                       |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `clubs.read`                 | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
+| `club.players.read`          | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
+| `player.id-doc.view`         | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
+| `clearance.certificate.view` | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
+| `club.doc.view`              | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |
+| `user.sign-in`               | Cognito pre-token generation (password, emailed code, new-password challenge, device; not refresh)         | no targets; one entry per union the person belongs to |
+
+A sign-in entry's actor is the person (`via: 'sign-in'`, their role in that union); an operator's
+lands in the platform partition (`visibility: 'operator'`). The write waits at most 1.5 s and
+never refuses a sign-in.
 
 ## Officials (live)
 

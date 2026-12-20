@@ -164,7 +164,27 @@ intact, and a retry finishes it without redoing what was done.
 admins (own tenant, `visibility: 'tenant'` only); the same three under
 `/platform/tenants/:slug/audit…` for operators (every visibility); `GET /platform/audit` and
 `GET /platform/audit/entry/:at/:id` for platform-level entries. Entries from the operator
-portal are operator-only. Reads are not audited.
+portal are operator-only. Reading the audit trail is not itself audited.
+
+### Read entries (security plan Phase 0)
+
+A small set of reads of personal data also leaves an entry, marked `kind: 'read'`, so a
+compromised account's sweep of rosters or documents can be reconstructed afterwards. Same
+rows, TTL (2 years), masking and pointers as change entries; the registry decides which reads
+(`read: true` in `audit-routes.ts`) and the coverage test pins the list:
+
+- `GET /clubs/:id/players` (`club.players.read`, the club as target, `counts.players`) and
+  the admin club list `GET /clubs` (`clubs.read`, `counts.clubs`, no targets). The roster
+  itself (names, ID numbers) is never copied into the entry.
+- Every document view-URL issue: a player's ID document, a clearance certificate, a club
+  document (console and operator portal), the admin certificate view.
+- Sign-ins: the Cognito pre-token-generation trigger writes `user.sign-in` (no targets) to
+  each union the person holds a membership in (operator: the platform partition). Token
+  refreshes are not sign-ins. The write is bounded (1.5 s) and never blocks a sign-in: a
+  failure goes to Sentry and the log without the person's email.
+
+A refused read (4xx) writes nothing, as a refused change does. A read entry is one extra write
+on each audited GET; the roster GET is the only frequent one.
 
 The feed's person filter (`actor`) takes an actor key or an email. An email is resolved
 through the tenant's user markers (one GSI query, as Team & Access reads) to that member's sub,
@@ -191,7 +211,8 @@ falls back to the headlines, kept when the entry's actor email snapshot matches
   entry of a result correction whose answer never reached the admin's request, in that admin's
   name with `via: 'reconcile'`. It is a person's change found late, not the job's own.
   The actor model leaves room for a `system:` / `cli:` actor later.
-- Exports, document views and sign-ins.
+- Exports (they keep their own `EXPORT#` row) and every read not listed under "Read
+  entries" above (fixtures, squads, the public Match Centre, link opens).
 - Anything before deploy: the 2 November change cannot be attributed.
 - It is an application-level record, not tamper-proof: someone with AWS access to the table
   can alter it.
