@@ -16,6 +16,9 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -477,9 +480,31 @@ describe('public link', () => {
       body: JSON.stringify({ contentType: 'image/png' }),
     });
     assert.equal(first.status, 200);
-    const { objectKey } = (await first.json()) as { objectKey: string };
+    const grant = (await first.json()) as {
+      objectKey: string;
+      contentType: string;
+      uploadUrl?: string;
+      post: { url: string; fields: Record<string, string> };
+    };
+    const { objectKey } = grant;
     assert.match(objectKey, /^docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
     assert.ok(!objectKey.includes(p.naturalKey));
+    // A presigned POST, never the old size-unbounded PUT.
+    assert.equal(grant.uploadUrl, undefined, 'no presigned PUT url');
+    assert.equal(grant.contentType, 'image/png');
+    assert.equal(grant.post.fields.key, objectKey);
+    assert.equal(grant.post.fields['Content-Type'], 'image/png');
+    const policy = JSON.parse(Buffer.from(grant.post.fields.Policy, 'base64').toString('utf8')) as {
+      conditions: unknown[];
+    };
+    assert.deepEqual(
+      policy.conditions.find((c) => Array.isArray(c) && c[0] === 'content-length-range'),
+      ['content-length-range', 1, dr.MAX_ID_DOC_BYTES],
+    );
+    assert.deepEqual(
+      policy.conditions.find((c) => Array.isArray(c) && c[1] === '$Content-Type'),
+      ['eq', '$Content-Type', 'image/png'],
+    );
     let last = 200;
     for (let i = 0; i < dr.DOC_REQUEST_UPLOADS_PER_HOUR; i++) {
       last = (
@@ -491,6 +516,84 @@ describe('public link', () => {
       ).status;
     }
     assert.equal(last, 429);
+  });
+
+  test('upload-url pins an unknown content type to PDF in the policy', async () => {
+    const p = mkPlayer('alpha', { email: 'ctype@example.com' });
+    await repo.createPlayer(TENANT, p);
+    await sendRequest([p], 'idem-ctype-0001');
+    const res = await app.request(`/doc-request-link/${await tokenFor(p)}/upload-url`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contentType: 'text/html' }),
+    });
+    assert.equal(res.status, 200);
+    const grant = (await res.json()) as {
+      objectKey: string;
+      contentType: string;
+      post: { fields: Record<string, string> };
+    };
+    assert.equal(grant.contentType, 'application/pdf');
+    assert.match(grant.objectKey, /\.pdf$/);
+    assert.equal(grant.post.fields['Content-Type'], 'application/pdf');
+  });
+
+  test('upload-url refuses a completed request before minting a grant', async () => {
+    const p = mkPlayer('alpha', { email: 'done-up@example.com' });
+    await repo.createPlayer(TENANT, p);
+    await sendRequest([p], 'idem-doneup-001');
+    const token = await tokenFor(p);
+    const found = await dr.loadLinkedDocRequest(repo, token, Date.now(), SECRET);
+    await repo.putDocRequest(TENANT, { ...found.request, status: 'completed' });
+    const res = await app.request(`/doc-request-link/${token}/upload-url`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contentType: 'image/png' }),
+    });
+    assert.ok([409, 410].includes(res.status), `got ${res.status}`);
+  });
+
+  test('local sink: the POST grant round-trips and complete records the STORED size', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'docreq-uploads-'));
+    const prev = process.env.LOCAL_UPLOADS_DIR;
+    process.env.LOCAL_UPLOADS_DIR = dir;
+    try {
+      const p = mkPlayer('alpha', { email: 'sink@example.com' });
+      await repo.createPlayer(TENANT, p);
+      await sendRequest([p], 'idem-sink-00001');
+      const token = await tokenFor(p);
+      const up = await app.request(`http://localhost/doc-request-link/${token}/upload-url`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contentType: 'image/png' }),
+      });
+      assert.equal(up.status, 200);
+      const grant = (await up.json()) as {
+        objectKey: string;
+        post: { url: string; fields: Record<string, string> };
+      };
+      assert.match(grant.objectKey, /^local\/docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
+      // Submit the multipart form exactly as the SPA does: fields first, the file last.
+      const form = new FormData();
+      for (const [k, v] of Object.entries(grant.post.fields)) form.append(k, v);
+      form.append('file', new Blob([new Uint8Array(4321)], { type: 'image/png' }), 'id.png');
+      const stored = await app.request(grant.post.url, { method: 'POST', body: form });
+      assert.ok(stored.status >= 200 && stored.status < 300, `sink answered ${stored.status}`);
+
+      const done = await app.request(`/doc-request-link/${token}/complete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ objectKey: grant.objectKey }),
+      });
+      assert.equal(done.status, 200, await done.text());
+      const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
+      assert.equal(row?.idDocMeta?.objectKey, grant.objectKey);
+      assert.equal(row?.idDocMeta?.size, 4321, 'the stored size, never a claimed one');
+    } finally {
+      if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
+      else process.env.LOCAL_UPLOADS_DIR = prev;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

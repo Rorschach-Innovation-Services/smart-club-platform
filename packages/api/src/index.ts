@@ -11357,6 +11357,15 @@ app.get('/doc-request-link/:token', async (c) => {
   return c.json(docRequestLinkPayload(found, cfg, club?.name ?? ''));
 });
 
+/**
+ * Mint a presigned POST for the requested document (image or PDF), the same grant shape as the
+ * registration upload (`/register/:clubId/id-doc/upload-url`). The POST policy pins the object's
+ * size (1 byte to MAX_ID_DOC_BYTES, `content-length-range`) and its Content-Type, so S3 itself
+ * refuses an oversized or retyped upload; `complete` still HEADs the stored object and refuses
+ * (and deletes) anything else (completeDocRequestUpload). Response: `{ objectKey, contentType,
+ * post: { url, fields } }`. The old presigned PUT (`uploadUrl`, no size bound) is gone: the SPA
+ * that ships with this API posts the form instead.
+ */
 app.post('/doc-request-link/:token/upload-url', async (c) => {
   const found = await linkedDocRequest(c);
   const { tenant, request } = found;
@@ -11369,27 +11378,35 @@ app.post('/doc-request-link/:token/upload-url', async (c) => {
     DOC_REQUEST_UPLOADS_PER_HOUR,
   );
   if (!allowed) throw new HttpError(429, 'too many uploads — please try again later');
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const posted = (await c.req.json().catch(() => null)) as { contentType?: unknown } | null;
+  const contentType = typeof posted?.contentType === 'string' ? posted.contentType : undefined;
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA: a random name — never the natural key (keys.ts playerKey rule).
   const name = `player-id-${randomUUID()}.${ext}`;
-  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" PUT at this
+  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" POST at this
   // server's own /local-uploads sink (same branch as the register flow).
   if (isLocalUploadsMode()) {
     const localKey = `local/${tenant}/${request.clubId}/${name}`;
-    const uploadUrl = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
-    return c.json({ uploadUrl, objectKey: localKey, contentType: ct });
+    const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
+    return c.json({
+      objectKey: localKey,
+      contentType: ct,
+      post: { url, fields: { 'Content-Type': ct } },
+    });
   }
   const objectKey = `${tenant}/${request.clubId}/${name}`;
-  const url = await getSignedUrl(
-    s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
-  );
-  return c.json({ uploadUrl: url, objectKey, contentType: ct });
+  const post = await createPresignedPost(s3, {
+    Bucket: UPLOADS_BUCKET,
+    Key: objectKey,
+    Conditions: [
+      ['content-length-range', 1, MAX_ID_DOC_BYTES],
+      ['eq', '$Content-Type', ct],
+    ],
+    Fields: { 'Content-Type': ct },
+    Expires: 300,
+  });
+  return c.json({ objectKey, contentType: ct, post: { url: post.url, fields: post.fields } });
 });
 
 app.post('/doc-request-link/:token/complete', async (c) => {
