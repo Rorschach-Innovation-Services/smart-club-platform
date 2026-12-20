@@ -50,6 +50,17 @@ export default $config({
       apiHostMap,
       webOriginMap,
     } = await import('./infra/tenants');
+    // CSP / HSTS / framing for the SPA and the API Gateway's CORS config (Task 6.2, ADR 0029).
+    const {
+      CSP_ENFORCE,
+      HSTS_MAX_AGE_SECONDS,
+      apiGatewayCors,
+      cspHeaderName,
+      inlineScriptHashes,
+      sentryCspReportUri,
+      spaApiOrigins,
+      spaCsp,
+    } = await import('./infra/security-headers');
     // First enabled entry is the PRIMARY tenant: it takes SST's built-in `domain:`
     // slot on the StaticSite and the ApiGatewayV2; the rest ride as CloudFront
     // aliases and raw API GW domain mappings (below).
@@ -106,6 +117,10 @@ export default $config({
       // watch window, see docs/architecture/data-model.md). Clubs/players/series
       // have no `expiresAt`, so TTL never touches them.
       ttl: 'expiresAt',
+      // Security plan Task 7.2: prod refuses DeleteTable at the AWS level too (console, CLI, a
+      // stray script), on top of Pulumi's `protect`. Off elsewhere so `deploy:remove` still works.
+      // PITR is already on (SST's default for every Dynamo table).
+      deletionProtection: isProd,
     });
 
     // ── Uploads: private compliance docs + registration ID documents (PII, presigned) ──
@@ -138,7 +153,15 @@ export default $config({
     //    suffix (S3 allows one '*' per origin entry) for `<slug>.club.medicoach.co.za`.
     //  - non-prod: the raw CloudFront domain dev cloud stages serve the SPA from (domain is
     //    undefined off-prod, matching the API's own originAllowed trust) + dev:local.
+    //
+    // Versioning (security plan Task 7.2): an overwrite or delete — a bug, a stolen key, a
+    // ransom-style wipe — leaves the previous version recoverable for UPLOADS_NONCURRENT_DAYS
+    // (UploadsLifecycle below), and AWS Backup (prod) needs it. POPIA cost: an erased ID document
+    // survives as a noncurrent version for that long. See ADR 0029 and
+    // docs/runbooks/backups-and-recovery.md. Once on, versioning can only be suspended, never
+    // removed.
     const uploads = new sst.aws.Bucket('Uploads', {
+      versioning: true,
       cors: {
         allowMethods: ['GET', 'PUT'],
         allowHeaders: ['*'],
@@ -199,6 +222,12 @@ export default $config({
     // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
     // under it). This is the only lifecycle configuration on Uploads; a second rule must be
     // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
+    //
+    // With versioning on (above), an expiry or delete only adds a delete marker and keeps the
+    // bytes as a noncurrent version, so each rule also expires noncurrent versions: one day for
+    // the scouting staging prefix, UPLOADS_NONCURRENT_DAYS for everything else. The
+    // delete-marker rule tidies the markers left once a key's last version is gone.
+    const UPLOADS_NONCURRENT_DAYS = 30;
     new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
       bucket: uploads.name,
       rules: [
@@ -207,10 +236,82 @@ export default $config({
           status: 'Enabled',
           filter: { prefix: 'scouting-pending/' },
           expiration: { days: 1 },
+          noncurrentVersionExpiration: { noncurrentDays: 1 },
           abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+        },
+        {
+          id: 'expire-noncurrent-versions',
+          status: 'Enabled',
+          filter: { prefix: '' },
+          noncurrentVersionExpiration: { noncurrentDays: UPLOADS_NONCURRENT_DAYS },
+        },
+        {
+          id: 'remove-expired-delete-markers',
+          status: 'Enabled',
+          filter: { prefix: '' },
+          expiration: { expiredObjectDeleteMarker: true },
         },
       ],
     });
+
+    // ── AWS Backup (prod only, security plan Task 7.2) ──
+    // A daily copy of the table and the Uploads bucket into a vault of its own, kept
+    // BACKUP_RETENTION_DAYS. A second line behind PITR (35 days, same table, same account) and
+    // S3 versioning: a backup survives the table or the bucket being deleted. Vault Lock is OFF
+    // on purpose — a locked backup cannot be erased, which collides with POPIA erasure; the lock
+    // mode (governance vs compliance), the retention and a cross-account copy are owner
+    // decisions (ADR 0029). Before the first prod deploy, check that the af-south-1 Backup
+    // "S3" and "DynamoDB" resource types are opted in (docs/runbooks/backups-and-recovery.md).
+    const BACKUP_RETENTION_DAYS = 35;
+    if (isProd) {
+      const backupVault = new aws.backup.Vault('BackupVault', {
+        name: `smart-club-${$app.stage}`,
+      });
+      const backupRole = new aws.iam.Role('BackupRole', {
+        assumeRolePolicy: JSON.stringify({
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Effect: 'Allow',
+              Principal: { Service: 'backup.amazonaws.com' },
+              Action: 'sts:AssumeRole',
+            },
+          ],
+        }),
+      });
+      const backupPolicies = [
+        'arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup',
+        'arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores',
+        'arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Backup',
+        'arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Restore',
+      ];
+      backupPolicies.forEach((policyArn, i) => {
+        new aws.iam.RolePolicyAttachment(`BackupRolePolicy${i}`, {
+          role: backupRole.name,
+          policyArn,
+        });
+      });
+      const backupPlan = new aws.backup.Plan('BackupPlan', {
+        name: `smart-club-${$app.stage}-daily`,
+        rules: [
+          {
+            ruleName: 'daily',
+            targetVaultName: backupVault.name,
+            // 01:00 UTC = 03:00 SAST, outside match-day and office hours.
+            schedule: 'cron(0 1 * * ? *)',
+            startWindow: 60,
+            completionWindow: 240,
+            lifecycle: { deleteAfter: BACKUP_RETENTION_DAYS },
+          },
+        ],
+      });
+      new aws.backup.Selection('BackupSelection', {
+        name: `smart-club-${$app.stage}-data`,
+        planId: backupPlan.id,
+        iamRoleArn: backupRole.arn,
+        resources: [table.arn, uploads.arn],
+      });
+    }
     // Virtual-hosted-style HTTPS endpoint (af-south-1). DEFAULT_TUTORIALS builds
     // `${TUTORIALS_BASE_URL}/tutorials/<file>` from this.
     const tutorialsBaseUrl = $interpolate`https://${tutorialAssets.name}.s3.af-south-1.amazonaws.com`;
@@ -397,6 +498,12 @@ export default $config({
     const API_THROTTLE_BURST = 100;
     const API_RESERVED_CONCURRENCY = isProd ? 50 : 10;
     const api = new sst.aws.ApiGatewayV2('Api', {
+      // Explicit CORS instead of SST's default (every origin, header and method). API Gateway
+      // answers preflights itself and replaces the Lambda's CORS headers, so this is the live
+      // config; packages/api/src/origins.ts is the Lambda's own check. Prod: https origins only
+      // (HTTP API cannot express `*.club.medicoach.co.za`), the three headers the SPA sends,
+      // no credentials. See apiGatewayCors() in infra/security-headers.ts.
+      cors: apiGatewayCors(isProd),
       // Prod: dedicated regional custom domain so the Host header carries the tenant
       // (raw execute-api hosts resolve to null). dns:false — CNAME added manually at
       // the external DNS provider. With a domain set, `api.url` becomes the custom URL,
@@ -481,6 +588,53 @@ export default $config({
       });
       sharedApiCnameTarget = sharedDn.domainNameConfiguration.targetDomainName;
     }
+    // ── Web: browser security headers (security plan Task 6.2, ADR 0029) ──
+    // One CloudFront response-headers policy on the SPA distribution: HSTS, nosniff, framing
+    // (X-Frame-Options SAMEORIGIN — see infra/security-headers.ts for why not DENY), a
+    // Referrer-Policy, and the CSP. The CSP goes out REPORT-ONLY (CSP_ENFORCE=false) until a
+    // clean report window; reports go to the web Sentry project when its DSN is set. The
+    // policy is built from index.html as committed: its one inline script is allowed by hash.
+    // NB: this account shares CloudFront quotas with Medicoach (20 custom response-headers
+    // policies by default) — check the count before the first deploy (runbook).
+    const { readFileSync } = await import('node:fs');
+    const indexHtmlScriptHashes = inlineScriptHashes(readFileSync('index.html', 'utf8'));
+    const spaCspValue = $output(sentryDsnWeb.value).apply((dsn) =>
+      spaCsp({
+        apiOrigins: spaApiOrigins(
+          isProd,
+          enabledVanity.map((v) => v.apiHost),
+          SHARED_API_HOST,
+        ),
+        inlineScriptHashes: indexHtmlScriptHashes,
+        reportUri: sentryCspReportUri(dsn),
+      }),
+    );
+    const webSecurityHeaders = new aws.cloudfront.ResponseHeadersPolicy('WebSecurityHeaders', {
+      name: `smart-club-${$app.stage}-web-security`,
+      comment: `smart-club ${$app.stage} SPA security headers`,
+      securityHeadersConfig: {
+        strictTransportSecurity: {
+          accessControlMaxAgeSec: HSTS_MAX_AGE_SECONDS,
+          includeSubdomains: false,
+          preload: false,
+          override: true,
+        },
+        contentTypeOptions: { override: true },
+        frameOptions: { frameOption: 'SAMEORIGIN', override: true },
+        referrerPolicy: { referrerPolicy: 'strict-origin-when-cross-origin', override: true },
+        ...(CSP_ENFORCE
+          ? { contentSecurityPolicy: { contentSecurityPolicy: spaCspValue, override: true } }
+          : {}),
+      },
+      ...(CSP_ENFORCE
+        ? {}
+        : {
+            customHeadersConfig: {
+              items: [{ header: cspHeaderName(false), value: spaCspValue, override: true }],
+            },
+          }),
+    });
+
     // ── Web: existing StaticSite, now wired to the API + Cognito ──
     const web = new sst.aws.StaticSite('Web', {
       build: { command: 'npm run build', output: 'dist' },
@@ -551,6 +705,14 @@ export default $config({
             { errorCode: 403, responseCode: 200, responsePagePath: '/index.html' },
             { errorCode: 404, responseCode: 200, responsePagePath: '/index.html' },
           ];
+          // The security headers above, on every response the distribution serves.
+          args.defaultCacheBehavior = $resolve([
+            $output(args.defaultCacheBehavior),
+            webSecurityHeaders.id,
+          ] as const).apply(([behavior, responseHeadersPolicyId]) => ({
+            ...behavior,
+            responseHeadersPolicyId,
+          }));
         },
       },
 
