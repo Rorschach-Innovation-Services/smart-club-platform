@@ -96,7 +96,7 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
 - **Creates name the record created:** a create route's entry carries the new record as a
   target with `op: 'create'`, so it is in that record's history: umpires, scorers,
   series (also a duplicate), competitions, season runs, staff users (console and operator
-  portal), captain's reports, a club from self-signup or the operator portal, a new client
+  portal), captain's reports, a club from an approved self-signup or the operator portal, a new client
   (`tenant`, written to that client's own partition, operator-only), players registered
   (with the clearance or registration review the registration opened), clearances,
   postponements, veterans requests and document requests. A bulk create (roster commit,
@@ -307,14 +307,16 @@ carry ID numbers), `playerRegLink` (a token), every other ground field (`ground.
 an object or a list holding one (a backstop: every field above is a plain value or a list of
 plain values). A create leaves unset values (empty, `false`, `0`) out.
 
-| Action                                      | Target (`op`)                             | Changes                                                                                                                 |
-| ------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `club.update` (`PATCH /clubs/:id`)          | the club (`update`)                       | the diff, including side effects (affiliation promoted, a registration link minted — masked); none when nothing changed |
-| `club.exco.update` (`POST /clubs/:id/exco`) | `update`                                  | which committee fields changed (masked; term dates with values) — a role sent as `null` reads as its fields changed     |
-| `club.note.add` (`POST /clubs/:id/notes`)   | `add`                                     | `{ field: 'note', masked: true }` — "note added", never the text                                                        |
-| `club.signup` (public link)                 | the new club (`create`)                   | its fields from nothing (name, district; the chair and committee masked)                                                |
-| `club.create` (operator portal)             | `create`                                  | as signup; operator-only                                                                                                |
-| `club.delete` (`DELETE /clubs/:id`)         | the club (`delete`; no label, `scrubbed`) | none; `counts: { players, clearances, series, seriesFailed, users }`                                                    |
+| Action                                                             | Target (`op`)                                  | Changes                                                                                                                 |
+| ------------------------------------------------------------------ | ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `club.update` (`PATCH /clubs/:id`)                                 | the club (`update`)                            | the diff, including side effects (affiliation promoted, a registration link minted — masked); none when nothing changed |
+| `club.exco.update` (`POST /clubs/:id/exco`)                        | `update`                                       | which committee fields changed (masked; term dates with values) — a role sent as `null` reads as its fields changed     |
+| `club.note.add` (`POST /clubs/:id/notes`)                          | `add`                                          | `{ field: 'note', masked: true }` — "note added", never the text                                                        |
+| `club.signup` (public link)                                        | the proposed club (`signup`, club name)        | none: no club exists yet, the signup waits for approval (docs/api/signup.md)                                            |
+| `club.signup-approve` (`POST /admin/club-signups/:clubId/approve`) | the new club (`create`)                        | its fields from nothing (name, district; the chair and committee masked); a replayed approve records nothing            |
+| `club.signup-reject` (`POST /admin/club-signups/:clubId/reject`)   | the proposed club (`signup-reject`, club name) | none; a replayed reject records nothing                                                                                 |
+| `club.create` (operator portal)                                    | `create`                                       | as an approved signup; operator-only                                                                                    |
+| `club.delete` (`DELETE /clubs/:id`)                                | the club (`delete`; no label, `scrubbed`)      | none; `counts: { players, clearances, series, seriesFailed, users }`                                                    |
 
 Every club value sits on a target of that club or carries a club `ref` (each with a `C#`
 pointer), so deleting the club strips them all: its own entries, the access changes naming it
