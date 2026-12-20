@@ -134,7 +134,10 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
   }
   // The other GETs that return players are still out of scope by design: only the listed ones.
   assert.deepEqual(
-    reads.map(([k]) => k).filter((k) => k.startsWith('GET ')).sort(),
+    reads
+      .map(([k]) => k)
+      .filter((k) => k.startsWith('GET '))
+      .sort(),
     ['GET /clubs', 'GET /clubs/:id/players'],
   );
 });

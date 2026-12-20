@@ -79,7 +79,10 @@ async function auditSignIn(sets: AuditRowSet[]): Promise<void> {
     await Promise.race([
       Promise.all(sets.map((set) => putAuditEntry(set))),
       new Promise<void>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('sign-in audit timed out')), SIGN_IN_AUDIT_BUDGET_MS);
+        timer = setTimeout(
+          () => reject(new Error('sign-in audit timed out')),
+          SIGN_IN_AUDIT_BUDGET_MS,
+        );
       }),
     ]);
   } catch (err) {
