@@ -33,6 +33,7 @@ import {
 } from './medicoach-export-build.js';
 import { recipesForTenant } from './medicoach-recipes/index.js';
 import * as repo from './repo.js';
+import { excludeCanaryPlayers } from './canary.js';
 import type { PlayerRegistration, VeteransAffiliation } from './types.js';
 
 interface Args {
@@ -212,7 +213,9 @@ async function main(): Promise<void> {
 
   const perClub = await mapLimit(clubs, 8, async (c) => ({
     id: c.id,
-    players: await repo.listPlayers(tenant, c.id),
+    // Canary players never leave in an export (security plan 0.2; fails closed: an unreadable
+    // canary config aborts the export).
+    players: await excludeCanaryPlayers(await repo.listPlayers(tenant, c.id)),
     affiliations: await repo.listVeteransAffiliations(tenant, c.id),
   }));
   const playersByClub = new Map<string, PlayerRegistration[]>();

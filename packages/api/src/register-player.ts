@@ -21,6 +21,8 @@
 import { randomUUID } from 'node:crypto';
 import { Sentry } from './instrument.js';
 import * as repo from './repo.js';
+import { detectCanaryLookup } from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { HttpError } from './auth.js';
 import { hasModule } from './features.js';
 import { assertRegistrationOpen } from './transfer-windows.js';
@@ -415,6 +417,12 @@ export async function registerPlayerForClub(
   const lastClubId = opts.lastClubId ?? '';
   const directory = opts.directory ?? [];
   const tenantConfig = opts.tenantConfig;
+
+  // Security plan Phase 0: every registration runs a cross-club identity lookup, so count it
+  // (alarmed volume) and raise CanaryTouched when the identity is a canary. Both fail open and
+  // change nothing about the outcome: a registration with a canary ID proceeds as any other.
+  emitMetric(METRICS.registrationLookup, { Via: opts.registeredVia });
+  await detectCanaryLookup(`registration:${opts.registeredVia}`, [player.naturalKey], { tenant });
 
   // ID-number dedup guard: the same ID under a DIFFERENT natural key (a legacy slug row) is
   // refused before anything is written. Same-key matches are untouched — they take the

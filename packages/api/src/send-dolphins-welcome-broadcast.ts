@@ -70,6 +70,7 @@ import {
   type WhatsAppTemplateDefinition,
 } from './notify/whatsapp-templates.js';
 import type { Channel, Club, PlayerStatus, SendResult } from './types.js';
+import { excludeCanaryPlayers } from './canary.js';
 
 type RepoModule = typeof import('./repo.js');
 
@@ -818,7 +819,9 @@ async function gather(repo: RepoModule, includeOperators: boolean): Promise<Audi
   const clubs = (await repo.listClubs(TENANT)).sort((a, b) => a.name.localeCompare(b.name));
   if (clubs.length === 0) throw new Error(`tenant "${TENANT}" has no clubs on this stage`);
   const playersByClub = new Map<string, AudiencePlayer[]>();
-  for (const club of clubs) playersByClub.set(club.id, await repo.listPlayers(TENANT, club.id));
+  // Canary players are never messaged (security plan 0.2; fails closed).
+  for (const club of clubs)
+    playersByClub.set(club.id, await excludeCanaryPlayers(await repo.listPlayers(TENANT, club.id)));
   const tenantUsers = await repo.listTenantUsers(TENANT);
   const operators = await repo.listOperators();
   return { clubs, playersByClub, tenantUsers, operators, includeOperators };
