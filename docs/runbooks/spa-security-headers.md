@@ -23,6 +23,10 @@ in `infra/security-headers.ts`; `sst.config.ts` attaches them.
 ```
 curl -sI https://dolphinspipeline.medicoach.co.za/ | grep -iE 'strict-transport|x-content-type|x-frame|referrer-policy|content-security'
 curl -sI https://demo.club.medicoach.co.za/ | grep -i content-security-policy-report-only
+# A deep link is served by the 403/404 → /index.html fallback: it must carry the headers too.
+curl -sI https://dolphinspipeline.medicoach.co.za/register/some-club | grep -iE 'strict-transport|x-frame|content-security'
+# A refused API start (runtime-guard.ts) shows here as a 5xx: expect a 4xx (no token), never a 5xx.
+curl -s -o /dev/null -w '%{http_code}\n' https://api.club.medicoach.co.za/tenant/config
 # Gateway CORS: a https tenant origin passes, http localhost does not.
 curl -si -X OPTIONS https://api.club.medicoach.co.za/tenant \
   -H 'Origin: https://demo.club.medicoach.co.za' -H 'Access-Control-Request-Method: GET' \

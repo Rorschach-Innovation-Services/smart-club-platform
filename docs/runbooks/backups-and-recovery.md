@@ -7,7 +7,11 @@ Task 7.2). Three layers protect prod data:
 | --------------------------- | ----------------- | ---------------------- | --------------------------------------- |
 | DynamoDB PITR               | `Data` table      | 35 days, to the second | the table itself (same account)         |
 | S3 versioning + lifecycle   | `Uploads` bucket  | 30 days per version    | the bucket itself                       |
-| AWS Backup, daily 01:00 UTC | table + `Uploads` | 35 days                | vault `smart-club-prod` (no Vault Lock) |
+| AWS Backup, daily 01:00 UTC | table + `Uploads` | 35 days per point      | vault `smart-club-prod` (no Vault Lock) |
+
+The windows stack for erased data: a recovery point can hold a version that was already
+noncurrent, so an erased file can survive about 65 days in total (30 + 35). See the POPIA
+register in `docs/guides/popia-compliance.md`.
 
 The table also has deletion protection on prod: `DeleteTable` fails until it is switched off.
 
@@ -33,6 +37,22 @@ the account, and turning a type on only allows plans to use it.
   table or bucket.
 - **One file in Uploads:** list its versions (`aws s3api list-object-versions --prefix <key>`) and
   copy the version you want back over the key.
+- **Getting the restored data back into service.** A restore always lands in a NEW table or
+  bucket, with a new name, outside the SST/Pulumi state. The Lambdas keep using the stage's own
+  `Data` table and `Uploads` bucket (their names come from the SST resources), so never point them
+  at the copy. Instead copy what you need back into the live resource:
+  - **Table:** copy the needed items from the restored table into the live `Data` table (a
+    reviewed script: Query by the affected partitions, BatchWrite into the live table; no Scan of
+    the live table). If the live table itself was deleted, deploy first (`sst deploy --stage prod`
+    recreates an empty `Data` table with its TTL, PITR and deletion protection), then copy every
+    item across.
+  - **Bucket:** `aws s3 sync s3://<restored-bucket> s3://<live Uploads bucket>` for the affected
+    prefixes. If the live bucket was deleted, deploy first so SST recreates it with its
+    versioning, lifecycle and CORS, then sync.
+  - Copying into the SST-managed resources keeps their settings. A restored copy has none of them
+    (TTL, PITR, deletion protection, versioning, lifecycle rules, CORS), so if it must ever serve
+    traffic directly, re-apply each one by hand first. Delete the restored copy once the data is
+    back.
 - **After any restore, re-apply erasure.** A restore brings back anyone erased since the recovery
   point. Re-run the erasure for every person and tenant erased after that time before the restored
   data serves traffic. (There is no erasure ledger yet; until there is, the audit trail, ADR 0023,

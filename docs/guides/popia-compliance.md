@@ -419,7 +419,11 @@ deletes them. Erasing a union deletes all of its audit rows at once.
 A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
 **30 days**; table rows stay in point-in-time recovery for **35 days**; on prod, the daily AWS
 Backup copy of the table and the Uploads bucket is kept **35 days** (no Vault Lock, so it can be
-deleted early if needed). None of these copies is served by the platform. A restore from any of
+deleted early if needed). The bounds add up for files: AWS Backup copies the bucket's noncurrent
+versions too (assumed; not verified on this account), so a document erased today is still in the
+recovery point taken up to 30 days later, and that point is kept 35 days. The bound for an erased
+file is therefore **about 65 days**. A table row has no noncurrent copy for a later backup to
+capture, so its bound stays 35 days (PITR, and the backups taken before the erasure). None of these copies is served by the platform. A restore from any of
 them re-applies every erasure made after the recovery point before the data is used
 (`docs/runbooks/backups-and-recovery.md`).
 
