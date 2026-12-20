@@ -3733,6 +3733,7 @@ export function AdminSettingsView({
             {signupLink && (
               <span style={{ fontSize: 12, color: 'var(--muted)' }}>
                 since {formatStampDay(signupLink.createdAt)}
+                {signupLink.expiresAt && <> · expires {formatStampDay(signupLink.expiresAt)}</>}
               </span>
             )}
           </div>
@@ -4372,6 +4373,10 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
                   Active since {activeSince}
+                  {signupLink.expiresAt && (
+                    <> · expires {formatStamp(signupLink.expiresAt)}. Generate a new link then.</>
+                  )}{' '}
+                  {vt.Clubs} that sign up wait for your approval under {vt.Club} signups.
                 </div>
               </div>
 

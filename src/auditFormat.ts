@@ -137,7 +137,9 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   // Public links
   'player.register': 'Registered a player',
   'official.signup': 'Registered as an official',
-  'club.signup': 'Registered a club',
+  'club.signup': 'Asked to register a club',
+  'club.signup-approve': 'Approved a club signup',
+  'club.signup-reject': 'Rejected a club signup',
   // Clubs, players, rosters
   'club.update': 'Edited club',
   'club.delete': 'Deleted club',

@@ -1304,6 +1304,22 @@ export interface TenantUser {
 export interface ClubSignupLink {
   token: string;
   createdAt: string;
+  /** When the link stops working (30 days after it was made). */
+  expiresAt?: string;
+}
+
+/** GET /admin/club-signups: one signup waiting for the office to approve or reject it. */
+export interface PendingClubSignup {
+  clubId: string;
+  clubName: string;
+  district: string;
+  repName: string;
+  repEmail: string;
+  repCell: string;
+  submittedAt: string;
+  /** The rep has signed in once with the emailed code (Approve needs this). */
+  emailConfirmed: boolean;
+  status: 'pending' | 'approved';
 }
 
 /** GET /club-signup — the tenant a signup token opens. */
@@ -1313,12 +1329,16 @@ export interface ClubSignupInfo {
   districts: string[];
 }
 
-/** POST /club-signup — 201 { clubId, clubName, email }; a 200 replay { clubId, replayed }. */
+/**
+ * POST /club-signup — 202 { clubId, clubName, email, status: 'pending' }; a 200 replay
+ * { clubId, replayed, status } ('active' when the club already exists).
+ */
 export interface ClubSignupResult {
   clubId: string;
   clubName?: string;
   email?: string;
   replayed?: boolean;
+  status?: 'pending' | 'active';
 }
 
 /** GET /verify/:serial — public certificate check. Revoked certificates are status-only. */

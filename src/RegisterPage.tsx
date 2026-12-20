@@ -39,6 +39,7 @@ import {
 import { formatDayYear } from './dates';
 import type { TransferWindow } from './types';
 import { CenterCard, Section, Label, Field, Check } from './formFields';
+import { TurnstileWidget, botCheckMessage, turnstileEnabled } from './TurnstileWidget';
 
 /**
  * The player-facing message for a failed submit. A 409 keeps the server's deliberately
@@ -144,6 +145,9 @@ export function RegisterPage() {
   const [idFile, setIdFile] = useState<File | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The Turnstile answer (null until solved); `botKey` remounts the widget for a fresh one.
+  const [botToken, setBotToken] = useState<string | null>(null);
+  const [botKey, setBotKey] = useState(0);
   // Sport vertical: 'positions' profiles swap the cricket playing-profile fields for one
   // Position select; modules gate the previous-club (clearances) and veterans questions.
   const vertical = useVertical();
@@ -260,6 +264,7 @@ export function RegisterPage() {
     !!idFile &&
     (!minor || !!d.guardianName) &&
     d.consentChecked &&
+    (!turnstileEnabled() || !!botToken) &&
     !busy;
 
   // A disabled Register button is otherwise silent, so surface the first blocking
@@ -281,7 +286,9 @@ export function RegisterPage() {
                 ? 'Enter the parent/guardian’s name for a player under 18.'
                 : !d.consentChecked
                   ? 'Tick the consent box to continue.'
-                  : '';
+                  : turnstileEnabled() && !botToken
+                    ? 'Complete the security check.'
+                    : '';
 
   function pickFile(e) {
     const file = e.target.files?.[0];
@@ -316,64 +323,74 @@ export function RegisterPage() {
       );
       await uploadToPresigned(uploadUrl, idFile, contentType);
       phase = 'submit';
-      const res = await submitRegistration(clubId, token, {
-        firstName: d.firstNames.trim(),
-        lastName: d.surname.trim(),
-        idType: d.idType,
-        idNumber: d.idNumber.trim(),
-        dob: isPassport ? d.dob : undefined,
-        nationality: d.nationality,
-        race: d.race,
-        gender: d.gender,
-        cell: d.phone,
-        email: d.email || undefined,
-        postalAddress: d.postalAddress || undefined,
-        postalCode: d.postalCode || undefined,
-        team: d.team,
-        district: d.district,
-        // Dropdown pick sends the club id (backend opens a clearance when the player
-        // is found there); 'Other' sends the typed name; first registration sends the
-        // documented '—' convention. No club list ⇒ legacy free-text behavior.
-        // Clearances module off ⇒ the previous-club section is hidden, so send nothing.
-        ...(!clearancesOn
-          ? {}
-          : clubs.length === 0
-            ? { lastClub: d.lastClub.trim() || undefined }
-            : d.lastClubChoice === '__other__'
+      const res = await submitRegistration(
+        clubId,
+        token,
+        {
+          firstName: d.firstNames.trim(),
+          lastName: d.surname.trim(),
+          idType: d.idType,
+          idNumber: d.idNumber.trim(),
+          dob: isPassport ? d.dob : undefined,
+          nationality: d.nationality,
+          race: d.race,
+          gender: d.gender,
+          cell: d.phone,
+          email: d.email || undefined,
+          postalAddress: d.postalAddress || undefined,
+          postalCode: d.postalCode || undefined,
+          team: d.team,
+          district: d.district,
+          // Dropdown pick sends the club id (backend opens a clearance when the player
+          // is found there); 'Other' sends the typed name; first registration sends the
+          // documented '—' convention. No club list ⇒ legacy free-text behavior.
+          // Clearances module off ⇒ the previous-club section is hidden, so send nothing.
+          ...(!clearancesOn
+            ? {}
+            : clubs.length === 0
               ? { lastClub: d.lastClub.trim() || undefined }
-              : d.lastClubChoice === '__first__'
-                ? { lastClub: '—' }
-                : d.lastClubChoice
-                  ? { lastClubId: d.lastClubChoice }
-                  : {}),
-        // Only sent when the current-club dropdown is shown AND the player picked a club
-        // other than the link club — that registers them into (and holds them for) that
-        // club instead. Omitted ⇒ backend defaults the destination to the link club.
-        ...(currentClubId !== clubId ? { currentClubId } : {}),
-        // Veterans second-club affiliation — sent only when the player answered "yes" and picked
-        // a club. The server derives the club name and validates it (≠ current club, on-system).
-        ...(veteransOn && d.vetsChoice === 'yes' && d.vetsClubId
-          ? { veteransClubId: d.vetsClubId }
-          : {}),
-        // Positions profile sends only the (optional) position; cricket sends its profile.
-        ...(positionsMode
-          ? { position: d.position || undefined }
-          : {
-              battingHand: d.battingHand || undefined,
-              bowlingHand: d.bowlingHand || undefined,
-              battingType: d.battingType || undefined,
-              bowlerType: d.bowlerType || undefined,
-              isAllRounder: d.isAllRounder,
-              isWk: d.isWk,
-            }),
-        guardianName: minor ? d.guardianName : undefined,
-        idDocMeta: { objectKey, size: idFile.size, contentType },
-      });
+              : d.lastClubChoice === '__other__'
+                ? { lastClub: d.lastClub.trim() || undefined }
+                : d.lastClubChoice === '__first__'
+                  ? { lastClub: '—' }
+                  : d.lastClubChoice
+                    ? { lastClubId: d.lastClubChoice }
+                    : {}),
+          // Only sent when the current-club dropdown is shown AND the player picked a club
+          // other than the link club — that registers them into (and holds them for) that
+          // club instead. Omitted ⇒ backend defaults the destination to the link club.
+          ...(currentClubId !== clubId ? { currentClubId } : {}),
+          // Veterans second-club affiliation — sent only when the player answered "yes" and picked
+          // a club. The server derives the club name and validates it (≠ current club, on-system).
+          ...(veteransOn && d.vetsChoice === 'yes' && d.vetsClubId
+            ? { veteransClubId: d.vetsClubId }
+            : {}),
+          // Positions profile sends only the (optional) position; cricket sends its profile.
+          ...(positionsMode
+            ? { position: d.position || undefined }
+            : {
+                battingHand: d.battingHand || undefined,
+                bowlingHand: d.bowlingHand || undefined,
+                battingType: d.battingType || undefined,
+                bowlerType: d.bowlerType || undefined,
+                isAllRounder: d.isAllRounder,
+                isWk: d.isWk,
+              }),
+          guardianName: minor ? d.guardianName : undefined,
+          idDocMeta: { objectKey, size: idFile.size, contentType },
+        },
+        botToken ?? undefined,
+      );
       if (res?.clearance?.fromClubName) setClearanceFrom(res.clearance.fromClubName);
       setState('done');
     } catch (err) {
+      // A Turnstile token is single-use: any refused submit needs a fresh one.
+      setBotToken(null);
+      setBotKey((k) => k + 1);
       const closed = closedWindowOf(err);
+      const bot = botCheckMessage(err instanceof ApiError ? err.code : undefined);
       if (closed) setClosedOnSubmit(closed);
+      else if (bot) setError(bot);
       else setError(registrationErrorMessage(err, phase));
     } finally {
       setBusy(false);
@@ -903,6 +920,7 @@ export function RegisterPage() {
           </span>
         </label>
 
+        <TurnstileWidget key={botKey} action="player-registration" onToken={setBotToken} />
         {error && <div style={{ color: 'var(--danger-on-dark)', fontSize: 12.5 }}>{error}</div>}
         {!error && !canSubmit && disabledReason && (
           <div

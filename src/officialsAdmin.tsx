@@ -748,8 +748,8 @@ export function DeleteOfficialDialog({
 /* ─── Self-registration link ─── */
 
 export interface SignupLinkHandlers {
-  load: () => Promise<{ url: string | null; createdAt?: string }>;
-  create: () => Promise<{ url: string; createdAt: string }>;
+  load: () => Promise<{ url: string | null; createdAt?: string; expiresAt?: string }>;
+  create: () => Promise<{ url: string; createdAt: string; expiresAt?: string }>;
   revoke: () => Promise<unknown>;
 }
 
@@ -763,7 +763,11 @@ export function SignupLinkModal({
   link: SignupLinkHandlers;
   onClose: () => void;
 }) {
-  const [link, setLink] = useState<{ url: string | null; createdAt?: string } | null>(null);
+  const [link, setLink] = useState<{
+    url: string | null;
+    createdAt?: string;
+    expiresAt?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'create' | 'replace' | 'revoke' | null>(null);
   const [confirm, setConfirm] = useState<'replace' | 'revoke' | null>(null);
@@ -835,8 +839,9 @@ export function SignupLinkModal({
     body = (
       <>
         <p className="ph-desc" data-testid="signup-link-state">
-          Link active since {formatStampDay(link.createdAt)}. Registrations wait on the Pending tab
-          until you approve them.
+          Link active since {formatStampDay(link.createdAt)}
+          {link.expiresAt ? `, expires ${formatStampDay(link.expiresAt)}` : ''}. Registrations wait
+          on the Pending tab until you approve them.
         </p>
         <input
           className="input"
