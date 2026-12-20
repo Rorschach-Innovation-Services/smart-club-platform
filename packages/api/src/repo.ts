@@ -72,6 +72,9 @@ import {
   certKey,
   tenantConfigKey,
   canaryConfigKey,
+  userRateKey,
+  readBreadthKey,
+  readBreadthConfigKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -539,6 +542,118 @@ export async function putCanaryConfig(config: CanaryConfig): Promise<void> {
     new PutCommand({
       TableName: TABLE,
       Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
+    }),
+  );
+}
+
+// ── Per-user counters and the read-breadth meter (security plan Task 2.2) ──
+
+/**
+ * Count one request against a per-user bucket, refusing past `limit`. ONE conditional UpdateItem
+ * and no read: `ADD n 1` under `n < limit` (or no `n` yet), with `expiresAt` set on the bucket's
+ * first write so TTL removes it once the window is long closed. Returns false when the bucket is
+ * already at the limit (the caller answers 429). Other errors propagate; callers fail open.
+ */
+export async function bumpUserCounter(
+  sub: string,
+  bucket: string,
+  limit: number,
+  expiresAtSec: number,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userRateKey(sub, bucket),
+        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :one',
+        ConditionExpression: 'attribute_not_exists(#n) OR #n < :limit',
+        ExpressionAttributeNames: { '#n': 'n' },
+        ExpressionAttributeValues: { ':one': 1, ':limit': limit, ':exp': expiresAtSec },
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Add to a read-breadth counter item (one UpdateItem ADD, several attributes at once) and return
+ * the new totals of the attributes it touched. `adds` maps attribute name → amount; names are
+ * built by read-breadth.ts from fixed prefixes and bucket numbers, never from input.
+ */
+export async function addReadBreadthCounts(
+  tenant: string,
+  sub: string,
+  sk: string,
+  adds: Record<string, number>,
+  expiresAtSec: number,
+): Promise<Record<string, number>> {
+  const entries = Object.entries(adds).filter(([, v]) => v > 0);
+  if (!entries.length) return {};
+  const names: Record<string, string> = {};
+  const values: Record<string, number> = { ':exp': expiresAtSec };
+  const parts = entries.map(([attr, v], i) => {
+    names[`#a${i}`] = attr;
+    values[`:v${i}`] = v;
+    return `#a${i} :v${i}`;
+  });
+  const res = await ddb.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: readBreadthKey(tenant, sub, sk),
+      UpdateExpression: `SET expiresAt = if_not_exists(expiresAt, :exp) ADD ${parts.join(', ')}`,
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+      ReturnValues: 'UPDATED_NEW',
+    }),
+  );
+  const out: Record<string, number> = {};
+  for (const [attr] of entries) {
+    const v = res.Attributes?.[attr];
+    if (typeof v === 'number') out[attr] = v;
+  }
+  return out;
+}
+
+/**
+ * Admit one distinct read-breadth marker: a conditional Put that succeeds only the first time this
+ * (person, window bucket, player) is seen. Returns true when the marker is new.
+ */
+export async function admitReadBreadthMarker(
+  tenant: string,
+  sub: string,
+  sk: string,
+  expiresAtSec: number,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...readBreadthKey(tenant, sub, sk), expiresAt: expiresAtSec },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/** The read-breadth config row, or null when none is stored (the meter then runs in shadow). */
+export async function getReadBreadthConfig(): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: readBreadthConfigKey() }));
+  return stripKeys<Record<string, unknown>>(res.Item);
+}
+
+/** Write the read-breadth config row (an operator change; tests use it too). */
+export async function putReadBreadthConfig(config: Record<string, unknown>): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...readBreadthConfigKey(), rowType: 'read-breadth-config', ...config },
     }),
   );
 }

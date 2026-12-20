@@ -21,6 +21,14 @@ export const METRICS = {
   clearanceRequest: 'ClearanceRequest',
   /** A registration or clearance lookup resolved a canary natural key. */
   canaryTouched: 'CanaryTouched',
+  /** The per-user limiter or a per-person daily cap refused a request (429). */
+  userRateLimited: 'UserRateLimited',
+  /** The per-user limiter could not write its counter and let the request through. */
+  userRateLimitError: 'UserRateLimitError',
+  /** The read-breadth meter saw a person read more players than their threshold allows. */
+  readBreadthExceeded: 'ReadBreadthExceeded',
+  /** The read-breadth meter could not read its config or write a counter (it failed open). */
+  readBreadthError: 'ReadBreadthError',
 } as const;
 
 type Sink = (line: string) => void;
