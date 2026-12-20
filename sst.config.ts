@@ -318,6 +318,17 @@ export default $config({
     //   sst secret set SentryDsnWeb <dolphins-web DSN>
     const sentryDsnApi = new sst.Secret('SentryDsnApi', '');
     const sentryDsnWeb = new sst.Secret('SentryDsnWeb', '');
+
+    // ── Bot check (Cloudflare Turnstile, security plan Task 1.2) ──
+    // The public club signup, official signup and player registration forms. Both default to
+    // '': with the SECRET empty the API skips the check, logs a warning and counts
+    // `TurnstileUnconfigured` (packages/api/src/turnstile.ts), so nothing breaks before the
+    // widget exists. With the SITE KEY empty the forms render no widget. Set both together:
+    //   sst secret set TurnstileSiteKey <site key> --stage <stage>
+    //   sst secret set TurnstileSecretKey <secret key> --stage <stage>
+    // The site key is public (it is baked into the SPA); only the secret is a secret.
+    const turnstileSiteKey = new sst.Secret('TurnstileSiteKey', '');
+    const turnstileSecretKey = new sst.Secret('TurnstileSecretKey', '');
     // Build-time only — @sentry/vite-plugin uses it to create the release + upload the
     // hidden source maps. NOT a VITE_ var, so it is never inlined into the bundle. Empty →
     // the plugin warns and skips upload (the old behaviour), so an unset secret never
@@ -461,6 +472,8 @@ export default $config({
         // import.meta.env) and @sentry/vite-plugin (reads process.env.VITE_SENTRY_RELEASE)
         // resolve the SAME release — events and uploaded source maps line up.
         VITE_SENTRY_DSN: sentryDsnWeb.value,
+        // Turnstile widget on the public forms (public value). Empty → no widget.
+        VITE_TURNSTILE_SITE_KEY: turnstileSiteKey.value,
         VITE_SENTRY_ENVIRONMENT: $app.stage,
         VITE_SENTRY_RELEASE: sentryRelease,
         // Build child process only (source-map upload); not VITE_-prefixed → not in the bundle.
@@ -590,6 +603,7 @@ export default $config({
         medicoachSyncUrl,
         medicoachSyncSecret,
         captainsReportLinkSecret,
+        turnstileSecretKey,
       ],
       // SES isn't covered by `link` (it's not an SST resource), so grant it directly.
       // SES authorizes by verified identity, not resource ARN, hence resources: ['*'].
@@ -620,6 +634,8 @@ export default $config({
         // reused as the Sentry `environment`; SENTRY_RELEASE matches the web build.
         SENTRY_DSN: sentryDsnApi.value,
         SENTRY_RELEASE: sentryRelease,
+        // Turnstile bot check on the public forms. Empty → skipped with a warning (turnstile.ts).
+        TURNSTILE_SECRET_KEY: turnstileSecretKey.value,
         // Base URL (public S3) for the tutorial videos. DEFAULT_TUTORIALS builds
         // absolute `${TUTORIALS_BASE_URL}/tutorials/<file>` links from this.
         TUTORIALS_BASE_URL: tutorialsBaseUrl,
@@ -783,6 +799,69 @@ export default $config({
         },
       },
     });
+
+    // ── Signup abuse alarms (security plan Task 1.2) ──
+    // Custom metrics from packages/api/src/{turnstile,signup-links}.ts and POST /club-signup
+    // (namespace SmartClub, dimension Stage; see packages/api/src/metrics.ts). Self-contained on
+    // purpose: the Phase 0 branch adds the shared `SecurityAlarms` topic; once both are merged,
+    // point these at it and drop this topic. The email subscription exists only when
+    // ALARM_EMAIL is set in the deploy env (never committed); AWS then emails a confirmation
+    // link that must be clicked before alarms arrive. Thresholds are starting points.
+    const signupAlarmTopic = new aws.sns.Topic('SignupAlarms', {
+      name: `smart-club-${$app.stage}-signup-alarms`,
+    });
+    if (process.env.ALARM_EMAIL) {
+      new aws.sns.TopicSubscription('SignupAlarmsEmail', {
+        topic: signupAlarmTopic.arn,
+        protocol: 'email',
+        endpoint: process.env.ALARM_EMAIL,
+      });
+    }
+    const signupAlarm = (
+      name: string,
+      metricName: string,
+      threshold: number,
+      period: number,
+      alarmDescription: string,
+    ) =>
+      new aws.cloudwatch.MetricAlarm(name, {
+        alarmDescription,
+        namespace: 'SmartClub',
+        metricName,
+        dimensions: { Stage: $app.stage },
+        statistic: 'Sum',
+        period,
+        evaluationPeriods: 1,
+        threshold,
+        comparisonOperator: 'GreaterThanOrEqualToThreshold',
+        // A quiet period (no data) is not an alarm.
+        treatMissingData: 'notBreaching',
+        alarmActions: [signupAlarmTopic.arn],
+      });
+    // Many club signups in an hour: a leaked link being farmed (the d6 front door).
+    signupAlarm(
+      'ClubSignupBurst',
+      'ClubSignupFiled',
+      10,
+      3600,
+      'Ten or more club signups filed in an hour (possible link farming)',
+    );
+    // Many failed bot checks: a scripted run at the public forms.
+    signupAlarm(
+      'TurnstileFailedSpike',
+      'TurnstileFailed',
+      25,
+      300,
+      'Turnstile refused 25 or more form submissions in 5 minutes (scripted traffic)',
+    );
+    // Cloudflare unreachable: the forms are refusing real people (the check fails closed).
+    signupAlarm(
+      'TurnstileUnavailable',
+      'TurnstileUnavailable',
+      3,
+      300,
+      'Turnstile verification unavailable: public forms are refusing submissions',
+    );
 
     return {
       url: web.url,

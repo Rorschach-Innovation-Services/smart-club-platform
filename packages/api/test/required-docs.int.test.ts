@@ -16,6 +16,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Club, RequiredDoc } from '../src/types.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { approvePendingSignup } from './signup-approval-helper.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -395,8 +396,10 @@ describe('doc routes under a custom catalogue (ADR 0009)', () => {
         repCell: '083 555 0002',
       }),
     });
-    assert.equal(signup.status, 201);
+    assert.equal(signup.status, 202);
     const { clubId } = (await signup.json()) as { clubId: string };
+    // The club is written when an admin approves the signup.
+    await approvePendingSignup(app, CUSTOM_TENANT, ADMIN, clubId);
     const club = (await repo.getClub(CUSTOM_TENANT, clubId)) as Club;
     // archivedCert is archived — excluded. exco isn't in this catalogue at all.
     assert.deepEqual(club.docs, { leagueEntry: false, facilityAgreement: false, committee: false });

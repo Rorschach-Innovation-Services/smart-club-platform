@@ -500,6 +500,16 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: { type: 'signup-link', param: 'role' },
   },
 
+  // ── Pending club signups (security plan Task 1.2) ──
+  'POST /admin/club-signups/:clubId/approve': {
+    action: 'club.signup-approve',
+    entity: club('clubId'),
+  },
+  'POST /admin/club-signups/:clubId/reject': {
+    action: 'club.signup-reject',
+    entity: club('clubId'),
+  },
+
   // ── Admin: exports, erasure, clearances, doc requests, reviews, veterans ──
   'POST /admin/export-log': { skip: 'exports are out of scope (EXPORT# rows record them)' },
   'DELETE /admin/players/:nk': {

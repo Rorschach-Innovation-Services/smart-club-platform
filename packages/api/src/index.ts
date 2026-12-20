@@ -226,6 +226,9 @@ import {
 } from './env.js';
 import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
+import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
+import { sourceIpOf, verifyTurnstile } from './turnstile.js';
+import { emitMetric } from './metrics.js';
 import {
   playerNaturalKey,
   resolvePlayerDob,
@@ -416,6 +419,7 @@ import type {
   AuditMention,
   CaptainsReport,
   Club,
+  PendingClubSignup,
   FixtureOfficials,
   ClubCommEvent,
   ClubSpec,
@@ -656,9 +660,12 @@ const isLocalUploadsMode = (): boolean =>
  * (e.g. leading/trailing/double dots) throws InvalidParameterException — which must read
  * as "fix the address", not surface as an opaque 500 (see Sentry DOLPHINS-API-1 / -WEB-1).
  */
-async function provisionInviteUser(email: string): Promise<string> {
+async function provisionInviteUser(
+  email: string,
+  opts: { emailVerified?: boolean } = {},
+): Promise<string> {
   try {
-    return await ensurePasswordlessUser(cognito, USER_POOL_ID, email);
+    return await ensurePasswordlessUser(cognito, USER_POOL_ID, email, opts);
   } catch (err: unknown) {
     if ((err as { name?: string }).name === 'InvalidParameterException')
       throw new HttpError(400, 'enter a valid email address');
@@ -1338,6 +1345,16 @@ app.post('/register/:clubId', async (c) => {
   // DESTINATION club, and bumpClubSourceCounter on a named on-system PREVIOUS club (below) —
   // the last because naming a club now queues a clearance in its portal regardless of whether
   // it has ever rostered the player.
+  //
+  // The Turnstile bot check runs first (turnstile.ts), so a bot without a solved challenge
+  // cannot even burn the link's hourly budget. Hono caches the parsed body, so the later
+  // c.req.json() reads the same object.
+  const posted: unknown = await c.req.json().catch(() => null);
+  await verifyTurnstile(
+    (posted as { turnstileToken?: unknown } | null)?.turnstileToken,
+    'player-registration',
+    sourceIpOf(c.env),
+  );
   const allowed = await repo.bumpSignupTokenCounter(token, now(), REGISTRATIONS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registrations — please try again later');
   // cfg feeds the team/league validation below; the club read is the 404 check.
@@ -1751,9 +1768,16 @@ async function resolveSignupTenant(token: string | undefined): Promise<TenantCon
   if (!cfg || cfg.clubSignupLink?.token !== token) {
     throw new HttpError(404, 'invalid signup link');
   }
+  if (signupLinkExpired(resolved, 'club-signup')) throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('club-signup') });
   return cfg;
 }
+
+/** A signup link past its expiry (signup-links.ts): 410, so the page can say "ask for a new one". */
+const expiredSignupLink = () =>
+  new HttpError(410, 'this sign-up link has expired: ask the office for a new one', {
+    code: 'link_expired',
+  });
 
 /**
  * Resolve an official self-registration token to its tenant + role, or 404 (same rules as
@@ -1770,6 +1794,7 @@ async function resolveOfficialSignup(
   const cfg = await repo.getTenantConfig(resolved.tenant);
   if (!cfg || cfg.officialSignupLinks?.[resolved.role]?.token !== token)
     throw new HttpError(404, 'invalid signup link');
+  if (signupLinkExpired(resolved, 'official-signup')) throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('official-signup') });
   return { cfg, role: resolved.role };
 }
@@ -1800,13 +1825,22 @@ const createOfficialWithFreshId = (
   );
 
 app.post('/official-signup', async (c) => {
-  const token = c.req.query('t');
+  // The token rides in the body (the SPA moves it out of the address bar); `?t=` is the
+  // fallback for an older page (signup-links.ts).
+  const raw: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(raw, c.req.query('t'));
   const { cfg, role } = await resolveOfficialSignup(token);
   const tenant = cfg.tenant;
-  const body = signupBodyFrom(await c.req.json().catch(() => null), role, normalizeZaCell);
+  const body = signupBodyFrom(raw, role, normalizeZaCell);
   // The register's own validation (lengths, email) — create mode, like the admin Add.
   const input =
     role === 'umpire' ? parseUmpireInput(body, 'create') : parseScorerInput(body, 'create');
+  // Bot check after the cheap validation, before the rate counter and any write.
+  await verifyTurnstile(
+    (raw as { turnstileToken?: unknown } | null)?.turnstileToken,
+    'official-signup',
+    sourceIpOf(c.env),
+  );
   const allowed = await repo.bumpSignupTokenCounter(token!, now(), OFFICIAL_SIGNUPS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registrations — please try again later');
   const at = now();
@@ -1874,27 +1908,33 @@ app.get('/club-signup', async (c) => {
 });
 
 /**
- * Club self-registration: one POST creates the club AND the rep's login account
- * (they then sign in via the normal email OTP). The unguessable, admin-revocable
- * token is the primary abuse gate; the hourly cap on the token item is a cheap
- * backstop for a leaked link. Validation (and the name/slug pre-check) runs
- * BEFORE ensurePasswordlessUser so junk-name spam never mints Cognito accounts.
+ * Club self-registration (security plan Task 1.2). One POST files a PENDING signup: the club
+ * the form describes, and the rep's login (a Cognito account with no membership, so it can read
+ * nothing). The club and the rep's `rep` membership are written only when a tenant admin
+ * approves it (POST /admin/club-signups/:clubId/approve), and Approve waits until the rep has
+ * signed in once with the emailed code, which proves the address is theirs.
+ *
+ * The unguessable, admin-revocable, expiring token is the first gate; the Turnstile check,
+ * the hourly cap on the token item and the cap on undecided signups per tenant back it up.
+ * Validation (and the name/slug pre-check) runs BEFORE provisioning so junk-name spam never
+ * mints Cognito accounts.
  */
 app.post('/club-signup', async (c) => {
-  const token = c.req.query('t');
+  const raw: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(raw, c.req.query('t'));
   const cfg = await resolveSignupTenant(token);
   const tenant = cfg.tenant;
 
-  const body = await c.req
-    .json<{
-      clubName?: string;
-      district?: string;
-      repName?: string;
-      repEmail?: string;
-      repCell?: string;
-    }>()
-    .catch(() => null);
-  if (!body) throw new HttpError(400, 'invalid request body');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new HttpError(400, 'invalid request body');
+  const body = raw as {
+    clubName?: string;
+    district?: string;
+    repName?: string;
+    repEmail?: string;
+    repCell?: string;
+    turnstileToken?: unknown;
+  };
   const clubName = (body.clubName ?? '').trim();
   const repName = (body.repName ?? '').trim();
   const repCell = (body.repCell ?? '').trim();
@@ -1921,73 +1961,124 @@ app.post('/club-signup', async (c) => {
   const slug = clubIdFromName(clubName);
   if (!slug) throw new HttpError(400, 'club name must contain letters or numbers');
 
+  // Bot check after the cheap validation, before the rate counter and any write.
+  await verifyTurnstile(body.turnstileToken, 'club-signup', sourceIpOf(c.env));
+
   const allowed = await repo.bumpSignupTokenCounter(token!, now(), SIGNUPS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many signups — please try again later');
 
-  // Name AND slug collision pre-check: "Kingsmead-CC" vs "Kingsmead CC" differ as
-  // names but collide on id, so a name check alone would die on createClub's guard.
-  const existing = await repo.listClubs(tenant);
-  const nameKey = clubName.toLowerCase();
-  const colliding = existing.find(
-    (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
-  );
-  if (colliding) return signupReplayOr409(c, tenant, colliding, email, token!);
+  const { collision, undecided } = await findSignupCollision(tenant, slug, clubName);
+  if (collision) return signupReplayOr409(c, collision, email);
+  // A flood of junk signups must not bury the admin queue.
+  if (undecided >= MAX_PENDING_SIGNUPS)
+    throw new HttpError(
+      429,
+      'the office has too many club signups waiting already — please try again later',
+    );
 
-  const sub = await provisionInviteUser(email);
-  const club = buildClubFromSpec(
-    {
-      name: clubName,
-      district,
-      chair: repName,
-      chairEmail: email,
-      chairCell: repCellNorm ?? undefined,
-    },
-    resolveRequiredDocs(cfg),
-  );
-  club.onboardedVia = 'self-signup';
-  // Implied POPIA consent: submitting the self-signup form (which carries a notice that
-  // the union stores these details to administer affiliation) records consent at submit.
-  club.signupConsentAt = now();
-  club.changedBy = email;
+  // No `email_verified` stamp: nobody has proved the address yet (cognito-users.ts).
+  const sub = await provisionInviteUser(email, { emailVerified: false });
+  const rec: PendingClubSignup = {
+    tenant,
+    clubId: slug,
+    status: 'pending',
+    sub,
+    clubName,
+    district,
+    repName,
+    repEmail: email,
+    ...(repCellNorm ? { repCell: repCellNorm } : {}),
+    // Also the club's implied POPIA consent time: submitting the form, which carries a
+    // notice that the union stores these details, is the consent (see popia-compliance.md).
+    submittedAt: now(),
+  };
   try {
-    await repo.createClub(tenant, club);
-  } catch (err: unknown) {
-    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') {
-      // A concurrent signup won the id between our pre-check and this put — re-run
-      // the replay heuristic against the club that actually landed at that id.
-      const winner = await repo.getClub(tenant, club.id);
-      if (winner) return signupReplayOr409(c, tenant, winner, email, token!);
-      throw err;
-    }
-    throw err;
-  }
-  let membership: SignupMembershipWrite;
-  try {
-    membership = await ensureSignupMembership(tenant, sub, email, club.id);
+    await repo.createPendingSignup(rec);
   } catch (err) {
-    auditClub(null, club, 'create'); // the club is written: its entry closes as failed
+    if (!(err instanceof repo.PendingSignupExistsError)) throw err;
+    // A concurrent signup won the id between our pre-check and this put: answer against it,
+    // and drop the login this request provisioned if nothing else needs it.
+    const winner = (await findSignupCollision(tenant, slug, clubName)).collision;
+    await cleanupSignupLogin(sub, email);
+    if (winner) return signupReplayOr409(c, winner, email);
     throw err;
   }
   // The link may have been revoked (a tenant erasure revokes it first) after
-  // resolveSignupTenant passed: the erasure may already have listed this tenant, so undo
-  // what this request wrote rather than leave the rep's details behind. Checked before the
-  // audit record so a refused signup writes no audit row either; a re-check that cannot be
-  // read still records the club it wrote (a retry would take the replay path, which writes
-  // no club and no entry).
+  // resolveSignupTenant passed: undo what this request wrote rather than leave the rep's
+  // details behind. Checked before the audit record so a refused signup writes no audit row;
+  // a re-check that cannot be read still records the signup it filed.
   let live: boolean;
   try {
     live = await signupLinkLive(token!, 'club-signup');
   } catch (err) {
-    auditClub(null, club, 'create');
+    auditPendingSignup(rec);
     throw err;
   }
   if (!live) {
-    await undoClubSignup(tenant, club.id, sub, email, membership);
+    await repo.deletePendingSignup(tenant, slug, sub);
+    await cleanupSignupLogin(sub, email);
     throw new HttpError(410, 'this sign-up link is no longer valid');
   }
-  auditClub(null, club, 'create');
-  return c.json({ clubId: club.id, clubName: club.name, email }, 201);
+  auditPendingSignup(rec);
+  // Counted for the ClubSignupBurst alarm (sst.config.ts): a farmed link shows up as a burst.
+  emitMetric('ClubSignupFiled');
+  console.info(`[club-signup] ${tenant}: signup filed, awaiting approval`);
+  return c.json({ clubId: slug, clubName, email, status: 'pending' }, 202);
 });
+
+/** Undecided signups one tenant may hold at once. */
+const MAX_PENDING_SIGNUPS = 50;
+
+/** What a new signup's club id or name collides with. */
+type SignupCollision = { kind: 'club'; club: Club } | { kind: 'signup'; signup: PendingClubSignup };
+
+/**
+ * An undecided signup: pending, or approved with its approval not finished yet (the row still
+ * holds the login). Decided tombstones are not.
+ */
+const isUndecidedSignup = (r: PendingClubSignup) =>
+  r.status === 'pending' || (r.status === 'approved' && !!r.sub);
+
+/**
+ * Name AND slug collision check against the tenant's clubs and its undecided signups:
+ * "Kingsmead-CC" vs "Kingsmead CC" differ as names but collide on id. Also returns how many
+ * signups are undecided (the queue cap).
+ */
+async function findSignupCollision(
+  tenant: string,
+  slug: string,
+  clubName: string,
+): Promise<{ collision: SignupCollision | null; undecided: number }> {
+  const nameKey = clubName.trim().toLowerCase();
+  const club = (await repo.listClubs(tenant)).find(
+    (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
+  );
+  const undecided = (await repo.listPendingSignups(tenant)).filter(isUndecidedSignup);
+  if (club) return { collision: { kind: 'club', club }, undecided: undecided.length };
+  const signup = undecided.find(
+    (r) => r.clubId === slug || (r.clubName ?? '').trim().toLowerCase() === nameKey,
+  );
+  return {
+    collision: signup ? { kind: 'signup', signup } : null,
+    undecided: undecided.length,
+  };
+}
+
+/** Audit trail: the signup names the club it proposes (no club record exists yet). */
+function auditPendingSignup(rec: PendingClubSignup): void {
+  auditTarget({ type: 'club', id: rec.clubId, label: rec.clubName, op: 'signup' });
+}
+
+/**
+ * Delete a login that a signup provisioned and nothing else needs: no USER# record (so no
+ * membership anywhere) and no other undecided signup pointing at it. A login someone already
+ * had keeps working. Best-effort on the Cognito side (adminDeleteCognitoUser logs a failure).
+ */
+async function cleanupSignupLogin(sub: string, email: string): Promise<void> {
+  if (await repo.getUser(sub)) return;
+  if ((await repo.listSignupPointers(sub)).length) return;
+  await adminDeleteCognitoUser(cognito, USER_POOL_ID, email);
+}
 
 /**
  * Whether a signup token still exists (and is still that kind of link). The routes re-check
@@ -2001,84 +2092,26 @@ async function signupLinkLive(
 }
 
 /**
- * Undo a club signup whose link was revoked mid-request: its club, and the membership it
- * added (see undoSignupMembership).
+ * Replay vs name-taken. A resubmit by the SAME person (the colliding club's chair email, or
+ * the colliding signup's rep email, equals the submitted email) is a replay: 200 with the
+ * club id and nothing written, so a double click or a lost-response retry converges. A
+ * replay never grants anything: a club that already exists keeps its memberships as the
+ * office left them, and a pending signup still waits for approval. Anyone else gets a 409
+ * carrying `code: 'name_taken'`, which the SPA shows as "choose a different name". The email
+ * oracle this implies is mild, token-gated, and accepted.
  */
-async function undoClubSignup(
-  tenant: string,
-  clubId: string,
-  sub: string,
-  email: string,
-  membership: SignupMembershipWrite,
-): Promise<void> {
-  await repo.deleteClubItem(tenant, clubId);
-  await undoSignupMembership(tenant, clubId, sub, email, membership);
-}
-
-/**
- * Undo what ensureSignupMembership wrote for a signup whose link was revoked mid-request.
- * A USER# record this request created (no record existed before) goes with its Cognito
- * account, which this request provisioned or found with no memberships; a user who already
- * had a record keeps it and every other membership, losing only this club; 'unchanged'
- * (an admin, or the club already on their membership) touches nothing.
- */
-async function undoSignupMembership(
-  tenant: string,
-  clubId: string,
-  sub: string,
-  email: string,
-  membership: SignupMembershipWrite,
-): Promise<void> {
-  if (membership === 'unchanged') return;
-  const profile = await repo.getUser(sub);
-  if (!profile) return;
-  const memberships = profile.memberships.flatMap((m) => {
-    if (m.tenantId !== tenant) return [m];
-    const clubIds = m.clubIds.filter((id) => id !== clubId);
-    // A membership this request created holds only this club: drop it whole.
-    return membership === 'created-membership' || membership === 'created-user'
-      ? []
-      : [{ ...m, clubIds }];
-  });
-  if (membership === 'created-user' && memberships.length === 0) {
-    await repo.deleteUser(sub);
-    await adminDeleteCognitoUser(cognito, USER_POOL_ID, email);
-    return;
-  }
-  await repo.putUser({ ...profile, memberships });
-}
-
-/**
- * Replay vs name-taken. A resubmit by the SAME chair (the colliding club's
- * exco.chair.email matches the submitted email) is a replay of their own signup —
- * return 200 with the existing clubId and re-ensure the membership idempotently,
- * so a lost-response retry converges instead of erroring. Anyone else gets a 409
- * carrying `code: 'name_taken'`, which the SPA branches on to show "choose a
- * different name" inline (never the sign-in route). The chair-email oracle this
- * implies is mild, token-gated, and accepted.
- *
- * A replay re-checks the link after its writes like a first signup does: a tenant erasure
- * that revoked the link meanwhile may already have deleted the chair's USER# record and
- * login, which this replay just recreated. It undoes the membership it wrote (not the club,
- * which an earlier request created) and answers 410.
- */
-async function signupReplayOr409(
+function signupReplayOr409(
   c: Context<HonoEnv>,
-  tenant: string,
-  club: Club,
+  collision: SignupCollision,
   email: string,
-  token: string,
-): Promise<Response> {
-  const exco = (club.exco ?? {}) as { chair?: { email?: string } };
-  const chairEmail = (exco.chair?.email ?? '').trim().toLowerCase();
-  if (chairEmail && chairEmail === email) {
-    const sub = await provisionInviteUser(email);
-    const membership = await ensureSignupMembership(tenant, sub, email, club.id);
-    if (!(await signupLinkLive(token, 'club-signup'))) {
-      await undoSignupMembership(tenant, club.id, sub, email, membership);
-      throw new HttpError(410, 'this sign-up link is no longer valid');
-    }
-    return c.json({ clubId: club.id, replayed: true });
+): Response {
+  if (collision.kind === 'club') {
+    const exco = (collision.club.exco ?? {}) as { chair?: { email?: string } };
+    const chairEmail = (exco.chair?.email ?? '').trim().toLowerCase();
+    if (chairEmail && chairEmail === email)
+      return c.json({ clubId: collision.club.id, replayed: true, status: 'active' });
+  } else if ((collision.signup.repEmail ?? '').trim().toLowerCase() === email) {
+    return c.json({ clubId: collision.signup.clubId, replayed: true, status: 'pending' });
   }
   return c.json(
     {
@@ -17663,13 +17696,27 @@ app.patch('/admin/users/:sub/email', async (c) => {
 
 // ───────────────── Admin: club self-registration link ─────────────────
 
-/** The tenant's active club signup link, or null. SPA builds the /signup?t= URL. */
+/**
+ * The tenant's active club signup link, or null. SPA builds the /signup?t= URL. `expiresAt`
+ * is always present: a pointer from before link expiry gets its derived date (created + 30
+ * days, signup-links.ts), so the Settings card can say when it stops working.
+ */
 app.get('/admin/club-signup-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  return c.json({ clubSignupLink: cfg.clubSignupLink ?? null });
+  return c.json({ clubSignupLink: withLinkExpiry(cfg.clubSignupLink) });
 });
+
+/** A link pointer with its expiry filled in when it predates `expiresAt` (or null). */
+function withLinkExpiry<T extends { createdAt: string; expiresAt?: string }>(
+  link: T | undefined,
+): T | null {
+  if (!link) return null;
+  if (link.expiresAt) return link;
+  const created = Date.parse(link.createdAt);
+  return Number.isFinite(created) ? { ...link, expiresAt: signupLinkExpiry(created).iso } : link;
+}
 
 /**
  * Mint a fresh club signup link. Single active link per tenant: the prior token
@@ -17682,11 +17729,14 @@ app.post('/admin/club-signup-link', async (c) => {
   if (!cfg) throw new HttpError(404, 'tenant not found');
   const token = randomUUID();
   const createdAt = now();
-  await repo.putSignupToken(token, ra.tenant, createdAt);
+  // Every new link expires (signup-links.ts): rotation mints a fresh 30 days.
+  const expiry = signupLinkExpiry(Date.parse(createdAt));
+  await repo.putSignupToken(token, ra.tenant, createdAt, expiry.epochSeconds);
   const oldToken = cfg.clubSignupLink?.token;
   if (oldToken && oldToken !== token) await repo.deleteToken(oldToken);
-  await repo.updateClubSignupLink(ra.tenant, { token, createdAt });
-  return c.json({ clubSignupLink: { token, createdAt } });
+  const clubSignupLink = { token, createdAt, expiresAt: expiry.iso };
+  await repo.updateClubSignupLink(ra.tenant, clubSignupLink);
+  return c.json({ clubSignupLink });
 });
 
 /** Revoke the club signup link (token + pointer). Idempotent. */
@@ -17697,6 +17747,172 @@ app.delete('/admin/club-signup-link', async (c) => {
   if (cfg.clubSignupLink?.token) await repo.deleteToken(cfg.clubSignupLink.token);
   await repo.updateClubSignupLink(ra.tenant, null);
   return c.json({ ok: true });
+});
+
+// ───────────────── Admin: pending club signups (security plan Task 1.2) ─────────────────
+// A club self-signup waits here until an admin of THIS tenant (requireAdmin on /admin/*, the
+// tenant from the request) approves or rejects it. Both decisions are one conditional update
+// (repo.claimPendingSignup), so a double click has one effect; a repeat answers 200 as a replay.
+
+/** What the queue shows for one signup. `emailConfirmed`: the rep has signed in once. */
+function pendingSignupView(r: PendingClubSignup) {
+  return {
+    clubId: r.clubId,
+    clubName: r.clubName ?? '',
+    district: r.district ?? '',
+    repName: r.repName ?? '',
+    repEmail: r.repEmail ?? '',
+    repCell: r.repCell ?? '',
+    submittedAt: r.submittedAt,
+    emailConfirmed: !!r.emailProvenAt,
+    status: r.status,
+  };
+}
+
+/** The tenant's undecided club signups, oldest first. Contact details: no-store. */
+app.get('/admin/club-signups', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const rows = (await repo.listPendingSignups(ra.tenant))
+    .filter(isUndecidedSignup)
+    .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+  return c.json(rows.map(pendingSignupView), 200, { 'Cache-Control': 'no-store' });
+});
+
+/** Whether `club` is the one this signup's approval wrote (a resumed or racing approve). */
+const isClubOfSignup = (club: Club, rec: PendingClubSignup) =>
+  club.onboardedVia === 'self-signup' && club.signupConsentAt === rec.submittedAt;
+
+/**
+ * Write the club an approved signup describes, built like the old self-signup did (slug id,
+ * neutral affiliation, the rep as `exco.chair`, the tenant's active document catalogue) plus
+ * the approval provenance. Idempotent: when the id is already taken by the club an earlier or
+ * concurrent approve of this signup wrote, that club is returned with `created: false`; when
+ * it is taken by any other club, null.
+ */
+async function writeSignupClub(
+  cfg: TenantConfig | null,
+  rec: PendingClubSignup,
+): Promise<{ club: Club; created: boolean } | null> {
+  const club = buildClubFromSpec(
+    {
+      id: rec.clubId,
+      name: rec.clubName,
+      district: rec.district,
+      chair: rec.repName,
+      chairEmail: rec.repEmail,
+      chairCell: rec.repCell,
+    },
+    resolveRequiredDocs(cfg),
+  );
+  club.onboardedVia = 'self-signup';
+  club.signupConsentAt = rec.submittedAt;
+  club.signupApprovedAt = rec.decidedAt;
+  club.signupApprovedBy = rec.decidedBy;
+  club.changedBy = rec.decidedBy;
+  try {
+    await repo.createClub(rec.tenant, club);
+    return { club, created: true };
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name !== 'ConditionalCheckFailedException') throw err;
+    const there = await repo.getClub(rec.tenant, rec.clubId);
+    return there && isClubOfSignup(there, rec) ? { club: there, created: false } : null;
+  }
+}
+
+const signupNameTaken = () =>
+  new HttpError(
+    409,
+    'a club with that name or id now exists: reject this signup, or rename the existing club first',
+    { code: 'name_taken' },
+  );
+
+/**
+ * Approve a pending signup: write the club, give the rep their `rep` membership for it, and
+ * close the row (contact fields removed). Refused (409 `email_unconfirmed`) until the rep has
+ * signed in once with the emailed code. A repeat, or a concurrent second click, answers
+ * `replayed: true` and changes nothing; an approve cut short half-way is finished by the next.
+ */
+app.post('/admin/club-signups/:clubId/approve', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const tenant = ra.tenant;
+  const clubId = c.req.param('clubId');
+  let rec = await repo.getPendingSignup(tenant, clubId);
+  if (!rec) throw new HttpError(404, 'no such club signup');
+  if (rec.status === 'rejected')
+    throw new HttpError(409, 'this signup was rejected', { code: 'signup_rejected' });
+  if (rec.status === 'approved' && !rec.sub) {
+    auditNoChange();
+    return c.json({ clubId, status: 'approved', replayed: true });
+  }
+  if (rec.status === 'pending') {
+    if (!rec.emailProvenAt)
+      throw new HttpError(
+        409,
+        'the rep has not confirmed their email yet: they need to sign in once with the code we email them',
+        { code: 'email_unconfirmed' },
+      );
+    // A club created since the signup (by an admin or the operator) may now own the name or id.
+    const nameKey = (rec.clubName ?? '').trim().toLowerCase();
+    const taken = (await repo.listClubs(tenant)).find(
+      (cl) => cl.id === rec!.clubId || cl.name.trim().toLowerCase() === nameKey,
+    );
+    if (taken && !isClubOfSignup(taken, rec)) throw signupNameTaken();
+    await repo.claimPendingSignup(tenant, clubId, 'approved', ra.email, now());
+    // Winner or not, re-read: a concurrent approve may have claimed it first (then both finish
+    // the same idempotent steps below), or a concurrent reject.
+    rec = await repo.getPendingSignup(tenant, clubId);
+    if (!rec) throw new HttpError(404, 'no such club signup');
+    if (rec.status === 'rejected')
+      throw new HttpError(409, 'this signup was rejected', { code: 'signup_rejected' });
+    if (!rec.sub) {
+      auditNoChange();
+      return c.json({ clubId, status: 'approved', replayed: true });
+    }
+  }
+  const written = await writeSignupClub(await repo.getTenantConfig(tenant), rec);
+  if (!written) {
+    await repo.reopenPendingSignup(tenant, clubId);
+    throw signupNameTaken();
+  }
+  await ensureSignupMembership(tenant, rec.sub, rec.repEmail ?? '', clubId);
+  await repo.closePendingSignup(tenant, clubId, rec.sub);
+  // One entry for the request that wrote the club; the second of two clicks records nothing.
+  if (written.created) auditClub(null, written.club, 'create');
+  else auditNoChange();
+  return c.json({
+    clubId,
+    status: 'approved',
+    ...(written.created ? {} : { replayed: true }),
+  });
+});
+
+/**
+ * Reject a pending signup: no club is written, the row is closed (contact fields removed),
+ * and the rep's login is deleted when nothing else needs it (cleanupSignupLogin). A repeat
+ * answers `replayed: true`. An approved signup cannot be rejected (delete the club instead).
+ */
+app.post('/admin/club-signups/:clubId/reject', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const tenant = ra.tenant;
+  const clubId = c.req.param('clubId');
+  const rec = await repo.getPendingSignup(tenant, clubId);
+  if (!rec) throw new HttpError(404, 'no such club signup');
+  const won =
+    rec.status === 'pending' &&
+    (await repo.claimPendingSignup(tenant, clubId, 'rejected', ra.email, now()));
+  if (!won) {
+    const after = (await repo.getPendingSignup(tenant, clubId)) ?? rec;
+    if (after.status === 'approved')
+      throw new HttpError(409, 'this signup was approved: delete the club instead', {
+        code: 'signup_approved',
+      });
+    auditNoChange();
+    return c.json({ clubId, status: 'rejected', replayed: true });
+  }
+  await repo.closePendingSignup(tenant, clubId, rec.sub);
+  if (rec.repEmail) await cleanupSignupLogin(rec.sub, rec.repEmail);
+  auditTarget({ type: 'club', id: clubId, label: rec.clubName, op: 'signup-reject' });
+  return c.json({ clubId, status: 'rejected' });
 });
 
 // ───────────────── Admin: official self-registration links ─────────────────
@@ -17723,9 +17939,13 @@ app.get('/admin/official-signup-link/:role', async (c) => {
   const role = signupRoleParam(c);
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  const link = cfg.officialSignupLinks?.[role];
+  const link = withLinkExpiry(cfg.officialSignupLinks?.[role]);
   const body = link
-    ? { url: await officialSignupUrl(c, ra.tenant, link.token), createdAt: link.createdAt }
+    ? {
+        url: await officialSignupUrl(c, ra.tenant, link.token),
+        createdAt: link.createdAt,
+        ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}),
+      }
     : { url: null };
   return c.json(body, 200, { 'Cache-Control': 'no-store' });
 });
@@ -17738,13 +17958,18 @@ app.post('/admin/official-signup-link/:role', async (c) => {
   if (!cfg) throw new HttpError(404, 'tenant not found');
   const token = randomUUID();
   const createdAt = now();
+  const expiry = signupLinkExpiry(Date.parse(createdAt));
   const url = await officialSignupUrl(c, ra.tenant, token);
-  await repo.putOfficialSignupToken(token, ra.tenant, role, createdAt);
+  await repo.putOfficialSignupToken(token, ra.tenant, role, createdAt, expiry.epochSeconds);
   const old = cfg.officialSignupLinks?.[role]?.token;
   if (old && old !== token) await repo.deleteToken(old);
-  await repo.updateOfficialSignupLink(ra.tenant, role, { token, createdAt });
+  await repo.updateOfficialSignupLink(ra.tenant, role, {
+    token,
+    createdAt,
+    expiresAt: expiry.iso,
+  });
   auditTarget({ type: 'signup-link', id: role, op: 'mint' });
-  return c.json({ url, createdAt }, 200, { 'Cache-Control': 'no-store' });
+  return c.json({ url, createdAt, expiresAt: expiry.iso }, 200, { 'Cache-Control': 'no-store' });
 });
 
 /** Revoke the role's link (token + pointer). Idempotent. */

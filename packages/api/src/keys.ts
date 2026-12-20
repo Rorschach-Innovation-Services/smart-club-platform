@@ -472,6 +472,35 @@ export const tokenKey = (token: string) => ({
 });
 
 /**
+ * A pending club self-signup (security plan Task 1.2), one row per proposed club id, in its
+ * own tenant partition so the admin queue is one Query. Erasure enumerates it explicitly.
+ */
+export const pendingSignupKey = (tenant: string, clubId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  sk: `CLUB#${clubId}`,
+});
+
+/** Query keys for every pending-signup row in a tenant. */
+export const pendingSignupsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  skPrefix: 'CLUB#',
+});
+
+/**
+ * GLOBAL per-login pointer to an undecided club signup: `{ tenant, clubId }`, no contact
+ * details. The PreTokenGen trigger reads it (one Query by the signing-in sub) to stamp that
+ * the rep proved their email, and the cleanup paths read it to know whether a login without a
+ * USER# record still has another signup waiting before they delete the Cognito account.
+ */
+export const signupSubKey = (sub: string, tenant: string, clubId: string) => ({
+  pk: `SIGNUPSUB#${sub}`,
+  sk: `${tenant}#${clubId}`,
+});
+
+/** The pk holding every signup pointer for one login. */
+export const signupSubPk = (sub: string) => `SIGNUPSUB#${sub}`;
+
+/**
  * Clearance-certificate registry item. GLOBAL (not tenant-prefixed) like TOKEN#: the public
  * verify route resolves the tenant FROM the item, never from the request host. Not
  * tenant-enumerable, so erasure harvests serials from clearance rows' certificateMeta.

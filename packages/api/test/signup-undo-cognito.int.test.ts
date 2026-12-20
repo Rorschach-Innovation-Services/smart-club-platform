@@ -6,7 +6,8 @@
  * UNSET and a fake user pool in place of the SDK client's send (Cognito is the external
  * service here; DynamoDB is a real in-process dynalite). The fake revokes the link while it
  * "provisions" the account, which is after the route checked the link and before it writes.
- * Real Hono app. Run with tsx --test.
+ * Real Hono app. Also: the login a signup creates carries no `email_verified` stamp.
+ * Run with tsx --test.
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -34,6 +35,8 @@ let repo: typeof import('../src/repo.js');
 
 /** Usernames the fake pool was asked to delete. */
 const deleted: string[] = [];
+/** The attributes of each AdminCreateUser, by username. */
+const created = new Map<string, Array<{ Name: string; Value: string }>>();
 /** Run once, inside the next AdminCreateUser (the route's account provisioning). */
 let onProvision: (() => Promise<void>) | null = null;
 
@@ -46,11 +49,12 @@ before(async () => {
   // A fake user pool: the API's client calls send(command) on this prototype.
   (CognitoIdentityProviderClient.prototype as unknown as { send: unknown }).send = async (command: {
     constructor: { name: string };
-    input: { Username?: string };
+    input: { Username?: string; UserAttributes?: Array<{ Name: string; Value: string }> };
   }) => {
     const username = command.input.Username ?? '';
     switch (command.constructor.name) {
       case 'AdminCreateUserCommand': {
+        created.set(username, command.input.UserAttributes ?? []);
         const step = onProvision;
         onProvision = null;
         if (step) await step();
@@ -129,22 +133,18 @@ describe('undoing a signup whose link was revoked mid-request', () => {
     assert.deepEqual(deleted, []);
   });
 
-  test("a replay that recreated an erased chair's login deletes it again", async () => {
-    deleted.length = 0;
-    const token = await makeTenant('undo-replay');
-    const email = 'chair@undo.test';
-    assert.equal((await clubSignup(token, email)).status, 201);
-    // The resubmit matches the existing club (the replay path). While it provisions the
-    // account, the erasure removes the chair's record and revokes the link.
-    onProvision = async () => {
-      await repo.deleteUser(subOf(email));
-      await repo.deleteToken(token);
-    };
+  test('a signup login is created without an email_verified stamp', async () => {
+    const token = await makeTenant('unverified');
+    const email = 'proof@later.test';
     const res = await clubSignup(token, email);
-    assert.equal(onProvision, null, 'the interleaving ran');
-    assert.equal(res.status, 410, await res.clone().text());
-    assert.equal(await repo.getUser(subOf(email)), null);
-    assert.deepEqual(deleted, [email]);
-    assert.ok(await repo.getClub('undo-replay', 'late-cc'), "the club is not this request's");
+    assert.equal(res.status, 202, await res.clone().text());
+    const attrs = created.get(email) ?? [];
+    assert.deepEqual(
+      attrs.map((a) => a.Name),
+      ['email'],
+      'the address is proven by the first emailed-code sign-in, not stamped here',
+    );
+    assert.equal(await repo.getUser(subOf(email)), null, 'no membership until approval');
+    assert.deepEqual(deleted, []);
   });
 });

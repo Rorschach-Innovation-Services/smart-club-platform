@@ -278,7 +278,7 @@ describe('self-registration links', () => {
             repEmail: 'robin@auditsignup.test',
           }),
         }),
-      201,
+      202,
     );
     assert.equal(club.entry.action, 'club.signup');
     assert.equal(club.entry.tenant, T);

@@ -40,11 +40,18 @@ function localSub(email: string): string {
 /**
  * Ensure a CONFIRMED Cognito user exists for `email`; returns their sub.
  * Idempotent: reuses an existing account (multi-union invite) and re-confirms.
+ *
+ * `emailVerified` (default true) is what a NEW account's `email_verified` starts as. An admin
+ * invite vouches for the address, so it stays true there. A public self-signup passes false:
+ * nobody has proved the address yet. Cognito marks it verified itself when the person signs
+ * in with the emailed one-time code, and the club signup waits for that sign-in before an
+ * admin can approve it (security plan Task 1.2). An EXISTING account is never changed.
  */
 export async function ensurePasswordlessUser(
   cognito: CognitoIdentityProviderClient,
   userPoolId: string,
   email: string,
+  opts: { emailVerified?: boolean } = {},
 ): Promise<string> {
   // Offline: no Cognito — return a stable, email-derived sub (idempotent like the real
   // pool) so the offline invite/bootstrap flows and tests work without AWS.
@@ -62,7 +69,7 @@ export async function ensurePasswordlessUser(
         Username: username,
         UserAttributes: [
           { Name: 'email', Value: username },
-          { Name: 'email_verified', Value: 'true' },
+          ...(opts.emailVerified === false ? [] : [{ Name: 'email_verified', Value: 'true' }]),
         ],
         MessageAction: 'SUPPRESS', // no invite email; the user signs in via OTP
       }),

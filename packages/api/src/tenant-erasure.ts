@@ -69,6 +69,24 @@ export async function planMemberErasure(tenant: string): Promise<MemberErasure[]
       remaining,
     });
   }
+  // Reps of undecided club signups (security plan Task 1.2) are not members yet, but the
+  // signup provisioned their login. It goes too when nothing else holds it: no USER# record
+  // and no signup waiting in another tenant. The signup rows go with eraseTenantData.
+  const seen = new Set(out.map((m) => m.sub));
+  for (const r of await repo.listPendingSignups(tenant)) {
+    if (!r.sub || !r.repEmail || seen.has(r.sub)) continue;
+    seen.add(r.sub);
+    if (await repo.getUser(r.sub)) continue;
+    const elsewhere = (await repo.listSignupPointers(r.sub)).some((p) => p.tenant !== tenant);
+    if (elsewhere) continue;
+    out.push({
+      sub: r.sub,
+      email: r.repEmail,
+      action: 'delete-account',
+      profile: null,
+      remaining: [],
+    });
+  }
   return out;
 }
 
