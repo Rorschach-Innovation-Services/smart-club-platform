@@ -11,6 +11,7 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 // Pure module (no env reads at load) — safe to import before the env block below.
 import { DEFAULT_DISTRICTS } from '../src/catalogue.js';
@@ -94,6 +95,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig('dolphins');
   ({ app, buildClubSchedule } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
 });
 
@@ -1911,20 +1914,45 @@ describe('public registration ID-doc upload-url', () => {
     await repo.putToken('reg-upload-token', 'dolphins', 'regclub', '2026-06-01T00:00:00.000Z');
   });
 
-  test('mints a presigned PUT under the club prefix for a valid token', async () => {
-    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+  test('mints a size- and type-bound presigned POST under the club prefix', async () => {
+    // The token rides in the body (security plan Task 4.3); `?t=` is only an older page's way.
+    const res = await app.request('/register/regclub/id-doc/upload-url', {
       method: 'POST',
-      body: JSON.stringify({ contentType: 'image/jpeg' }),
+      body: JSON.stringify({ contentType: 'image/jpeg', token: 'reg-upload-token' }),
     });
     assert.equal(res.status, 200);
     const body = (await res.json()) as {
-      uploadUrl: string;
+      uploadUrl?: string;
       objectKey: string;
       contentType: string;
+      post: { url: string; fields: Record<string, string> };
     };
-    assert.ok(body.uploadUrl.startsWith('http'), 'returns a presigned URL');
+    assert.equal(body.uploadUrl, undefined, 'no unbounded presigned PUT any more');
+    assert.ok(body.post.url.startsWith('http'), 'returns the POST target');
     assert.match(body.objectKey, /^dolphins\/regclub\/reg-.*-id\.jpg$/, 'own tenant/club prefix');
     assert.equal(body.contentType, 'image/jpeg');
+    assert.equal(body.post.fields.key, body.objectKey);
+    assert.equal(body.post.fields['Content-Type'], 'image/jpeg');
+    // S3 refuses an oversized or retyped upload because the signed policy says so.
+    const policy = JSON.parse(Buffer.from(body.post.fields.Policy, 'base64').toString('utf8')) as {
+      conditions: unknown[];
+    };
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[0] === 'content-length-range'),
+      ['content-length-range', 1, 5 * 1024 * 1024],
+    );
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[1] === '$Content-Type'),
+      ['eq', '$Content-Type', 'image/jpeg'],
+    );
+  });
+
+  test('still accepts the token from ?t= (a page loaded before this release)', async () => {
+    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+      method: 'POST',
+      body: JSON.stringify({ contentType: 'image/png' }),
+    });
+    assert.equal(res.status, 200);
   });
 
   test('rejects a missing token (400) and a foreign/invalid token (404)', async () => {
@@ -1951,7 +1979,7 @@ describe('public registration ID-doc upload-url', () => {
     assert.match(body.objectKey, /-id\.pdf$/);
   });
 
-  test('local uploads mode: a local/ key and a PUT to this server’s /local-uploads sink', async () => {
+  test('local uploads mode: a local/ key and a POST to this server’s /local-uploads sink', async () => {
     // dev:local has no S3 bucket — without this branch the public flow 500s at the presign.
     const prev = process.env.LOCAL_UPLOADS_DIR;
     process.env.LOCAL_UPLOADS_DIR = '/tmp/never-written-by-this-test';
@@ -1961,9 +1989,9 @@ describe('public registration ID-doc upload-url', () => {
         { method: 'POST', body: JSON.stringify({ contentType: 'image/png' }) },
       );
       assert.equal(res.status, 200);
-      const body = (await res.json()) as { uploadUrl: string; objectKey: string };
+      const body = (await res.json()) as { objectKey: string; post: { url: string } };
       assert.match(body.objectKey, /^local\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
-      assert.equal(body.uploadUrl, `http://localhost/local-uploads/${body.objectKey}`);
+      assert.equal(body.post.url, `http://localhost/local-uploads/${body.objectKey}`);
     } finally {
       if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
       else process.env.LOCAL_UPLOADS_DIR = prev;

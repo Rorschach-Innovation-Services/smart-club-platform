@@ -15,6 +15,7 @@
  */
 import { test, before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import type { Club, PlayerRegistration } from '../src/types.js';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
@@ -148,6 +149,8 @@ let nkB = '';
 before(async () => {
   ddb = await startDynalite(DDB_PORT, TABLE);
   app = (await import('../src/index.js')).app;
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   metrics = await import('../src/metrics.js');
   identity = await import('../src/player-identity.js');

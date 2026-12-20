@@ -11,6 +11,7 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
@@ -105,6 +106,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig('dolphins');
   ({ app } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   const created = await app.request('/platform/tenants', {
     method: 'POST',

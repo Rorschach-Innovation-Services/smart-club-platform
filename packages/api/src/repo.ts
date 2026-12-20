@@ -10825,7 +10825,8 @@ export async function getToken(token: string): Promise<{
   role?: 'umpire' | 'scorer';
   createdAt: string;
   /**
-   * Club / official signup tokens minted since the security plan's Task 1.2: epoch seconds.
+   * Club / official signup tokens minted since the security plan's Task 1.2, and player
+   * registration tokens minted since Task 4.3 (reg-links.ts): epoch seconds.
    * It is also the table's TTL attribute, so DynamoDB deletes the expired item some time later;
    * the routes enforce the time themselves (see signup-links.ts).
    */
@@ -10835,16 +10836,27 @@ export async function getToken(token: string): Promise<{
   return stripKeys(res.Item);
 }
 
+/**
+ * Store a player registration token. `expiresAt` is epoch seconds (also the table TTL; see
+ * reg-links.ts); omitted only by tests and scripts that need a legacy (never-expiring) item.
+ */
 export async function putToken(
   token: string,
   tenant: string,
   clubId: string,
   createdAt: string,
+  expiresAt?: number,
 ): Promise<void> {
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...tokenKey(token), tenant, clubId, createdAt },
+      Item: {
+        ...tokenKey(token),
+        tenant,
+        clubId,
+        createdAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      },
     }),
   );
 }

@@ -228,6 +228,7 @@ import {
 import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
 import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
+import { regLinkExpired, regLinkExpiry, regLinkNeedsMint } from './reg-links.js';
 import { sourceIpOf, verifyTurnstile } from './turnstile.js';
 import { notePlayersRead } from './read-breadth.js';
 import { takeDailyAllowance } from './user-rate-limit.js';
@@ -1072,6 +1073,28 @@ app.put('/local-uploads/local/*', async (c) => {
   return c.json({ ok: true });
 });
 
+/**
+ * No-auth local twin of an S3 presigned POST — dev:local only (see isLocalUploadsMode). Takes
+ * the multipart form the SPA sends to a POST grant and stores its `file` part. Same size cap as
+ * the PUT twin; the real size/type bound is the submit's HEAD check.
+ */
+app.post('/local-uploads/local/*', async (c) => {
+  if (!isLocalUploadsMode()) throw new HttpError(404, 'not found');
+  const filePath = localUploadFilePath(c.req.path);
+  const form = await c.req.parseBody();
+  const file = form['file'];
+  if (!(file instanceof Blob)) throw new HttpError(400, 'missing file part');
+  if (file.size > LOCAL_UPLOAD_PUT_MAX_BYTES) {
+    throw new HttpError(
+      400,
+      `upload exceeds the ${LOCAL_UPLOAD_PUT_MAX_BYTES / (1024 * 1024)}MB local sink limit`,
+    );
+  }
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, Buffer.from(await file.arrayBuffer()));
+  return c.body(null, 204);
+});
+
 /** No-auth local twin of an S3 presigned GET — dev:local only (see isLocalUploadsMode). */
 app.get('/local-uploads/local/*', async (c) => {
   if (!isLocalUploadsMode()) throw new HttpError(404, 'not found');
@@ -1277,17 +1300,37 @@ async function resolveVeteransClub(
   return { id: vc.id, name: vc.name };
 }
 
-/** Validate a registration link → returns the club name. Token self-describes tenant. */
-app.get('/register/:clubId', async (c) => {
-  const token = c.req.query('t');
+/**
+ * Resolve a player registration token for `clubId`, or refuse: 400 without a token, 404 for an
+ * unknown token or one minted for another club (a club-signup token has no clubId, so it never
+ * matches), 410 `link_expired` once an expiring link is past its `expiresAt`. A legacy link
+ * (no `expiresAt`) keeps working and is counted (reg-links.ts).
+ */
+async function resolveRegLink(
+  token: string | undefined,
+  clubId: string,
+): Promise<{ tenant: string; clubId?: string; expiresAt?: number }> {
   if (!token) throw new HttpError(400, 'missing token');
-  const clubId = c.req.param('clubId');
   const resolved = await repo.getToken(token);
-  // A club-signup token has no clubId, so it fails this match — reg links only.
   if (!resolved || resolved.clubId !== clubId) {
     throw new HttpError(404, 'invalid registration link');
   }
+  if (regLinkExpired(resolved)) {
+    throw new HttpError(410, 'this registration link has expired: ask your club for a new one', {
+      code: 'link_expired',
+    });
+  }
   auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  return resolved;
+}
+
+/**
+ * Validate a registration link → returns the club name. Token self-describes tenant. The page
+ * reads `?t=` on first load only; the POSTs carry the token in the body (reg-links.ts).
+ */
+app.get('/register/:clubId', async (c) => {
+  const clubId = c.req.param('clubId');
+  const resolved = await resolveRegLink(c.req.query('t'), clubId);
   const club = await repo.getClub(resolved.tenant, clubId);
   if (!club) throw new HttpError(404, 'club not found');
   // The tenant league catalogue rides along so the public Team dropdown can populate and
@@ -1339,14 +1382,11 @@ function resolvePosition(cfg: TenantConfig | null, position: unknown): string | 
 }
 
 app.post('/register/:clubId', async (c) => {
-  const token = c.req.query('t');
-  if (!token) throw new HttpError(400, 'missing token');
   const clubId = c.req.param('clubId');
-  const resolved = await repo.getToken(token);
-  if (!resolved || resolved.clubId !== clubId) {
-    throw new HttpError(404, 'invalid registration link');
-  }
-  auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  // The token rides in the body (`token`) from the current page, `?t=` from an older one.
+  const posted: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(posted, c.req.query('t'));
+  const resolved = await resolveRegLink(token, clubId);
   // Same per-token cap as the presign route (shared counter). The submit is unauthenticated
   // and the previous-club path below is a write primitive aimed at a club the caller names:
   // it reveals whether an ID number is registered there, flips that player to
@@ -1362,13 +1402,12 @@ app.post('/register/:clubId', async (c) => {
   // The Turnstile bot check runs first (turnstile.ts), so a bot without a solved challenge
   // cannot even burn the link's hourly budget. Hono caches the parsed body, so the later
   // c.req.json() reads the same object.
-  const posted: unknown = await c.req.json().catch(() => null);
   await verifyTurnstile(
     (posted as { turnstileToken?: unknown } | null)?.turnstileToken,
     'player-registration',
     sourceIpOf(c.env),
   );
-  const allowed = await repo.bumpSignupTokenCounter(token, now(), REGISTRATIONS_PER_HOUR);
+  const allowed = await repo.bumpSignupTokenCounter(token!, now(), REGISTRATIONS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registrations — please try again later');
   // cfg feeds the team/league validation below; the club read is the 404 check.
   const cfg = await repo.getTenantConfig(resolved.tenant);
@@ -1434,6 +1473,10 @@ app.post('/register/:clubId', async (c) => {
   // player lands on a DIFFERENT club below — safe because every delete/purge path keys
   // off the stored objectKey, never the club prefix, but non-obvious.
   assertOwnObjectKey(resolved.tenant, clubId, idDocMeta.objectKey);
+  // The size and type the form sent are only a claim: HEAD the stored object and keep ITS
+  // size and type (the doc-request link's completeDocRequestUpload does the same). An object
+  // that is missing, empty, over 5 MB or not an image/PDF is refused, and a bad one deleted.
+  const storedDoc = await verifyPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
   // Closed windows refuse before the club inbound/source caps are charged (the per-token counter
   // above already has been); the ID doc the form already uploaded is
   // referenced by nothing, so it is discarded (see discardPublicRegUpload).
@@ -1510,8 +1553,8 @@ app.post('/register/:clubId', async (c) => {
     ...(position ? { position } : {}),
     idDocMeta: {
       objectKey: idDocMeta.objectKey,
-      size: idDocMeta.size,
-      contentType: idDocMeta.contentType,
+      size: storedDoc.size,
+      contentType: storedDoc.contentType,
       uploadedAt: now(),
     },
   };
@@ -1662,6 +1705,35 @@ app.post('/register/:clubId', async (c) => {
  * caller-supplied on an anonymous route, so only keys shaped like this link club's own presign
  * output are touched (never a delete-anything primitive). Best effort: never throws.
  */
+/** HEAD of an uploaded object; replaced only by tests (S3 is an external service there). */
+type UploadHead = (objectKey: string) => Promise<{ size: number; contentType: string } | null>;
+let uploadHeadOverride: UploadHead | null = null;
+
+/** Tests only: answer upload HEADs without S3. Pass null to restore the real HEAD. */
+export function setUploadHeadForTests(fn: UploadHead | null): void {
+  uploadHeadOverride = fn;
+}
+
+/**
+ * The public registration's ID document as S3 stored it, or a 400. Missing ⇒ "upload not
+ * found"; empty, over MAX_ID_DOC_BYTES or not an ID_DOC_TYPES type ⇒ the object is deleted and
+ * the submit refused. The presigned POST already bounds size and type at S3; this catches an
+ * object put any other way (an older page's PUT, a replayed grant).
+ */
+async function verifyPublicRegUpload(
+  tenant: string,
+  linkClubId: string,
+  objectKey: string,
+): Promise<{ size: number; contentType: string }> {
+  const head = await (uploadHeadOverride ?? headUploadedObject)(objectKey);
+  if (!head) throw new HttpError(400, 'ID document upload not found — please attach it again');
+  if (head.size <= 0 || head.size > MAX_ID_DOC_BYTES || !ID_DOC_TYPES.has(head.contentType)) {
+    await discardPublicRegUpload(tenant, linkClubId, objectKey);
+    throw new HttpError(400, 'ID document must be a non-empty image/PDF under 5 MB');
+  }
+  return head;
+}
+
 async function discardPublicRegUpload(
   tenant: string,
   linkClubId: string,
@@ -1700,47 +1772,56 @@ const CLUB_INBOUND_PER_HOUR = 30;
 const CLUB_SOURCE_PER_HOUR = 60;
 
 /**
- * Mint a presigned PUT for a self-registering player's ID document (image or PDF). Token-
- * scoped + unauthenticated like the other /register/:clubId handlers — the `t` token must
- * resolve to this club. The objectKey lands under the tenant/club prefix so the submit
- * handler's own-object-key check accepts it.
+ * Mint a presigned POST for a self-registering player's ID document (image or PDF). Token-
+ * scoped + unauthenticated like the other /register/:clubId handlers — the token (body
+ * `token`, else `?t=` from an older page) must resolve to this club. The objectKey lands under
+ * the tenant/club prefix so the submit handler's own-object-key check accepts it.
+ *
+ * The POST policy pins the object's size (1 byte to 5 MB, `content-length-range`) and its
+ * Content-Type, so S3 itself refuses an oversized or retyped upload; the submit then HEADs the
+ * object anyway (verifyPublicRegUpload). Response: `{ objectKey, contentType, post: { url,
+ * fields } }`. The old presigned PUT (`uploadUrl`, no size bound) is gone: the SPA that
+ * ships with this API posts the form instead (security plan Task 4.3).
  */
 app.post('/register/:clubId/id-doc/upload-url', async (c) => {
-  const token = c.req.query('t');
-  if (!token) throw new HttpError(400, 'missing token');
   const clubId = c.req.param('clubId');
-  const resolved = await repo.getToken(token);
-  if (!resolved || resolved.clubId !== clubId) {
-    throw new HttpError(404, 'invalid registration link');
-  }
-  auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
-  // Rate-limit the presigned-PUT minting per reg token: the link is shared + long-lived, and
+  const posted = (await c.req.json().catch(() => null)) as { contentType?: unknown } | null;
+  const token = postedSignupToken(posted, c.req.query('t'));
+  const resolved = await resolveRegLink(token, clubId);
+  // Rate-limit the presigned-POST minting per reg token: the link is shared + long-lived, and
   // this endpoint is unauthenticated, so cap it to bound S3 write/cost amplification from a
   // leaked link. Generous enough for a club's whole roster to register in an onboarding window.
   // No upload while registration is closed: the submit would be refused and orphan the object.
   // Checked before the counter so retries against a closed window don't burn the hourly quota.
   assertRegistrationOpen(await repo.getTenantConfig(resolved.tenant));
-  const allowed = await repo.bumpSignupTokenCounter(token, now(), REGISTRATIONS_PER_HOUR);
+  const allowed = await repo.bumpSignupTokenCounter(token!, now(), REGISTRATIONS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registration uploads — please try again later');
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const contentType = typeof posted?.contentType === 'string' ? posted.contentType : undefined;
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // Local mode has no S3 bucket: mint a `local/` key (trusted by assertOwnObjectKey on submit)
-  // and point the "presigned" PUT at this server's own /local-uploads sink.
+  // and point the "presigned" POST at this server's own /local-uploads sink.
   if (isLocalUploadsMode()) {
     const localKey = `local/${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
-    const uploadUrl = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
-    return c.json({ uploadUrl, objectKey: localKey, contentType: ct });
+    const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
+    return c.json({
+      objectKey: localKey,
+      contentType: ct,
+      post: { url, fields: { 'Content-Type': ct } },
+    });
   }
   const objectKey = `${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
-  const url = await getSignedUrl(
-    s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
-  );
-  return c.json({ uploadUrl: url, objectKey, contentType: ct });
+  const post = await createPresignedPost(s3, {
+    Bucket: UPLOADS_BUCKET,
+    Key: objectKey,
+    Conditions: [
+      ['content-length-range', 1, MAX_ID_DOC_BYTES],
+      ['eq', '$Content-Type', ct],
+    ],
+    Fields: { 'Content-Type': ct },
+    Expires: 300,
+  });
+  return c.json({ objectKey, contentType: ct, post: { url: post.url, fields: post.fields } });
 });
 
 // ───────────────────── Club self-registration (public) ─────────────────────
@@ -3292,18 +3373,23 @@ async function mintAndDeliverOnboarding(
 ): Promise<Club> {
   let current = club;
   let justMinted = false;
-  if (!current.playerRegLink) {
+  // No link yet, or an expired one (reg-links.ts): mint a fresh link rather than re-send a dead
+  // one, and delete the expired token once the new pointer is stored.
+  if (regLinkNeedsMint(current.playerRegLink)) {
     const token = randomUUID();
     const createdAt = now();
+    const expiry = regLinkExpiry(Date.parse(createdAt));
+    const expiredToken = current.playerRegLink?.token;
     try {
-      await repo.putToken(token, tenant, current.id, createdAt);
+      await repo.putToken(token, tenant, current.id, createdAt, expiry.epochSeconds);
       current = await applyClubPatch(
         tenant,
         current.id,
-        { playerRegLink: { token, createdAt } },
+        { playerRegLink: { token, createdAt, expiresAt: expiry.iso } },
         by,
       );
       justMinted = true;
+      if (expiredToken) await repo.deleteToken(expiredToken);
     } catch (err) {
       console.error('reg-link mint failed on affiliation complete', err);
       return current;
@@ -5527,7 +5613,10 @@ app.post('/clubs/:id/docs/:key/view-url', async (c) => {
   return c.json({ viewUrl: url });
 });
 
-/** Generate a fresh player-registration link (admin or rep). Server-side token. */
+/**
+ * Generate a fresh player-registration link (admin or rep). Server-side token, expiring 30 days
+ * out (reg-links.ts); the previous token dies.
+ */
 app.post('/clubs/:id/reg-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
@@ -5536,14 +5625,16 @@ app.post('/clubs/:id/reg-link', async (c) => {
   if (!current) throw new HttpError(404, 'club not found');
   const token = randomUUID();
   const createdAt = now();
-  await repo.putToken(token, ra.tenant, id, createdAt);
+  // Every new link expires (reg-links.ts); the portal calls this again to renew an expired one.
+  const expiry = regLinkExpiry(Date.parse(createdAt));
+  await repo.putToken(token, ra.tenant, id, createdAt, expiry.epochSeconds);
   // Revoke the previous link so regenerating truly invalidates the old one.
   const oldToken = current.playerRegLink?.token;
   if (oldToken && oldToken !== token) await repo.deleteToken(oldToken);
   const updated = await applyClubPatch(
     ra.tenant,
     id,
-    { playerRegLink: { token, createdAt } },
+    { playerRegLink: { token, createdAt, expiresAt: expiry.iso } },
     ra.email,
   );
   return c.json({ playerRegLink: updated.playerRegLink });

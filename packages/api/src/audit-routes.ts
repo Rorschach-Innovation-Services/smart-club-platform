@@ -111,6 +111,7 @@ const read = { read: true } as const;
 export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   // ── Local dev + public ──
   'PUT /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
+  'POST /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
   'POST /register/:clubId': { action: 'player.register', club: 'clubId', tenant: 'handler' },
   'POST /register/:clubId/id-doc/upload-url': { skip: PRESIGN },
   'POST /official-signup': { action: 'official.signup', tenant: 'handler' },
