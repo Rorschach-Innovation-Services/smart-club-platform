@@ -25,7 +25,7 @@ const devAuth = (sub: string, email: string, memberships: unknown) =>
   Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
 const ADMIN = devAuth('sub-admin', 'admin@test', [{ tenantId: T, role: 'admin', clubIds: [] }]);
 const REP_A = devAuth('sub-rep-a', 'rep@test', [
-  { tenantId: T, role: 'club', clubIds: ['club-a'] },
+  { tenantId: T, role: 'rep', clubIds: ['club-a'] },
 ]);
 
 const call = (method: string, path: string, auth: string, body?: unknown) =>
@@ -175,8 +175,8 @@ describe('read audit', () => {
 
   test('a sign-in writes user.sign-in per membership tenant; a refresh writes nothing', async () => {
     const memberships = [
-      { tenantId: T, role: 'club' as const, clubIds: ['club-a'] },
-      { tenantId: T, role: 'club' as const, clubIds: ['club-b'] },
+      { tenantId: T, role: 'rep' as const, clubIds: ['club-a'] },
+      { tenantId: T, role: 'rep' as const, clubIds: ['club-b'] },
     ];
     assert.equal(
       preToken.signInAuditSets('sub-x', 'x@test', memberships, 'TokenGeneration_RefreshTokens')
