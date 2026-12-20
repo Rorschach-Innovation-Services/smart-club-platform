@@ -222,6 +222,16 @@ chair should see before committing:
 - `{ type: "cross-club", clubId, clubName, status }`: registered at another club. `active`
   means commit opens a clearance from that club; `clearance-pending` means a transfer is
   already in flight.
+- `{ type: "legacy-id", clubId, clubName, message, messageShort }`: the same ID is rostered under
+  an older record; commit will refuse it.
+
+`clubId` and `clubName` (and the club in `message` / `messageShort`) are sent to **admins
+only**. A rep gets `{ type: "cross-club", status }` and a legacy-id conflict with the generic
+message "This ID is already registered under an older record; ask the union office to resolve
+it." Otherwise a rep could upload ID numbers to learn which club holds each one (security plan
+Task 2.2). The same rule applies to the legacy-key refusal on the single route (409 message) and
+on the bulk and commit results (`error` / `errorShort`), and to the soft duplicate warning: an
+admin gets `possibleExistingAt: [club names]`, a rep `possibleExisting: true`.
 
 ### `POST /clubs/:id/roster/commit` — commit one chunk of reviewed rows
 

@@ -589,21 +589,33 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
       }),
     });
 
-  test('chair single form: refused with the club named; no second row, no clearance', async () => {
+  test('chair single form (rep): refused WITHOUT naming the club; no second row, no clearance', async () => {
     const idNumber = validSaId('1990-07-07', 40);
     const legacy = await seedLegacy('src', idNumber, '1990-07-07');
     const res = await registerSingle(fullBody({ idNumber }));
     assert.equal(res.status, 409);
     const text = await res.text();
-    assert.match(text, /Source CC/);
+    // Naming the club would make the refusal an ID-number → club lookup (security plan Task 2.2).
+    assert.ok(!text.includes('Source CC'), 'a rep is not told which club holds the ID');
     assert.match(
       text,
-      /This ID is already registered at Source CC under an older record\. Ask the union office to resolve the duplicate before registering this player\./,
+      /This ID is already registered under an older record; ask the union office to resolve it\./,
     );
     assert.ok(!text.includes(legacy.naturalKey), 'the matched key is never returned');
     assert.equal((await rowsWithId('home', idNumber)).length, 0);
     assert.equal((await rowsWithId('src', idNumber))[0].status, 'active', 'legacy row untouched');
     assert.equal((await clearancesFor(idNumber)).length, 0);
+  });
+
+  test('chair single form (admin): the refusal names the club', async () => {
+    const idNumber = validSaId('1990-07-17', 48);
+    await seedLegacy('src', idNumber, '1990-07-17');
+    const res = await registerSingle(fullBody({ idNumber }), ADMIN);
+    assert.equal(res.status, 409);
+    assert.match(
+      await res.text(),
+      /This ID is already registered at Source CC under an older record\. Ask the union office to resolve the duplicate before registering this player\./,
+    );
   });
 
   test('public link: refused with the uniform 409, byte-identical to a plain duplicate', async () => {
@@ -625,7 +637,7 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
     assert.equal((await clearancesFor(legacyId)).length, 0);
   });
 
-  test('chair quick-add: the row is an error naming the club; the rest of the batch proceeds', async () => {
+  test('chair quick-add (rep): the row is an error NOT naming the club; the rest proceeds', async () => {
     const idNumber = validSaId('1993-10-10', 43);
     await seedLegacy('src', idNumber, '1993-10-10');
     const fresh = validSaId('1993-10-10', 44);
@@ -644,14 +656,16 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
       results: Array<{ outcome: string; error?: string; errorShort?: string }>;
     };
     assert.equal(body.results[0].outcome, 'error');
-    assert.match(
-      body.results[0].error ?? '',
-      /already registered at Source CC under an older record/,
+    // A rep is not told which club holds the ID (security plan Task 2.2).
+    assert.equal(
+      body.results[0].error,
+      'This ID is already registered under an older record; ask the union office to resolve it.',
     );
     assert.equal(
       body.results[0].errorShort,
-      'Already at Source CC under an older record — union office must resolve',
+      'Already registered under an older record — union office must resolve',
     );
+    assert.ok(!JSON.stringify(body).includes('Source CC'));
     // Same name + dob, different ID: a different person — unaffected.
     assert.equal(body.results[1].outcome, 'created');
     assert.equal((await rowsWithId('home', idNumber)).length, 0);
@@ -662,7 +676,7 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
     await seedLegacy('home', idNumber, '1989-11-11');
     const res = await registerSingle(fullBody({ idNumber }));
     assert.equal(res.status, 409);
-    assert.match(await res.text(), /Home CC/);
+    assert.match(await res.text(), /already registered under an older record/);
     assert.equal((await rowsWithId('home', idNumber)).length, 1);
   });
 

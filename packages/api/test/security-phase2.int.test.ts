@@ -444,6 +444,157 @@ describe('clearance oracle removal', () => {
   });
 });
 
+describe('mutating routes return the role-shaped player row', () => {
+  // A rep of the owning club, on a row that is mid-transfer INTO that club: every mutating route
+  // that answers with the player must hide where it is coming from, exactly as the detail route.
+  test('id-doc PATCH and veterans-club PUT/DELETE hide lastClub from a rep while pending', async () => {
+    const p = {
+      ...player('club-a', 'Pending', 'Mover', '9912315800089'),
+      status: 'clearance-pending',
+      idDocMeta: undefined,
+    } as unknown as PlayerRegistration;
+    await repo.createPlayer(T, p);
+    const nk = p.naturalKey;
+    const routes: Array<[string, string, unknown]> = [
+      [
+        'PATCH',
+        `/clubs/club-a/players/${nk}/id-doc`,
+        { objectKey: 'local/dolphins/club-a/doc.png', size: 10, contentType: 'image/png' },
+      ],
+      ['PUT', `/clubs/club-a/players/${nk}/veterans-club`, { veteransClubId: 'club-b' }],
+      ['DELETE', `/clubs/club-a/players/${nk}/veterans-club`, undefined],
+    ];
+    for (const [method, path, body] of routes) {
+      const res = await call(method, path, REP_A, body);
+      const text = await res.text();
+      assert.equal(res.status, 200, `${method} ${path}: ${text}`);
+      const row = JSON.parse(text) as Record<string, unknown>;
+      assert.equal(row.naturalKey, nk);
+      assert.ok(!('lastClub' in row), `${method} ${path} leaks lastClub to a rep`);
+      assert.ok(!text.includes('Somewhere CC'), `${method} ${path} names the source club`);
+    }
+    // The admin gets the whole row from the same routes.
+    const admin = await call('PUT', `/clubs/club-a/players/${nk}/veterans-club`, ADMIN, {
+      veteransClubId: 'club-b',
+    });
+    assert.equal(((await admin.json()) as { lastClub?: string }).lastClub, 'Somewhere CC');
+  });
+
+  test('a rep of another club is refused the mutating routes (403), so gets no row at all', async () => {
+    for (const [method, path, body] of [
+      ['PUT', `/clubs/club-a/players/${nkA}/veterans-club`, { veteransClubId: 'club-b' }],
+      ['DELETE', `/clubs/club-a/players/${nkA}/veterans-club`, undefined],
+      ['PATCH', `/clubs/club-a/players/${nkA}/id-doc`, { objectKey: 'local/x.png', size: 1 }],
+    ] as const) {
+      assert.equal((await call(method, path, REP_B, body)).status, 403, `${method} ${path}`);
+    }
+  });
+
+  test('playerResponse: admin whole row, owning rep detail, any other caller the list row', async () => {
+    const { playerResponse } = await import('../src/player-projection.js');
+    const row = {
+      ...player('club-a', 'Shape', 'Check', '0202025800081'),
+      status: 'clearance-pending',
+    } as PlayerRegistration;
+    const admin = playerResponse(row, { role: 'admin', clubIds: [] }) as Record<string, unknown>;
+    assert.equal(admin.lastClub, 'Somewhere CC');
+    assert.equal(admin.idNumber, '0202025800081');
+    const owner = playerResponse(row, { role: 'rep', clubIds: ['club-a'] }) as Record<
+      string,
+      unknown
+    >;
+    assert.equal(owner.idNumber, '0202025800081');
+    assert.ok(!('lastClub' in owner));
+    const other = playerResponse(row, { role: 'rep', clubIds: ['club-b'] }) as Record<
+      string,
+      unknown
+    >;
+    for (const f of PII) assert.ok(!(f in other), `${f} reaches a rep of another club`);
+    assert.equal(other.hasIdDoc, true);
+  });
+});
+
+describe('outbound clearance allowlist', () => {
+  const pending = (over: Record<string, unknown>) =>
+    ({
+      id: 'cl-1',
+      playerNaturalKey: 'nk-1',
+      playerName: 'Source Roster Name',
+      idNumber: '0805145800084',
+      team: 'premier',
+      fromClubId: 'club-b',
+      toClubId: 'club-a',
+      fromClubName: 'Baobab Rovers',
+      toClubName: 'Aloe Strikers',
+      requestedAt: '2026-12-01T00:00:00.000Z',
+      requestedBy: 'rep@test',
+      note: 'free text naming Baobab',
+      feesCleared: true,
+      misconductCleared: false,
+      status: 'pending',
+      clubApprovedAt: null,
+      adminOverrideAt: null,
+      rejectReason: 'a reason',
+      overrideReason: 'an override reason',
+      fromClubDirectory: false,
+      version: 3,
+      ...over,
+    }) as unknown as import('../src/types.js').PlayerClearance;
+
+  test('a rep-initiated request: exactly the allowlist plus the chosen club and ID tail', async () => {
+    const { toOutboundClearance } = await import('../src/player-projection.js');
+    const view = toOutboundClearance(pending({})) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(view).sort(), [
+      'fromClubId',
+      'fromClubName',
+      'id',
+      'idNumberTail',
+      'playerNaturalKey',
+      'redacted',
+      'requestedAt',
+      'status',
+      'toClubId',
+      'toClubName',
+    ]);
+    assert.equal(view.idNumberTail, '0084');
+  });
+
+  test('a rejected registration-origin clearance: allowlist plus the typed name; no club, no text', async () => {
+    const { toOutboundClearance } = await import('../src/player-projection.js');
+    const view = toOutboundClearance(
+      pending({
+        origin: 'registration',
+        status: 'rejected',
+        rejectedAt: '2026-12-02T00:00:00.000Z',
+        rejectOutcome: 'moved-to-source',
+        reopenedAt: '2026-12-01T12:00:00.000Z',
+      }),
+    ) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(view).sort(), [
+      'id',
+      'origin',
+      'playerName',
+      'playerNaturalKey',
+      'redacted',
+      'rejectOutcome',
+      'rejectedAt',
+      'reopenedAt',
+      'requestedAt',
+      'status',
+      'toClubId',
+      'toClubName',
+    ]);
+  });
+
+  test('an accepted clearance is returned whole', async () => {
+    const { toOutboundClearance } = await import('../src/player-projection.js');
+    const view = toOutboundClearance(pending({ status: 'approved' })) as Record<string, unknown>;
+    assert.equal(view.fromClubName, 'Baobab Rovers');
+    assert.equal(view.note, 'free text naming Baobab');
+    assert.equal(view.redacted, undefined);
+  });
+});
+
 describe('public registration lookup', () => {
   test('a clearance outcome says clearance required and names no club', async () => {
     const prev = player('club-b', 'Lerato', 'Moved', '9001015800086');
