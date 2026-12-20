@@ -37,6 +37,13 @@ import {
   type PlayerPushEntry,
   type PlayerPushResponse,
 } from '../medicoach-sync-contract.js';
+import {
+  SYNC_REF_V2_KEY_PATTERN,
+  personSyncRefV2Key,
+  syncRefPepper,
+  syncRefV2Only,
+  type SyncRefPepper,
+} from '../sync-ref-v2.js';
 import type {
   Club,
   PendingPlayerSync,
@@ -231,6 +238,32 @@ function smartClubCandidate(snap: PlayerSyncSnapshot, nk: string): PlayerReviewC
 
 /* ─────────────────────────── Payload ─────────────────────────── */
 
+/**
+ * The person's v2 key (contract §11) and whether the tenant emits v2 only. `key` null ⇒ the
+ * entry carries the v1 `ref` alone, whatever `v2Only` says.
+ */
+export interface PlayerRefV2 {
+  key: string | null;
+  v2Only: boolean;
+}
+
+const NO_REF_V2: PlayerRefV2 = { key: null, v2Only: false };
+
+/**
+ * The v2 key to send for one outbox row: the tombstone's (an erased person has no rows left),
+ * else the first the person's rows yield (stored, else derived from a row whose identity still
+ * hashes to the natural key). Null without a pepper.
+ */
+export function rowSyncRefV2Key(
+  snap: Pick<PlayerSyncSnapshot, 'rowsByNk'>,
+  row: Pick<PendingPlayerSync, 'naturalKey' | 'syncRefV2Key'>,
+  pepper: SyncRefPepper | null,
+): string | null {
+  if (!pepper) return null;
+  if (row.syncRefV2Key && SYNC_REF_V2_KEY_PATTERN.test(row.syncRefV2Key)) return row.syncRefV2Key;
+  return personSyncRefV2Key(snap.rowsByNk.get(row.naturalKey) ?? [], pepper);
+}
+
 const optStr = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() ? v.trim() : undefined;
 
@@ -242,15 +275,20 @@ export function buildPlayerEntry(
   tenant: string,
   row: Pick<PendingPlayerSync, 'naturalKey' | 'changedAt' | 'op' | 'eraseFirst' | 'resolution'>,
   intent: SyncIntent | null,
+  v2: PlayerRefV2 = NO_REF_V2,
 ): PlayerPushEntry {
-  const ref = refs.player(tenant, row.naturalKey);
+  const v1Ref = refs.player(tenant, row.naturalKey);
+  const v2Ref = v2.key ? refs.player(tenant, v2.key) : null;
+  // Contract §11: dual-write sends `refV2` next to the v1 `ref`; v2-only sends the v2 `ref` alone.
+  const ids =
+    v2Ref && v2.v2Only ? { ref: v2Ref } : v2Ref ? { ref: v1Ref, refV2: v2Ref } : { ref: v1Ref };
   if (row.op === 'erase' || row.eraseFirst || !intent)
-    return { ref, op: 'erase', changedAt: row.changedAt };
-  if (intent.op === 'remove') return { ref, op: 'remove', changedAt: row.changedAt };
+    return { ...ids, op: 'erase', changedAt: row.changedAt };
+  if (intent.op === 'remove') return { ...ids, op: 'remove', changedAt: row.changedAt };
   const p = intent.primary;
   const dob = optStr(p.dob);
   return {
-    ref,
+    ...ids,
     op: 'upsert',
     changedAt: row.changedAt,
     institutionRef: refs.institution(tenant, p.clubId),
@@ -345,6 +383,8 @@ export interface PlayerFlushDeps extends PlayerPushDeps {
    */
   only?: string[];
   config?: TenantConfig | null;
+  /** The sync ref v2 pepper (contract §11); default the deployed `SyncRefPepper`. Tests. */
+  pepper?: SyncRefPepper | null;
 }
 
 export interface PlayerFlushSummary {
@@ -435,6 +475,10 @@ export async function flushPlayerOutbox(
   };
   const snap = await loadPlayerSyncSnapshot(repo, tenant, { config, now: now() });
   const optedOut = await repo.listPlayerSyncOptOuts(tenant);
+  // Contract §11: the pepper (none ⇒ no refV2) and the tenant's v2-only switch.
+  const pepper = deps.pepper !== undefined ? deps.pepper : syncRefPepper();
+  const v2Only = syncRefV2Only(config, pepper);
+  let v2Missing = 0;
 
   // Build every entry; hold possible duplicates; drop what cannot fit the contract.
   const sendable: Array<{
@@ -470,7 +514,9 @@ export async function flushPlayerOutbox(
         continue;
       }
     }
-    const entry = buildPlayerEntry(tenant, row, intent);
+    const key = rowSyncRefV2Key(snap, row, pepper);
+    if (pepper && !key) v2Missing++;
+    const entry = buildPlayerEntry(tenant, row, intent, { key, v2Only });
     const check = PlayerPushEntrySchema.safeParse(entry);
     if (!check.success) {
       const fields = [...new Set(check.error.issues.map((i) => i.path.join('.') || 'entry'))];
@@ -480,6 +526,12 @@ export async function flushPlayerOutbox(
     sendable.push({ row, entry, intent });
   }
 
+  // Counts only: a person without a v2 key goes out with the v1 ref alone (in v2-only mode too).
+  if (v2Missing)
+    log(
+      `[medicoach-sync] ${tenant}: ${v2Missing} player change(s) without a v2 ref key — sent ` +
+        `with the v1 ref only${v2Only ? ' (v2-only is on: run backfill-sync-ref-v2)' : ''}`,
+    );
   let requestError: string | undefined;
   const batchSize = playerPushBatchSize();
   for (let i = 0; i < sendable.length; i += batchSize) {

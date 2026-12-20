@@ -257,6 +257,7 @@ import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
+import { personSyncRefV2Key, withSyncRefV2Key } from './sync-ref-v2.js';
 import { clearPublicAddressCache } from './public-address.js';
 import {
   SCOUT_FILE_KINDS,
@@ -4105,6 +4106,7 @@ export async function putPlayerSyncTombstone(
   tenant: string,
   naturalKey: string,
   changedAt: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   const c = isoInstant(changedAt);
   const row: PendingPlayerSync = {
@@ -4113,6 +4115,8 @@ export async function putPlayerSyncTombstone(
     enqueuedAt: c,
     attempts: 0,
     op: 'erase',
+    // Contract §11: the rows that carry the v2 key are gone; the erase still sends it.
+    ...(opts.syncRefV2Key ? { syncRefV2Key: opts.syncRefV2Key } : {}),
   };
   await ddb.send(
     new PutCommand({
@@ -4602,6 +4606,7 @@ export async function recordPlayerSyncErase(
   tenant: string,
   naturalKey: string,
   at: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   await deletePlayerReview(tenant, naturalKey);
   await deletePlayerSyncOptOut(tenant, naturalKey);
@@ -4627,7 +4632,7 @@ export async function recordPlayerSyncErase(
       await ddb.send(new DeleteCommand({ TableName: TABLE, Key: { pk: m.pk, sk: m.sk } }));
   }
   if (playerSyncEnabled(await getTenantConfig(tenant)))
-    await putPlayerSyncTombstone(tenant, naturalKey, at);
+    await putPlayerSyncTombstone(tenant, naturalKey, at, opts);
   else await deletePendingPlayerSync(tenant, naturalKey);
 }
 
@@ -6847,7 +6852,7 @@ async function createPlayerUnsynced(tenant: string, player: PlayerRegistration):
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...player },
+      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...withSyncRefV2Key(player) },
       ConditionExpression: 'attribute_not_exists(sk)',
     }),
   );
@@ -6897,6 +6902,36 @@ async function setPlayerTeamIfAbsentUnsynced(
         ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#t)',
         ExpressionAttributeNames: { '#t': 'team' },
         ExpressionAttributeValues: { ':t': team },
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Backfill (contract §11, scripts/backfill-sync-ref-v2.ts): store a player row's v2 key when it
+ * has none. Conditional — the row must exist and still lack the key, so a re-run (or a row that
+ * gained one on a write meanwhile) writes nothing. No sync hook: the push derives the same key
+ * from the row either way, so what medicoach is sent does not change. False when it lost.
+ */
+export async function setPlayerSyncRefV2KeyIfAbsent(
+  tenant: string,
+  clubId: string,
+  naturalKey: string,
+  syncRefV2Key: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: playerKey(tenant, clubId, naturalKey),
+        UpdateExpression: 'SET #k = :k',
+        ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#k)',
+        ExpressionAttributeNames: { '#k': 'syncRefV2Key' },
+        ExpressionAttributeValues: { ':k': syncRefV2Key },
       }),
     );
     return true;
@@ -7058,7 +7093,7 @@ async function updatePlayerUnsynced(
     await ddb.send(
       new PutCommand({
         TableName: TABLE,
-        Item: { ...playerKey(tenant, clubId, naturalKey), ...next },
+        Item: { ...playerKey(tenant, clubId, naturalKey), ...withSyncRefV2Key(next) },
         ConditionExpression:
           'attribute_exists(sk) AND (version = :v OR attribute_not_exists(version))',
         ExpressionAttributeValues: { ':v': expectedVersion },
@@ -8326,7 +8361,7 @@ async function createPlayerWithClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -8469,7 +8504,7 @@ async function createPlayerWithSourcelessClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -9049,7 +9084,10 @@ async function resolveClearanceUnsynced(
 
   const destPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, current.toClubId, current.playerNaturalKey), ...movedPlayer },
+    Item: {
+      ...playerKey(tenant, current.toClubId, current.playerNaturalKey),
+      ...(movedPlayer ? withSyncRefV2Key(movedPlayer) : movedPlayer),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const sourceDelete = {
@@ -10423,7 +10461,10 @@ async function reassignClearanceSourceUnsynced(
   const mirrorPut = { TableName: TABLE, Item: mirror };
   const placeholderPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, newFromClub.id, destRow.naturalKey), ...placeholder },
+    Item: {
+      ...playerKey(tenant, newFromClub.id, destRow.naturalKey),
+      ...withSyncRefV2Key(placeholder),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const destUpdate = {
@@ -12848,10 +12889,12 @@ export async function erasePlayerData(
   const auditEntries = new Set([...audit.entryKeys, ...scoutLists.auditEntryKeys]).size;
 
   // ── PLAYER# rows last (the re-run anchor) ──
+  // Contract §11: the person's v2 key, read before the rows that carry it go.
+  const syncRefV2Key = personSyncRefV2Key(rows);
   for (const p of rows) await deletePlayer(tenant, p);
   // Medicoach player sync (ADR 0019): an `erase` tombstone (after the row deletes, whose own
   // change hooks it replaces) and the person's PLAYERREVIEW#/PLAYERDISTINCT# rows.
-  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString());
+  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString(), { syncRefV2Key });
 
   const counts: PlayerErasureCounts = {
     playerRows: rows.length,

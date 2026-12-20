@@ -28,6 +28,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import { medicoachSyncSecret, medicoachSyncUrl } from '../env.js';
+import { syncRefPepper, syncRefV2Only, type SyncRefPepper } from '../sync-ref-v2.js';
 import { playerSyncEnabled, unclassifiedLeagueKeys } from './player-placement.js';
 import {
   PlayerPushEntrySchema,
@@ -35,6 +36,7 @@ import {
 } from '../medicoach-sync-contract.js';
 import {
   buildPlayerEntry,
+  rowSyncRefV2Key,
   playerPushBatchSize,
   intentOf,
   loadPlayerSyncSnapshot,
@@ -127,14 +129,21 @@ export function predictionEntries(
   snap: PlayerSyncSnapshot,
   plan: BackfillPlan,
   changedAt: string,
+  /** Contract §11: the pepper (default the deployed one) — `refV2` rides on each entry. */
+  pepper: SyncRefPepper | null = syncRefPepper(),
 ): { entries: PlayerPushEntry[]; unfit: { total: number; byClub: Map<string, number> } } {
+  const v2Only = syncRefV2Only(snap.config, pepper);
   const entries: PlayerPushEntry[] = [];
   const byClub = new Map<string, number>();
   let total = 0;
   for (const nk of plan.eligible) {
     const intent = intentOf(snap, nk);
     if (intent.op === 'upsert' && possibleDuplicates(snap, nk, intent.primary).length) continue;
-    const entry = buildPlayerEntry(tenant, { naturalKey: nk, changedAt }, intent);
+    const row = { naturalKey: nk, changedAt };
+    const entry = buildPlayerEntry(tenant, row, intent, {
+      key: rowSyncRefV2Key(snap, row, pepper),
+      v2Only,
+    });
     if (PlayerPushEntrySchema.safeParse(entry).success) {
       entries.push(entry);
       continue;

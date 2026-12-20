@@ -894,6 +894,12 @@ export type PlayerStatus = 'active' | 'clearance-pending' | 'inactive' | 'cleara
 
 export interface PlayerRegistration {
   naturalKey: string;
+  /**
+   * Sync ref v2 key (contract §11): `v2.<pepperKid>.<hex HMAC(pepper, identity)>`, stamped on
+   * write when the `SyncRefPepper` is set (`sync-ref-v2.ts`) and by the backfill. A hash of the
+   * ID number: never log it. Absent on rows written before the pepper or without one.
+   */
+  syncRefV2Key?: string;
   clubId: string;
   firstName: string;
   lastName: string;
@@ -2007,6 +2013,11 @@ export interface PendingPlayerSync {
   lastAttemptAt?: string;
   /** POPIA erasure tombstone (erasePlayerData only): push `erase`, never rebuild. */
   op?: 'erase';
+  /**
+   * Sync ref v2 (contract §11): the erased person's v2 key, kept on the tombstone because their
+   * player rows (which carry it) are gone by the time the `erase` is pushed.
+   */
+  syncRefV2Key?: string;
   /**
    * The person was erased and has registered again before the erase went out: push the
    * `erase` first (anonymising the old medicoach player), then the upsert creates a new one.
