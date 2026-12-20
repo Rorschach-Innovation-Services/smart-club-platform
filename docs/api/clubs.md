@@ -18,8 +18,54 @@ Returns all clubs in the tenant, each with a derived `players` count.
 
 ## `GET /clubs/:id/players` — list registrations (rep: own only)
 
-Returns the club's player registrations. `200 → PlayerRegistration[]` · `403` for a rep's
-other club.
+Returns the club's roster as **list rows** (`PlayerListRow`, `player-projection.ts`), for admins
+and reps alike. `200 → PlayerListRow[]` · `403` for a rep's other club.
+
+A list row carries the name, team and status plus the non-identifying fields the roster table
+and its filters use: `naturalKey`, `clubId`, `firstName`, `lastName`, `team`, `status`,
+`gender`, `district`, `nationality`, `isMinor`, the cricket profile (`battingHand`,
+`bowlingHand`, `battingType`, `bowlerType`, `isAllRounder`, `isWk`), `position`,
+`veteransClub`, `veteransClubId`, `registeredVia`, `createdAt`, `placeholder`, `version`, and
+two derived booleans:
+
+- `hasIdDoc` — an ID document is on file (`idDocMeta` or the carried `previousIdDocMeta`);
+- `hasContact` — the player has an email or a cell on file.
+
+It **never** carries the ID number, date of birth, cell, email, postal address, guardian,
+race, ID-document storage keys or the previous club (security plan Task 2.2, OWASP API3).
+Those are on the detail route below. Searching the list by ID number works for a full 13-digit
+SA ID only: the client hashes it to the natural key and matches `naturalKey`.
+
+The read is audited (`club.players.read`) and metered by the read-breadth meter
+([security-read-breadth.md](../guides/security-read-breadth.md)).
+
+## `GET /clubs/:id/players/:nk` — one player's full record (rep: own only)
+
+The full `PlayerRegistration` for one player, for a tenant admin or a rep of the owning club.
+One exception for a rep: while the row is `clearance-pending`, `lastClub` (the club the transfer
+is coming from) is left out until the source club accepts.
+
+```
+200 → PlayerRegistration
+401 → not signed in
+403 → a rep of another club, or a caller from another tenant
+404 → no such player at this club (a canary record also answers 404)
+```
+
+Audited as `player.read`, metered by the read-breadth meter.
+
+## `GET /admin/clubs/:id/players/export` — full rows for a spreadsheet export (admin)
+
+The club's full `PlayerRegistration` rows, for the admin register's Excel export. The SPA calls
+it once per club in the export. Each call is audited (`club.players.export.read`, with the row
+count) and takes one unit of a per-admin daily allowance of **300 club exports**.
+
+```
+200 → PlayerRegistration[]
+403 → not an admin
+404 → club not found
+429 → { code: 'export-daily-limit' }   the day's allowance is used up (UTC day)
+```
 
 ## `GET /clubs/:id` — read (rep: own only)
 

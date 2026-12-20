@@ -151,6 +151,8 @@ roster's names or ID numbers, never a document key or a signed URL.
 | ---------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | `clubs.read`                 | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
 | `club.players.read`          | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
+| `player.read`                | `GET /clubs/:id/players/:nk` (one player's full record)                                                    | the player                                            |
+| `club.players.export.read`   | `GET /admin/clubs/:id/players/export` (the admin register's spreadsheet export)                            | the club; `counts: { players }`                       |
 | `player.id-doc.view`         | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
 | `clearance.certificate.view` | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
 | `club.doc.view`              | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |

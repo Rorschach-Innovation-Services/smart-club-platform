@@ -79,7 +79,12 @@ never read.
   `player registration is closed — no upcoming registration window is configured`, with
   `transferWindow: { closed: true, nextWindow? }` in the body). The window check runs **first**,
   before the clubs or the player are loaded, so it wins over every other 409 while closed.
-- `201` — the created clearance.
+- `429` — `{ code: 'clearance-daily-limit' }`: a rep may make at most **20** requests a day
+  (UTC). The allowance is taken before any lookup, so failed attempts (400 / 404) use it too.
+- `201` — `{ status: 'requested' }`, and nothing else. The response never echoes the matched
+  player's name, ID number, team or club (security plan Task 2.2): echoing them would turn the
+  route into an ID-number lookup. The source club sees the request in its own queue; the
+  destination sees it, redacted, in its outbound list.
 
 Best-effort: the source chairman, the destination chairman and the tenant admins are told
 (`notifyClearanceOpened` — see the [notification matrix](#notification-matrix)).
@@ -90,6 +95,18 @@ Returns `{ incoming, outbound }`: `incoming` is the clearances this club must ac
 the source), `outbound` is the ones moving to it (it is the destination, read from its own
 mirror items). The `rejectSnapshot` is **never** present — it is stripped at the repo read
 layer, so the source rep never sees the destination's self-asserted contact/ID data.
+
+For a rep, each `outbound` row is **redacted** until the source club (or the union office)
+accepts it (`status` `approved` or `admin-override`). A redacted row carries `redacted: true`
+and drops `idNumber` and `team` (as the source roster holds them). Then:
+
+- a **rep-initiated** request keeps `fromClubId`, `fromClubName` and `note` (the rep chose the
+  club and wrote the note), drops `playerName`, and adds `idNumberTail` (the last four digits
+  the rep typed, so they can tell their requests apart);
+- a **registration-origin** clearance keeps `playerName` (the player typed it) and drops
+  `fromClubId`, `fromClubName` and `note` (the lookup chose the club, and the note names it).
+
+Admins see every row whole. `incoming` is never redacted: the source club owns the player.
 
 ### `PATCH /clubs/:id/clearances/:cid` — act on a request (rep, source club)
 

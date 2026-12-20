@@ -164,6 +164,24 @@ released veterans series (not on the self-settable `club.leagues`), and every fi
 logged to CloudWatch (tenant, club, rep, query length, result count) as an enumeration-risk audit
 trail.
 
+## Roster list minimisation and read-breadth metering {#read-breadth}
+
+The roster list (`GET /clubs/:id/players`) carries name, team, status and the non-identifying
+fields the table needs; the ID number, date of birth, contact details, address, guardian and
+race are only on the single-player detail route, for a tenant admin or the owning club's rep
+(security plan Task 2.2; [clubs.md](../api/clubs.md)). The admin spreadsheet export has its own
+audited, daily-capped route. A clearance request answers only `{status:'requested'}`, and a
+registration that needs a clearance never names the previous club, so neither can be used to
+look up where an ID number is registered.
+
+The read-breadth meter ([security-read-breadth.md](security-read-breadth.md)) stores, per
+signed-in person and tenant, **counts** of players read per hour, day and week, and for reads of
+players at clubs the person does not represent, one marker per (window, player) holding the
+player's natural key (a hash, not the ID number). No names and no ID numbers are stored. Every
+counter and marker carries a DynamoDB TTL: it expires a week after its week ends (at most about
+two weeks). Markers are not removed by player or tenant erasure; the TTL bounds them instead,
+and a natural key of an erased player matches nothing once the player row is gone.
+
 ## Tenant isolation
 
 Each union's data is partitioned under `TENANT#<t>#` and access is gated by the caller's

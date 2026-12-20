@@ -87,12 +87,17 @@ Names are whitespace-collapsed and capped at 60 characters.
 
 ```
 201 → { ok: true }                                  plain registration (or review raised)
-201 → { ok: true, clearance: { fromClubName } }     a clearance was opened
+201 → { ok: true, clearanceRequired: true }        a clearance was opened
 400 → missing fields / identity / guardian / ID document / unknown team, club or position
 404 → invalid registration link / club not found
 409 → already registered or a transfer is already in progress
 429 → rate limited
 ```
+
+A clearance outcome **never names the previous club** (security plan Task 2.2): the lookup
+found it by ID number, so naming it would tell an anonymous caller where that ID is registered.
+The page says a clearance is needed and that the previous club and the union office have been
+asked. The club's name reaches the registering club only after the source club accepts.
 
 The `409` is deliberately one message for every conflict, so an anonymous caller can't use the
 route to learn whether an ID is registered or mid-transfer. Three hourly caps stack on it:
@@ -147,8 +152,9 @@ otherwise.
 ```
 
 `outcome` is `created`, `review-opened` or `clearance-opened`. On `clearance-opened` the
-response adds `clearance: { id, fromClubId, fromClubName }` and the row is
-`clearance-pending`. The ID document is attached afterwards through
+response adds `clearance` and the row is `clearance-pending`. For an admin it is
+`{ id, fromClubId, fromClubName }`; for a rep it is `{ id }` only, and `lastClub` is left out of
+the player too, until the source club accepts (security plan Task 2.2). The ID document is attached afterwards through
 `POST /clubs/:id/players/:nk/id-doc/upload-url`.
 
 ### Bulk routes: quick-add and spreadsheet
@@ -172,7 +178,7 @@ request; each gets its own result:
       "sheet": "Players", // roster commit only
       "outcome": "created", // | clearance-opened | clearance-already-open | skipped-duplicate | error
       "naturalKey": "…",
-      "fromClubName": "…", // clearance-opened
+      "fromClubName": "…", // clearance-opened, admin callers only
       "error": "…", // error
     },
   ],
