@@ -16,6 +16,8 @@ example with its own zod schema (drift fails CI).
     - `pathAndQuery` is the request path + `?` + query string exactly as sent (no host). Empty body ⇒ empty string.
   - Reject if |now − timestamp| > 300 000 ms (401) or signature mismatch (401, constant-time compare).
 - `tenant` is the smart club tenant slug (e.g. `dolphins`).
+- **Sync auth v2 (§10, 2026-12-20): per-tenant keys + a signed nonce.** The single shared secret
+  above is now the LEGACY path, kept working (counted and warned) until a stored switch refuses it.
 
 ## Refs (shared ids)
 - Fixture: `smartclub:<t>:fixture:<seriesId>:<fixtureId>`, or for knockouts generated from a recipe
@@ -1063,6 +1065,83 @@ Body (`tenant` and `idempotencyKey` only; anything else is 400 `BAD_REQUEST`):
   was used for ANOTHER fixture or tenant (a key spent before that was recorded is not detected, as the
   POST); 404 `FIXTURE_NOT_FOUND` when no correction committed under the key and the tenant / fixture
   ref is unknown (as GET); 400 `BAD_REQUEST` (malformed body or ref).
+
+## 10. Sync auth v2 — per-tenant keys, nonce, mass-removal alarm (contract v1.10, 2026-12-20)
+
+Additive to every §1–9 endpoint; the payloads are unchanged. Why: one global secret was every
+tenant's door (`erase` included) — a leak of it was a leak of all of them. A tenant key is bound to
+its tenants and scopes, so a leak is contained to that grant.
+
+### 10.1 Keys
+- Each tenant (or pairing) gets a key: `kid` → `{ secret, tenants, scopes }`.
+  - `kid`: `/^[a-z0-9][a-z0-9._-]{2,63}$/` (convention `sc-<tenant>-<n>`).
+  - `tenants`: the smart club tenant slugs the key may act for. A request's tenant is where its
+    handler reads it — the `tenant` query on a GET, the body's `tenant` on a POST. Every
+    `smartclub:` ref anywhere in the body must name that same tenant. (Medicoach maps a tenant to
+    its institutions through the tenant's mapped teams, so a key can never reach an institution
+    its tenants have no mapped side in.)
+  - `scopes` ⊂ `push`, `remove`, `erase`, `read-live`:
+    | scope | requests |
+    |---|---|
+    | `read-live` | every GET (`/changes`, `/live`, scorecards, `/import/connection-summary`, the §9 GET) and the read-only `POST /import/check-refs` |
+    | `push` | `POST /schedule`, `POST /fixture-squad`, the §9 POSTs, and a `/players` entry with `op: "upsert"` |
+    | `remove` | a `/players` entry with `op: "remove"` |
+    | `erase` | a `/players` entry with `op: "erase"` — deliberately its own scope (POPIA, irreversible) |
+    A `/players` batch needs every scope its entries use.
+- Medicoach: one linked SST secret, `SmartClubSyncKeyring` (JSON
+  `{"keys":[{"kid","secret","tenants","scopes"}]}`); `secret` is `current` or `current,next`
+  during a rotation (both verify: set `old,new` → smart club switches → set `new`). Smart club: SST
+  secret `MedicoachSyncKeys`, `{"<tenant>": {"kid", "secret"}}`. The two `secret`s are equal per kid.
+- Medicoach parses fail-closed: an invalid entry, a secret under 32 characters, an unknown scope
+  or a duplicated `kid` is dropped (that kid then gets 401) and reported to Sentry.
+
+### 10.2 Signing (keyed)
+- Extra headers: `X-Sync-Key-Id: <kid>` and `X-Sync-Nonce: <nonce>` (`/^[A-Za-z0-9_-]{22,128}$/`;
+  the sender uses 24 random bytes, base64url, a FRESH one per request — every retry included).
+- Signed string: `v2.${kid}.${nonce}.${timestamp}.${METHOD}.${pathAndQuery}.${rawBody}`;
+  `X-Sync-Signature: sha256=<lowercase hex HMAC-SHA256(key secret, that string)>`. Kid and nonce
+  are inside the MAC, so neither can be swapped on a captured request.
+- Known-answer vector (pinned in both repos): kid `sc-test-1`, nonce `AAAAAAAAAAAAAAAAAAAAAAAA`,
+  timestamp `1700000000000`, `GET /integrations/smartclub/changes?tenant=t1`, empty body,
+  secret `k1` ⇒ `6ef5bcc7cdbf73a9e18fc5ea771e8b92a8d9f50aa91f1f4e3960d8423926a200`.
+- Smart club signs with the tenant's key when one is configured, otherwise legacy (§10.3).
+
+### 10.3 Answers
+| case | answer |
+|---|---|
+| unknown / malformed `kid`, missing or malformed nonce, bad timestamp, bad signature | 401 `UNAUTHORIZED` |
+| nonce seen in the last 10 minutes (a replay) | 401 `UNAUTHORIZED` |
+| verified key, tenant not bound / absent / a foreign ref in the body | 403 `SYNC_KEY_TENANT_FORBIDDEN` |
+| verified key, missing scope | 403 `SYNC_KEY_SCOPE_FORBIDDEN` |
+| nonce store unavailable | 503 `SYNC_UNAVAILABLE` (retry later with a NEW nonce) |
+| no key and no legacy secret on the stage | 503 `SYNC_DISABLED` (unchanged) |
+A 403 is a configuration error on one side: do not hot-retry it. A 403 does not consume the
+nonce, and the replay check runs only after the signature verifies, so an unauthenticated caller
+can never burn a nonce.
+
+**Legacy (no `X-Sync-Key-Id`)**: the v1 string with the global secret, exactly as before. Every
+legacy call is logged (`smartclub_sync_legacy_call`) and Sentry-warned (sampled). A legacy call is
+one-time too: its signature is remembered for 10 minutes, so a byte-identical re-send is 401 —
+every retry must be re-signed with a fresh timestamp. Legacy is refused (401) once the stored
+switch is on: SystemConfig `smartclub-sync-legacy-auth` = `{"refuse": true}` (absent / anything
+else = allowed; a read error keeps it allowed and is reported). Flip it only when no legacy call
+has been logged for a full sync cycle on that stage.
+
+The replay marker (`SmartClubSyncNonceEntity`, TTL 601 s) keys on `sha256(nonce)` per kid, or
+`sha256(signature)` for a legacy call — never a raw request value.
+
+### 10.4 Mass-removal alarm (extends §4 removal guards)
+The §4 breaker HOLDS upsert/remove removals but exempts `erase`. A second, never-blocking tripwire
+now watches every applied `/players` call: more than **10** players taken off mapped sides
+(removals and erasures together), or more than **30 %** of any one side's live roster ⇒ Sentry
+`smartclub-sync-mass-removal` (level `error`, tags tenant, team ids only) + a
+`smartclub_player_mass_removal` CloudWatch line. Dry runs never alarm. The result is unchanged.
+
+### 10.5 Versioning
+Additive within contract v1 (`version: 1` stays on every payload). A v2-capable sender talks to an
+older medicoach only on the legacy path (an older medicoach ignores `X-Sync-Key-Id` and verifies
+the v1 string, so a keyed request would 401): configure `MedicoachSyncKeys` only AFTER medicoach's
+API carrying §10 is live on that stage.
 
 ## WhatsApp status forwarding (medicoach → smart club)
 
