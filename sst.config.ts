@@ -303,6 +303,9 @@ export default $config({
     // MedicoachSyncSecret (which stays the dry-run switch). A malformed value or entry is logged
     // loudly and that tenant (or every tenant, for bad JSON) falls back to legacy v1:
     //   sst secret set MedicoachSyncKeys '{"<tenant>":{"kid":"<kid>","secret":"<hex>"}}' --stage <stage>
+    // Each secret: ≥ 32 characters once trimmed, no comma (as medicoach requires). Exposure: the
+    // value also reaches both functions as the plain env var MEDICOACH_SYNC_KEYS, so a read of
+    // either function's configuration reads EVERY tenant's key (docs/runbooks/medicoach-sync-keys.md).
     const medicoachSyncKeys = new sst.Secret('MedicoachSyncKeys', '');
     // Captain's-report submit-once link HMAC key (ADR 0016, Slice 2). Defaulted to '' like
     // CandidateHandleSecret; env.ts:captainsReportLinkSecret() FAILS CLOSED on empty off-local,

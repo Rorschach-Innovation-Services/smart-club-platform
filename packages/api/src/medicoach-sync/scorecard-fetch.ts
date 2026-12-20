@@ -274,7 +274,9 @@ export async function fetchAndStoreScorecard(
       return 'not-found';
     }
     if (!res.ok) {
-      log(`[medicoach-sync] ${where}: ${await medicoachHttpErrorMessage(res)} — will retry`);
+      log(
+        `[medicoach-sync] ${where}: ${await medicoachHttpErrorMessage(res, tenant)} — will retry`,
+      );
       return 'error';
     }
     const body: unknown = await res.json().catch(() => undefined);

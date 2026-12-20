@@ -33,6 +33,7 @@ import {
   PlayerPushResponseSchema,
   parseTeamRef,
   medicoachHttpErrorMessage,
+  parseMedicoachHttpError,
   signRequest,
   type PlayerPushEntry,
   type PlayerPushResponse,
@@ -319,7 +320,7 @@ export async function postPlayerBatch(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res));
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();
@@ -385,6 +386,24 @@ function reviewSubject(snap: PlayerSyncSnapshot, nk: string, intent: SyncIntent 
     dob: p?.dob ?? null,
     clubName: p ? (snap.clubsById.get(p.clubId)?.name ?? null) : null,
   };
+}
+
+/** Batch order: an owed erasure first (POPIA), then removals, then upserts. */
+const PUSH_OP_ORDER: ReadonlyArray<PlayerPushEntry['op']> = ['erase', 'remove', 'upsert'];
+
+/**
+ * Whether a failed player batch means later batches would fail the same way, so the flush must
+ * not send them (each would carry personal data to a request medicoach will refuse):
+ * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
+ * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only this batch's operation;
+ * - null: anything else (a timeout, a 5xx), where the next batch may well get through.
+ */
+export function flushStopFor(message: string): 'all' | 'op' | null {
+  const http = parseMedicoachHttpError(message);
+  if (!http) return null;
+  if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
+  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
+  return null;
 }
 
 /**
@@ -482,8 +501,25 @@ export async function flushPlayerOutbox(
 
   let requestError: string | undefined;
   const batchSize = playerPushBatchSize();
-  for (let i = 0; i < sendable.length; i += batchSize) {
-    const batch = sendable.slice(i, i + batchSize);
+  // One operation per batch (contract §10): medicoach checks a key's scopes for the WHOLE
+  // request, so a key without `erase` refuses any batch carrying one erase. Mixed batches would
+  // let one undeliverable erase sink the upserts and removes beside it, every run.
+  const batches: Array<{ op: PlayerPushEntry['op']; items: typeof sendable }> = [];
+  for (const op of PUSH_OP_ORDER) {
+    const group = sendable.filter((b) => b.entry.op === op);
+    for (let i = 0; i < group.length; i += batchSize)
+      batches.push({ op, items: group.slice(i, i + batchSize) });
+  }
+  // A refusal that every later batch would meet too: `all` (the key, or our signature) or one
+  // operation (a missing scope). Those rows stay queued with the reason; nothing more is sent.
+  let refusedAll: string | null = null;
+  const refusedOps = new Map<PlayerPushEntry['op'], string>();
+  for (const { op, items: batch } of batches) {
+    const refused = refusedAll ?? refusedOps.get(op);
+    if (refused) {
+      for (const b of batch) await failRow(b.row, refused, true);
+      continue;
+    }
     counts.sent += batch.length;
     let results: Map<string, PlayerPushResponse['results'][number]>;
     try {
@@ -498,6 +534,11 @@ export async function flushPlayerOutbox(
       log(`[medicoach-sync] ${tenant}: player push failed — ${message}`);
       requestError ??= message;
       for (const b of batch) await failRow(b.row, message, true);
+      const stop = flushStopFor(message);
+      if (stop === 'all') {
+        refusedAll = message;
+        log(`[medicoach-sync] ${tenant}: player push stopped for this run — ${message}`);
+      } else if (stop === 'op') refusedOps.set(op, message);
       continue;
     }
     for (const { row, entry, intent } of batch) {

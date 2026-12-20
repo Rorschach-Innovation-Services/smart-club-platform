@@ -131,7 +131,7 @@ async function checkRefs(
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
   if (res.status === 404) throw new Error('medicoach has no check-refs endpoint yet (HTTP 404)');
-  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res));
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();
