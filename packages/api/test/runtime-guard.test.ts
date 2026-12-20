@@ -38,6 +38,23 @@ describe('assertNoLocalAuthOutsideLocal', () => {
       /prod stage/,
     );
   });
+  test('refuses LOCAL_AUTH when the only stage signal is SST_RESOURCE_App (sst shell child)', () => {
+    // `sst shell --stage prod -- tsx <script>` need not export SST_STAGE; the linked-resource
+    // blob still names the stage, and sstStage() (env.ts) reads it there.
+    const app = JSON.stringify({ name: 'smart-club', stage: 'prod' });
+    assert.throws(
+      () => assertNoLocalAuthOutsideLocal(env({ SST_RESOURCE_App: app, LOCAL_AUTH: '1' })),
+      /prod stage/,
+    );
+    const dev = JSON.stringify({ name: 'smart-club', stage: 'dev' });
+    assert.doesNotThrow(() =>
+      assertNoLocalAuthOutsideLocal(env({ SST_RESOURCE_App: dev, LOCAL_AUTH: '1' })),
+    );
+    assert.doesNotThrow(
+      () => assertNoLocalAuthOutsideLocal(env({ SST_RESOURCE_App: '{not json', LOCAL_AUTH: '1' })),
+      'an unreadable blob names no stage',
+    );
+  });
   test('refuses any non-empty LOCAL_AUTH value, not just "1"', () => {
     assert.throws(() => assertNoLocalAuthOutsideLocal(env({ STAGE: 'prod', LOCAL_AUTH: 'true' })));
   });
@@ -120,6 +137,15 @@ describe('the API module refuses to start (Lambda init)', () => {
   });
   test('STAGE=prod with LOCAL_AUTH=1 throws at load', () => {
     const r = loadApi({ STAGE: 'prod', LOCAL_AUTH: '1' });
+    assert.notEqual(r.status, 0);
+    assert.doesNotMatch(r.stdout, /API_LOADED/);
+    assert.match(r.stderr, /Refusing to start: LOCAL_AUTH is set on the prod stage/);
+  });
+  test('a script under `sst shell --stage prod` (SST_RESOURCE_App only) with LOCAL_AUTH throws at load', () => {
+    const r = loadApi({
+      SST_RESOURCE_App: JSON.stringify({ name: 'smart-club', stage: 'prod' }),
+      LOCAL_AUTH: '1',
+    });
     assert.notEqual(r.status, 0);
     assert.doesNotMatch(r.stdout, /API_LOADED/);
     assert.match(r.stderr, /Refusing to start: LOCAL_AUTH is set on the prod stage/);
