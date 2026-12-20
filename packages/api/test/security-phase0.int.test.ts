@@ -24,9 +24,7 @@ const T = 'dolphins';
 const devAuth = (sub: string, email: string, memberships: unknown) =>
   Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
 const ADMIN = devAuth('sub-admin', 'admin@test', [{ tenantId: T, role: 'admin', clubIds: [] }]);
-const REP_A = devAuth('sub-rep-a', 'rep@test', [
-  { tenantId: T, role: 'rep', clubIds: ['club-a'] },
-]);
+const REP_A = devAuth('sub-rep-a', 'rep@test', [{ tenantId: T, role: 'rep', clubIds: ['club-a'] }]);
 
 const call = (method: string, path: string, auth: string, body?: unknown) =>
   app.request(path, {
