@@ -110,7 +110,9 @@ request carried.
 Controls:
 
 - **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
-  Sentry attaches no IP address, cookies or user identity to events.
+  Sentry attaches no IP address, cookies or user identity to events. That setting does not
+  remove a user an app sets itself, so the SPA sets none (only the union and role tags) and its
+  `beforeSend` drops any `user` an event carries (`minimiseEvent` in `src/sentry.ts`).
 - **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
   in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
   the dev identity header is dropped. Request bodies are never captured.
