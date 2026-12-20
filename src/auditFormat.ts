@@ -277,6 +277,8 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   // Reads of personal information (kind: 'read')
   'clubs.read': 'Viewed the club list',
   'club.players.read': 'Viewed the club roster',
+  'player.read': "Viewed a player's details",
+  'club.players.export.read': "Exported a club's players",
   'player.id-doc.view': "Viewed a player's ID document",
   'clearance.certificate.view': 'Viewed a clearance certificate',
   'club.doc.view': 'Viewed a club document',

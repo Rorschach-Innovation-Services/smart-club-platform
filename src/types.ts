@@ -1087,6 +1087,43 @@ export interface PlayerRegistration {
 }
 
 /**
+ * One row of `GET /clubs/:id/players` (security plan Task 2.2): the LIST projection. It never
+ * carries the ID number, date of birth, contacts, address, guardian, race, ID-document keys or the
+ * previous club; open the player (`getPlayer`) for those. `hasIdDoc` and `hasContact` stand in for
+ * what the list used to infer from them. Keep in step with packages/api/src/player-projection.ts.
+ */
+export type PlayerListRow = Pick<
+  PlayerRegistration,
+  | 'naturalKey'
+  | 'clubId'
+  | 'firstName'
+  | 'lastName'
+  | 'team'
+  | 'status'
+  | 'gender'
+  | 'district'
+  | 'nationality'
+  | 'isMinor'
+  | 'battingHand'
+  | 'bowlingHand'
+  | 'battingType'
+  | 'bowlerType'
+  | 'isAllRounder'
+  | 'isWk'
+  | 'position'
+  | 'veteransClub'
+  | 'veteransClubId'
+  | 'registeredVia'
+  | 'createdAt'
+  | 'version'
+> & {
+  hasIdDoc: boolean;
+  hasContact: boolean;
+  /** A minimal source-club stand-in row (see the API's PlayerRegistration.placeholder). */
+  placeholder?: true;
+};
+
+/**
  * A veterans second-club affiliation record (stored under the veterans club). Written only
  * while the primary player row is `active` (write-on-activation). `naturalKey` is the player's
  * ID number (PII) — the affiliates GET returns {@link VeteransAffiliatePublic} without it.
@@ -1278,6 +1315,22 @@ export interface PlayerClearance {
   certificateDeclined?: boolean;
   version: number;
 }
+
+/**
+ * A destination club's view of a clearance it is waiting on (`outbound` of
+ * `GET /clubs/:id/clearances`, rep callers). Until the source club or the union office accepts,
+ * it carries none of the source roster's details (security plan Task 2.2): no ID number or team;
+ * no name for a rep-initiated request (`idNumberTail` instead); no source club for a
+ * registration-origin one. `redacted` marks a row cut down this way. Accepted rows are whole.
+ */
+export type OutboundClearance = Omit<
+  PlayerClearance,
+  'playerName' | 'idNumber' | 'team' | 'fromClubId' | 'fromClubName' | 'note'
+> &
+  Partial<Pick<PlayerClearance, 'playerName' | 'fromClubId' | 'fromClubName' | 'note'>> & {
+    redacted?: true;
+    idNumberTail?: string;
+  };
 
 export interface ClearanceCertificateMeta {
   serial: string;

@@ -40,6 +40,8 @@ import type {
   UserProfile,
   Club,
   PlayerRegistration,
+  PlayerListRow,
+  OutboundClearance,
   PlayerClearance,
   VeteransAffiliatePublic,
   VeteransRequestPublic,
@@ -457,8 +459,16 @@ export const sendClubFixtures = (
 // in the portal (registerPlayer / the quick-add batch / the spreadsheet upload below). Every
 // chair path runs through the same clearance-aware core as the public link, so a player
 // already registered at another club opens a clearance rather than a silent duplicate.
-export const getPlayers = (clubId: string) =>
-  request<PlayerRegistration[]>(`/clubs/${clubId}/players`);
+// The LIST projection only (no ID number, date of birth, contacts, address or guardian).
+export const getPlayers = (clubId: string) => request<PlayerListRow[]>(`/clubs/${clubId}/players`);
+// One player's full record: tenant admins, or a rep of the player's own club. While a transfer
+// into the club is pending, a rep's copy leaves out `lastClub` (where the player is coming from).
+export const getPlayer = (clubId: string, naturalKey: string) =>
+  request<PlayerRegistration>(`/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}`);
+// Admin register export: one club's FULL player rows. Audited, and capped per admin per day
+// (429 `export-daily-limit`).
+export const exportClubPlayers = (clubId: string) =>
+  request<PlayerRegistration[]>(`/admin/clubs/${encodeURIComponent(clubId)}/players/export`);
 
 /**
  * What a chair registration did. `created` — on the roster, active. `clearance-opened` — on the
@@ -469,7 +479,8 @@ export const getPlayers = (clubId: string) =>
 export type ChairRegisterOutcome = 'created' | 'clearance-opened' | 'review-opened';
 export type RegisterPlayerResponse = PlayerRegistration & {
   outcome: ChairRegisterOutcome;
-  clearance?: { id: string; fromClubId: string; fromClubName: string };
+  /** `fromClubId` / `fromClubName` reach admins only: a rep learns the club once it accepts. */
+  clearance?: { id: string; fromClubId?: string; fromClubName?: string };
   /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
   possibleExistingAt?: string[];
 };
@@ -505,6 +516,7 @@ export interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
+  /** Admin callers only: a rep learns the source club once it accepts the clearance. */
   fromClubName?: string;
   /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
   possibleExistingAt?: string[];
@@ -682,12 +694,14 @@ export const withdrawVeteransRequest = (vetsClubId: string, rid: string, body: u
 // Returns { incoming, outbound } for a club: incoming = it must action (source),
 // outbound = players moving to it (destination).
 export const getClearances = (clubId: string) =>
-  request<{ incoming: PlayerClearance[]; outbound: PlayerClearance[] }>(
+  request<{ incoming: PlayerClearance[]; outbound: OutboundClearance[] }>(
     `/clubs/${clubId}/clearances`,
   );
-// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }.
+// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }. The answer
+// is only `{ status: 'requested' }`: nothing about the matched player comes back. A rep may file
+// 20 a day (429 `clearance-daily-limit`).
 export const createClearance = (toClubId: string, body: unknown) =>
-  request<PlayerClearance>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
+  request<{ status: 'requested' }>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
 export const patchClearance = (fromClubId: string, clearanceId: string, body: unknown) =>
   request<PlayerClearance>(`/clubs/${fromClubId}/clearances/${clearanceId}`, {
     method: 'PATCH',
@@ -2051,7 +2065,8 @@ export const submitRegistration = (
 ) =>
   request<{
     ok: boolean;
-    clearance?: { fromClubName: string };
+    /** A clearance was opened. The server never names the club it comes from. */
+    clearanceRequired?: boolean;
   }>(`/register/${clubId}`, {
     method: 'POST',
     auth: false,

@@ -65,6 +65,15 @@ export const qk = {
   tenantConfig: () => ['tenant-config', t()],
   users: () => ['users', t()],
   players: (clubId: string) => ['players', t(), clubId],
+  // One player's full record (GET /clubs/:id/players/:nk). Under the roster's key, so every
+  // invalidate(qk.players(clubId)) after a change refreshes an open detail too.
+  playerDetail: (clubId: string, naturalKey: string) => [
+    'players',
+    t(),
+    clubId,
+    'detail',
+    naturalKey,
+  ],
   // Prefix of every club's roster query — invalidates them all at once (tenant-wide erasure).
   playersAll: () => ['players', t()],
   clearances: (clubId: string) => ['clearances', t(), clubId],
