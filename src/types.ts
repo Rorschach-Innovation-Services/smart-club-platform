@@ -1323,11 +1323,17 @@ export interface PlayerClearance {
  * no name for a rep-initiated request (`idNumberTail` instead); no source club for a
  * registration-origin one. `redacted` marks a row cut down this way. Accepted rows are whole.
  */
-export type OutboundClearance = Omit<
-  PlayerClearance,
-  'playerName' | 'idNumber' | 'team' | 'fromClubId' | 'fromClubName' | 'note'
-> &
-  Partial<Pick<PlayerClearance, 'playerName' | 'fromClubId' | 'fromClubName' | 'note'>> & {
+/**
+ * A clearance in a club's `outbound` list (it is the destination). Until the source club accepts,
+ * the API sends an allowlisted view (`redacted: true`): the request, the destination, dates,
+ * status, origin and reject outcome, plus the typed name (registration-origin) or the chosen source
+ * club and the ID's last four digits (rep-initiated). Notes and reasons arrive once accepted.
+ */
+export type OutboundClearance = Partial<PlayerClearance> &
+  Pick<
+    PlayerClearance,
+    'id' | 'playerNaturalKey' | 'toClubId' | 'toClubName' | 'requestedAt' | 'status'
+  > & {
     redacted?: true;
     idNumberTail?: string;
   };

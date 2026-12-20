@@ -481,8 +481,10 @@ export type RegisterPlayerResponse = PlayerRegistration & {
   outcome: ChairRegisterOutcome;
   /** `fromClubId` / `fromClubName` reach admins only: a rep learns the club once it accepts. */
   clearance?: { id: string; fromClubId?: string; fromClubName?: string };
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
 };
 export const registerPlayer = (clubId: string, body: Record<string, unknown>) =>
   request<RegisterPlayerResponse>(`/clubs/${clubId}/players`, { method: 'POST', body });
@@ -518,8 +520,10 @@ export interface ChairBulkResult {
   naturalKey?: string;
   /** Admin callers only: a rep learns the source club once it accepts the clearance. */
   fromClubName?: string;
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when the server has one (full text stays in `error`). */
   errorShort?: string;
@@ -554,16 +558,18 @@ export type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → commit opens a clearance; 'clearance-pending' → a transfer is in flight. */
       status: string;
     }
   | {
       /** The same ID is rostered under an older record (a different key): commit would refuse. */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** Full chair-facing reason (tooltip); `messageShort` fits the review column. */
       message: string;
       messageShort: string;
