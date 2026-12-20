@@ -1,0 +1,57 @@
+# Dependency and secret scanning (security plan Task 6.2).
+#
+# Deliberately minimal: GitHub Actions jobs on this organisation may not start at all for
+# billing reasons, so nothing here is a merge gate and nothing depends on it. Everything it runs
+# also works by hand from the repo root:
+#   node scripts/check-xlsx-pin.mjs
+#   npm audit --omit=dev --audit-level=critical
+#   npm --prefix packages/api audit --omit=dev --audit-level=critical
+#   docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact
+#
+# `npm audit` fails the job on CRITICAL advisories only; highs are printed for review (the
+# 2026-12 baseline has open highs with no non-breaking fix, see ADR 0029). gitleaks runs as the
+# plain CLI image, not gitleaks-action, which needs a paid licence for organisation repos.
+name: security-scan
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 4 * * 1' # Mondays 04:17 UTC: new advisories against unchanged code
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: xlsx is pinned to a checksummed tarball
+        run: node scripts/check-xlsx-pin.mjs
+      - name: npm audit (SPA), report highs
+        run: npm audit --omit=dev --audit-level=high || true
+      - name: npm audit (SPA), fail on critical
+        run: npm audit --omit=dev --audit-level=critical
+      - name: npm audit (API), report highs
+        run: npm --prefix packages/api audit --omit=dev --audit-level=high || true
+      - name: npm audit (API), fail on critical
+        run: npm --prefix packages/api audit --omit=dev --audit-level=critical
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the whole history: a secret removed in a later commit is still leaked
+      - name: gitleaks
+        run: >-
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo"
+          ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact --no-banner
