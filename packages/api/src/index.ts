@@ -229,6 +229,9 @@ import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
 import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
 import { sourceIpOf, verifyTurnstile } from './turnstile.js';
+import { notePlayersRead } from './read-breadth.js';
+import { takeDailyAllowance } from './user-rate-limit.js';
+import { toOutboundClearance, toPlayerDetail, toPlayerListRow } from './player-projection.js';
 import {
   playerNaturalKey,
   resolvePlayerDob,
@@ -1625,7 +1628,10 @@ app.post('/register/:clubId', async (c) => {
         .bumpClubSourceCounter(resolved.tenant, lastClubId, now(), CLUB_SOURCE_PER_HOUR)
         .catch((err) => console.error('source-club counter bump failed', err));
     }
-    return c.json({ ok: true, clearance: { fromClubName: result.clearance.fromClubName } }, 201);
+    // "Clearance required", and nothing more (security plan Task 2.2): the club the lookup found
+    // this ID number at is never told to an anonymous link. The chair learns it once the source
+    // club accepts.
+    return c.json({ ok: true, clearanceRequired: true }, 201);
   }
   // Plain-active outcome (no clearance was opened): the player row is live on the joining
   // club's roster now, so materialize the veterans affiliation (write-on-activation).
@@ -3421,7 +3427,12 @@ app.delete('/clubs/:id', requireAdmin, async (c) => {
   return c.json({ ok: true, removed: { ...removed, users } });
 });
 
-/** List a club's player registrations (rep: own only; admin: any in tenant). */
+/**
+ * List a club's players (rep: own only; admin: any in tenant). The LIST projection only
+ * (player-projection.ts, security plan Task 2.2): name, team, status and the roster table's
+ * non-identifying fields. ID number, date of birth, contacts, address and guardian are on the
+ * detail route below; a bulk download goes through the admin export route.
+ */
 app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
@@ -3430,7 +3441,30 @@ app.get('/clubs/:id/players', async (c) => {
   const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
   // Read audit (ADR 0023): who read which club's players, and how many. No player values.
   safeAudit(() => auditSet({ counts: { players: players.length } }));
-  return c.json(players);
+  await notePlayersRead(c, players);
+  return c.json(players.map(toPlayerListRow));
+});
+
+/**
+ * One player's full record (security plan Task 2.2): the only route that returns a player's ID
+ * number, date of birth, contacts, address and guardian. Tenant admins, or a rep of the player's
+ * own club (assertClubAccess on the path club, and the row is read under that club). A canary
+ * player answers 404, like the list never shows one. A rep does not see where a mid-transfer
+ * player is coming from until the source club accepts (toPlayerDetail).
+ */
+app.get('/clubs/:id/players/:nk', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  const nk = c.req.param('nk');
+  assertClubAccess(ra, id);
+  // A read of a canary by key is the alarm (security plan 0.2); it then answers 404 like any
+  // unknown player.
+  await detectCanaryLookup('player-detail', [nk], { tenant: ra.tenant, actor: ra.sub });
+  const row = await repo.getPlayer(ra.tenant, id, nk);
+  const [player] = row ? await excludeCanaryPlayers([row]) : [];
+  if (!player) throw new HttpError(404, 'player not found');
+  await notePlayersRead(c, [player]);
+  return c.json(toPlayerDetail(player, ra.membership.role));
 });
 
 /**
@@ -3575,18 +3609,24 @@ app.post('/clubs/:id/players', async (c) => {
       console.warn('failed to write veterans affiliation', err);
     }
   }
+  // A rep is not told which club the cross-club lookup found this ID number at until that club
+  // accepts the clearance (security plan Task 2.2): the clearance carries only its id, and the
+  // row's `lastClub` is dropped while it is clearance-pending. Admins see both.
+  const isAdmin = ra.membership.role === 'admin';
   return c.json(
     {
-      ...player,
+      ...toPlayerDetail(player, ra.membership.role),
       outcome: result.outcome,
       ...(possibleExistingAt.length ? { possibleExistingAt } : {}),
       ...(result.outcome === 'clearance-opened'
         ? {
-            clearance: {
-              id: result.clearance.id,
-              fromClubId: result.clearance.fromClubId,
-              fromClubName: result.clearance.fromClubName,
-            },
+            clearance: isAdmin
+              ? {
+                  id: result.clearance.id,
+                  fromClubId: result.clearance.fromClubId,
+                  fromClubName: result.clearance.fromClubName,
+                }
+              : { id: result.clearance.id },
           }
         : {}),
     },
@@ -3632,7 +3672,7 @@ interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
-  /** The club the opened (or already-open) clearance comes from, when known. */
+  /** The club the opened clearance comes from. Admin callers only (security plan Task 2.2). */
   fromClubName?: string;
   /** Clubs where the same name + dob is registered under another identity (soft warning). */
   possibleExistingAt?: string[];
@@ -3726,7 +3766,8 @@ async function registerChairRows(
           ...base,
           outcome: 'clearance-opened',
           naturalKey,
-          fromClubName: r.clearance.fromClubName,
+          // Admins only: a rep learns the source club when it accepts (security plan Task 2.2).
+          ...(ra.membership.role === 'admin' ? { fromClubName: r.clearance.fromClubName } : {}),
           ...warnAt(r.player),
         });
       } else if (r.outcome === 'clearance-already-open') {
@@ -4550,6 +4591,8 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
   const rows = await repo.listPlayerFinderRows(ra.tenant, otherClubIds);
 
   const candidates: VeteransCandidate[] = [];
+  // The finder shows players at OTHER clubs: the read-breadth meter's out-of-scope tier.
+  const shown: Array<{ clubId: string; naturalKey: string }> = [];
   let truncated = false;
   for (const row of rows) {
     if (!repo.isActiveRow(row)) continue; // non-active roster row
@@ -4568,10 +4611,12 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
       primaryClubId: row.clubId,
       primaryClubName: clubNameById.get(row.clubId) ?? '',
     });
+    shown.push({ clubId: row.clubId, naturalKey: row.naturalKey });
   }
   console.log(
     `[veterans-finder] tenant=${ra.tenant} club=${id} rep=${ra.email} qlen=${q.length} results=${candidates.length}`,
   );
+  await notePlayersRead(c, shown);
   return c.json({ candidates, truncated });
 });
 
@@ -4763,6 +4808,12 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 // ── Player clearances (inter-club transfers) ──
 
 /**
+ * Clearance requests one person may file per day (security plan Task 2.2). A club files a few a
+ * season; twenty a day is far above that and far below an ID-number sweep.
+ */
+const CLEARANCE_REQUESTS_PER_DAY = 20;
+
+/**
  * Initiate a clearance request. The DESTINATION club initiates (it wants a player who
  * currently sits at another club). Because this is a deliberate cross-club write,
  * assertClubAccess(:id) alone is insufficient — it only proves the rep owns the path club.
@@ -4776,6 +4827,14 @@ app.post('/clubs/:id/clearances', async (c) => {
   // walks ID numbers and gets 404s still counts.
   emitMetric(METRICS.clearanceRequest);
   assertClubAccess(ra, toClubId);
+  // Per-person daily cap (security plan Task 2.2), taken before any lookup so a probe that walks
+  // ID numbers and gets 404s uses it up too. Fails open (user-rate-limit.ts).
+  if (!(await takeDailyAllowance(ra.sub, 'CLEARANCE', CLEARANCE_REQUESTS_PER_DAY)))
+    throw new HttpError(
+      429,
+      `You can request at most ${CLEARANCE_REQUESTS_PER_DAY} clearances a day. Try again tomorrow, or ask the union office.`,
+      { code: 'clearance-daily-limit' },
+    );
   const body = await c.req.json<{
     fromClubId?: string;
     playerNaturalKey?: string;
@@ -4858,7 +4917,10 @@ app.post('/clubs/:id/clearances', async (c) => {
   // degrades to the flag's default inside notifyClearanceOpened.
   const tenantConfig = await getTenantConfigCached(c, ra.tenant).catch(() => null);
   await notifyClearanceOpened(ra.tenant, tenantConfig, fromClub, clearance, ra.email);
-  return c.json(clearance, 201);
+  // Nothing about the matched player comes back (security plan Task 2.2): echoing the name, ID,
+  // team or club of the source roster row would make this an ID-number lookup. The source club
+  // sees the request in its own queue; the destination sees it, redacted, in its outbound list.
+  return c.json({ status: 'requested' as const }, 201);
 });
 
 /** A club's clearances: ones it must action (source) + ones moving to it (destination). */
@@ -4870,7 +4932,12 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
-  return c.json({ incoming, outbound });
+  // The destination's view of a transfer it is waiting on carries none of the source roster's
+  // details until the source club accepts (player-projection.ts). Admins see the whole row.
+  return c.json({
+    incoming,
+    outbound: ra.membership.role === 'admin' ? outbound : outbound.map(toOutboundClearance),
+  });
 });
 
 /**
@@ -18144,6 +18211,37 @@ app.post('/admin/export-log', async (c) => {
     erroredClubs: Number(erroredClubs) || 0,
   });
   return c.json({ ok: true });
+});
+
+/**
+ * Club-roster exports one admin may download per day (security plan Task 2.2). The register
+ * export asks for one club at a time, so a full export of a 50-club union is 50; this allows
+ * several full exports a day and stops a script draining the tenant on a loop.
+ */
+const PLAYER_EXPORT_CLUBS_PER_DAY = 300;
+
+/**
+ * The full player rows of one club, for the admin register's spreadsheet export (security plan
+ * Task 2.2). The roster LIST no longer carries ID numbers, dates of birth, contacts, addresses or
+ * guardians, so the export reads them here instead: admin-only (the /admin/* chain), canaries
+ * excluded (fail closed), audited as a read with counts only, metered by the read-breadth meter,
+ * and capped per admin per day (429 `export-daily-limit`).
+ */
+app.get('/admin/clubs/:id/players/export', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  if (!(await takeDailyAllowance(ra.sub, 'EXPORT', PLAYER_EXPORT_CLUBS_PER_DAY)))
+    throw new HttpError(
+      429,
+      'The daily export limit for your account has been reached. Try again tomorrow.',
+      { code: 'export-daily-limit' },
+    );
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  await notePlayersRead(c, players);
+  return c.json(players);
 });
 
 /**

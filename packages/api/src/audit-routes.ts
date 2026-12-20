@@ -125,6 +125,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   // issues the certificate records clearance.certificate.issue itself (a change, not a read).
   'GET /clubs': { action: 'clubs.read', ...read },
   'GET /clubs/:id/players': { action: 'club.players.read', entity: club(), ...read },
+  'GET /clubs/:id/players/:nk': {
+    action: 'player.read',
+    entity: player,
+    club: 'id',
+    ...read,
+  },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
@@ -538,6 +544,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
 
   // ── Admin: exports, erasure, clearances, doc requests, reviews, veterans ──
   'POST /admin/export-log': { skip: 'exports are out of scope (EXPORT# rows record them)' },
+  'GET /admin/clubs/:id/players/export': {
+    action: 'club.players.export.read',
+    entity: club(),
+    ...read,
+  },
   'DELETE /admin/players/:nk': {
     action: 'player.erase',
     bulk: true,
