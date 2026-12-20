@@ -3,6 +3,12 @@
  * - Lambda: explicit env vars set in sst.config.ts (TABLE_NAME, USER_POOL_ID).
  * - CLI under `sst shell`: SST injects `SST_RESOURCE_<Name>` as JSON.
  */
+import { assertNoLocalAuthOutsideLocal } from './runtime-guard.js';
+
+// LOCAL_AUTH swaps the link and handle secrets below for fixed, public dev values, so every
+// process that loads this module (API, crons, scripts under `sst shell`) refuses to start with
+// it on prod or on a Lambda. See runtime-guard.ts.
+assertNoLocalAuthOutsideLocal();
 
 export function fromSstResource(
   name: string,

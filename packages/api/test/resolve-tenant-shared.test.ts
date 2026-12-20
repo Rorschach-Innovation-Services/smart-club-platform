@@ -18,6 +18,8 @@ const DDB_PORT = await freePort(); // OS-assigned: unique across suites running 
 const TABLE = 'ResolveTenantSharedTest';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.STAGE = 'prod';
+// dynaliteEnv turns on the dev auth bypass; prod refuses to load with it (runtime-guard.ts).
+delete process.env.LOCAL_AUTH;
 process.env.WILDCARD_ENABLED = '1';
 process.env.SHARED_API_HOST = 'api.club.medicoach.co.za';
 process.env.WILDCARD_WEB_SUFFIX = '.club.medicoach.co.za';

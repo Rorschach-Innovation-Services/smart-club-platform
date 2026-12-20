@@ -20,6 +20,8 @@ const DDB_PORT = await freePort(); // OS-assigned: unique across suites running 
 const TABLE = 'ResolveTenantTest';
 dynaliteEnv(DDB_PORT, TABLE);
 process.env.STAGE = 'prod';
+// dynaliteEnv turns on the dev auth bypass; prod refuses to load with it (runtime-guard.ts).
+delete process.env.LOCAL_AUTH;
 process.env.TENANT_HOST_MAP = JSON.stringify({
   'dolphinspipeline.medicoach.co.za': 'dolphins',
   'www.dolphinspipeline.medicoach.co.za': 'dolphins',

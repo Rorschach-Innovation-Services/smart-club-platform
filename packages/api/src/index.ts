@@ -12,6 +12,7 @@
  */
 import './instrument.js'; // MUST be first — inits Sentry before any client is built
 import { Sentry } from './instrument.js';
+import { assertApiRuntimeSafe } from './runtime-guard.js';
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
@@ -783,6 +784,10 @@ function assertDocMetaObjectKeys(
 const safeguardingMeta = normalizeDocMeta;
 const safeguardingValue = docMetaValue;
 
+// Fail the Lambda's init, not a request, when a dev-only trust path is switched on where it must
+// never be (LOCAL_AUTH on prod or a Lambda; no STAGE on a Lambda). See runtime-guard.ts.
+assertApiRuntimeSafe();
+
 const app = new Hono<HonoEnv>();
 
 // CORS trust (localhost, *.cloudfront.net, enumerated vanity hosts, and the wildcard
@@ -792,9 +797,15 @@ app.use(
   '*',
   cors({
     origin: (origin) => (origin && originAllowed(origin) ? origin : undefined),
-    // x-dev-auth is the local-dev identity header; harmless in cloud (the API only
-    // trusts it when LOCAL_AUTH=1 — see auth.ts), required for the offline stack.
-    allowHeaders: ['content-type', 'authorization', 'x-tenant', 'x-dev-auth'],
+    // x-dev-auth is the local-dev identity header, needed only by the offline stack (the API
+    // trusts it only when LOCAL_AUTH=1 — see auth.ts), so prod does not advertise it. x-tenant
+    // stays: the SPA sends it on every stage and prod simply ignores it. In AWS the API
+    // Gateway's own CORS config answers first (sst.config.ts, infra/security-headers.ts).
+    allowHeaders:
+      process.env.STAGE === 'prod'
+        ? ['content-type', 'authorization', 'x-tenant']
+        : ['content-type', 'authorization', 'x-tenant', 'x-dev-auth'],
+    maxAge: 3600,
   }),
 );
 
