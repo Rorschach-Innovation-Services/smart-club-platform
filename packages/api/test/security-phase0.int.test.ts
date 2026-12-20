@@ -2,7 +2,8 @@
  * Security plan Phase 0 (detection) through the REAL Hono app on an in-process dynalite:
  *
  * - Read audit (ADR 0023): `GET /clubs/:id/players` and admin `GET /clubs` write one `kind: 'read'`
- *   entry with counts and no player values; a refused read writes nothing; a sign-in writes a
+ *   entry with counts and no player values; so do the clearance, review, user and doc-request
+ *   lists; a refused read (403) by a member writes a `failed` read entry; a sign-in writes a
  *   `user.sign-in` entry per membership tenant (refreshes write none).
  * - Canaries (Task 0.2.3): a canary player never reaches the roster response; an unreadable canary
  *   config fails the roster read closed; a clearance or registration lookup of a canary identity
@@ -150,10 +151,70 @@ describe('read audit', () => {
       assert.ok(!text.includes(v), `entry must not hold ${v}`);
   });
 
-  test('a refused roster read (another club) writes no entry', async () => {
-    const before = await newest();
+  // Review of #40, item 4: a sweep of other clubs' rosters must leave a trace.
+  test('a refused roster read (another club) writes a failed read entry naming the club', async () => {
     assert.equal((await call('GET', '/clubs/club-b/players', REP_A)).status, 403);
+    const e = (await newest())!;
+    assert.equal(e.action, 'club.players.read');
+    assert.equal(e.kind, 'read');
+    assert.equal(e.status, 403);
+    assert.equal(e.outcome, 'failed');
+    assert.equal(e.actor.key, 'sub-rep-a');
+    assert.deepEqual(
+      e.targets.map((t) => [t.type, t.id]),
+      [['club', 'club-b']],
+    );
+    assert.equal(e.counts, undefined, 'a refusal records no counts');
+  });
+
+  test('an unauthenticated roster read writes no entry (no member to attribute it to)', async () => {
+    const before = await newest();
+    const res = await app.request('/clubs/club-b/players', { headers: { 'x-tenant': T } });
+    assert.equal(res.status, 401);
     assert.equal((await newest())?.id, before?.id);
+  });
+
+  test('a refused admin read (a rep on /admin/clearances) is recorded too', async () => {
+    assert.equal((await call('GET', '/admin/clearances', REP_A)).status, 403);
+    const e = (await newest())!;
+    assert.equal(e.action, 'clearances.read');
+    assert.equal(e.outcome, 'failed');
+    assert.equal(e.actor.key, 'sub-rep-a');
+  });
+
+  // Review of #40, item 3: bulk reads that return raw ID numbers are audited.
+  test('GET /admin/clearances and GET /clubs/:id/clearances write read entries with counts', async () => {
+    assert.equal((await call('GET', '/admin/clearances', ADMIN)).status, 200);
+    let e = (await newest())!;
+    assert.equal(e.action, 'clearances.read');
+    assert.equal(e.kind, 'read');
+    assert.equal(typeof e.counts?.clearances, 'number');
+    assert.equal((await call('GET', '/clubs/club-a/clearances', REP_A)).status, 200);
+    e = (await newest())!;
+    assert.equal(e.action, 'club.clearances.read');
+    assert.deepEqual(
+      e.targets.map((t) => [t.type, t.id]),
+      [['club', 'club-a']],
+    );
+    assert.deepEqual(Object.keys(e.counts ?? {}).sort(), ['incoming', 'outbound']);
+  });
+
+  test('the other personal-data GETs each write a read entry', async () => {
+    for (const [path, action] of [
+      ['/admin/registration-reviews', 'registration-reviews.read'],
+      ['/admin/users', 'users.read'],
+      ['/admin/doc-requests', 'doc-requests.read'],
+      ['/integrations/medicoach/player-reviews', 'medicoach.player-reviews.read'],
+      ['/integrations/medicoach/player-opt-outs', 'medicoach.player-opt-outs.read'],
+      // club-a is in no veterans series: a 403, which is recorded like any refused read.
+      ['/clubs/club-a/veterans-candidates?q=sip', 'club.veterans-candidates.read'],
+    ] as const) {
+      const res = await call('GET', path, path.startsWith('/clubs/') ? REP_A : ADMIN);
+      assert.ok(res.status < 500, `${path} answered ${res.status}`);
+      const e = (await newest())!;
+      assert.equal(e.action, action, path);
+      assert.equal(e.kind, 'read', path);
+    }
   });
 
   test('admin GET /clubs writes a clubs.read entry with the club count', async () => {
@@ -217,6 +278,20 @@ describe('canaries', () => {
     assert.deepEqual((await newest())?.counts, { players: 0 });
   });
 
+  // Review of #40, item 1: the read is reported BEFORE the canary is filtered out.
+  test('a roster read of a club holding a canary raises CanaryTouched (roster-read)', async () => {
+    assert.equal((await call('GET', '/clubs/club-b/players', ADMIN)).status, 200);
+    const touched = emf('CanaryTouched');
+    assert.equal(touched.length, 1);
+    assert.equal(touched[0].Where, 'roster-read');
+    assert.ok(!JSON.stringify(lines).includes(canaryNk), 'the natural key is never logged');
+  });
+
+  test('a roster read with no canary raises no alarm', async () => {
+    assert.equal((await call('GET', '/clubs/club-a/players', REP_A)).status, 200);
+    assert.equal(emf('CanaryTouched').length, 0);
+  });
+
   test('an unreadable canary config fails the roster read closed', async () => {
     canary.setCanaryLoaderForTests(async () => {
       throw new Error('ddb down');
@@ -275,6 +350,97 @@ describe('canaries', () => {
     });
     // Detection fails open: no throw, no alarm.
     assert.equal(await canary.detectCanaryLookup('test', [canaryNk]), false);
+  });
+});
+
+// Review of #40, item 4: the Lambda's own access line keeps the route without the raw path.
+describe('request log', () => {
+  let logged: string[] = [];
+  let rl: typeof import('../src/request-log.js');
+  before(async () => {
+    rl = await import('../src/request-log.js');
+  });
+  beforeEach(() => {
+    logged = [];
+    rl.setRequestLogSinkForTests((l) => logged.push(l));
+  });
+  after(() => rl.setRequestLogSinkForTests(null));
+  const only = () => {
+    assert.equal(logged.length, 1);
+    return JSON.parse(logged[0]) as Record<string, unknown>;
+  };
+
+  test('a refused probe logs the route pattern, the club id, the status and the sub', async () => {
+    await call('GET', '/clubs/club-b/players', REP_A);
+    const line = only();
+    assert.equal(line.msg, 'request');
+    assert.equal(line.method, 'GET');
+    assert.equal(line.route, '/clubs/:id/players');
+    assert.deepEqual(line.params, { id: 'club-b' });
+    assert.equal(line.status, 403);
+    assert.equal(line.sub, 'sub-rep-a');
+    assert.equal(line.tenant, T);
+    assert.equal(typeof line.requestId, 'string');
+    assert.ok(!logged[0].includes('rep@test'), 'no email');
+  });
+
+  test('a link token never reaches the line', async () => {
+    const token = 'tok-secret-abc.def';
+    await app.request(`/captains-report-link/${token}`, { headers: { 'x-tenant': T } });
+    const line = only();
+    assert.equal(line.route, '/captains-report-link/:token');
+    assert.equal(line.params, undefined);
+    assert.ok(!logged[0].includes(token));
+  });
+
+  test('requestLogLine drops token, natural-key and redacted params', () => {
+    const line = JSON.parse(
+      rl.requestLogLine({
+        method: 'POST',
+        pattern: '/clubs/:id/players/:nk/id-doc/view-url',
+        params: { id: 'c1', nk: 'abc123', reqToken: 'x', secret: 'y' },
+        redact: ['secret'],
+        status: 200,
+        requestId: 'r1',
+      }),
+    ) as Record<string, unknown>;
+    assert.deepEqual(line.params, { id: 'c1' });
+    assert.equal(line.sub, null);
+  });
+
+  test('an unmatched path logs no route and no path', async () => {
+    await app.request('/no-such-route/0805145800084', { headers: { 'x-tenant': T } });
+    const line = only();
+    assert.equal(line.route, null);
+    assert.ok(!logged[0].includes('0805145800084'));
+  });
+});
+
+// Review of #40, item 8: read entries can be kept out of the change feed.
+describe('audit feed kind filter', () => {
+  test('kind=change hides reads, kind=read keeps only them, anything else is 400', async () => {
+    await call('GET', '/clubs', ADMIN);
+    const feed = async (q: string) => {
+      const res = await call('GET', `/admin/audit${q}`, ADMIN);
+      assert.equal(res.status, 200);
+      return ((await res.json()) as { items: AuditEntry[] }).items;
+    };
+    const all = await feed('');
+    assert.ok(all.some((e) => e.kind === 'read'));
+    const changes = await feed('?kind=change');
+    assert.ok(changes.every((e) => e.kind !== 'read'));
+    const reads = await feed('?kind=read');
+    assert.ok(reads.length > 0 && reads.every((e) => e.kind === 'read'));
+    assert.equal((await call('GET', '/admin/audit?kind=views', ADMIN)).status, 400);
+
+    const club = async (q: string) =>
+      (
+        (await (await call('GET', `/admin/audit/entity/club/club-b${q}`, ADMIN)).json()) as {
+          items: AuditEntry[];
+        }
+      ).items;
+    assert.ok((await club('')).some((e) => e.kind === 'read'));
+    assert.ok((await club('?kind=change')).every((e) => e.kind !== 'read'));
   });
 });
 

@@ -15,6 +15,8 @@
  *
  * Where they go is the operator's call: the plan's design is a DECOY tenant + club created
  * through the operator portal like any other (so it looks real), then this CLI for its players.
+ * Put them in a decoy tenant, never a real club: a roster READ of a club holding a canary also
+ * raises `CanaryTouched`, so canaries in a real club alarm on every Players view of that club.
  * The script itself holds no tenant, club, name or number: every value comes from the flags or
  * is generated at run time.
  *

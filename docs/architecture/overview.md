@@ -45,7 +45,10 @@ authorizer and no stage or route throttling: the only rate limits are the applic
 counters on the public registration and upload routes (429). Gateway throttling is planned
 for Phase 2 of the security hardening plan. The access log records `$context.routeKey`
 (always `$default`), never the raw path, so link tokens in paths and `?t=` stay out of
-CloudWatch.
+CloudWatch. The API Lambda writes its own `request` line per request instead
+(`packages/api/src/request-log.ts`): the Hono route pattern, the path params that are plain
+record ids (never a token or a natural key), the status and the caller's Cognito sub, joined to
+the gateway line by `requestId`.
 
 ## Key properties
 

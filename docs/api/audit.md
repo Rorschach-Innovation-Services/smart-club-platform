@@ -131,9 +131,10 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
   plain refusal. Any other 4xx (a 409 conflict, say) closes the entry as `failed`, because it
   can follow a write the handler had already made; the handlers that know they wrote before a
   refusal (stage generate, an official's or a player's erase) record it explicitly too.
-- **Reads** (`kind: 'read'`, see "Reads" below): club rosters, the admin club list, document
-  views and sign-ins.
-- **Not recorded:** presign / parse / preview / clash-hint routes, other reads, the WhatsApp
+- **Reads** (`kind: 'read'`, see "Reads" below): club rosters, the admin club list, the bulk
+  personal-data lists, the chair roster parse, document views and sign-ins.
+- **Not recorded:** presign / parse (other than the chair roster parse) / preview / clash-hint
+  routes, other reads, the WhatsApp
   status webhook, `PATCH /me`, `POST /admin/export-log` (it has its own `EXPORT#` row). The
   full per-route list is `packages/api/src/audit-routes.ts`. Viewing a clearance certificate
   that was never issued issues it, and that view is recorded as `clearance.certificate.issue`
@@ -144,17 +145,26 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
 ## Reads (live)
 
 Reads of personal data leave an entry with `kind: 'read'` and `op: 'read'` / `'view'` targets.
-They are written only on 2xx (a refused read writes nothing) and carry no values: never the
-roster's names or ID numbers, never a document key or a signed URL.
+They are written on 2xx, and on a 403 or 404 for a signed-in member of the union (`outcome:
+'failed'`, no counts: a probe of another club's roster leaves a trace). They carry no values:
+never the roster's names or ID numbers, never a document key or a signed URL.
 
-| Action                       | Route                                                                                                      | Target / counts                                       |
-| ---------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `clubs.read`                 | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
-| `club.players.read`          | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
-| `player.id-doc.view`         | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
-| `clearance.certificate.view` | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
-| `club.doc.view`              | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |
-| `user.sign-in`               | Cognito pre-token generation (password, emailed code, new-password challenge, device; not refresh)         | no targets; one entry per union the person belongs to |
+| Action                                                            | Route                                                                                                      | Target / counts                                       |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `clubs.read`                                                      | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
+| `club.players.read`                                               | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
+| `club.clearances.read`                                            | `GET /clubs/:id/clearances`                                                                                | the club; `counts: { incoming, outbound }`            |
+| `club.veterans-candidates.read`                                   | `GET /clubs/:id/veterans-candidates`                                                                       | the club                                              |
+| `club.roster.parse.read`                                          | `POST /clubs/:id/roster/parse` (the chair spreadsheet check)                                               | the club; `counts: { rows, otherClubMatches }`        |
+| `clearances.read`                                                 | `GET /admin/clearances`                                                                                    | no targets; `counts: { clearances }`                  |
+| `registration-reviews.read`                                       | `GET /admin/registration-reviews`                                                                          | no targets                                            |
+| `users.read`                                                      | `GET /admin/users`                                                                                         | no targets                                            |
+| `doc-requests.read`                                               | `GET /admin/doc-requests`                                                                                  | no targets                                            |
+| `medicoach.player-reviews.read`, `medicoach.player-opt-outs.read` | `GET /integrations/medicoach/player-reviews`, `/player-opt-outs`                                           | no targets                                            |
+| `player.id-doc.view`                                              | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
+| `clearance.certificate.view`                                      | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
+| `club.doc.view`                                                   | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |
+| `user.sign-in`                                                    | Cognito pre-token generation (password, emailed code, new-password challenge, device; not refresh)         | no targets; one entry per union the person belongs to |
 
 A sign-in entry's actor is the person (`via: 'sign-in'`, their role in that union); an operator's
 lands in the platform partition (`visibility: 'operator'`). The write waits at most 1.5 s and
@@ -674,14 +684,15 @@ partition read is always the caller's own union (or the operator's `:slug`).
 
 ### Feed query parameters
 
-| Param    | Meaning                                                               |
-| -------- | --------------------------------------------------------------------- |
-| `from`   | ISO date or instant (`2026-11-01`, `2026-11-12T08:00:00Z`); inclusive |
-| `to`     | ISO date or instant; inclusive (a date covers the whole day)          |
-| `actor`  | an actor key (a sub, or `link:…`) or an email: that person's entries  |
-| `type`   | a target type: entries touching at least one record of that type      |
-| `cursor` | the `cursor` of the previous page                                     |
-| `limit`  | entries per page, 1–200 (default 50)                                  |
+| Param    | Meaning                                                                  |
+| -------- | ------------------------------------------------------------------------ |
+| `from`   | ISO date or instant (`2026-11-01`, `2026-11-12T08:00:00Z`); inclusive    |
+| `to`     | ISO date or instant; inclusive (a date covers the whole day)             |
+| `actor`  | an actor key (a sub, or `link:…`) or an email: that person's entries     |
+| `type`   | a target type: entries touching at least one record of that type         |
+| `kind`   | `change` (no read entries; the console's default) or `read` (only reads) |
+| `cursor` | the `cursor` of the previous page                                        |
+| `limit`  | entries per page, 1–200 (default 50)                                     |
 
 `actor` as an email (case-insensitive) is resolved through the union's team (the users Team &
 Access lists) to that member's sub. An email that matches no current member — someone since
@@ -689,7 +700,8 @@ removed — instead keeps the entries whose recorded actor email matches; those 
 short while a cursor remains (see Paging). On `GET /platform/audit` an email always filters
 by the recorded email.
 
-The entity route takes `cursor` and `limit`. Composite ids are URL-encoded (`s1%23f1` for
+The entity route takes `cursor`, `limit` and `kind`; there `kind` applies after the page is
+read, so a history page can come back short (or empty) while a cursor remains. Composite ids are URL-encoded (`s1%23f1` for
 series `s1`, fixture `f1`). A club's history (`…/audit/entity/club/:id`) reads the club's
 `C#<id>` pointers: every entry with the club as a target or a change `ref`, or naming it in a
 label or a `clubId` / `clubIds` (each `E#club#<id>` pointer is written together with a `C#`
@@ -701,12 +713,12 @@ entry's `at`, URL-encoded.
 
 `{ items: AuditEntry[], cursor?: string }`, newest first. The cursor is opaque; `cursor`
 absent means nothing older. Without a filter a page is one read of `limit` rows. With a
-filter that applies after the read (`type`, an `actor` email matched against the recorded
+filter that applies after the read (`type`, `kind`, an `actor` email matched against the recorded
 email, the visibility filter, or `from` / `to` together with an `actor` key), the request keeps
 reading until `limit` entries match or about 2,000 rows were read, and the cursor resumes
 right after the last row it looked at. So a filtered page can still be short (or empty) while a
 cursor remains — keep following it ("load more"). A cursor the API did not issue, a
-malformed `from` / `to`, or a `limit` below 1 is **400**. So is a cursor naming a month outside
+malformed `from` / `to`, a `kind` other than `change` / `read`, or a `limit` below 1 is **400**. So is a cursor naming a month outside
 the query's range (before the launch month, beyond next month, or not a month) or a position
 outside the query's own key range.
 

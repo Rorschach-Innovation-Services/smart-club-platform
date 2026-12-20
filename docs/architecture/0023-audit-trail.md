@@ -176,6 +176,12 @@ rows, TTL (2 years), masking and pointers as change entries; the registry decide
 - `GET /clubs/:id/players` (`club.players.read`, the club as target, `counts.players`) and
   the admin club list `GET /clubs` (`clubs.read`, `counts.clubs`, no targets). The roster
   itself (names, ID numbers) is never copied into the entry.
+- The other bulk reads of personal data: a club's and the union's clearances (raw ID numbers),
+  registration reviews, the team list, document requests, the Match Centre player reviews and
+  opt-outs, and the veterans candidate search.
+- The chair roster parse `POST /clubs/:id/roster/parse` (`club.roster.parse.read`,
+  `counts: { rows, otherClubMatches }`). It writes nothing, but it looks every uploaded ID
+  number up against every club and names the club each is at, so it is recorded like a read.
 - Every document view-URL issue: a player's ID document, a clearance certificate, a club
   document (console and operator portal), the admin certificate view.
 - Sign-ins: the Cognito pre-token-generation trigger writes `user.sign-in` (no targets) to
@@ -183,8 +189,14 @@ rows, TTL (2 years), masking and pointers as change entries; the registry decide
   refreshes are not sign-ins. The write is bounded (1.5 s) and never blocks a sign-in: a
   failure goes to Sentry and the log without the person's email.
 
-A refused read (4xx) writes nothing, as a refused change does. A read entry is one extra write
-on each audited GET; the roster GET is the only frequent one.
+A read refused with 403 or 404 for a signed-in member of the union IS recorded (`outcome:
+'failed'`, the status, the target the path named), so a sweep of other clubs' rosters leaves a
+trace. Other refusals (400, 401) write nothing. A read entry is one extra write on each audited
+request; the roster GET is the only frequent one.
+
+Read entries are kept out of the change feed: the feed and history routes take
+`kind=change` (the console's default) or `kind=read`. One admin Players view writes one
+read entry per club, so an unfiltered feed would bury the changes.
 
 The feed's person filter (`actor`) takes an actor key or an email. An email is resolved
 through the tenant's user markers (one GSI query, as Team & Access reads) to that member's sub,

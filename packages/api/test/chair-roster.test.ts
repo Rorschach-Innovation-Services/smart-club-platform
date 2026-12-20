@@ -359,6 +359,58 @@ describe('POST /clubs/:id/roster/parse', () => {
     assert.equal(xlsRes.status, 400);
     assert.match(((await xlsRes.json()) as { error: string }).error ?? '', /legacy \.xls/);
   });
+  // Review of #40, item 2: a parse is a bulk identity lookup, so it is metered, audited as a read
+  // and canary-checked. The response itself is unchanged.
+  test('a parse is metered (RosterParseRows), audited as a read and canary-checked', async () => {
+    const metrics = await import('../src/metrics.js');
+    const canary = await import('../src/canary.js');
+    const identity = await import('../src/player-identity.js');
+    const lines: string[] = [];
+    metrics.setMetricSinkForTests((l) => lines.push(l));
+    // ID_MOVING stands in for a canary identity (a stolen-data probe lands on one).
+    canary.setCanaryLoaderForTests(async () => ({
+      naturalKeys: [identity.playerNaturalKey({ idNumber: ID_MOVING })],
+    }));
+    try {
+      const res = await parseMultipart();
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as ParseResponse;
+      const rows = body.sheets.flatMap((s) => s.rows);
+      assert.ok(
+        rows.some((r) => r.idNumber === ID_MOVING),
+        'the canary row answers like any other row',
+      );
+      const records = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const parseRows = records.filter((r) => 'RosterParseRows' in r);
+      assert.equal(parseRows.length, 1);
+      assert.equal(parseRows[0].RosterParseRows, rows.length);
+      assert.equal(parseRows[0].Route, 'chair');
+      const touched = records.filter((r) => 'CanaryTouched' in r);
+      assert.equal(touched.length, 1);
+      assert.equal(touched[0].Where, 'roster-parse');
+
+      const e = (await repo.listAuditFeed(TENANT, { limit: 1, visibility: ['tenant', 'operator'] }))
+        .items[0];
+      assert.equal(e.action, 'club.roster.parse.read');
+      assert.equal(e.kind, 'read');
+      assert.equal(e.actor.key, 'rep-home');
+      assert.deepEqual(
+        e.targets.map((t) => [t.type, t.id]),
+        [['club', 'home']],
+      );
+      assert.deepEqual(e.counts, {
+        rows: rows.length,
+        otherClubMatches: rows.filter((r) => r.conflict && r.conflict.type !== 'in-club-duplicate')
+          .length,
+      });
+      const text = JSON.stringify(e);
+      for (const v of [ID_MOVING, ID_NEW, 'Mover', 'Source CC'])
+        assert.ok(!text.includes(v), `the entry must not hold ${v}`);
+    } finally {
+      metrics.setMetricSinkForTests(null);
+      canary.setCanaryLoaderForTests(null);
+    }
+  });
 });
 
 describe('POST /clubs/:id/roster/commit', () => {

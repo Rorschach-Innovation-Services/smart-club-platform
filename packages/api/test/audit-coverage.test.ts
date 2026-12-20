@@ -20,6 +20,20 @@ const routeKeys = new Set(
   app.routes.filter((r) => r.method !== 'ALL').map((r) => `${r.method} ${r.path}`),
 );
 
+/** The GETs that return personal information in bulk: each must write a read entry. */
+const PII_GET_READS = [
+  'GET /clubs',
+  'GET /clubs/:id/players',
+  'GET /clubs/:id/clearances',
+  'GET /clubs/:id/veterans-candidates',
+  'GET /admin/clearances',
+  'GET /admin/registration-reviews',
+  'GET /admin/users',
+  'GET /admin/doc-requests',
+  'GET /integrations/medicoach/player-reviews',
+  'GET /integrations/medicoach/player-opt-outs',
+] as const;
+
 test('every mutating route has a registry decision', () => {
   const missing = [...routeKeys].filter(
     (k) => MUTATING_METHODS.has(k.split(' ')[0]) && !(k in AUDIT_ROUTES),
@@ -80,7 +94,12 @@ test('the decisions the plan names explicitly', () => {
   skip('POST /admin/export-log');
   skip('PUT /local-uploads/local/*');
   for (const k of Object.keys(AUDIT_ROUTES))
-    if (/(upload-url|presign|\/parse|preview|clash-check|clash-hints)$/.test(k)) skip(k);
+    if (
+      /(upload-url|presign|\/parse|preview|clash-check|clash-hints)$/.test(k) &&
+      // The chair roster parse writes nothing but is a bulk ID lookup: an audited read.
+      k !== 'POST /clubs/:id/roster/parse'
+    )
+      skip(k);
 
   const bulk = (k: string) => {
     const s = AUDIT_ROUTES[k];
@@ -123,7 +142,9 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
   }
-  for (const k of ['GET /clubs/:id/players', 'GET /clubs']) {
+  // The personal-data reads (review of #40, item 3), plus the chair roster parse: a bulk ID
+  // lookup that writes nothing but names the club each ID number is registered at.
+  for (const k of [...PII_GET_READS, 'POST /clubs/:id/roster/parse']) {
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
   }
@@ -132,13 +153,13 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
     assert.ok(!isSkipped(s) && !s.bulk && !s.erases, `${k}: a read is neither bulk nor erasing`);
     assert.match(s.action, /\.(read|view)$/, `${k}: a read action ends in .read or .view`);
   }
-  // The other GETs that return players are still out of scope by design: only the listed ones.
+  // The audited GETs are exactly the listed ones: adding or dropping one is a reviewed change.
   assert.deepEqual(
     reads
       .map(([k]) => k)
       .filter((k) => k.startsWith('GET '))
       .sort(),
-    ['GET /clubs', 'GET /clubs/:id/players'],
+    [...PII_GET_READS].sort(),
   );
 });
 

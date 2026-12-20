@@ -9,8 +9,10 @@
  * Two duties:
  *
  * - **Detection.** No legitimate flow ever looks a canary up, so a registration or clearance
- *   lookup that resolves a canary natural key means someone is working from stolen data (an
- *   export, a backup) or probing ID numbers. {@link detectCanaryLookup} then raises
+ *   lookup, or a chair roster parse, that resolves a canary natural key means someone is working
+ *   from stolen data (an export, a backup) or probing ID numbers. A roster READ of a club holding
+ *   a canary is reported too (before the canary is filtered out): canaries belong in a DECOY
+ *   tenant no real member works in, so any such read is someone inside the decoy. {@link detectCanaryLookup} then raises
  *   `CanaryTouched`: an EMF metric (alarmed in `sst.config.ts`), a Sentry `fatal` event and one
  *   error log line. Detection fails OPEN: if the config cannot be read, the lookup carries on
  *   and the failure is reported.
@@ -143,7 +145,7 @@ export function reportCanaryTouch(where: string, ctx: CanaryTouchContext = {}): 
 }
 
 /**
- * A registration or clearance lookup resolved these natural keys: raise `CanaryTouched` once if
+ * A lookup (registration, clearance, roster parse) or a roster read resolved these natural keys: raise `CanaryTouched` once if
  * any is a canary. Returns whether one was. Fails OPEN (a config read failure is reported and the
  * lookup carries on, returning false). Never throws.
  */

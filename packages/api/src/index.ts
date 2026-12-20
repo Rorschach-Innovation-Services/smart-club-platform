@@ -3306,8 +3306,17 @@ app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
+  const listed = await repo.listPlayers(ra.tenant, id);
+  // Canary detection on read (review of #40, item 1): canaries live in a decoy tenant, so any
+  // read of a roster that holds one is someone working inside the decoy. Checked BEFORE the
+  // filter below, which would otherwise hide the touch. Fails open.
+  await detectCanaryLookup(
+    'roster-read',
+    listed.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   // Canary players never reach a roster screen (or an export built from it): fails closed.
-  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  const players = await excludeCanaryPlayers(listed);
   // Read audit (ADR 0023): who read which club's players, and how many. No player values.
   safeAudit(() => auditSet({ counts: { players: players.length } }));
   return c.json(players);
@@ -3930,6 +3939,18 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
   };
 
+  // Every parsed row is an identity looked up against every club (review of #40, item 2): meter
+  // the rows (RosterParseRows, alarmed in sst.config.ts), check them for canaries, and record a
+  // read entry with counts only. The response itself is unchanged.
+  const parsedPlayers = parsed.flatMap((p) => p.result?.rows.map((r) => r.player) ?? []);
+  emitMetric(METRICS.rosterParseRows, { Route: 'chair' }, parsedPlayers.length);
+  await detectCanaryLookup(
+    'roster-parse',
+    parsedPlayers.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
+  let conflicts = 0;
+
   const sheets = parsed.map(({ ws, result }) => {
     if (!result) {
       return {
@@ -3956,6 +3977,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       totalDataRows: result.totalDataRows,
       rows: result.rows.map((r) => {
         const conflict = conflictFor(r.player);
+        if (conflict && conflict.type !== 'in-club-duplicate') conflicts++;
         return {
           rowNumber: r.rowNumber,
           firstName: r.player.firstName,
@@ -3975,6 +3997,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     };
   });
 
+  safeAudit(() =>
+    auditSet({ counts: { rows: parsedPlayers.length, otherClubMatches: conflicts } }),
+  );
   return c.json(
     {
       parseable: true,
@@ -4750,6 +4775,8 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
+  // Read audit: clearance rows hold names and raw ID numbers. Counts only.
+  safeAudit(() => auditSet({ counts: { incoming: incoming.length, outbound: outbound.length } }));
   return c.json({ incoming, outbound });
 });
 
@@ -17966,6 +17993,7 @@ app.get('/admin/clearances', async (c) => {
     if (x.origin === 'registration') row.sourceRostered = !!probe;
     return row;
   });
+  safeAudit(() => auditSet({ counts: { clearances: view.length } }));
   return c.json(view);
 });
 
@@ -19184,7 +19212,13 @@ function auditQuery(c: Context<HonoEnv>) {
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1))
     throw new HttpError(400, 'limit must be a positive integer');
+  // `kind=change` hides read entries (the console's default), `kind=read` shows only them.
+  const kindRaw = q('kind');
+  if (kindRaw !== undefined && kindRaw !== 'read' && kindRaw !== 'change')
+    throw new HttpError(400, 'kind must be read or change');
+  const kind: repo.AuditKindFilter | undefined = kindRaw;
   return {
+    ...(kind ? { kind } : {}),
     ...(from ? { from } : {}),
     ...(to ? { to } : {}),
     ...(q('actor') ? { actor: q('actor') } : {}),
@@ -19212,10 +19246,14 @@ const tenantOnly = (items: AuditEntry[]) => items.filter((e) => e.visibility ===
  * take, so `C#` is a superset); other types read `E#` only.
  */
 async function auditEntityPage(c: Context<HonoEnv>, tenant: string, all: boolean) {
-  const { cursor, limit } = auditQuery(c);
+  const { cursor, limit, kind } = auditQuery(c);
   const type = c.req.param('type')!;
   const id = c.req.param('id')!;
-  const opts = { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) };
+  const opts = {
+    ...(cursor ? { cursor } : {}),
+    ...(limit ? { limit } : {}),
+    ...(kind ? { kind } : {}),
+  };
   const page = await auditRead(() =>
     type === 'club'
       ? repo.listAuditForClub(tenant, id, opts)
