@@ -41,7 +41,8 @@ if (import.meta.env.VITE_SENTRY_DSN) {
     dsn: import.meta.env.VITE_SENTRY_DSN,
     environment: import.meta.env.VITE_SENTRY_ENVIRONMENT ?? 'unknown',
     release: import.meta.env.VITE_SENTRY_RELEASE,
-    sendDefaultPii: true,
+    // POPIA data minimisation: no IP address or user identity on browser events.
+    sendDefaultPii: false,
     tracesSampleRate: 0, // errors only
     integrations: [], // no tracing / no replay integrations
     // AbortError is the browser cancelling in-flight work — a fetch abandoned on

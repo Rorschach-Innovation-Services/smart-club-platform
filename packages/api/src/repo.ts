@@ -71,6 +71,7 @@ import {
   signupSubPk,
   certKey,
   tenantConfigKey,
+  canaryConfigKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -512,6 +513,34 @@ export async function queryAll(input: QueryCommandInput): Promise<Record<string,
 export async function getTenantConfig(tenant: string): Promise<TenantConfig | null> {
   const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: tenantConfigKey(tenant) }));
   return stripKeys<TenantConfig>(res.Item);
+}
+
+/** The canary config row (canary.ts): the natural keys of the canary players. */
+export interface CanaryConfig {
+  /** Natural keys (sha256 identity hashes) of canary players. Never a raw ID number. */
+  naturalKeys: string[];
+  updatedAt: string;
+}
+
+/**
+ * Read the canary config row. Strongly consistent: a just-seeded canary must not be missed by a
+ * lookup that reads a stale replica. Absent row → null (no canaries).
+ */
+export async function getCanaryConfig(): Promise<CanaryConfig | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: canaryConfigKey(), ConsistentRead: true }),
+  );
+  return stripKeys<CanaryConfig>(res.Item);
+}
+
+/** Write the canary config row (the seeding CLI only). */
+export async function putCanaryConfig(config: CanaryConfig): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
+    }),
+  );
 }
 
 /**
@@ -13248,6 +13277,17 @@ export async function erasePlayerData(
 // medicoach player outbox from routes AND import CLIs alike (`recordPlayerSyncChange` is a
 // no-op unless the tenant has the player sync on, and never fails the write). The wrapped
 // implementations (`…Unsynced`) carry the full contracts in their own docs above.
+
+/**
+ * A canary player (canary.ts, seeding CLI only): {@link createPlayerUnsynced} WITHOUT the
+ * player-sync hook, so a canary is never queued for the Medicoach push.
+ */
+export async function createCanaryPlayer(
+  tenant: string,
+  player: PlayerRegistration,
+): Promise<void> {
+  await createPlayerUnsynced(tenant, player);
+}
 
 /** {@link createPlayerUnsynced} + the player-sync hook. */
 export async function createPlayer(tenant: string, player: PlayerRegistration): Promise<void> {

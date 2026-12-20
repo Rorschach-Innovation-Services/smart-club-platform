@@ -569,6 +569,11 @@ export interface AuditRequestInfo {
   route?: { method: string; pattern: string };
   /** Used when the handler did not set an action (the registry's action). */
   action?: string;
+  /**
+   * `read` for a read entry (a registry spec with `read: true`, or a sign-in). Dropped when the
+   * handler renamed the action (a certificate view that lazily issued records the issue).
+   */
+  kind?: 'read';
 }
 
 export type AuditRow = { pk: string; sk: string } & Record<string, unknown>;
@@ -730,6 +735,9 @@ export function buildEntry(scope: AuditScope, req: AuditRequestInfo): AuditRowSe
     ...(req.requestId ? { requestId: req.requestId } : {}),
     actor,
     action: scope.action ?? req.action ?? 'unknown',
+    ...(req.kind === 'read' && (!scope.action || scope.action === req.action)
+      ? { kind: 'read' as const }
+      : {}),
     ...(req.route ? { route: { method: req.route.method, pattern: req.route.pattern } } : {}),
     status: req.status,
     outcome,

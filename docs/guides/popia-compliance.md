@@ -95,9 +95,32 @@ Basis and controls:
   deleted by tenant/cohort erasure (`repo.eraseTenantData` enumerates the markers
   explicitly — they're not in the club listing index).
 - **Sub-processors:** AWS (SES, Ireland) and Meta Platforms (WhatsApp). Add both to the
-  processor register / DPA set.
+  processor register / DPA set, with Sentry (EU region, error monitoring — see below).
 - **Gate:** the path runs in dry-run until SES production access is granted and the secrets are
   set (`FROM_EMAIL`, `WHATSAPP_*`), so nothing leaves the region until this is signed off.
+
+### Cross-border transfer (error monitoring: Sentry, EU region)
+
+The API Lambdas and the SPA report errors to **Sentry** (Functional Software Inc.), project
+`medicoach-ap`, stored in Sentry's **EU region (Germany, `de.sentry.io`)**. An error event is a
+cross-border transfer under **POPIA s72**: it can carry a request method and URL, the browser
+page URL, an error message and a stack trace, and an error message can quote a value the
+request carried.
+
+Controls:
+
+- **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
+  Sentry attaches no IP address, cookies or user identity to events.
+- **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
+  in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
+  the dev identity header is dropped. Request bodies are never captured.
+- **Errors only:** no performance tracing and no Session Replay.
+- An empty DSN makes both SDKs a no-op, so a stage sends nothing until a DSN is set.
+
+Basis: the legitimate interest in keeping the service working and secure (operational
+monitoring), with data minimisation as above; confirm the s72 ground with counsel together
+with the messaging flows. **Sub-processor:** add Sentry (EU region) to the processor register
+/ DPA set beside AWS SES and Meta.
 
 **Residency-improving follow-up:** a Dolphins-owned SES identity + WhatsApp Business account
 do not change the regions involved by themselves (WhatsApp is inherently global), but SES

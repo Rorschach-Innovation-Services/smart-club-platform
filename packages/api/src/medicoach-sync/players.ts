@@ -46,6 +46,7 @@ import type {
   TenantConfig,
 } from '../types.js';
 import { explainSyncError } from './explain.js';
+import { canaryNaturalKeys } from '../canary.js';
 import {
   buildPlacementContext,
   civilDateAt,
@@ -338,6 +339,11 @@ export interface PlayerFlushDeps extends PlayerPushDeps {
    */
   only?: string[];
   config?: TenantConfig | null;
+  /**
+   * The canary natural keys (default: canary.ts, cached). Canary rows are never pushed; an
+   * unreadable canary config fails the flush before anything is sent (fail closed).
+   */
+  canaryKeys?: () => Promise<ReadonlySet<string>>;
 }
 
 export interface PlayerFlushSummary {
@@ -426,6 +432,8 @@ export async function flushPlayerOutbox(
     else counts.errors++;
     await repo.markPendingPlayerSyncFailed(tenant, row.naturalKey, row.changedAt, error, at());
   };
+  // Throws when the canary config is unreadable: nothing is sent, the rows wait for the next run.
+  const canaries = await (deps.canaryKeys ?? canaryNaturalKeys)();
   const snap = await loadPlayerSyncSnapshot(repo, tenant, { config, now: now() });
   const optedOut = await repo.listPlayerSyncOptOuts(tenant);
 
@@ -436,6 +444,13 @@ export async function flushPlayerOutbox(
     intent: SyncIntent | null;
   }> = [];
   for (const row of rows) {
+    // A canary (security plan 0.2) never reaches Medicoach, not even as an erase: its row leaves
+    // the outbox. The seeding CLI writes canaries without queueing them; this is the backstop.
+    if (canaries.has(row.naturalKey)) {
+      await repo.deletePendingPlayerSyncIfUnchanged(tenant, row.naturalKey, row.changedAt);
+      counts.canary = (counts.canary ?? 0) + 1;
+      continue;
+    }
     const erasing = row.op === 'erase' || row.eraseFirst === true;
     // An opted-out person (e.g. deleted their Match Centre account) is never sent anything but
     // an erase. Their review goes too: it would only invite an admin to push them again.
