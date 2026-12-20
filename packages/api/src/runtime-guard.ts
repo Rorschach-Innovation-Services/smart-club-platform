@@ -11,10 +11,15 @@
  * instead, so a misconfigured Lambda fails its init (a loud, visible deploy failure) rather
  * than serving one request with the bypass on. Pure functions over `env` so they are testable.
  */
+import { sstStage } from './stage.js';
 
-/** True when the process runs against prod: the deployed Lambda (STAGE) or `sst shell` (SST_STAGE). */
+/**
+ * True when the process runs against prod: the deployed Lambda (STAGE), or `sst shell` and any
+ * SST-linked process (sstStage: SST_STAGE, else the stage inside SST_RESOURCE_App, which is what
+ * `sst shell` hands a child that does not export SST_STAGE).
+ */
 function isProd(env: NodeJS.ProcessEnv): boolean {
-  return env.STAGE === 'prod' || env.SST_STAGE?.trim() === 'prod';
+  return env.STAGE?.trim() === 'prod' || sstStage(env) === 'prod';
 }
 
 /**

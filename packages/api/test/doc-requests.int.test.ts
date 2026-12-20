@@ -306,6 +306,79 @@ describe('admin send route', () => {
   });
 });
 
+describe('legacy link cutoff and a malformed keyring (the real /doc-request-link route)', () => {
+  const KEYS_ENV = 'DOC_REQUEST_LINK_KEYS';
+  const GOOD_RING = `k1:${'a'.repeat(40)}`;
+  const setRing = (raw: string | undefined) => {
+    if (raw === undefined) delete process.env[KEYS_ENV];
+    else process.env[KEYS_ENV] = raw;
+  };
+  const legacyLinkFor = async () => {
+    const p = mkPlayer('alpha', { email: `legacy-${seq}@example.com` });
+    await repo.createPlayer(TENANT, p);
+    const res = await app.request('/admin/doc-requests/link', {
+      method: 'POST',
+      headers: headers(ADMIN),
+      body: JSON.stringify({ clubId: p.clubId, naturalKey: p.naturalKey }),
+    });
+    assert.equal(res.status, 200);
+    const token = ((await res.json()) as { url: string }).url.split('/d/')[1];
+    assert.equal(token.split('.').length, 2, 'no keyring yet: a legacy two-part link');
+    return token;
+  };
+  const open = (token: string) => app.request(`/doc-request-link/${token}`);
+  const past = new Date(Date.now() - 60_000).toISOString();
+
+  after(async () => {
+    setRing(undefined);
+    await repo.putLinkLegacyConfig({ refuseLegacyAfter: {}, updatedAt: new Date().toISOString() });
+  });
+
+  test('a stored cutoff refuses legacy links of its kind once a keyring is set', async () => {
+    const token = await legacyLinkFor();
+    // Cutoff stored, but no keyring: every new link is still legacy, so the switch must not bite.
+    await repo.putLinkLegacyConfig({ refuseLegacyAfter: { docreq: past }, updatedAt: past });
+    assert.equal((await open(token)).status, 200);
+
+    setRing(GOOD_RING);
+    assert.equal((await open(token)).status, 404, 'keyed kind + passed cutoff: refused');
+
+    // Another kind's cutoff leaves this kind alone; clearing it restores the link.
+    await repo.putLinkLegacyConfig({ refuseLegacyAfter: { squad: past }, updatedAt: past });
+    assert.equal((await open(token)).status, 200);
+    const future = new Date(Date.now() + 86_400_000).toISOString();
+    await repo.putLinkLegacyConfig({ refuseLegacyAfter: { docreq: future }, updatedAt: past });
+    assert.equal((await open(token)).status, 200, 'a cutoff still ahead refuses nothing');
+    setRing(undefined);
+  });
+
+  test('a malformed keyring degrades opening links instead of 500ing', async () => {
+    await repo.putLinkLegacyConfig({ refuseLegacyAfter: {}, updatedAt: past });
+    const legacy = await legacyLinkFor();
+    const payload = JSON.parse(Buffer.from(legacy.split('.')[0], 'base64url').toString('utf8'));
+    const keys = await import('../src/link-keys.js');
+    const keyed = dr.signDocRequestLinkToken(
+      payload,
+      SECRET,
+      keys.parseLinkKeys(GOOD_RING, 'docreq'),
+    );
+
+    setRing('not-a-keyring');
+    try {
+      assert.equal((await open(legacy)).status, 200, 'a legacy link still opens');
+      assert.equal(
+        (await open(keyed)).status,
+        404,
+        'no key is trusted, so a keyed link is invalid',
+      );
+      // Sending still refuses loudly: the typo must be fixed, never fall back to the shared key.
+      assert.throws(() => keys.linkKeyring('docreq'), keys.LinkKeyConfigError);
+    } finally {
+      setRing(undefined);
+    }
+  });
+});
+
 describe('admin copy-link route', () => {
   const copy = (p: { clubId: string; naturalKey: string }, docKey?: string) =>
     app.request('/admin/doc-requests/link', {

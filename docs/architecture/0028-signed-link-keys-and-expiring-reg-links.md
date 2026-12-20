@@ -39,6 +39,13 @@ Club and official signup links already gained a 30-day expiry and a POST-body to
 - Renewal is automatic: the portal mints a fresh link when a chair or admin opens an expired
   one, and the onboarding send mints instead of re-sending a dead link. The old token is
   deleted in both cases, as manual regeneration always did.
+- A token is accepted only while it equals the club's `playerRegLink.token` (the check the
+  signup links already made). Deleting the old token is then tidying, not the revocation: a
+  token left behind by racing renewals, a failed pointer write or a failed delete is dead too.
+- The registration submit accepts only an `objectKey` of the exact shape its presign mints
+  (`<tenant>/<clubId>/reg-<uuid>-id.<ext>`), not anything under the club prefix: other routes
+  write under that prefix with no size bound, and the HEAD check only holds for an object
+  nobody can rewrite afterwards.
 - The page reads `?t=` once, removes it from the address bar (`useLinkToken`, as Task 1.2 did for
   the signup pages) and sends the token in the POST bodies. The POSTs still accept `?t=` for a
   page loaded before the release.
@@ -55,9 +62,19 @@ Club and official signup links already gained a 30-day expiry and a POST-body to
 - **Legacy tokens** (`<payload>.<sig>`, no kid) still verify against `CaptainsReportLinkSecret`,
   so every link already in an inbox keeps working. Each one accepted while a keyring is set is
   counted (`LinkTokenLegacyKey`); rotating `CaptainsReportLinkSecret` revokes them all.
+- **Legacy cutoff (stored, off by default).** The row `PLATFORM#SECURITY` / `LINK_LEGACY` holds,
+  per kind, a time after which legacy links of that kind stop verifying (`link-legacy.ts`, set
+  with `scripts/set-legacy-link-cutoff.ts`). It ends the shared secret's role as a master
+  signing key for that kind without rotating it. It applies only while the kind has a keyring,
+  since with none every new link is still legacy. Refusals are counted
+  (`LinkTokenLegacyRefused`); a failed read of the row is counted and treated as off.
+  **The owner decides** the dates, once `LinkTokenLegacyKey` shows legacy links have stopped.
 - An empty keyring (the default) signs legacy tokens exactly as before, so deploying this changes
-  nothing until the owner sets a secret. A malformed keyring throws, so a typo stops sends loudly
-  instead of falling back to the shared secret.
+  nothing until the owner sets a secret. A malformed keyring throws on send, so a typo stops
+  sends loudly instead of falling back to the shared secret. Opening a link degrades instead
+  (`verifyingKeyring`): legacy links still open, keyed links of that kind answer "not valid"
+  until the value is fixed, and each open is counted (`LinkKeyringInvalid`), so a typo does not
+  turn every public page of that kind into a 500.
 - The roster, forward-candidate and captain-candidate handles stay on `CaptainsReportLinkSecret`.
   They are request-scoped ids, not bearer links, and moving them would change ids mid-request.
 

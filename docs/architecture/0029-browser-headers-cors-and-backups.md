@@ -42,10 +42,14 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
 
   Origins: `'self'`; the API hosts (prod: each enabled vanity `apiHost` + `api.club.medicoach.co.za`;
   other stages: `*.execute-api.af-south-1.amazonaws.com`); `cognito-idp.af-south-1.amazonaws.com`;
-  `*.s3.af-south-1.amazonaws.com` and `s3.af-south-1.amazonaws.com` (presigned PUT/POST/GET,
-  previews, tutorial videos, logos); `*.ingest.de.sentry.io`; `challenges.cloudflare.com`
-  (Turnstile script, frame and calls); `fonts.googleapis.com` / `fonts.gstatic.com`;
-  `nominatim.openstreetmap.org`; `data:` and `blob:` where exports and previews need them.
+  the `Uploads` and `TutorialAssets` buckets' own hosts, `<bucket>.s3.af-south-1.amazonaws.com`,
+  resolved from the bucket names at deploy (presigned PUT/POST/GET, previews, tutorial videos,
+  logos; never a region wildcard, which would let an injected script send data to any bucket in
+  the region); `*.ingest.de.sentry.io`; `challenges.cloudflare.com` (Turnstile script, frame and
+  calls); `fonts.googleapis.com` / `fonts.gstatic.com`; `nominatim.openstreetmap.org` and the
+  map tiles `*.tile.openstreetmap.org` (the club page's Leaflet map; the host is templated as
+  `{s}.tile…`, which is how the first list missed it); `data:` and `blob:` where exports and
+  previews need them.
   `script-src` has no `'unsafe-inline'` or `'unsafe-eval'`; `style-src` keeps `'unsafe-inline'`
   (React style props, runtime theme variables). `object-src 'none'`, `base-uri 'self'`,
   `form-action 'self'`.
@@ -68,13 +72,20 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
 
 ### Dev-only paths refuse to start on prod (`packages/api/src/runtime-guard.ts`)
 
-- Any non-empty `LOCAL_AUTH` throws at module load when `STAGE=prod` or `SST_STAGE=prod`, or on
-  any Lambda. It runs in `env.ts` (every API, cron and script process) and in `index.ts`.
+- Any non-empty `LOCAL_AUTH` throws at module load when `STAGE=prod`, or the SST stage is prod
+  (`sstStage()`: `SST_STAGE`, else the stage inside `SST_RESOURCE_App`, which is what
+  `sst shell --stage prod` hands a child that does not export `SST_STAGE`), or on any Lambda. It runs in `env.ts` (every API, cron and script process) and in `index.ts`.
 - The API Lambda also throws at load when `STAGE` is empty, and `x-tenant` is honoured only when
   STAGE names a non-prod stage (or, off Lambda, is unset — tests and the offline stack).
 - `authenticate` repeats the prod check per request as a second lock.
-- A refused start is a Lambda init error: every request 5xxs and the deploy smoke check fails,
-  which is the point. Nothing deployed today sets `LOCAL_AUTH`, and every API Lambda sets STAGE.
+- A refused start is a Lambda init error: every request to that function fails, which is the
+  point. It is not automatically caught at deploy: there is no deploy smoke check, so check by hand
+  after every deploy (`curl` any API route and expect a non-5xx; the header runbook's checks do
+  this). The alarms are partial: `ApiLambdaErrorRate` fires only above 20 invocations in 5
+  minutes, a gateway 5xx alarm comes with the phase 0 review fixes (#40), the cron Lambdas have no
+  error alarm, and no alarm email is sent unless `ALARM_EMAIL` was set at deploy. So a guard trip
+  on a quiet night or on a cron can go unnoticed until someone reports it. Nothing deployed today
+  sets `LOCAL_AUTH`, and every API Lambda sets STAGE.
 
 ### Backups and deletion (Task 7.2)
 
@@ -96,8 +107,11 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   another site stops working (nothing legitimate does it). A browser calling the API from a plain
   `http://` origin now fails preflight at the gateway; no prod page is served over http.
 - **Erasure (POPIA):** a deleted ID or compliance document now survives as a noncurrent version
-  for up to 30 days, and in AWS Backup for up to 35 days. The erase paths call `DeleteObject`
-  without a version id, so they do not purge versions. Recorded in the POPIA register as a
+  for up to 30 days. AWS Backup for S3 copies the bucket's versions, noncurrent ones included
+  (not verified on this account; assume it does), so the daily recovery point taken on day 29
+  still holds the erased document and keeps it 35 more days: the real bound is **about 65 days**
+  after erasure, not 35. The erase paths call `DeleteObject` without a version id, so they do not
+  purge versions. Recorded in the POPIA register as a
   bounded retention, or changed (below).
 - **Cost:** a few cents a month for noncurrent versions; AWS Backup charges for DynamoDB and S3
   backup storage (small data set) and per-object S3 backup requests.

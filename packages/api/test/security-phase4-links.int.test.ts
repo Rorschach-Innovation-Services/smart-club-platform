@@ -10,6 +10,7 @@
  */
 import { test, before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
 import type { Server } from 'node:http';
 import { mkdtemp, mkdir, writeFile, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -27,6 +28,9 @@ const T = 'dolphins';
 const devAuth = (sub: string, email: string, memberships: unknown) =>
   Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
 const REP = devAuth('sub-rep-p4', 'rep@test', [{ tenantId: T, role: 'rep', clubIds: ['p4-club'] }]);
+const REP_POINTER = devAuth('sub-rep-p4p', 'rep-p@test', [
+  { tenantId: T, role: 'rep', clubIds: ['p4-pointer'] },
+]);
 
 let ddb: Server;
 let index: typeof import('../src/index.js');
@@ -100,7 +104,7 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig(T);
   teamKey = ((await repo.getTenantConfig(T))?.leagues ?? [])[0]?.key ?? '';
-  for (const id of ['p4-club', 'p4-legacy', 'p4-expired', 'p4-upload'])
+  for (const id of ['p4-club', 'p4-legacy', 'p4-expired', 'p4-upload', 'p4-pointer'])
     await repo.createClub(T, club(id, `Club ${id}`));
   uploadsDir = await mkdtemp(path.join(tmpdir(), 'p4-uploads-'));
 });
@@ -144,7 +148,8 @@ describe('player registration link expiry', () => {
   });
 
   test('an expired link answers 410 link_expired on the page, the upload and the submit', async () => {
-    await repo.putToken(
+    await putRegLink(
+      repo,
       'p4-expired-tok',
       T,
       'p4-expired',
@@ -168,7 +173,8 @@ describe('player registration link expiry', () => {
   });
 
   test('a link that has not reached its expiry still works', async () => {
-    await repo.putToken(
+    await putRegLink(
+      repo,
       'p4-live-tok',
       T,
       'p4-expired',
@@ -181,14 +187,14 @@ describe('player registration link expiry', () => {
 
   test('a legacy link (no expiresAt) keeps working and is counted', async () => {
     // Minted long before link expiry existed: it must not start failing on deploy day.
-    await repo.putToken('p4-legacy-tok', T, 'p4-legacy', '2025-01-01T00:00:00.000Z');
+    await putRegLink(repo, 'p4-legacy-tok', T, 'p4-legacy', '2025-01-01T00:00:00.000Z');
     const res = await app.request('/register/p4-legacy?t=p4-legacy-tok');
     assert.equal(res.status, 200);
     assert.equal(emf('RegLinkWithoutExpiry').length, 1);
   });
 
   test('the submit takes the token from the body', async () => {
-    await repo.putToken('p4-body-tok', T, 'p4-legacy', '2025-01-01T00:00:00.000Z');
+    await putRegLink(repo, 'p4-body-tok', T, 'p4-legacy', '2025-01-01T00:00:00.000Z');
     const res = await app.request(
       '/register/p4-legacy',
       json({
@@ -203,6 +209,62 @@ describe('player registration link expiry', () => {
     assert.equal(res.status, 201, await res.text());
     const missing = await app.request('/register/p4-legacy', json(registration('1', {})));
     assert.equal(missing.status, 400, 'no token anywhere is a 400');
+  });
+});
+
+describe("a registration token works only while it is the club's current link", () => {
+  const mint = () =>
+    app.request('/clubs/p4-pointer/reg-link', {
+      method: 'POST',
+      headers: { 'x-tenant': T, 'x-dev-auth': REP_POINTER, 'content-type': 'application/json' },
+    });
+  const routes = (token: string) => ({
+    page: () => app.request(`/register/p4-pointer?t=${token}`),
+    upload: () =>
+      app.request(
+        '/register/p4-pointer/id-doc/upload-url',
+        json({ token, contentType: 'image/png' }),
+      ),
+    submit: () =>
+      app.request(
+        '/register/p4-pointer',
+        json({
+          token,
+          ...registration('9101015009086', {
+            objectKey: `${T}/p4-pointer/reg-00000000-0000-4000-8000-0000000000dd-id.png`,
+            size: 100,
+            contentType: 'image/png',
+          }),
+        }),
+      ),
+  });
+
+  test('a token row the club pointer does not name is refused on every route', async () => {
+    // A stray token: an old token whose delete failed, or a mint whose pointer write threw.
+    await repo.putToken('p4-stray-tok', T, 'p4-pointer', new Date().toISOString());
+    const r = routes('p4-stray-tok');
+    assert.equal((await r.page()).status, 404);
+    assert.equal((await r.upload()).status, 404);
+    assert.equal((await r.submit()).status, 404);
+  });
+
+  test('two racing renewals leave exactly one working link: the one the pointer names', async () => {
+    const results = await Promise.all([mint(), mint()]);
+    const tokens: string[] = [];
+    for (const res of results)
+      if (res.status === 200)
+        tokens.push(
+          ((await res.json()) as { playerRegLink: { token: string } }).playerRegLink.token,
+        );
+    assert.ok(tokens.length >= 1);
+    const current = (await repo.getClub(T, 'p4-pointer'))?.playerRegLink?.token;
+    assert.ok(current && tokens.includes(current));
+    for (const tok of tokens)
+      assert.equal(
+        (await routes(tok).page()).status,
+        tok === current ? 200 : 404,
+        tok === current ? 'the pointer token works' : 'the losing token is dead',
+      );
   });
 });
 
@@ -226,7 +288,7 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       () => false,
     );
 
-  before(() => repo.putToken('p4-upload-tok', T, 'p4-upload', '2025-01-01T00:00:00.000Z'));
+  before(() => putRegLink(repo, 'p4-upload-tok', T, 'p4-upload', '2025-01-01T00:00:00.000Z'));
 
   test('the stored size is what S3 holds, not what the form claimed', () =>
     inLocalUploads(async () => {
@@ -299,6 +361,32 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       assert.equal(res.status, 400);
       assert.match(((await res.json()) as { error: string }).error, /upload not found/);
     }));
+
+  test('the submit accepts only a key the registration presign minted', async () => {
+    let heads = 0;
+    index.setUploadHeadForTests(async (key) => {
+      heads++;
+      return acceptAnyUpload(key);
+    });
+    // Under the club prefix, but minted by another route (a doc-request PUT has no size bound),
+    // nested below the prefix, or under another club: all refused before any HEAD.
+    for (const objectKey of [
+      `${T}/p4-upload/player-id-00000000-0000-4000-8000-0000000000ee`,
+      `${T}/p4-upload/nested/reg-00000000-0000-4000-8000-0000000000ee-id.png`,
+      `${T}/p4-upload/compliance.pdf`,
+    ]) {
+      const res = await app.request(
+        '/register/p4-upload',
+        json({
+          token: 'p4-upload-tok',
+          ...registration('4001015009081', { objectKey, size: 100, contentType: 'image/png' }),
+        }),
+      );
+      assert.equal(res.status, 400, objectKey);
+      assert.match(((await res.json()) as { error: string }).error, /upload not found/);
+    }
+    assert.equal(heads, 0, 'no foreign key is ever HEADed or recorded');
+  });
 
   test('an object stored with another type is refused', async () => {
     index.setUploadHeadForTests(async () => ({ size: 100, contentType: 'text/html' }));

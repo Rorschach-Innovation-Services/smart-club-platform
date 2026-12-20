@@ -366,7 +366,7 @@ import {
   type NameDobIndex,
   type ClearanceOpenedNotifier,
   type RegisterPlayerOutcome,
-  PUBLIC_REG_UPLOAD_RE,
+  isPublicRegUploadKey,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
 import { canarySendRefused, detectCanaryLookup, excludeCanaryPlayers } from './canary.js';
@@ -1313,8 +1313,8 @@ async function resolveVeteransClub(
 
 /**
  * Resolve a player registration token for `clubId`, or refuse: 400 without a token, 404 for an
- * unknown token or one minted for another club (a club-signup token has no clubId, so it never
- * matches), 410 `link_expired` once an expiring link is past its `expiresAt`. A legacy link
+ * unknown token, one minted for another club (a club-signup token has no clubId, so it never
+ * matches) or one that is not the club's current `playerRegLink` pointer, 410 `link_expired` once an expiring link is past its `expiresAt`. A legacy link
  * (no `expiresAt`) keeps working and is counted (reg-links.ts).
  */
 async function resolveRegLink(
@@ -1324,6 +1324,14 @@ async function resolveRegLink(
   if (!token) throw new HttpError(400, 'missing token');
   const resolved = await repo.getToken(token);
   if (!resolved || resolved.clubId !== clubId) {
+    throw new HttpError(404, 'invalid registration link');
+  }
+  // The token must ALSO be the club's current link (resolveSignupTenant makes the same check).
+  // A token row alone is not enough: two renewals racing, a pointer write that failed after the
+  // token put, or an old token whose delete failed would otherwise stay live and unrevocable,
+  // since "regenerate" deletes only the token the pointer names.
+  const club = await repo.getClub(resolved.tenant, clubId);
+  if (!club || club.playerRegLink?.token !== token) {
     throw new HttpError(404, 'invalid registration link');
   }
   if (regLinkExpired(resolved)) {
@@ -1484,6 +1492,12 @@ app.post('/register/:clubId', async (c) => {
   // player lands on a DIFFERENT club below — safe because every delete/purge path keys
   // off the stored objectKey, never the club prefix, but non-obvious.
   assertOwnObjectKey(resolved.tenant, clubId, idDocMeta.objectKey);
+  // And only a key THIS link's presign minted (`reg-<uuid>-id.<ext>` straight under the club
+  // prefix): any other object under the prefix, such as a doc-request upload whose PUT has no
+  // size bound, could be rewritten after the HEAD below.
+  if (!isPublicRegUploadKey(resolved.tenant, clubId, idDocMeta.objectKey)) {
+    throw new HttpError(400, 'ID document upload not found — please attach it again');
+  }
   // The size and type the form sent are only a claim: HEAD the stored object and keep ITS
   // size and type (the doc-request link's completeDocRequestUpload does the same). An object
   // that is missing, empty, over 5 MB or not an image/PDF is refused, and a bad one deleted.
@@ -1750,10 +1764,7 @@ async function discardPublicRegUpload(
   linkClubId: string,
   objectKey: string,
 ): Promise<void> {
-  const ownPrefix =
-    objectKey.startsWith(`${tenant}/${linkClubId}/`) ||
-    objectKey.startsWith(`local/${tenant}/${linkClubId}/`);
-  if (!ownPrefix || !PUBLIC_REG_UPLOAD_RE.test(objectKey)) return;
+  if (!isPublicRegUploadKey(tenant, linkClubId, objectKey)) return;
   try {
     await repo.deleteUploadObjects([objectKey]);
   } catch (err) {
