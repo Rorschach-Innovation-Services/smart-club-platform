@@ -69,6 +69,10 @@ Security plan Task 4.3 ([ADR 0028](../architecture/0028-signed-link-keys-and-exp
 - Renewal is automatic: when a chair or admin opens the link in the portal and it has expired,
   the portal mints a new one (`POST /clubs/:id/reg-link`, which deletes the old token). The
   affiliation onboarding send does the same instead of re-sending an expired link.
+- A token works only while it is the club's **current** link: every public route checks it
+  against `playerRegLink.token` and answers 404 otherwise. So a token the portal no longer shows
+  (the loser of two renewals racing, a mint whose pointer write failed, an old token whose delete
+  failed) is dead, and regenerating always revokes.
 - The page reads `?t=` once, removes it from the address bar, and sends the token in the body
   (`token`) of both POSTs. The POSTs still read `?t=` when the body has none, for a page loaded
   before this release.
@@ -102,7 +106,10 @@ fails at the upload step until it is reloaded.
 
 Body: the token (`token`), the same field set as the chair's single form (below), and a
 **required** `idDocMeta` `{ objectKey, size, contentType }` from the presign step (non-empty,
-under 5 MB, image or PDF, and minted for this link's club). The server then **HEADs the stored
+under 5 MB, image or PDF). The `objectKey` must be exactly a key the presign above mints for
+this link's club (`<tenant>/<clubId>/reg-<uuid>-id.<ext>`); any other key, even one under the
+club's prefix, is a 400 ("upload not found"), so an object another route wrote (such as a
+document-request upload) can never be recorded here. The server then **HEADs the stored
 object** and records the size and type S3 holds, not the ones the form sent: a missing object
 is a 400 ("upload not found"), and an empty, oversized or non-image/PDF object is deleted and
 refused with a 400. Two link-only fields:

@@ -11,6 +11,7 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
 import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
@@ -126,14 +127,14 @@ before(async () => {
     ['fc-b', 'Beta High'],
   ]) {
     await repo.createClub('fc', mkClub(id, name));
-    await repo.putToken(`${id}-token`, 'fc', id, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `${id}-token`, 'fc', id, '2026-06-01T00:00:00.000Z');
   }
   for (const [id, name] of [
     ['dv-a', 'Vertical A CC'],
     ['dv-b', 'Vertical B CC'],
   ]) {
     await repo.createClub('dolphins', mkClub(id, name));
-    await repo.putToken(`${id}-token`, 'dolphins', id, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `${id}-token`, 'dolphins', id, '2026-06-01T00:00:00.000Z');
   }
 });
 

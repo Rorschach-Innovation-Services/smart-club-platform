@@ -13,8 +13,9 @@ code: `packages/api/src/link-keys.ts`.
 
 Each value is `kid:secret[,kid:secret[,kid:secret]]`. The **first** entry signs new links;
 **every** entry verifies. A kid is 1 to 16 letters, digits, `-` or `_`; a secret is at least 32
-characters. At most three entries. A malformed value makes sends fail with a 500, so check the
-value before deploying.
+characters. At most three entries. A malformed value makes sends fail with a 500 and makes
+keyed links of that kind answer "not valid" (legacy links still open; `LinkKeyringInvalid`
+counts each open), so check the value before deploying.
 
 Secrets are read at deploy: every `sst secret set` below needs an `sst deploy --stage <stage>`
 before it takes effect. Do testing (`--stage dev`) first, then prod. Never paste a secret value
@@ -57,7 +58,9 @@ two deploys is the safe default.
    Every link signed with the leaked kid stops at once.
 2. Re-send the links people still need: the captain's-report and squad pages have a resend, and
    the document-request console sends a new link per player.
-3. If **legacy** links (no kid) must die too, rotate `CaptainsReportLinkSecret` as well:
+3. If **legacy** links (no kid) must die too, either store a legacy cutoff for that kind
+   (§5, no deploy, leaves the other kinds and the roster handles alone) or rotate
+   `CaptainsReportLinkSecret` as well:
    `sst secret set CaptainsReportLinkSecret $(openssl rand -hex 32) --stage prod`, then deploy.
    This also changes the roster and candidate handles derived from it, so a squad or forward
    form that is open at that moment must be reloaded.
@@ -66,5 +69,22 @@ two deploys is the safe default.
 
 - `LinkTokenUnknownKid` above zero after step 3 of a planned rotation: someone opened an old link.
   Normal for a few days; investigate a sustained count.
-- A send failing with `CaptainsReportLinkKeys is malformed: …` (or the squad or document name):
-  fix the value and redeploy. The error names the rule that failed, never the value.
+- A send failing with `CaptainsReportLinkKeys is malformed: …` (or the squad or document name),
+  or `LinkKeyringInvalid` above zero: fix the value and redeploy. The error names the rule that
+  failed, never the value.
+- `LinkTokenLegacyRefused` above zero after a cutoff (§5): someone opened a legacy link past the
+  date. Expected for a few stragglers; a sustained count means the date was too early.
+
+## 5. Ending legacy links for one kind (stored cutoff)
+
+Once `LinkTokenLegacyKey` for a kind has been zero for longer than that kind's link life (the
+table above), store a cutoff. It takes effect on the next link open; no deploy.
+
+```
+sst shell --stage <stage> -- npx tsx packages/api/scripts/set-legacy-link-cutoff.ts --list
+sst shell --stage <stage> -- npx tsx packages/api/scripts/set-legacy-link-cutoff.ts \
+  --kind=<capreport|squad|docreq> --after=<ISO time>            # dry run
+… add --apply to write; --kind=<kind> --clear --apply undoes it
+```
+
+The cutoff does nothing for a kind with no keyring, because its new links are still legacy.

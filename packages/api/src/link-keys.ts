@@ -17,8 +17,12 @@
  * link signed with it at once. docs/runbooks/link-key-rotation.md has the steps.
  *
  * An empty keyring (the default until the owner sets the secret) signs legacy v1 tokens exactly
- * as before. A malformed one throws: a typo in a secret must stop sends loudly, never silently
- * fall back to the shared key.
+ * as before. A malformed one throws on send: a typo in a secret must stop sends loudly, never
+ * silently fall back to the shared key. Opening a link degrades instead (verifyingKeyring):
+ * legacy links still open, keyed ones do not, and the fault is counted.
+ *
+ * Legacy cutoff. A stored per-kind date (link-legacy.ts, off by default) after which legacy
+ * links of that kind stop verifying, so the shared secret stops being a master key for them.
  *
  * Other HMACs that use CaptainsReportLinkSecret (roster and forward-candidate handles, captain
  * candidate ids) are NOT link tokens and stay on that secret.
@@ -42,6 +46,10 @@ export const LINK_KEY_METRICS = {
   legacyAccepted: 'LinkTokenLegacyKey',
   /** A keyed link named a kid that is not in the keyring (revoked, or forged). */
   unknownKid: 'LinkTokenUnknownKid',
+  /** A legacy link refused because the stored legacy cutoff for its kind has passed. */
+  legacyRefused: 'LinkTokenLegacyRefused',
+  /** A link was opened while its kind's keyring secret is malformed (see verifyingKeyring). */
+  keyringInvalid: 'LinkKeyringInvalid',
 } as const;
 
 export interface LinkKeyring {
@@ -49,6 +57,11 @@ export interface LinkKeyring {
   current: { kid: string; secret: string } | null;
   /** Every key that verifies, by kid. */
   byKid: ReadonlyMap<string, string>;
+  /**
+   * Set on the stand-in {@link verifyingKeyring} returns for a malformed secret: no key
+   * verifies, but the kind still counts as keyed, so a stored legacy cutoff keeps applying.
+   */
+  malformed?: true;
 }
 
 const KID_RE = /^[A-Za-z0-9_-]{1,16}$/;
@@ -102,6 +115,37 @@ export function linkKeyring(kind: LinkKind, env: NodeJS.ProcessEnv = process.env
   return ring;
 }
 
+/**
+ * The keyring for VERIFYING an incoming link. A malformed secret must stop sends loudly
+ * ({@link linkKeyring} throws), but it must not turn every public page of that kind into a 500:
+ * legacy links still verify, keyed links answer "not valid" (no key is trusted), and the fault is
+ * logged and counted (`LinkKeyringInvalid`) on every open until the secret is fixed.
+ */
+export function verifyingKeyring(
+  kind: LinkKind,
+  env: NodeJS.ProcessEnv = process.env,
+): LinkKeyring {
+  try {
+    return linkKeyring(kind, env);
+  } catch (err) {
+    if (!(err instanceof LinkKeyConfigError)) throw err;
+    console.error(`link verify degraded: ${err.message}`);
+    emitMetric(LINK_KEY_METRICS.keyringInvalid, { LinkKind: kind });
+    return { current: null, byKid: new Map(), malformed: true };
+  }
+}
+
+/**
+ * The stored legacy-link cutoff (security plan Task 4.3, review follow-up): once `refusedAfterMs`
+ * has passed, a two-part (no kid) link of that kind no longer verifies. It applies only while the
+ * kind is keyed (a keyring is set, or set but malformed), because with no keyring every NEW link
+ * is still legacy-signed and the switch would kill them all. Absent = off (the default).
+ */
+export interface LegacyCutoff {
+  refusedAfterMs?: number;
+  nowMs: number;
+}
+
 const b64url = (b: Buffer) => b.toString('base64url');
 
 function macV1(domain: string, secret: string, payload: string): Buffer {
@@ -139,8 +183,8 @@ export function signLinkPayload(
 
 /**
  * Check a token's signature. Returns the encoded payload when it verifies, else null. A legacy
- * two-part token verifies against `legacySecret`; a three-part one against its kid's key.
- * Expiry and payload shape are the caller's checks.
+ * two-part token verifies against `legacySecret` (unless `legacy` says its cutoff has passed);
+ * a three-part one against its kid's key. Expiry and payload shape are the caller's checks.
  */
 export function verifyLinkSignature(
   kind: LinkKind,
@@ -148,6 +192,7 @@ export function verifyLinkSignature(
   token: string,
   legacySecret: string,
   ring: LinkKeyring,
+  legacy?: LegacyCutoff,
 ): string | null {
   if (typeof token !== 'string' || token.length > 600) return null;
   const parts = token.split('.');
@@ -155,6 +200,11 @@ export function verifyLinkSignature(
     const [payload, sig] = parts;
     if (!payload || !sig || !legacySecret) return null;
     if (!sigMatches(sig, macV1(domain, legacySecret, payload))) return null;
+    const keyed = ring.current !== null || ring.malformed === true;
+    if (keyed && legacy?.refusedAfterMs !== undefined && legacy.nowMs > legacy.refusedAfterMs) {
+      emitMetric(LINK_KEY_METRICS.legacyRefused, { LinkKind: kind });
+      return null;
+    }
     if (ring.current) emitMetric(LINK_KEY_METRICS.legacyAccepted, { LinkKind: kind });
     return payload;
   }

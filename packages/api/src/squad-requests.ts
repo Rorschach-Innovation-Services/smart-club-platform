@@ -46,10 +46,12 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import {
   linkKeyring,
+  verifyingKeyring,
   signLinkPayload,
   verifyLinkSignature,
   type LinkKeyring,
 } from './link-keys.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import { isSlotRef } from '../../engine/src/formats.js';
 import { formatWeekdayDayYear } from '../../../src/dates.js';
 import { orgCopy } from './branding.js';
@@ -200,9 +202,13 @@ export function verifySquadLinkToken(
   token: string,
   secret: string,
   nowMs: number,
-  ring: LinkKeyring = linkKeyring('squad'),
+  ring: LinkKeyring = verifyingKeyring('squad'),
+  legacyRefusedAfterMs?: number,
 ): SquadTokenCheck {
-  const payload = verifyLinkSignature('squad', 'squad-link', token, secret, ring);
+  const payload = verifyLinkSignature('squad', 'squad-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
   if (payload === null) return { ok: false, reason: 'invalid' };
   let p: SquadLinkPayload;
   try {
@@ -1442,7 +1448,16 @@ export async function loadLinkedSquadRequest(
     }
   | { ok: false; status: 404 | 410; error: string; kind?: SquadLink410Kind }
 > {
-  const check = verifySquadLinkToken(token, secret, nowMs);
+  const check = verifySquadLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('squad'),
+    await legacyRefusedAfterMs(
+      'squad',
+      typeof repo.getLinkLegacyConfig === 'function' ? repo.getLinkLegacyConfig : undefined,
+    ),
+  );
   if (!check.ok)
     return check.reason === 'expired'
       ? { ok: false, status: 410, error: 'This squad link has expired.', kind: 'expired' }
