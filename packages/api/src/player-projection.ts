@@ -71,21 +71,41 @@ export function toPlayerDetail(p: PlayerRegistration, role: Role): PlayerRegistr
 }
 
 /**
- * The redacted destination-side view of a clearance not yet accepted (pending or rejected). Kept: what the destination club
- * typed or owns (the request itself, its own club, its own note, the status). Dropped: the source
- * player's name, ID number and team as the SOURCE roster holds them, the source club (only for a
- * registration-origin clearance, where the lookup chose it), and a registration-origin note (it
- * names the club the lookup routed to). `redacted: true` tells the SPA to say so.
+ * The redacted destination-side view of a clearance not yet accepted (pending or rejected). Built
+ * from an ALLOWLIST, so a field added to PlayerClearance later never leaks by default:
+ *
+ * - always: {@link OUTBOUND_CLEARANCE_FIELDS} (the request, the destination club, dates, status,
+ *   origin and the reject outcome);
+ * - a registration-origin clearance adds `playerName` (the player typed it, and the row is already
+ *   on the destination's roster). The source club is left out: the ID-number lookup chose it.
+ * - a rep-initiated request adds `fromClubId` / `fromClubName` (the rep chose the club) and
+ *   `idNumberTail`, the last four digits of the ID number the rep typed. The player's name is left
+ *   out: it came from the source club's roster.
+ *
+ * Free text (`note`, `rejectReason`, `overrideReason`) stays out until the clearance is accepted.
+ * `redacted: true` tells the SPA to say so.
  */
-export type OutboundClearanceView = Omit<
-  PlayerClearance,
-  'playerName' | 'idNumber' | 'team' | 'fromClubId' | 'fromClubName' | 'note'
-> &
-  Partial<Pick<PlayerClearance, 'playerName' | 'fromClubId' | 'fromClubName' | 'note'>> & {
-    redacted?: true;
-    /** Rep-initiated only: the last four digits of the ID number the rep typed in. */
-    idNumberTail?: string;
-  };
+export const OUTBOUND_CLEARANCE_FIELDS = [
+  'id',
+  'playerNaturalKey',
+  'toClubId',
+  'toClubName',
+  'requestedAt',
+  'status',
+  'origin',
+  'rejectOutcome',
+  'rejectedAt',
+  'reopenedAt',
+] as const satisfies readonly (keyof PlayerClearance)[];
+
+export type OutboundClearanceView =
+  | PlayerClearance
+  | (Pick<PlayerClearance, (typeof OUTBOUND_CLEARANCE_FIELDS)[number]> &
+      Partial<Pick<PlayerClearance, 'playerName' | 'fromClubId' | 'fromClubName'>> & {
+        redacted: true;
+        /** Rep-initiated only: the last four digits of the ID number the rep typed in. */
+        idNumberTail?: string;
+      });
 
 /** The source club (or the union office) has accepted: the transfer is done. */
 export const isClearanceAccepted = (cl: Pick<PlayerClearance, 'status'>): boolean =>
@@ -93,22 +113,36 @@ export const isClearanceAccepted = (cl: Pick<PlayerClearance, 'status'>): boolea
 
 export function toOutboundClearance(cl: PlayerClearance): OutboundClearanceView {
   if (isClearanceAccepted(cl)) return cl;
-  const { playerName, idNumber, team: _team, fromClubId, fromClubName, note, ...rest } = cl;
+  const out: Record<string, unknown> = {};
+  for (const f of OUTBOUND_CLEARANCE_FIELDS) if (cl[f] !== undefined) out[f] = cl[f];
   if (cl.origin === 'registration') {
-    // The destination club registered this person itself: the name is theirs to see, the club the
-    // lookup routed the transfer to is not.
-    return { ...rest, playerName, redacted: true };
+    out.playerName = cl.playerName;
+  } else {
+    out.fromClubId = cl.fromClubId;
+    out.fromClubName = cl.fromClubName;
+    const tail = (cl.idNumber ?? '').replace(/\s+/g, '').slice(-4);
+    if (tail) out.idNumberTail = tail;
   }
-  // A rep-initiated request: the rep named the source club, typed the note and the ID number (so
-  // its last four digits tell their requests apart), but the name and team came from the source
-  // club's roster.
-  const tail = (idNumber ?? '').replace(/\s+/g, '').slice(-4);
-  return {
-    ...rest,
-    fromClubId,
-    fromClubName,
-    ...(note !== undefined ? { note } : {}),
-    ...(tail ? { idNumberTail: tail } : {}),
-    redacted: true,
-  };
+  out.redacted = true;
+  return out as OutboundClearanceView;
+}
+
+/** Who is looking at a player row: their role and, for a rep, the clubs they represent. */
+export interface PlayerViewer {
+  role: Role;
+  clubIds?: readonly string[] | null;
+}
+
+/**
+ * The ONE shape for a player row in any response (security plan Task 2.2): the detail view
+ * ({@link toPlayerDetail}) for an admin or a rep of the player's own club, the list row
+ * ({@link toPlayerListRow}) for anyone else. Every handler that returns a player row uses it.
+ */
+export function playerResponse(
+  p: PlayerRegistration,
+  viewer: PlayerViewer,
+): PlayerRegistration | PlayerListRow {
+  if (viewer.role === 'admin') return p;
+  if (viewer.clubIds?.includes(p.clubId)) return toPlayerDetail(p, viewer.role);
+  return toPlayerListRow(p);
 }

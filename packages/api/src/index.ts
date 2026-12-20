@@ -231,7 +231,7 @@ import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup
 import { sourceIpOf, verifyTurnstile } from './turnstile.js';
 import { notePlayersRead } from './read-breadth.js';
 import { takeDailyAllowance } from './user-rate-limit.js';
-import { toOutboundClearance, toPlayerDetail, toPlayerListRow } from './player-projection.js';
+import { playerResponse, toOutboundClearance, toPlayerListRow } from './player-projection.js';
 import {
   playerNaturalKey,
   resolvePlayerDob,
@@ -2309,6 +2309,14 @@ interface ClearanceOpenedNotifyOpts {
   adminBatch?: PlayerClearance[];
 }
 
+/** What the destination chair's email may name, mirroring toOutboundClearance's redaction. */
+function destinationNoticeFields(clearance: PlayerClearance): {
+  fromClubName?: string;
+  playerName?: string;
+} {
+  if (clearance.origin === 'registration') return { playerName: clearance.playerName };
+  return { fromClubName: clearance.fromClubName };
+}
 /**
  * Best-effort notices for a newly opened clearance. Never throws — a notify fault must not fail
  * the clearance write that already committed. There is deliberately no claim/idempotency
@@ -2429,8 +2437,10 @@ async function notifyClearanceOpened(
           }
         : await sendClearanceDestNotice({
             chair: chairContactOf(toClub),
-            fromClubName: clearance.fromClubName,
-            playerName: clearance.playerName,
+            // The destination chair hears only what its redacted outbound view shows (security
+            // plan Task 2.2, player-projection.ts): the source club for a request it made, the
+            // typed name for a registration, never the source roster's name or a looked-up club.
+            ...destinationNoticeFields(clearance),
             toClubName: clearance.toClubName,
             ...(portalLink ? { portalLink } : {}),
           });
@@ -3464,8 +3474,26 @@ app.get('/clubs/:id/players/:nk', async (c) => {
   const [player] = row ? await excludeCanaryPlayers([row]) : [];
   if (!player) throw new HttpError(404, 'player not found');
   await notePlayersRead(c, [player]);
-  return c.json(toPlayerDetail(player, ra.membership.role));
+  return c.json(playerResponse(player, ra.membership));
 });
+
+/**
+ * A club name an ID-number or name+dob lookup found, for the response: kept for an admin, dropped
+ * for anyone else (security plan Task 2.2). A rep who types an ID number or a name and date of
+ * birth must not learn which club already holds that person.
+ */
+function clubNameForAdmin(ra: RequestAuth, clubName: string): string | undefined {
+  return ra.membership.role === 'admin' ? clubName : undefined;
+}
+
+/** The soft duplicate warning (ADR 0019): the club names for an admin, a bare flag for a rep. */
+function softDuplicateFor(
+  ra: RequestAuth,
+  at: string[],
+): { possibleExistingAt: string[] } | { possibleExisting: true } | Record<string, never> {
+  if (!at.length) return {};
+  return ra.membership.role === 'admin' ? { possibleExistingAt: at } : { possibleExisting: true };
+}
 
 /**
  * Register a player directly from the club portal (chair-filled Union form). Unlike the
@@ -3581,7 +3609,7 @@ app.post('/clubs/:id/players', async (c) => {
     throw new HttpError(409, 'a clearance for this player is already in progress');
   }
   if (result.outcome === 'existing-registration-under-legacy-key') {
-    throw new HttpError(409, legacyKeyMessage(result.matchedClubName));
+    throw new HttpError(409, legacyKeyMessage(clubNameForAdmin(ra, result.matchedClubName)));
   }
   auditRegistration(id, result);
   const player = result.player;
@@ -3615,9 +3643,9 @@ app.post('/clubs/:id/players', async (c) => {
   const isAdmin = ra.membership.role === 'admin';
   return c.json(
     {
-      ...toPlayerDetail(player, ra.membership.role),
+      ...playerResponse(player, ra.membership),
       outcome: result.outcome,
-      ...(possibleExistingAt.length ? { possibleExistingAt } : {}),
+      ...softDuplicateFor(ra, possibleExistingAt),
       ...(result.outcome === 'clearance-opened'
         ? {
             clearance: isAdmin
@@ -3674,8 +3702,10 @@ interface ChairBulkResult {
   naturalKey?: string;
   /** The club the opened clearance comes from. Admin callers only (security plan Task 2.2). */
   fromClubName?: string;
-  /** Clubs where the same name + dob is registered under another identity (soft warning). */
+  /** Clubs where the same name + dob is registered under another identity (soft warning).
+   *  Admin callers only; a rep gets `possibleExisting: true` instead (security plan Task 2.2). */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when one exists (the full text stays in `error`). */
   errorShort?: string;
@@ -3731,7 +3761,7 @@ async function registerChairRows(
     addToNameDobIndex(nameDob, club.name, await repo.listPlayerNameDobRows(ra.tenant, club.id));
   const warnAt = (p: PlayerRegistration) => {
     const at = nameDob ? possibleExistingRegistrations(nameDob, p) : [];
-    return at.length ? { possibleExistingAt: at } : {};
+    return softDuplicateFor(ra, at);
   };
   const adminEmails = adminEmailsProvider(repo, ra.tenant);
   const adminBatch: PlayerClearance[] = [];
@@ -3779,8 +3809,8 @@ async function registerChairRows(
           ...base,
           outcome: 'error',
           naturalKey,
-          error: legacyKeyMessage(r.matchedClubName),
-          errorShort: legacyKeyShortMessage(r.matchedClubName),
+          error: legacyKeyMessage(clubNameForAdmin(ra, r.matchedClubName)),
+          errorShort: legacyKeyShortMessage(clubNameForAdmin(ra, r.matchedClubName)),
         });
       } else {
         results.push({ ...base, outcome: 'created', naturalKey, ...warnAt(r.player) });
@@ -3984,8 +4014,9 @@ type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → committing opens a clearance from this club; 'clearance-pending' → a
        *  transfer is already in flight (commit reports clearance-already-open). */
       status: PlayerRegistration['status'];
@@ -3995,8 +4026,9 @@ type ChairRosterConflict =
        *  committing is refused (existing-registration-under-legacy-key), so the review shows it
        *  as a refusal up front instead of "new registration". */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       message: string;
       messageShort: string;
     };
@@ -4070,12 +4102,12 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     if (ownKeys.has(naturalKey)) return { type: 'in-club-duplicate' };
     const legacy = legacyKeyHit(idIndex, player);
     if (legacy) {
+      const named = clubNameForAdmin(ra, legacy.clubName);
       return {
         type: 'legacy-id',
-        clubId: legacy.clubId,
-        clubName: legacy.clubName,
-        message: legacyKeyMessage(legacy.clubName),
-        messageShort: legacyKeyShortMessage(legacy.clubName),
+        ...(named ? { clubId: legacy.clubId, clubName: named } : {}),
+        message: legacyKeyMessage(named),
+        messageShort: legacyKeyShortMessage(named),
       };
     }
     const hits = (crossClubIndex.get(naturalKey) ?? []) as Array<{
@@ -4088,7 +4120,11 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       hits.find((h) => h.status === 'clearance-pending') ??
       hits.find((h) => h.status === 'active') ??
       hits[0];
-    return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
+    // The club holding this ID is named to an admin only: for a rep the preview would otherwise be
+    // an ID-number → club lookup (security plan Task 2.2). Commit still opens the clearance.
+    return ra.membership.role === 'admin'
+      ? { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status }
+      : { type: 'cross-club', status: hit.status };
   };
 
   const sheets = parsed.map(({ ws, result }) => {
@@ -4277,7 +4313,7 @@ app.patch('/clubs/:id/players/:nk/id-doc', async (c) => {
     auditPlayer(id, current, updated, 'update');
     // The document arrived by the console: any pending link request for it dies now.
     await repo.completeDocRequest(ra.tenant, nk, 'idDoc', { at: now(), via: 'console' });
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof VersionConflictError) throw new HttpError(409, 'player changed; refetch');
     throw err;
@@ -4380,7 +4416,7 @@ app.put('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, vet!, source);
     auditPlayer(id, before, updated, 'set');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -4403,7 +4439,7 @@ app.delete('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, null, source);
     auditPlayer(id, before, updated, 'remove');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -18241,7 +18277,7 @@ app.get('/admin/clubs/:id/players/export', async (c) => {
   const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
   safeAudit(() => auditSet({ counts: { players: players.length } }));
   await notePlayersRead(c, players);
-  return c.json(players);
+  return c.json(players.map((p) => playerResponse(p, ra.membership)));
 });
 
 /**

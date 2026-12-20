@@ -162,13 +162,19 @@ export function legacyKeyHit(
 /**
  * The chair/admin-facing reason for an `existing-registration-under-legacy-key` refusal. Written
  * for a chair: the fix (merging the records) is a union-office step, so it says who to ask.
+ * Pass the matched club's name ONLY for an admin caller: for a rep, naming the club that already
+ * holds an ID number would make the refusal an ID-number → club lookup (security plan Task 2.2).
  */
-export const legacyKeyMessage = (clubName: string) =>
-  `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`;
+export const legacyKeyMessage = (clubName?: string) =>
+  clubName
+    ? `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`
+    : 'This ID is already registered under an older record; ask the union office to resolve it.';
 
 /** The same refusal sized for a grid cell (quick-add Result); the full text rides as a tooltip. */
-export const legacyKeyShortMessage = (clubName: string) =>
-  `Already at ${clubName} under an older record — union office must resolve`;
+export const legacyKeyShortMessage = (clubName?: string) =>
+  clubName
+    ? `Already at ${clubName} under an older record — union office must resolve`
+    : 'Already registered under an older record — union office must resolve';
 
 /**
  * The notices for a newly opened clearance (index.ts's notifyClearanceOpened: source chair,
