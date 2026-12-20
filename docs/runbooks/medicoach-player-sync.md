@@ -25,6 +25,11 @@ POST /integrations/medicoach/players/retry   {"scope":"stuck"}
 (The fixture outbox's `POST /integrations/medicoach/outbox/retry` is the same recovery for
 schedule rows; it takes one fixture `ref`.)
 
+With a per-tenant sync key (contract §10), the key needs `push`, `remove` and `erase`. Each
+operation goes out in its own batches, so a key without `erase` holds only the erasures (403
+`SYNC_KEY_SCOPE_FORBIDDEN`, shown on the queued rows). A 401 or `SYNC_KEY_TENANT_FORBIDDEN` stops
+the run after one request. See [medicoach-sync-keys.md](medicoach-sync-keys.md).
+
 ## 1. Precondition: the tenant's teams are in medicoach
 
 Teams reach medicoach **only** through the bundle (`export-medicoach --confirm` + the medicoach
