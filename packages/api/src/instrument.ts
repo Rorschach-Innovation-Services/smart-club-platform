@@ -46,12 +46,13 @@ if (process.env.SENTRY_DSN && process.env.STAGE !== 'local') {
     dsn: process.env.SENTRY_DSN,
     environment: process.env.STAGE ?? 'unknown',
     release: process.env.SENTRY_RELEASE,
-    sendDefaultPii: true,
+    // POPIA data minimisation: no IP addresses, cookies or user identity on events. Errors
+    // still carry the stack, request method/URL (token-scrubbed below) and tags.
+    sendDefaultPii: false,
     tracesSampleRate: 0, // errors only — no transactions
-    // Minimal POPIA hardening even with sendDefaultPii on: Sentry redacts the
-    // Authorization header but NOT custom ones. Drop the dev identity header so
-    // base64-encoded identity never lands in the EU store. Request bodies are not
-    // captured by default — keep it that way (don't add body capture).
+    // Belt and braces: Sentry redacts the Authorization header but NOT custom ones. Drop the
+    // dev identity header so base64-encoded identity never lands in the EU store. Request
+    // bodies are not captured by default — keep it that way (don't add body capture).
     beforeSend(event) {
       const headers = event.request?.headers;
       if (headers) {
