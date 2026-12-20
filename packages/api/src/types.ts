@@ -651,7 +651,16 @@ export interface PendingClubSignup {
   decidedAt?: string;
   /** The deciding admin's email. */
   decidedBy?: string;
-  /** Tombstones only: DynamoDB TTL, epoch seconds. */
+  /**
+   * Whether this signup CREATED the rep's Cognito login (false: the address already had one).
+   * Only a login the signup created may be deleted when the signup goes (reject, expiry,
+   * erasure); a row without the field never deletes one.
+   */
+  createdBySignup?: boolean;
+  /**
+   * DynamoDB TTL, epoch seconds: on a tombstone (30 days), and on an unproven signup (the 72 h
+   * expiry plus a week's grace; removed when the email is proven).
+   */
   expiresAt?: number;
 }
 

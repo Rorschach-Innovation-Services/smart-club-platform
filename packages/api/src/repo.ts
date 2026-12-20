@@ -10771,6 +10771,26 @@ export class PendingSignupExistsError extends Error {
 const SIGNUP_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60;
 
 /**
+ * How long a signup may wait for its rep to prove the email. After this an unproven signup is
+ * expired: out of the queue, no longer provable, and removed by the next signup or queue read
+ * (index.ts sweepExpiredSignups), which also deletes the login it created.
+ */
+export const SIGNUP_UNPROVEN_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * The DynamoDB TTL on an unproven signup row and its pointer: the 72 h expiry plus a week's
+ * grace. The TTL is the backstop for a tenant nobody visits; it sits later than the expiry so
+ * the lazy sweep, which deletes the login, normally gets to the row first. TTL deletion knows
+ * nothing about Cognito.
+ */
+const SIGNUP_UNPROVEN_TTL_SECONDS = SIGNUP_UNPROVEN_MS / 1000 + 7 * 24 * 60 * 60;
+
+/** The TTL an unproven signup filed at `submittedAt` carries (epoch seconds). */
+function unprovenSignupTtl(submittedAt: string): number {
+  return Math.floor(Date.parse(submittedAt) / 1000) + SIGNUP_UNPROVEN_TTL_SECONDS;
+}
+
+/**
  * File a pending signup and its per-login pointer. The pointer goes first (a pointer to no row
  * is inert: nothing stamps or keeps anything through it), then the row by a conditional put
  * that may replace only a REJECTED tombstone for the same id (a club refused once may sign up
@@ -10780,17 +10800,25 @@ const SIGNUP_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60;
  */
 export async function createPendingSignup(rec: PendingClubSignup): Promise<void> {
   const pointer = signupSubKey(rec.sub, rec.tenant, rec.clubId);
+  // Unproven: both rows carry the backstop TTL until markSignupEmailProven removes it.
+  const ttl = rec.emailProvenAt ? {} : { expiresAt: unprovenSignupTtl(rec.submittedAt) };
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...pointer, tenant: rec.tenant, clubId: rec.clubId, createdAt: rec.submittedAt },
+      Item: {
+        ...pointer,
+        tenant: rec.tenant,
+        clubId: rec.clubId,
+        createdAt: rec.submittedAt,
+        ...ttl,
+      },
     }),
   );
   try {
     await ddb.send(
       new PutCommand({
         TableName: TABLE,
-        Item: { ...pendingSignupKey(rec.tenant, rec.clubId), ...rec },
+        Item: { ...pendingSignupKey(rec.tenant, rec.clubId), ...rec, ...ttl },
         ConditionExpression: 'attribute_not_exists(pk) OR #s = :rejected',
         ExpressionAttributeNames: { '#s': 'status' },
         ExpressionAttributeValues: { ':rejected': 'rejected' },
@@ -10895,7 +10923,7 @@ export async function closePendingSignup(
         TableName: TABLE,
         Key: pendingSignupKey(tenant, clubId),
         UpdateExpression:
-          'SET expiresAt = :exp REMOVE repName, repEmail, repCell, district, emailProvenAt, #sub',
+          'SET expiresAt = :exp REMOVE repName, repEmail, repCell, district, emailProvenAt, createdBySignup, #sub',
         ConditionExpression: 'attribute_exists(pk) AND #s <> :pending',
         ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
         ExpressionAttributeValues: {
@@ -10906,6 +10934,36 @@ export async function closePendingSignup(
     ),
   );
   await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+}
+
+/**
+ * Delete an EXPIRED signup: still pending, never proven, filed at or before `cutoffIso`, and
+ * still this login's. Conditional, so a rep who proves the email in the same moment keeps the
+ * signup. True when this call removed the row (its pointer then goes too).
+ */
+export async function deleteExpiredPendingSignup(
+  tenant: string,
+  clubId: string,
+  sub: string,
+  cutoffIso: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: pendingSignupKey(tenant, clubId),
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND attribute_not_exists(emailProvenAt) AND submittedAt <= :cutoff',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: { ':pending': 'pending', ':sub': sub, ':cutoff': cutoffIso },
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+  return true;
 }
 
 /** Delete a pending signup outright (a signup undone because its link died mid-request). */
@@ -10932,11 +10990,14 @@ export async function listSignupPointers(
 
 /**
  * Record that a login proved its email: stamp `emailProvenAt` on each of its undecided signups
- * that has none. Called by the PreTokenGen trigger on every token mint, so it is one Query
- * (empty for nearly everyone) plus one conditional update per undecided signup. Returns how
- * many rows it stamped.
+ * that has none, and drop the unproven TTL from the row and its pointer. A signup past the
+ * 72 h expiry ({@link SIGNUP_UNPROVEN_MS}) is not stamped: it is expired, and the rep files
+ * again. Called by the PreTokenGen trigger on every token mint, so it is one Query (empty for
+ * nearly everyone) plus one conditional update per undecided signup. Returns how many rows it
+ * stamped.
  */
 export async function markSignupEmailProven(sub: string, at: string): Promise<number> {
+  const cutoff = new Date(Date.parse(at) - SIGNUP_UNPROVEN_MS).toISOString();
   let stamped = 0;
   for (const p of await listSignupPointers(sub)) {
     try {
@@ -10944,17 +11005,35 @@ export async function markSignupEmailProven(sub: string, at: string): Promise<nu
         new UpdateCommand({
           TableName: TABLE,
           Key: pendingSignupKey(p.tenant, p.clubId),
-          UpdateExpression: 'SET emailProvenAt = :at',
+          UpdateExpression: 'SET emailProvenAt = :at REMOVE expiresAt',
           ConditionExpression:
-            'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND attribute_not_exists(emailProvenAt)',
+            'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND attribute_not_exists(emailProvenAt) AND submittedAt > :cutoff',
           ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
-          ExpressionAttributeValues: { ':at': at, ':pending': 'pending', ':sub': sub },
+          ExpressionAttributeValues: {
+            ':at': at,
+            ':pending': 'pending',
+            ':sub': sub,
+            ':cutoff': cutoff,
+          },
         }),
       );
       stamped++;
     } catch (err) {
       if (!isCcf(err)) throw err;
+      continue;
     }
+    // The pointer must now outlive the TTL too: it is what keeps a proven login from being
+    // treated as unused.
+    await swallowCcf(() =>
+      ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: signupSubKey(sub, p.tenant, p.clubId),
+          UpdateExpression: 'REMOVE expiresAt',
+          ConditionExpression: 'attribute_exists(pk)',
+        }),
+      ),
+    );
   }
   return stamped;
 }
@@ -10991,15 +11070,48 @@ export async function bumpSignupTokenCounter(
   nowIso: string,
   limit: number,
 ): Promise<boolean> {
-  const cutoff = new Date(new Date(nowIso).getTime() - SIGNUP_WINDOW_MS).toISOString();
+  return bumpTokenWindowCounter(token, nowIso, limit, SIGNUP_WINDOW_MS, {
+    start: 'signupWindowStart',
+    count: 'signupCount',
+  });
+}
+
+/**
+ * Daily cap on club signups through one link, on the TOKEN# item beside the hourly one. Unproven
+ * signups no longer count toward the queue cap, so this is what bounds how many junk signups
+ * (and unproven logins) one leaked link can file. Same two-step discipline as
+ * {@link bumpSignupTokenCounter}.
+ */
+export async function bumpSignupTokenDailyCounter(
+  token: string,
+  nowIso: string,
+  limit: number,
+): Promise<boolean> {
+  return bumpTokenWindowCounter(token, nowIso, limit, 24 * SIGNUP_WINDOW_MS, {
+    start: 'signupDayStart',
+    count: 'signupDayCount',
+  });
+}
+
+/** The window/increment steps shared by the signup-token caps (see bumpSignupTokenCounter). */
+async function bumpTokenWindowCounter(
+  token: string,
+  nowIso: string,
+  limit: number,
+  windowMs: number,
+  attrs: { start: string; count: string },
+): Promise<boolean> {
+  const cutoff = new Date(new Date(nowIso).getTime() - windowMs).toISOString();
+  const names = { '#start': attrs.start, '#count': attrs.count };
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: tokenKey(token),
-        UpdateExpression: 'SET signupWindowStart = :now, signupCount = :one',
+        UpdateExpression: 'SET #start = :now, #count = :one',
         ConditionExpression:
-          'attribute_exists(pk) AND (attribute_not_exists(signupWindowStart) OR signupWindowStart < :cutoff)',
+          'attribute_exists(pk) AND (attribute_not_exists(#start) OR #start < :cutoff)',
+        ExpressionAttributeNames: names,
         ExpressionAttributeValues: { ':now': nowIso, ':one': 1, ':cutoff': cutoff },
       }),
     );
@@ -11012,8 +11124,9 @@ export async function bumpSignupTokenCounter(
       new UpdateCommand({
         TableName: TABLE,
         Key: tokenKey(token),
-        UpdateExpression: 'SET signupCount = signupCount + :one',
-        ConditionExpression: 'signupWindowStart >= :cutoff AND signupCount < :limit',
+        UpdateExpression: 'SET #count = #count + :one',
+        ConditionExpression: '#start >= :cutoff AND #count < :limit',
+        ExpressionAttributeNames: names,
         ExpressionAttributeValues: { ':one': 1, ':cutoff': cutoff, ':limit': limit },
       }),
     );

@@ -280,10 +280,72 @@ describe('erase-tenant run revokes the signup links first', () => {
     assert.equal((await clubSignup(token)).status, 202);
     assert.equal((await repo.listSignupPointers(subFor('lee@late.test'))).length, 1);
     const deletedLogins: string[] = [];
+    await erasure.runTenantErasure(
+      T,
+      async (m) => {
+        deletedLogins.push(m.email);
+      },
+      { loginProven: async () => false },
+    );
+    assert.deepEqual(deletedLogins, ['lee@late.test'], 'the pending rep login is removed');
+    await assertNoSignupLeft(T, 'lee@late.test');
+  });
+
+  test('erasure keeps a pending rep login that was proved, or that the signup did not create', async () => {
+    const T = 'erase-pending-keep';
+    await makeTenant(T);
+    const plant = (email: string, clubId: string, createdBySignup?: boolean) =>
+      repo.createPendingSignup({
+        tenant: T,
+        clubId,
+        status: 'pending',
+        sub: subFor(email),
+        clubName: clubId,
+        district: 'North',
+        repName: 'Rep',
+        repEmail: email,
+        submittedAt: new Date().toISOString(),
+        ...(createdBySignup === undefined ? {} : { createdBySignup }),
+      });
+    await plant('proved@keep.test', 'proved-cc', true);
+    await plant('notmine@keep.test', 'notmine-cc', false);
+    await plant('legacy@keep.test', 'legacy-cc');
+    await plant('gone@keep.test', 'gone-cc', true);
+    const asked: string[] = [];
+    const deletedLogins: string[] = [];
+    await erasure.runTenantErasure(
+      T,
+      async (m) => {
+        deletedLogins.push(m.email);
+      },
+      {
+        loginProven: async (email) => {
+          asked.push(email);
+          return email === 'proved@keep.test';
+        },
+      },
+    );
+    assert.deepEqual(deletedLogins, ['gone@keep.test'], 'only the unproven created login goes');
+    assert.deepEqual(asked.sort(), ['gone@keep.test', 'proved@keep.test']);
+    for (const email of [
+      'proved@keep.test',
+      'notmine@keep.test',
+      'legacy@keep.test',
+      'gone@keep.test',
+    ])
+      await assertNoSignupLeft(T, email);
+  });
+
+  test('without a proof check, erasure deletes no pending rep login', async () => {
+    const T = 'erase-pending-nocheck';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token)).status, 202);
+    const deletedLogins: string[] = [];
     await erasure.runTenantErasure(T, async (m) => {
       deletedLogins.push(m.email);
     });
-    assert.deepEqual(deletedLogins, ['lee@late.test'], 'the pending rep login is removed');
+    assert.deepEqual(deletedLogins, [], 'fails safe: a login is kept when nobody can check it');
     await assertNoSignupLeft(T, 'lee@late.test');
   });
 

@@ -53,10 +53,23 @@ export interface MemberErasure {
 }
 
 /**
+ * Whether somebody has proved a login's email (Cognito `email_verified=true`). The script wires
+ * cognito-users.ts cognitoEmailVerified; this module stays free of Cognito.
+ */
+export type LoginProvenCheck = (email: string) => Promise<boolean>;
+
+/** Without a check, every signup rep's login counts as proven, so none is deleted. */
+const assumeProven: LoginProvenCheck = async () => true;
+
+/**
  * Each member of the tenant and what erasure does to them. Read-only: the dry run prints it
  * and the real run carries it out, so both decide the same way.
  */
-export async function planMemberErasure(tenant: string): Promise<MemberErasure[]> {
+export async function planMemberErasure(
+  tenant: string,
+  opts: { loginProven?: LoginProvenCheck } = {},
+): Promise<MemberErasure[]> {
+  const loginProven = opts.loginProven ?? assumeProven;
   const out: MemberErasure[] = [];
   for (const u of await repo.listTenantUsers(tenant)) {
     const profile = await repo.getUser(u.sub);
@@ -69,16 +82,20 @@ export async function planMemberErasure(tenant: string): Promise<MemberErasure[]
       remaining,
     });
   }
-  // Reps of undecided club signups (security plan Task 1.2) are not members yet, but the
-  // signup provisioned their login. It goes too when nothing else holds it: no USER# record
-  // and no signup waiting in another tenant. The signup rows go with eraseTenantData.
+  // Reps of undecided club signups (security plan Task 1.2) are not members yet. Their login
+  // goes too only under the rule index.ts cleanupSignupLogin applies: this signup created it
+  // (a row without `createdBySignup` never deletes one), there is no USER# record, no signup
+  // waiting in another tenant, and nobody has proved the email. The signup rows go with
+  // eraseTenantData.
   const seen = new Set(out.map((m) => m.sub));
   for (const r of await repo.listPendingSignups(tenant)) {
     if (!r.sub || !r.repEmail || seen.has(r.sub)) continue;
     seen.add(r.sub);
+    if (r.createdBySignup !== true) continue;
     if (await repo.getUser(r.sub)) continue;
     const elsewhere = (await repo.listSignupPointers(r.sub)).some((p) => p.tenant !== tenant);
     if (elsewhere) continue;
+    if (await loginProven(r.repEmail)) continue;
     out.push({
       sub: r.sub,
       email: r.repEmail,
@@ -123,10 +140,11 @@ export async function eraseMembers(
 export async function runTenantErasure(
   tenant: string,
   deleteLogin: (m: MemberErasure) => Promise<void>,
+  opts: { loginProven?: LoginProvenCheck } = {},
 ): Promise<{ deleted: number; members: MemberErasure[] }> {
   await repo.revokeSignupLinks(tenant);
   // Reconcile users first (before their markers are deleted by eraseTenantData).
-  const members = await planMemberErasure(tenant);
+  const members = await planMemberErasure(tenant, opts);
   await eraseMembers(members, deleteLogin);
   const deleted = await repo.eraseTenantData(tenant);
   return { deleted, members };

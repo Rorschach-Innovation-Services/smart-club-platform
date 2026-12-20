@@ -495,3 +495,204 @@ describe('Turnstile', () => {
     process.env.TURNSTILE_SECRET_KEY = 'test-secret';
   });
 });
+
+describe('queue cap, 72 h expiry and the daily link cap', () => {
+  const HOUR = 3600 * 1000;
+  const lines: string[] = [];
+  beforeEach(() => {
+    lines.length = 0;
+    metrics.setMetricSinkForTests((l) => lines.push(l));
+  });
+  after(() => metrics.setMetricSinkForTests(null));
+  const records = (name: string) =>
+    lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => name in r);
+
+  /** A tenant of its own with a live link, so caps and sweeps touch nothing else. */
+  async function makeTenant(tenant: string): Promise<{ admin: string; link: string }> {
+    await repo.putTenantConfig({
+      tenant,
+      branding: { name: `${tenant} Union`, title: tenant, logoUrl: '', colors: {}, copy: {} },
+      submissionDeadline: '2026-12-31',
+      knownClubs: [],
+      leagues: [],
+    });
+    const admin = devAuth(`sub-admin-${tenant}`, `admin@${tenant}.test`, [
+      { tenantId: tenant, role: 'admin', clubIds: [] },
+    ]);
+    const res = await call('POST', '/admin/club-signup-link', { auth: admin, tenant });
+    assert.equal(res.status, 200);
+    const link = ((await res.json()) as { clubSignupLink: { token: string } }).clubSignupLink.token;
+    return { admin, link };
+  }
+
+  /** File a signup row straight into the table (bypassing the route's caps). */
+  const plantSignup = (
+    tenant: string,
+    n: string,
+    over: Partial<import('../src/types.js').PendingClubSignup> = {},
+  ) =>
+    repo.createPendingSignup({
+      tenant,
+      clubId: `${n}-cc`,
+      status: 'pending',
+      sub: subFor(`rep@${n}.test`),
+      clubName: `${n} CC`,
+      district: 'KCCD',
+      repName: `${n} Rep`,
+      repEmail: `rep@${n}.test`,
+      submittedAt: new Date().toISOString(),
+      createdBySignup: true,
+      ...over,
+    });
+
+  async function rawItem(key: { pk: string; sk: string }) {
+    const { DynamoDBClient } = await import('@aws-sdk/client-dynamodb');
+    const { DynamoDBDocumentClient, GetCommand } = await import('@aws-sdk/lib-dynamodb');
+    const raw = DynamoDBDocumentClient.from(
+      new DynamoDBClient({ endpoint: process.env.DYNAMO_ENDPOINT, region: 'localhost' }),
+    );
+    return (await raw.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true })))
+      .Item;
+  }
+
+  test('the signup records that it created the login', async () => {
+    const { link } = await makeTenant('capcreated');
+    assert.equal((await submit(form('Made'), link)).status, 202);
+    assert.equal((await repo.getPendingSignup('capcreated', 'made-cc'))?.createdBySignup, true);
+  });
+
+  test('unproven signups do not count toward the queue cap; proven ones do', async () => {
+    const { link } = await makeTenant('capproof');
+    for (let i = 0; i < 50; i++) await plantSignup('capproof', `junk${i}`);
+    const filed = await submit(form('Real'), link);
+    assert.equal(filed.status, 202, '50 unproven signups do not lock the queue');
+    assert.equal(records('ClubSignupQueueDepth').at(-1)?.ClubSignupQueueDepth, 0);
+
+    const at = new Date().toISOString();
+    for (let i = 0; i < 50; i++) await plantSignup('capproof', `proven${i}`, { emailProvenAt: at });
+    const full = await submit(form('Late'), link);
+    assert.equal(full.status, 429, '50 email-proven signups fill the queue');
+    assert.match(((await full.json()) as { error: string }).error, /too many club signups/);
+    assert.equal(await repo.getPendingSignup('capproof', 'late-cc'), null, 'nothing filed');
+    assert.equal(records('ClubSignupQueueDepth').at(-1)?.ClubSignupQueueDepth, 50);
+  });
+
+  test('an unproven signup carries the backstop TTL until the email is proven', async () => {
+    const { link } = await makeTenant('capttl');
+    const keys = await import('../src/keys.js');
+    const email = 'rep@ttl.test';
+    const sub = subFor(email);
+    assert.equal((await submit(form('Ttl'), link)).status, 202);
+    const row = await repo.getPendingSignup('capttl', 'ttl-cc');
+    const want = Math.floor(Date.parse(row!.submittedAt) / 1000) + 72 * 3600 + 7 * 24 * 3600;
+    assert.equal(row?.expiresAt, want, '72 h expiry plus a week of grace');
+    assert.equal((await rawItem(keys.signupSubKey(sub, 'capttl', 'ttl-cc')))?.expiresAt, want);
+
+    await mintToken(sub);
+    const proven = await repo.getPendingSignup('capttl', 'ttl-cc');
+    assert.ok(proven?.emailProvenAt);
+    assert.equal(proven?.expiresAt, undefined, 'a proven signup does not expire');
+    assert.equal(
+      (await rawItem(keys.signupSubKey(sub, 'capttl', 'ttl-cc')))?.expiresAt,
+      undefined,
+      'nor does its pointer',
+    );
+  });
+
+  test('a signup past 72 h can no longer be proven', async () => {
+    const old = new Date(Date.now() - 73 * HOUR).toISOString();
+    await plantSignup('capstale', 'stale', { submittedAt: old });
+    assert.equal(
+      await repo.markSignupEmailProven(subFor('rep@stale.test'), new Date().toISOString()),
+      0,
+    );
+    assert.equal((await repo.getPendingSignup('capstale', 'stale-cc'))?.emailProvenAt, undefined);
+  });
+
+  test('the next queue read removes expired signups, their pointers and created logins', async () => {
+    const { admin } = await makeTenant('capsweep');
+    const old = new Date(Date.now() - 73 * HOUR).toISOString();
+    await plantSignup('capsweep', 'expired', { submittedAt: old });
+    await plantSignup('capsweep', 'legacy', { submittedAt: old, createdBySignup: undefined });
+    await plantSignup('capsweep', 'fresh', {
+      submittedAt: new Date(Date.now() - 71 * HOUR).toISOString(),
+    });
+    await plantSignup('capsweep', 'provenold', {
+      submittedAt: old,
+      emailProvenAt: new Date(Date.now() - 72.5 * HOUR).toISOString(),
+    });
+
+    const res = await call('GET', '/admin/club-signups', { auth: admin, tenant: 'capsweep' });
+    assert.equal(res.status, 200);
+    const ids = ((await res.json()) as QueueRow[]).map((r) => r.clubId).sort();
+    assert.deepEqual(ids, ['fresh-cc', 'provenold-cc'], 'only live signups are listed');
+
+    for (const n of ['expired', 'legacy']) {
+      assert.equal(await repo.getPendingSignup('capsweep', `${n}-cc`), null, `${n} row removed`);
+      assert.deepEqual(await repo.listSignupPointers(subFor(`rep@${n}.test`)), []);
+    }
+    assert.equal(records('ClubSignupExpired').length, 2);
+    // The created login goes; the legacy row's (no createdBySignup) is kept and counted.
+    assert.deepEqual(
+      records('SignupLoginDeleted').map((r) => r.Why),
+      ['expired'],
+    );
+    assert.deepEqual(
+      records('SignupLoginKept').map((r) => [r.Reason, r.Why]),
+      [['not-created', 'expired']],
+    );
+    assert.equal((await approve('expired-cc', admin, 'capsweep')).status, 404);
+  });
+
+  test('a new signup sweeps an expired one and may take its club name', async () => {
+    const { link } = await makeTenant('capretake');
+    const old = new Date(Date.now() - 80 * HOUR).toISOString();
+    await plantSignup('capretake', 'retake', { submittedAt: old, repEmail: 'squatter@x.test' });
+    const res = await submit(form('Retake', { repEmail: 'owner@retake.test' }), link);
+    assert.equal(res.status, 202, await res.clone().text());
+    assert.equal(
+      (await repo.getPendingSignup('capretake', 'retake-cc'))?.repEmail,
+      'owner@retake.test',
+    );
+  });
+
+  test('reject keeps a login the signup did not create, and counts it', async () => {
+    const { admin } = await makeTenant('capkeep');
+    await plantSignup('capkeep', 'notmine', { createdBySignup: false });
+    assert.equal((await reject('notmine-cc', admin, 'capkeep')).status, 200);
+    assert.deepEqual(
+      records('SignupLoginKept').map((r) => [r.Reason, r.Why]),
+      [['not-created', 'rejected']],
+    );
+    assert.equal(records('SignupLoginDeleted').length, 0);
+  });
+
+  test('reject deletes a login the signup created and nothing else holds', async () => {
+    const { admin } = await makeTenant('capdel');
+    await plantSignup('capdel', 'mine');
+    assert.equal((await reject('mine-cc', admin, 'capdel')).status, 200);
+    assert.deepEqual(
+      records('SignupLoginDeleted').map((r) => r.Why),
+      ['rejected'],
+    );
+  });
+
+  test('one link files at most 20 signups a day', async () => {
+    const { link } = await makeTenant('capdaily');
+    const nowIso = new Date().toISOString();
+    for (let i = 0; i < 19; i++)
+      assert.equal(await repo.bumpSignupTokenDailyCounter(link, nowIso, 20), true, `slot ${i + 1}`);
+    assert.equal((await submit(form('Twentieth'), link)).status, 202, 'signup #20 is filed');
+    const over = await submit(form('Extra'), link);
+    assert.equal(over.status, 429, 'signup #21 hits the daily cap');
+    assert.match(((await over.json()) as { error: string }).error, /today/);
+    assert.equal(await repo.getPendingSignup('capdaily', 'extra-cc'), null);
+    assert.equal(records('ClubSignupDailyCapped').length, 1);
+    const tomorrow = new Date(Date.parse(nowIso) + 25 * HOUR).toISOString();
+    assert.equal(
+      await repo.bumpSignupTokenDailyCounter(link, tomorrow, 20),
+      true,
+      'the next day the link files again',
+    );
+  });
+});

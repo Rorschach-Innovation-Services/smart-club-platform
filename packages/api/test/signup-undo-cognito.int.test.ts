@@ -39,6 +39,12 @@ const deleted: string[] = [];
 const created = new Map<string, Array<{ Name: string; Value: string }>>();
 /** Run once, inside the next AdminCreateUser (the route's account provisioning). */
 let onProvision: (() => Promise<void>) | null = null;
+/** Logins the pool already holds: AdminCreateUser answers UsernameExistsException. */
+const existing = new Set<string>();
+/** Logins whose `email_verified` is `true` (AdminGetUser). */
+const verified = new Set<string>();
+/** When set, AdminGetUser fails with this error name (a throttle, an outage). */
+let getUserFails: string | null = null;
 
 const subOf = (email: string) => `cog-${email}`;
 
@@ -54,11 +60,22 @@ before(async () => {
     const username = command.input.Username ?? '';
     switch (command.constructor.name) {
       case 'AdminCreateUserCommand': {
-        created.set(username, command.input.UserAttributes ?? []);
         const step = onProvision;
         onProvision = null;
         if (step) await step();
+        if (existing.has(username))
+          throw Object.assign(new Error('exists'), { name: 'UsernameExistsException' });
+        created.set(username, command.input.UserAttributes ?? []);
         return { User: { Attributes: [{ Name: 'sub', Value: subOf(username) }] } };
+      }
+      case 'AdminGetUserCommand': {
+        if (getUserFails) throw Object.assign(new Error('fake'), { name: getUserFails });
+        return {
+          UserAttributes: [
+            { Name: 'sub', Value: subOf(username) },
+            { Name: 'email_verified', Value: verified.has(username) ? 'true' : 'false' },
+          ],
+        };
       }
       case 'AdminDeleteUserCommand':
         deleted.push(username);
@@ -92,12 +109,12 @@ async function makeTenant(tenant: string): Promise<string> {
   return token;
 }
 
-const clubSignup = (token: string, repEmail: string) =>
+const clubSignup = (token: string, repEmail: string, clubName = 'Late CC') =>
   app.request(`/club-signup?t=${encodeURIComponent(token)}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      clubName: 'Late CC',
+      clubName,
       district: 'North',
       repName: 'Lee Late',
       repEmail,
@@ -146,5 +163,82 @@ describe('undoing a signup whose link was revoked mid-request', () => {
     );
     assert.equal(await repo.getUser(subOf(email)), null, 'no membership until approval');
     assert.deepEqual(deleted, []);
+  });
+});
+
+describe('a signup deletes only a login it created and nobody proved', () => {
+  const reset = () => {
+    deleted.length = 0;
+    existing.clear();
+    verified.clear();
+    getUserFails = null;
+  };
+
+  test('an address that already had a login: recorded as not created, never deleted', async () => {
+    reset();
+    const email = 'victim@elsewhere.test';
+    existing.add(email);
+    const token = await makeTenant('keep-existing');
+    const filed = await clubSignup(token, email);
+    assert.equal(filed.status, 202, await filed.clone().text());
+    assert.equal((await repo.getPendingSignup('keep-existing', 'late-cc'))?.createdBySignup, false);
+
+    const token2 = await makeTenant('keep-existing-2');
+    onProvision = () => repo.deleteToken(token2);
+    assert.equal((await clubSignup(token2, email)).status, 410);
+    assert.deepEqual(deleted, [], 'a login the signup did not create survives the undo');
+  });
+
+  test('a created login that someone has since proved is kept', async () => {
+    reset();
+    const email = 'proved@since.test';
+    const token = await makeTenant('keep-verified');
+    onProvision = async () => {
+      await repo.deleteToken(token);
+      verified.add(email);
+    };
+    assert.equal((await clubSignup(token, email)).status, 410);
+    assert.deepEqual(deleted, []);
+  });
+
+  test('a created login is kept when Cognito cannot say whether it was proved', async () => {
+    reset();
+    const email = 'unsure@outage.test';
+    const token = await makeTenant('keep-unsure');
+    onProvision = async () => {
+      await repo.deleteToken(token);
+      getUserFails = 'TooManyRequestsException';
+    };
+    assert.equal((await clubSignup(token, email)).status, 410);
+    assert.deepEqual(deleted, [], 'an ambiguous read fails safe');
+  });
+
+  test('an expired signup is swept by the next signup and its unproven created login deleted', async () => {
+    reset();
+    const token = await makeTenant('sweep-cognito');
+    const old = new Date(Date.now() - 73 * 3600 * 1000).toISOString();
+    const plant = (email: string, clubId: string, createdBySignup?: boolean) =>
+      repo.createPendingSignup({
+        tenant: 'sweep-cognito',
+        clubId,
+        status: 'pending',
+        sub: subOf(email),
+        clubName: clubId,
+        district: 'North',
+        repName: 'Old Rep',
+        repEmail: email,
+        submittedAt: old,
+        ...(createdBySignup === undefined ? {} : { createdBySignup }),
+      });
+    await plant('junk@sweep.test', 'junk-cc', true);
+    await plant('provedlater@sweep.test', 'proved-cc', true);
+    await plant('legacy@sweep.test', 'legacy-cc');
+    verified.add('provedlater@sweep.test');
+
+    const res = await clubSignup(token, 'fresh@sweep.test', 'Fresh CC');
+    assert.equal(res.status, 202, await res.clone().text());
+    for (const id of ['junk-cc', 'proved-cc', 'legacy-cc'])
+      assert.equal(await repo.getPendingSignup('sweep-cognito', id), null, `${id} swept`);
+    assert.deepEqual(deleted, ['junk@sweep.test'], 'only the unproven created login goes');
   });
 });

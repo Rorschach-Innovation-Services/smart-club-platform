@@ -823,13 +823,14 @@ export default $config({
       threshold: number,
       period: number,
       alarmDescription: string,
+      statistic: 'Sum' | 'Maximum' = 'Sum',
     ) =>
       new aws.cloudwatch.MetricAlarm(name, {
         alarmDescription,
         namespace: 'SmartClub',
         metricName,
         dimensions: { Stage: $app.stage },
-        statistic: 'Sum',
+        statistic,
         period,
         evaluationPeriods: 1,
         threshold,
@@ -861,6 +862,17 @@ export default $config({
       3,
       300,
       'Turnstile verification unavailable: public forms are refusing submissions',
+    );
+    // A tenant's approval queue at 80% of MAX_PENDING_SIGNUPS (50, packages/api/src/index.ts):
+    // 40 or more email-proven signups waiting. The depth is reported on each signup and each
+    // queue read; at 50 new signups are refused.
+    signupAlarm(
+      'ClubSignupQueueNearCap',
+      'ClubSignupQueueDepth',
+      40,
+      3600,
+      'A club signup approval queue holds 40 or more email-proven signups (cap 50)',
+      'Maximum',
     );
 
     return {

@@ -39,7 +39,8 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import {
-  ensurePasswordlessUser,
+  ensurePasswordlessUserDetailed,
+  cognitoEmailVerified,
   adminUpdateCognitoUserEmail,
   adminGlobalSignOut,
   adminDeleteCognitoUser,
@@ -664,8 +665,16 @@ async function provisionInviteUser(
   email: string,
   opts: { emailVerified?: boolean } = {},
 ): Promise<string> {
+  return (await provisionInviteLogin(email, opts)).sub;
+}
+
+/** {@link provisionInviteUser}, also saying whether the login was created by this call. */
+async function provisionInviteLogin(
+  email: string,
+  opts: { emailVerified?: boolean } = {},
+): Promise<{ sub: string; created: boolean }> {
   try {
-    return await ensurePasswordlessUser(cognito, USER_POOL_ID, email, opts);
+    return await ensurePasswordlessUserDetailed(cognito, USER_POOL_ID, email, opts);
   } catch (err: unknown) {
     if ((err as { name?: string }).name === 'InvalidParameterException')
       throw new HttpError(400, 'enter a valid email address');
@@ -1730,6 +1739,12 @@ app.post('/register/:clubId/id-doc/upload-url', async (c) => {
 // ───────────────────── Club self-registration (public) ─────────────────────
 
 const SIGNUPS_PER_HOUR = 30;
+/**
+ * Club signups one link may file per 24 h. Unproven signups do not count toward the queue cap
+ * (MAX_PENDING_SIGNUPS), so this bounds the junk a leaked link can file. There is no per-IP
+ * limiter in this API to use instead.
+ */
+const SIGNUPS_PER_DAY = 20;
 const SIGNUP_NAME_MAX = 80;
 const SIGNUP_CELL_MAX = 20;
 
@@ -1966,18 +1981,26 @@ app.post('/club-signup', async (c) => {
 
   const allowed = await repo.bumpSignupTokenCounter(token!, now(), SIGNUPS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many signups — please try again later');
+  if (!(await repo.bumpSignupTokenDailyCounter(token!, now(), SIGNUPS_PER_DAY))) {
+    emitMetric('ClubSignupDailyCapped');
+    throw new HttpError(
+      429,
+      'too many signups through this link today — please try again tomorrow',
+    );
+  }
 
-  const { collision, undecided } = await findSignupCollision(tenant, slug, clubName);
+  const { collision, proven } = await findSignupCollision(tenant, slug, clubName);
   if (collision) return signupReplayOr409(c, collision, email);
-  // A flood of junk signups must not bury the admin queue.
-  if (undecided >= MAX_PENDING_SIGNUPS)
+  // The queue cap counts only email-proven signups: junk filed with addresses nobody proves
+  // cannot fill it, and expires after 72 h (sweepExpiredSignups).
+  if (proven >= MAX_PENDING_SIGNUPS)
     throw new HttpError(
       429,
       'the office has too many club signups waiting already — please try again later',
     );
 
   // No `email_verified` stamp: nobody has proved the address yet (cognito-users.ts).
-  const sub = await provisionInviteUser(email, { emailVerified: false });
+  const { sub, created } = await provisionInviteLogin(email, { emailVerified: false });
   const rec: PendingClubSignup = {
     tenant,
     clubId: slug,
@@ -1988,6 +2011,8 @@ app.post('/club-signup', async (c) => {
     repName,
     repEmail: email,
     ...(repCellNorm ? { repCell: repCellNorm } : {}),
+    // Only a login this signup created may ever be deleted with it (cleanupSignupLogin).
+    createdBySignup: created,
     // Also the club's implied POPIA consent time: submitting the form, which carries a
     // notice that the union stores these details, is the consent (see popia-compliance.md).
     submittedAt: now(),
@@ -1999,7 +2024,7 @@ app.post('/club-signup', async (c) => {
     // A concurrent signup won the id between our pre-check and this put: answer against it,
     // and drop the login this request provisioned if nothing else needs it.
     const winner = (await findSignupCollision(tenant, slug, clubName)).collision;
-    await cleanupSignupLogin(sub, email);
+    await cleanupSignupLogin(rec, 'lost-race');
     if (winner) return signupReplayOr409(c, winner, email);
     throw err;
   }
@@ -2016,7 +2041,7 @@ app.post('/club-signup', async (c) => {
   }
   if (!live) {
     await repo.deletePendingSignup(tenant, slug, sub);
-    await cleanupSignupLogin(sub, email);
+    await cleanupSignupLogin(rec, 'link-revoked');
     throw new HttpError(410, 'this sign-up link is no longer valid');
   }
   auditPendingSignup(rec);
@@ -2040,28 +2065,73 @@ const isUndecidedSignup = (r: PendingClubSignup) =>
   r.status === 'pending' || (r.status === 'approved' && !!r.sub);
 
 /**
- * Name AND slug collision check against the tenant's clubs and its undecided signups:
+ * An expired signup: still pending and never proven, filed {@link repo.SIGNUP_UNPROVEN_MS}
+ * (72 h) or more ago. It no longer counts, collides or shows in the queue, and cannot be
+ * proven any more (repo.markSignupEmailProven).
+ */
+const isExpiredSignup = (r: PendingClubSignup, nowMs: number) =>
+  r.status === 'pending' &&
+  !r.emailProvenAt &&
+  Date.parse(r.submittedAt) + repo.SIGNUP_UNPROVEN_MS <= nowMs;
+
+/** Queue depth for the ClubSignupQueueNearCap alarm (sst.config.ts): email-proven signups. */
+const QUEUE_DEPTH_METRIC = 'ClubSignupQueueDepth';
+
+/**
+ * A tenant's live undecided signups, after lazily removing the expired ones: their rows and
+ * pointers go by a conditional delete, and so does each login one of them created and nothing
+ * else needs (cleanupSignupLogin). Runs on the next signup or queue read, off the tenant Query
+ * those already make; no scan, no schedule. DynamoDB TTL is only the backstop. A failed removal
+ * is logged and counted, and the row is left out of the answer either way.
+ */
+async function liveUndecidedSignups(tenant: string): Promise<PendingClubSignup[]> {
+  const nowIso = now();
+  const nowMs = Date.parse(nowIso);
+  const cutoff = new Date(nowMs - repo.SIGNUP_UNPROVEN_MS).toISOString();
+  const live: PendingClubSignup[] = [];
+  for (const r of (await repo.listPendingSignups(tenant)).filter(isUndecidedSignup)) {
+    if (!isExpiredSignup(r, nowMs)) {
+      live.push(r);
+      continue;
+    }
+    try {
+      if (await repo.deleteExpiredPendingSignup(tenant, r.clubId, r.sub, cutoff)) {
+        emitMetric('ClubSignupExpired');
+        await cleanupSignupLogin(r, 'expired');
+      }
+    } catch (err) {
+      emitMetric('ClubSignupSweepFailed');
+      console.warn(
+        `[club-signup] ${tenant}: could not remove expired signup ${r.clubId}:`,
+        (err as Error).message,
+      );
+    }
+  }
+  return live;
+}
+
+/**
+ * Name AND slug collision check against the tenant's clubs and its live undecided signups:
  * "Kingsmead-CC" vs "Kingsmead CC" differ as names but collide on id. Also returns how many
- * signups are undecided (the queue cap).
+ * of those signups are email-proven (the queue cap), and reports that depth as a metric.
  */
 async function findSignupCollision(
   tenant: string,
   slug: string,
   clubName: string,
-): Promise<{ collision: SignupCollision | null; undecided: number }> {
+): Promise<{ collision: SignupCollision | null; proven: number }> {
   const nameKey = clubName.trim().toLowerCase();
   const club = (await repo.listClubs(tenant)).find(
     (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
   );
-  const undecided = (await repo.listPendingSignups(tenant)).filter(isUndecidedSignup);
-  if (club) return { collision: { kind: 'club', club }, undecided: undecided.length };
+  const undecided = await liveUndecidedSignups(tenant);
+  const proven = undecided.filter((r) => !!r.emailProvenAt).length;
+  emitMetric(QUEUE_DEPTH_METRIC, {}, proven);
+  if (club) return { collision: { kind: 'club', club }, proven };
   const signup = undecided.find(
     (r) => r.clubId === slug || (r.clubName ?? '').trim().toLowerCase() === nameKey,
   );
-  return {
-    collision: signup ? { kind: 'signup', signup } : null,
-    undecided: undecided.length,
-  };
+  return { collision: signup ? { kind: 'signup', signup } : null, proven };
 }
 
 /** Audit trail: the signup names the club it proposes (no club record exists yet). */
@@ -2070,14 +2140,32 @@ function auditPendingSignup(rec: PendingClubSignup): void {
 }
 
 /**
- * Delete a login that a signup provisioned and nothing else needs: no USER# record (so no
- * membership anywhere) and no other undecided signup pointing at it. A login someone already
- * had keeps working. Best-effort on the Cognito side (adminDeleteCognitoUser logs a failure).
+ * Delete the login a signup provisioned, when the signup goes (reject, expiry, a lost race or a
+ * revoked link) and ONLY when all of these hold:
+ *   - the signup created it (`createdBySignup === true`; a row without the field never deletes):
+ *     anyone can file a signup with somebody else's address, and that person may already have
+ *     a login;
+ *   - there is no USER# record (so no membership anywhere);
+ *   - no other undecided signup points at it;
+ *   - Cognito does not show `email_verified=true`: nobody has proved the address, so nobody has
+ *     used the login. Any error reading it keeps the login (cognitoEmailVerified fails safe).
+ * Otherwise the login is kept and counted (`SignupLoginKept`, by reason). Best-effort on the
+ * Cognito side (adminDeleteCognitoUser logs a failure). The caller removes this signup's own
+ * pointer first.
  */
-async function cleanupSignupLogin(sub: string, email: string): Promise<void> {
-  if (await repo.getUser(sub)) return;
-  if ((await repo.listSignupPointers(sub)).length) return;
-  await adminDeleteCognitoUser(cognito, USER_POOL_ID, email);
+async function cleanupSignupLogin(
+  rec: Pick<PendingClubSignup, 'sub' | 'repEmail' | 'createdBySignup'>,
+  why: 'rejected' | 'expired' | 'lost-race' | 'link-revoked',
+): Promise<void> {
+  const keep = (reason: string) => emitMetric('SignupLoginKept', { Reason: reason, Why: why });
+  if (!rec.repEmail) return;
+  if (rec.createdBySignup !== true) return keep('not-created');
+  if (await repo.getUser(rec.sub)) return keep('user-record');
+  if ((await repo.listSignupPointers(rec.sub)).length) return keep('other-signup');
+  if (await cognitoEmailVerified(cognito, USER_POOL_ID, rec.repEmail))
+    return keep('email-verified');
+  await adminDeleteCognitoUser(cognito, USER_POOL_ID, rec.repEmail);
+  emitMetric('SignupLoginDeleted', { Why: why });
 }
 
 /**
@@ -17769,12 +17857,16 @@ function pendingSignupView(r: PendingClubSignup) {
   };
 }
 
-/** The tenant's undecided club signups, oldest first. Contact details: no-store. */
+/**
+ * The tenant's live undecided club signups, oldest first (expired ones are removed on the way:
+ * liveUndecidedSignups). Contact details: no-store.
+ */
 app.get('/admin/club-signups', async (c) => {
   const ra = c.get('requestAuth')!;
-  const rows = (await repo.listPendingSignups(ra.tenant))
-    .filter(isUndecidedSignup)
-    .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt));
+  const rows = (await liveUndecidedSignups(ra.tenant)).sort((a, b) =>
+    a.submittedAt.localeCompare(b.submittedAt),
+  );
+  emitMetric(QUEUE_DEPTH_METRIC, {}, rows.filter((r) => !!r.emailProvenAt).length);
   return c.json(rows.map(pendingSignupView), 200, { 'Cache-Control': 'no-store' });
 });
 
@@ -17910,7 +18002,7 @@ app.post('/admin/club-signups/:clubId/reject', async (c) => {
     return c.json({ clubId, status: 'rejected', replayed: true });
   }
   await repo.closePendingSignup(tenant, clubId, rec.sub);
-  if (rec.repEmail) await cleanupSignupLogin(rec.sub, rec.repEmail);
+  await cleanupSignupLogin(rec, 'rejected');
   auditTarget({ type: 'club', id: clubId, label: rec.clubName, op: 'signup-reject' });
   return c.json({ clubId, status: 'rejected' });
 });

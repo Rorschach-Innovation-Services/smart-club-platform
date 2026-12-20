@@ -10,7 +10,9 @@ club's name + district. That files a **pending signup**. Nothing is visible to t
    theirs, and the signup shows **Email confirmed** in the admin queue.
 3. A tenant admin approves the signup (Admin, _Club signups_). Approve writes the club and
    gives the rep a `rep` membership for it; the rep sees the club from their next sign-in.
-   Reject writes no club and deletes the login, unless the person already had an account.
+   Reject writes no club. It deletes the login only when the signup created it and nobody
+   has proved the address (see "Which logins a signup may delete").
+4. A signup whose email is not proven within **72 hours** expires and is removed.
 
 Like the player-registration link, the signup token is global and **self-describes its
 tenant**, distinguished by `kind: "club-signup"` on the `TOKEN#` item (and no `clubId`).
@@ -128,8 +130,8 @@ deploy time (`TURNSTILE_SECRET_KEY`). Set both together: a site key without the 
 a widget nobody checks, and a secret without the site key refuses every submit (`403`).
 
 Alarms (sst.config.ts, `SignupAlarms` topic): `TurnstileFailedSpike` (25 failures in 5
-minutes), `TurnstileUnavailable` (3 in 5 minutes) and `ClubSignupBurst` (10 signups filed in
-an hour, see below).
+minutes), `TurnstileUnavailable` (3 in 5 minutes), `ClubSignupBurst` (10 signups filed in
+an hour) and `ClubSignupQueueNearCap` (a queue at 40 proven signups), see below.
 
 ## `GET /club-signup?t=<token>` — validate the link (public)
 
@@ -161,8 +163,8 @@ Body:
 }
 ```
 
-Order: token → field validation → Turnstile → hourly cap → collision check → queue cap →
-login → pending row → token re-check.
+Order: token → field validation → Turnstile → hourly cap → daily cap → expired-signup sweep →
+collision check → queue cap → login → pending row → token re-check.
 
 - **Pending row.** `TENANT#<t>#SIGNUP` / `CLUB#<clubId>` holds the form data, the rep's
   `sub`, `status: "pending"` and `submittedAt`. `submittedAt` is also the club's implied
@@ -170,7 +172,18 @@ login → pending row → token re-check.
   pointer `SIGNUPSUB#<sub>` / `<tenant>#<clubId>` lets PreTokenGen find the login's signups
   with one Query.
 - **Login.** Idempotent Cognito provisioning, **without** `email_verified` and without any
-  `USER#` record or membership. A person who already has an account keeps it unchanged.
+  `USER#` record or membership. A person who already has an account keeps it unchanged. The
+  row records `createdBySignup`: `true` when this signup created the login, `false` when the
+  address already had one.
+- **Expiry.** An unproven row and its pointer carry a DynamoDB TTL (`expiresAt`) of
+  `submittedAt` + 72 hours + 7 days; proving the email removes it from both. At 72 hours an
+  unproven signup is **expired**: it no longer counts, collides or shows in the queue, and a
+  later sign-in no longer proves it. The next signup or queue read in that tenant removes it
+  (a conditional delete of the row and pointer, off the tenant Query those already run; no
+  scan, no schedule), and deletes its login under the rule below. The TTL is only the backstop
+  for a tenant nobody visits; it is a week later so the sweep, which knows about Cognito,
+  normally reaches the row first. Metrics: `ClubSignupExpired`, and `ClubSignupSweepFailed`
+  when a removal fails (logged; the row is left out of the answer either way).
 - **Replay.** The same club name (or id) with the same email answers
   `200 { clubId, replayed: true, status }` and writes nothing: `status: "pending"` while the
   signup waits, `"active"` when the club exists and its chair email matches. A replay never
@@ -179,12 +192,20 @@ login → pending row → token re-check.
 - **Name collision.** The same name, or a name that slugs to the same id, from a _different_
   email is `409 { code: "name_taken" }`, checked against existing clubs **and** undecided
   signups. A rejected signup's name is free again.
-- **Caps.** The per-token hourly cap (30) as before, plus at most **50** undecided signups
-  per tenant (`429`), so a flood cannot bury the queue.
+- **Caps.** The per-token hourly cap (30) as before; a per-token daily cap of **20**
+  (`SIGNUPS_PER_DAY`, `429`, metric `ClubSignupDailyCapped`; the API has no per-IP limiter to
+  use instead); and at most **50** undecided **email-proven** signups per tenant (`429`).
+  Only proven signups count toward the 50, so junk filed under addresses nobody proves
+  cannot lock the queue: it expires after 72 hours. The daily cap bounds how much junk one
+  leaked link can file, at the cost that a flood through the link refuses real signups
+  until the next day (rotate the link).
+- **Queue depth.** Each signup and each queue read reports the tenant's proven count as
+  `ClubSignupQueueDepth`; the `ClubSignupQueueNearCap` alarm fires when it reaches 40 (80% of
+  the cap).
 - **Link revoked mid-request.** After its writes the route reads the token again. If it was
   revoked meanwhile (a tenant erasure revokes it first; an admin revoke or rotation does
-  too), it deletes the pending row and pointer, deletes the login when nothing else needs
-  it, and answers `410` with no audit row. If that second read itself fails, the route
+  too), it deletes the pending row and pointer, deletes the login under the rule below, and
+  answers `410` with no audit row. If that second read itself fails, the route
   answers `500`, keeps the row and records the `club.signup` entry (outcome `failed`).
 - **Metric.** Each filed signup counts `ClubSignupFiled`; the `ClubSignupBurst` alarm fires at
   10 in an hour (a farmed or leaked link).
@@ -197,7 +218,7 @@ login → pending row → token re-check.
 404 → invalid/revoked token or erased tenant
 409 → { error, code: "name_taken" }
 410 → { code: "link_expired" }, or "this sign-up link is no longer valid" (revoked mid-request)
-429 → too many signups this hour, or too many signups waiting
+429 → too many signups this hour or today through this link, or too many signups waiting
 503 → { code: "bot_check_unavailable" }
 ```
 
@@ -209,7 +230,8 @@ in their own tenant (rows are keyed by tenant). A rep gets `403`; no token gets 
 
 ### `GET /admin/club-signups`
 
-Undecided signups, oldest first (`Cache-Control: no-store`: they carry contact details).
+Live undecided signups, oldest first (`Cache-Control: no-store`: they carry contact
+details). Expired ones are removed first, as above.
 
 ```
 200 → [{ clubId, clubName, district, repName, repEmail, repCell, submittedAt,
@@ -247,8 +269,7 @@ claim is finished by the next Approve, which recognises the club it wrote (`onbo
 ### `POST /admin/club-signups/:clubId/reject`
 
 A conditional claim (`pending` → `rejected`), then the row closes as above, and the login is
-deleted from Cognito when it has no `USER#` record and no other undecided signup (a person
-who already had an account keeps it). No club is written. A repeat answers
+deleted under the rule below. No club is written. A repeat answers
 `200 { replayed: true }` with no audit entry. An approved signup cannot be rejected
 (`409 { code: "signup_approved" }`): delete the club instead.
 
@@ -257,6 +278,23 @@ who already had an account keeps it). No club is written. A repeat answers
 404 → no such signup
 409 → signup_approved
 ```
+
+## Which logins a signup may delete
+
+Anyone holding the link can file a signup with somebody else's email, and that person may
+already have a login (an invite whose `USER#` record was later removed, or another flow).
+So when a signup goes (reject, expiry, a lost race, a link revoked mid-request, erasure) its
+login is deleted only when **all** of these hold:
+
+1. the signup created it (`createdBySignup: true`; a row without the field never deletes);
+2. there is no `USER#` record;
+3. no other undecided signup points at it;
+4. Cognito does not show `email_verified=true` (AdminGetUser). Any error reading it keeps
+   the login.
+
+Otherwise the login is kept and counted as `SignupLoginKept` (dimensions `Reason`:
+`not-created` | `user-record` | `other-signup` | `email-verified`, and `Why`). A deletion
+counts `SignupLoginDeleted`.
 
 ## Existing data at deploy
 
@@ -269,5 +307,7 @@ who already had an account keeps it). No club is written. A repeat answers
 ## Erasure
 
 Tenant erasure deletes the tenant's pending rows and their pointers, and plans the reps of
-undecided signups as members to remove (their login is deleted when it has no `USER#` record
-and no signup in another tenant).
+undecided signups as members to remove under the same rule (a signup in another tenant
+counts as "another pointer"). The CLI (`erase-tenant.ts`) reads `email_verified` from Cognito
+for both `--dry-run` and `--confirm`; called without that check, `runTenantErasure` deletes
+no rep login.
