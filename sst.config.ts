@@ -366,7 +366,9 @@ export default $config({
       // Access log (security plan Phase 0): SST's default format records `$context.path`, the
       // raw request path, which carries link tokens (`/r/<token>`, `/sq/<token>`, `/d/<token>`,
       // the id-doc `:nk` segments). This format is SST's minus the path: `routeKey` only (always
-      // `$default` here — the Hono route is in the Lambda's own logs, joined by `requestId`).
+      // `$default` here). The Lambda writes its own `request` line per request instead
+      // (packages/api/src/request-log.ts): the Hono route pattern, safe path params, status and
+      // the caller's sub, joined to this line by `requestId`.
       // Query strings (`?t=`) are never in any `$context` field this format uses.
       transform: {
         stage: (args) => {
@@ -813,16 +815,19 @@ export default $config({
     });
 
     // ── Security monitoring (security plan Phase 0, Task 0.3) ──
-    // One SNS topic for every alarm below. The email subscription is created only when
-    // ALARM_EMAIL is set in the deploy env (never committed); AWS then emails a confirmation
-    // link that must be clicked before alarms are delivered:
+    // One SNS topic for every alarm below. The email subscription comes from ALARM_EMAIL in the
+    // deploy env (never committed); AWS then emails a confirmation link that must be clicked
+    // before alarms are delivered:
     //   ALARM_EMAIL=<monitored address> npm run deploy
+    // A PROD deploy without it fails (infra/alarms.ts): dropping the variable would delete the
+    // subscription and every alarm would publish to nobody. Other stages only warn.
     // Thresholds are starting points for a small union platform, not tuned values: expect to
     // raise or lower them after the first weeks of real traffic.
+    const { alarmEmailFor, CUSTOM_METRIC_ALARMS, API_5XX_ALARM } = await import('./infra/alarms');
+    const alarmEmail = alarmEmailFor($app.stage, process.env);
     const alarmTopic = new aws.sns.Topic('SecurityAlarms', {
       name: `smart-club-${$app.stage}-security-alarms`,
     });
-    const alarmEmail = process.env.ALARM_EMAIL ?? '';
     if (alarmEmail) {
       new aws.sns.TopicSubscription('SecurityAlarmsEmail', {
         topic: alarmTopic.arn,
@@ -874,7 +879,23 @@ export default $config({
       ...quiet,
     });
 
-    // API Lambda error rate: errors / invocations over 5 minutes, ignoring near-idle periods.
+    // Handler 5xx at the gateway: onError turns a thrown error into a 500 RESPONSE, which the
+    // Lambda Errors metric below never counts.
+    new aws.cloudwatch.MetricAlarm(API_5XX_ALARM.name, {
+      alarmDescription: API_5XX_ALARM.description,
+      namespace: 'AWS/ApiGateway',
+      metricName: API_5XX_ALARM.metricName,
+      dimensions: { ApiId: api.nodes.api.id },
+      statistic: 'Sum',
+      period: API_5XX_ALARM.period,
+      evaluationPeriods: 1,
+      threshold: API_5XX_ALARM.threshold,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // API Lambda error rate (crashes, timeouts, out-of-memory): errors / invocations over 5
+    // minutes, ignoring near-idle periods.
     const apiFunctionName = apiRoute.nodes.function.apply((fn) => fn.name);
     new aws.cloudwatch.MetricAlarm('ApiLambdaErrorRate', {
       alarmDescription: 'API Lambda error rate above 5% (min 20 invocations in 5 minutes)',
@@ -928,58 +949,21 @@ export default $config({
       ...quiet,
     });
 
-    // Registration cross-club lookups: the public link (Via=link) is the abuse path and gets a
-    // tight threshold; the total also covers chair bulk imports, so it is loose.
-    new aws.cloudwatch.MetricAlarm('RegistrationLookupLinkVolume', {
-      alarmDescription: 'Public-link registrations (cross-club ID lookups) spiked',
-      namespace: 'SmartClub',
-      metricName: 'RegistrationLookup',
-      dimensions: { ...stageDims, Via: 'link' },
-      statistic: 'Sum',
-      period: 900,
-      evaluationPeriods: 1,
-      threshold: 60,
-      comparisonOperator: 'GreaterThanThreshold',
-      ...quiet,
-    });
-    new aws.cloudwatch.MetricAlarm('RegistrationLookupVolume', {
-      alarmDescription: 'Registration cross-club ID lookups spiked (all paths)',
-      namespace: 'SmartClub',
-      metricName: 'RegistrationLookup',
-      dimensions: stageDims,
-      statistic: 'Sum',
-      period: 900,
-      evaluationPeriods: 1,
-      threshold: 1500,
-      comparisonOperator: 'GreaterThanThreshold',
-      ...quiet,
-    });
-    // POST /clubs/:id/clearances is an ID-number oracle (404 vs found): count every attempt.
-    new aws.cloudwatch.MetricAlarm('ClearanceRequestVolume', {
-      alarmDescription: 'Clearance requests (POST /clubs/:id/clearances) spiked',
-      namespace: 'SmartClub',
-      metricName: 'ClearanceRequest',
-      dimensions: stageDims,
-      statistic: 'Sum',
-      period: 900,
-      evaluationPeriods: 1,
-      threshold: 40,
-      comparisonOperator: 'GreaterThanThreshold',
-      ...quiet,
-    });
-    // Any canary lookup is an incident (security plan Task 0.2): one is enough.
-    new aws.cloudwatch.MetricAlarm('CanaryTouched', {
-      alarmDescription: 'A canary player identity was looked up: treat as a data breach signal',
-      namespace: 'SmartClub',
-      metricName: 'CanaryTouched',
-      dimensions: stageDims,
-      statistic: 'Sum',
-      period: 60,
-      evaluationPeriods: 1,
-      threshold: 0,
-      comparisonOperator: 'GreaterThanThreshold',
-      ...quiet,
-    });
+    // Alarms on the API's own metrics (infra/alarms.ts lists them with their thresholds).
+    for (const a of CUSTOM_METRIC_ALARMS) {
+      new aws.cloudwatch.MetricAlarm(a.name, {
+        alarmDescription: a.description,
+        namespace: 'SmartClub',
+        metricName: a.metricName,
+        dimensions: { ...stageDims, ...(a.dimensions ?? {}) },
+        statistic: 'Sum',
+        period: a.period,
+        evaluationPeriods: 1,
+        threshold: a.threshold,
+        comparisonOperator: 'GreaterThanThreshold',
+        ...quiet,
+      });
+    }
 
     return {
       url: web.url,
