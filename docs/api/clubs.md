@@ -147,7 +147,10 @@ RECORD — that check is the security gate). Returns a 15-minute presigned GET.
 ## `POST /clubs/:id/reg-link` — issue a registration link
 
 Generates a server-side `crypto.randomUUID()` token, stores `TOKEN#<token> → {tenant,
-clubId}`, and sets `club.playerRegLink`. `200 → { playerRegLink: { token, createdAt } }`.
+clubId, createdAt, expiresAt}`, deletes the previous token, and sets `club.playerRegLink`.
+`200 → { playerRegLink: { token, createdAt, expiresAt } }`. The link expires 30 days later; the
+portal calls this route again to renew an expired link (see
+[registration.md](registration.md#link-lifetime-and-where-the-token-travels)).
 
 > The affiliation form locks on `affiliation === "complete"` — submission is the only
 > journey gate; the platform tracks no club payments.

@@ -55,28 +55,57 @@ an account. The token is global and **self-describes its tenant**, so these rout
 trust the request host for authorization. See
 [ADR 0002](../architecture/0002-single-tenant-saas-vs-isolated-stacks.md).
 
+### Link lifetime and where the token travels
+
+Security plan Task 4.3 ([ADR 0028](../architecture/0028-signed-link-keys-and-expiring-reg-links.md)).
+
+- A link minted now expires **30 days** after it was made: `expiresAt` (epoch seconds) on the
+  `TOKEN#` item, which is also the table TTL, and the ISO time on the club's `playerRegLink`
+  pointer (`{ token, createdAt, expiresAt }`). Every public route below answers an expired link
+  with `410 { code: 'link_expired' }`, counted as `RegLinkExpired`.
+- A link minted **before** this change has no `expiresAt` and **keeps working** until the owner
+  decides otherwise. Each use is counted as `RegLinkWithoutExpiry`, so the owner can see how
+  many old links are still in circulation. Regenerating the link replaces it with an expiring one.
+- Renewal is automatic: when a chair or admin opens the link in the portal and it has expired,
+  the portal mints a new one (`POST /clubs/:id/reg-link`, which deletes the old token). The
+  affiliation onboarding send does the same instead of re-sending an expired link.
+- The page reads `?t=` once, removes it from the address bar, and sends the token in the body
+  (`token`) of both POSTs. The POSTs still read `?t=` when the body has none, for a page loaded
+  before this release.
+
 ### `GET /register/:clubId?t=<token>` — validate a link
 
 ```
 200 → { tenant, clubId, clubName, leagues, districts, clubs }
 400 → missing token
 404 → invalid registration link / club not found
+410 → link_expired
 ```
 
 `leagues` populates the Team dropdown, `districts` the District dropdown, and `clubs` the
 "club for which last registered" dropdown: every other club as `{ id, name }`, plus
 club-directory entries (real clubs not on the system yet) as `{ id, name, directory: true }`.
 
-### `POST /register/:clubId/id-doc/upload-url?t=<token>` — presign the ID document
+### `POST /register/:clubId/id-doc/upload-url` — presign the ID document
 
-Body `{ contentType }` (JPEG, PNG or PDF; anything else falls back to PDF).
-`200 → { uploadUrl, objectKey, contentType }`. The PUT URL expires after 5 minutes.
+Body `{ token, contentType }` (JPEG, PNG or PDF; anything else falls back to PDF).
+`200 → { objectKey, contentType, post: { url, fields } }`: a presigned S3 **POST** that expires
+after 5 minutes. Its policy allows 1 byte to 5 MB (`content-length-range`) and only the
+returned Content-Type, so S3 itself refuses an oversized or retyped file. Send `fields` first
+and the file as the last part (`file`) of a multipart form to `url`.
 
-### `POST /register/:clubId?t=<token>` — submit a registration
+The presigned PUT this route used to return (`uploadUrl`) is gone: a PUT URL carries no size
+limit. The SPA in the same release posts the form instead; a page loaded before the release
+fails at the upload step until it is reloaded.
 
-Same field set as the chair's single form (below), plus a **required** `idDocMeta`
-`{ objectKey, size, contentType }` from the presign step (non-empty, under 5 MB, image or
-PDF, and minted for this link's club). Two link-only fields:
+### `POST /register/:clubId` — submit a registration
+
+Body: the token (`token`), the same field set as the chair's single form (below), and a
+**required** `idDocMeta` `{ objectKey, size, contentType }` from the presign step (non-empty,
+under 5 MB, image or PDF, and minted for this link's club). The server then **HEADs the stored
+object** and records the size and type S3 holds, not the ones the form sent: a missing object
+is a 400 ("upload not found"), and an empty, oversized or non-image/PDF object is deleted and
+refused with a 400. Two link-only fields:
 
 - `currentClubId`: register onto a club **other than** the link's club. The link club still
   owns the token, rate limit and ID-doc key.
@@ -91,6 +120,7 @@ Names are whitespace-collapsed and capped at 60 characters.
 400 → missing fields / identity / guardian / ID document / unknown team, club or position
 404 → invalid registration link / club not found
 409 → already registered or a transfer is already in progress
+410 → link_expired
 429 → rate limited
 ```
 

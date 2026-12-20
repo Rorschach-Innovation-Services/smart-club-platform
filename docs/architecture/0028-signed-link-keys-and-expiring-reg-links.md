@@ -1,0 +1,94 @@
+# ADR 0028 — Key ids for signed links, expiring registration links, bounded ID uploads
+
+**Status:** Proposed (December 2026). Built on `feat/security-phase4-links` (security plan
+Task 4.3), stacked on the Phase 1 and Phase 2 security branches. Not yet reviewed or deployed.
+
+## Context
+
+The Polarsteps exposure (September 2026) showed what happens when share links outlive their
+purpose: links kept working after the owner changed visibility, and nothing could revoke one
+class of link without revoking all of them. Smart Club had three versions of that problem.
+
+- **Player registration links** (`/register/:clubId?t=<uuid>`) never expired. A link pasted into
+  a WhatsApp group in 2025 still opened the form and the presign route today. The token also
+  rode in `?t=` on every POST, so it landed in browser history and any URL log.
+- **Captain's-report, squad-selection and document-request links** (`/r/`, `/sq/`, `/d/`) are
+  HMAC-signed and expire, but all three kinds were signed with ONE secret
+  (`CaptainsReportLinkSecret`) and carried no key id. Rotating that secret would have killed
+  every link of every kind at once, and also changed the opaque roster and candidate handles
+  derived from the same secret. In practice it could never be rotated.
+- **Public ID uploads** used a presigned PUT, which carries no size limit, and the submit
+  trusted the `size` and `contentType` the form sent. A leaked link could park a large object of
+  any type under a club's prefix and register it as an "ID document".
+
+Club and official signup links already gained a 30-day expiry and a POST-body token in Task 1.2
+(`signup-links.ts`, `docs/api/signup.md`).
+
+## Decision
+
+### Registration links expire after 30 days
+
+- New links store `expiresAt` (epoch seconds, also the table TTL) on the `TOKEN#` item and the
+  ISO time on `club.playerRegLink`. The public routes answer an expired link with
+  `410 link_expired` (`reg-links.ts`).
+- **Links minted before this change keep working.** Unlike the signup links, which expire 30
+  days after `createdAt`, a legacy registration link has no derived expiry: chairs shared these
+  with whole squads, and expiring every one on deploy day would lock players out mid-season. Each
+  use is counted (`RegLinkWithoutExpiry`). **The owner decides** when, or whether, legacy links
+  stop working; doing so is a one-line change in `regLinkExpired`, after the count is low.
+- Renewal is automatic: the portal mints a fresh link when a chair or admin opens an expired
+  one, and the onboarding send mints instead of re-sending a dead link. The old token is
+  deleted in both cases, as manual regeneration always did.
+- The page reads `?t=` once, removes it from the address bar (`useLinkToken`, as Task 1.2 did for
+  the signup pages) and sends the token in the POST bodies. The POSTs still accept `?t=` for a
+  page loaded before the release.
+
+### Signed links carry a key id, one keyring per kind
+
+- New SST secrets `CaptainsReportLinkKeys`, `SquadLinkKeys`, `DocRequestLinkKeys`, each
+  `kid:secret[,kid:secret[,kid:secret]]` (`link-keys.ts`). The first entry signs; every entry
+  verifies. That is the rotation path: add the next key second, then move it first, then remove
+  the old one after its last link has expired. Removing a kid revokes its links at once.
+- A keyed token is `<kid>.<payload>.<sig>`, sig = HMAC(key, `<domain>.v2.<kid>.<payload>`). The
+  kid is inside the signed text, so it cannot be swapped, and the domain keeps one kind's token
+  from verifying as another's even if two keyrings held the same material.
+- **Legacy tokens** (`<payload>.<sig>`, no kid) still verify against `CaptainsReportLinkSecret`,
+  so every link already in an inbox keeps working. Each one accepted while a keyring is set is
+  counted (`LinkTokenLegacyKey`); rotating `CaptainsReportLinkSecret` revokes them all.
+- An empty keyring (the default) signs legacy tokens exactly as before, so deploying this changes
+  nothing until the owner sets a secret. A malformed keyring throws, so a typo stops sends loudly
+  instead of falling back to the shared secret.
+- The roster, forward-candidate and captain-candidate handles stay on `CaptainsReportLinkSecret`.
+  They are request-scoped ids, not bearer links, and moving them would change ids mid-request.
+
+### Public ID uploads are bounded at S3 and checked again on submit
+
+- `POST /register/:clubId/id-doc/upload-url` returns a presigned **POST** whose policy pins
+  `content-length-range` 1 byte to 5 MB and the Content-Type. The presigned PUT is removed.
+- The submit HEADs the object and stores the size and type S3 reports; a missing object is a 400,
+  and an empty, oversized or non-image/PDF object is deleted and refused. This mirrors the
+  document-request link's `completeDocRequestUpload`.
+
+## Consequences
+
+- **Old links:** every captain's-report, squad and document-request link already sent keeps
+  working. Legacy registration links keep working. New registration links stop after 30 days and
+  the portal renews them on open; a chair who pasted a link into a group must share the new one.
+- **Old SPAs:** a register page loaded before the release still works for the page and the
+  submit (both accept `?t=`), but its ID upload fails, because it PUTs to an `uploadUrl` the API no
+  longer returns. Reloading the page loads the new bundle. The SPA and the API deploy together.
+- The document-request link's own upload (`/doc-request-link/:token/upload-url`) still uses a
+  presigned PUT; its completion already HEAD-verifies. Moving it to a POST is a follow-up.
+- Three more secrets join the API and puller Lambda environments (about 250 bytes).
+
+## Owner steps
+
+Before or after the deploy, per stage (nothing breaks while they are unset):
+
+```
+sst secret set CaptainsReportLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+sst secret set SquadLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+sst secret set DocRequestLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+```
+
+Then deploy (secrets are read at deploy). Rotation: `docs/runbooks/link-key-rotation.md`.
