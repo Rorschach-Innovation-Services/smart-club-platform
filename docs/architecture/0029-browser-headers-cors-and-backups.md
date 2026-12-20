@@ -1,0 +1,135 @@
+# ADR 0029 — Browser security headers, explicit API CORS, dev-path refusals, backups
+
+**Status:** Proposed (December 2026). Built on `feat/security-phase6-headers` (security plan
+Tasks 6.2 and 7.2), stacked on `feat/security-phase4-links` (ADR 0028). Not yet reviewed or
+deployed.
+
+## Context
+
+Canvas-class attacks (a stolen session, an injected script, a framed page) and extortion-style
+attacks (a wiped table, a deleted bucket) both found gaps here:
+
+- The SPA's CloudFront distribution sent no security headers at all: no HSTS, no CSP, no
+  `nosniff`, and any site could frame it.
+- The API Gateway ran SST's default CORS: every origin, every header, every method. Because API
+  Gateway replaces the Lambda's CORS headers when it has a CORS config, the careful origin list in
+  `packages/api/src/origins.ts` never reached a browser in AWS.
+- Two dev-only trust paths depended on configuration being right: `LOCAL_AUTH=1` (an unsigned
+  `x-dev-auth` identity, plus fixed public link secrets in `env.ts`) and the `x-tenant` header
+  (ignored only when `STAGE === 'prod'`, so a Lambda that lost its STAGE would trust it).
+- The table had PITR but no deletion protection; the Uploads bucket (ID documents, compliance
+  documents) had no versioning, so an overwrite or delete was final; there was no backup outside
+  the table itself.
+- Prod data snapshots written by import scripts sat in `packages/api/` on a laptop, and some
+  file names escaped the per-script gitignore patterns.
+
+## Decision
+
+### SPA headers: one CloudFront response-headers policy (`infra/security-headers.ts`)
+
+- **HSTS** `max-age=31536000`, no `includeSubDomains`, no `preload` (owner decision below).
+- **`X-Content-Type-Options: nosniff`**, **`Referrer-Policy: strict-origin-when-cross-origin`**
+  (the `/r/` page still sets `no-referrer` itself).
+- **Framing: `X-Frame-Options: SAMEORIGIN`, enforced now**, and `frame-ancestors 'self'` in the
+  CSP. Not `DENY`/`'none'` as first planned: demo mode previews the bundled
+  `/sample-document.pdf` in a same-origin `<iframe>`, which `DENY` would blank. No other site can
+  frame the SPA.
+- **CSP, REPORT-ONLY** (`Content-Security-Policy-Report-Only`, `CSP_ENFORCE = false`). The list
+  was built from the code, not from traffic, so it cannot be proven complete: tenant branding takes
+  free-form URLs (web-font stylesheet, logo, favicon, hero image), and index.html's one inline
+  script is allowed by hash, which a Vite change could alter. Reports go to the web Sentry project
+  (`report-uri` derived from `SentryDsnWeb`; none while the DSN is empty).
+
+  Origins: `'self'`; the API hosts (prod: each enabled vanity `apiHost` + `api.club.medicoach.co.za`;
+  other stages: `*.execute-api.af-south-1.amazonaws.com`); `cognito-idp.af-south-1.amazonaws.com`;
+  `*.s3.af-south-1.amazonaws.com` and `s3.af-south-1.amazonaws.com` (presigned PUT/POST/GET,
+  previews, tutorial videos, logos); `*.ingest.de.sentry.io`; `challenges.cloudflare.com`
+  (Turnstile script, frame and calls); `fonts.googleapis.com` / `fonts.gstatic.com`;
+  `nominatim.openstreetmap.org`; `data:` and `blob:` where exports and previews need them.
+  `script-src` has no `'unsafe-inline'` or `'unsafe-eval'`; `style-src` keeps `'unsafe-inline'`
+  (React style props, runtime theme variables). `object-src 'none'`, `base-uri 'self'`,
+  `form-action 'self'`.
+
+### API CORS: explicit on the gateway, stage-aware in the Lambda
+
+- The `ApiGatewayV2` now sets `cors` (`apiGatewayCors()`): prod allows `https://*` origins, the
+  headers `content-type`, `authorization`, `x-tenant`, the methods GET/POST/PUT/PATCH/DELETE, no
+  credentials, a one-hour preflight cache. Other stages keep `*` and add `x-dev-auth`.
+- **Not the enumerated list from `origins.ts`**, as the plan asked: HTTP API CORS accepts exact
+  origins, `*`, `https://*` or `http://*` and nothing in between, so it cannot express
+  `https://*.club.medicoach.co.za`, and wildcard tenants are created at runtime. An enumerated list
+  would cut every wildcard tenant off on prod. `https://*` drops plain-http origins (localhost) at
+  the gateway.
+- `originAllowed()` in `origins.ts` drops localhost and `*.cloudfront.net` when `STAGE=prod`, and
+  the Hono CORS middleware stops advertising `x-dev-auth` there. That is the Lambda's own answer
+  for any path the gateway does not intercept, and the ground truth if the owner turns gateway CORS
+  off (below).
+- The API takes a bearer token, never a cookie. CORS is not what protects its data.
+
+### Dev-only paths refuse to start on prod (`packages/api/src/runtime-guard.ts`)
+
+- Any non-empty `LOCAL_AUTH` throws at module load when `STAGE=prod` or `SST_STAGE=prod`, or on
+  any Lambda. It runs in `env.ts` (every API, cron and script process) and in `index.ts`.
+- The API Lambda also throws at load when `STAGE` is empty, and `x-tenant` is honoured only when
+  STAGE names a non-prod stage (or, off Lambda, is unset — tests and the offline stack).
+- `authenticate` repeats the prod check per request as a second lock.
+- A refused start is a Lambda init error: every request 5xxs and the deploy smoke check fails,
+  which is the point. Nothing deployed today sets `LOCAL_AUTH`, and every API Lambda sets STAGE.
+
+### Backups and deletion (Task 7.2)
+
+- `Data` table: `deletionProtection` on prod (off elsewhere so `deploy:remove` works). PITR was
+  already on.
+- `Uploads` bucket: versioning on every stage. The single lifecycle configuration now also
+  expires noncurrent versions after 30 days (1 day under `scouting-pending/`) and removes expired
+  delete markers.
+- **AWS Backup, prod only:** a vault `smart-club-prod`, a daily plan at 01:00 UTC kept 35 days,
+  covering the table and the Uploads bucket. **Vault Lock is off.**
+- `.gitignore` now ignores every `packages/api/*.json` except the package and tsconfig files,
+  every spreadsheet there, and root `*-backup-*.json` / `*.xlsx`. Three prod snapshots on the
+  owner's laptop had escaped the per-script patterns.
+
+## Consequences
+
+- **Users on prod:** no visible change is intended. HSTS pins browsers to HTTPS for a year (the
+  site is already HTTPS-only). Report-only CSP blocks nothing; violations land in Sentry. Framing by
+  another site stops working (nothing legitimate does it). A browser calling the API from a plain
+  `http://` origin now fails preflight at the gateway; no prod page is served over http.
+- **Erasure (POPIA):** a deleted ID or compliance document now survives as a noncurrent version
+  for up to 30 days, and in AWS Backup for up to 35 days. The erase paths call `DeleteObject`
+  without a version id, so they do not purge versions. Recorded in the POPIA register as a
+  bounded retention, or changed (below).
+- **Cost:** a few cents a month for noncurrent versions; AWS Backup charges for DynamoDB and S3
+  backup storage (small data set) and per-object S3 backup requests.
+- **Quota:** the policy uses one of the account's custom CloudFront response-headers policies
+  (default quota 20, shared with Medicoach).
+
+## Owner decisions
+
+1. **CSP enforce date.** After at least two weeks of reports with no unexplained violations,
+   flip `CSP_ENFORCE`. Before that, decide whether tenant branding URLs are restricted to
+   TutorialAssets (and Google Fonts), or each tenant's hosts get added.
+2. **HSTS `includeSubDomains` / `preload`.** Safe for today's hosts (all under medicoach.co.za),
+   but a future vanity host on a client's own apex would push HSTS onto the client's other
+   subdomains.
+3. **Gateway CORS off (`cors: false`)** so the Lambda's `origins.ts` (which does drop
+   `*.cloudfront.net` and matches the wildcard suffix exactly) answers alone. Trade-offs: every
+   preflight becomes a Lambda run, and gateway-made errors (429 throttle, 503, 504) would reach
+   the browser without CORS headers, so the SPA sees a network error instead of the status.
+4. **Backups:** retention (35 days proposed), Vault Lock (off; governance vs compliance mode),
+   a cross-account copy, and re-erase-on-restore. A compliance-mode lock cannot be undone or
+   shortened even by the root user and would hold erased people's data for the full retention;
+   governance mode can be lifted by a privileged role. The Medicoach plan (Task 7.1) uses
+   governance until its erasure-ledger replay exists, then compliance; Smart Club has no such
+   ledger yet, so a lock should wait for one.
+5. **Versions on erasure:** keep the 30-day noncurrent window as documented retention, or make
+   the erase paths delete every version (a code change).
+6. **Admin and operator MFA:** see `docs/architecture/admin-mfa-design-note.md`.
+
+## Deploy order
+
+API and SPA deploy together (one `sst deploy`). Before it: check the CloudFront response-headers
+policy count, the AWS Backup S3/DynamoDB opt-in for af-south-1, and run `sst diff --stage prod`
+(it should show the policy, the distribution's behaviour, the gateway CORS, the table setting,
+the bucket versioning + lifecycle, and the Backup vault, role (four policy attachments), plan and selection, nothing else). After it: the
+checks in `docs/runbooks/spa-security-headers.md` and `docs/runbooks/backups-and-recovery.md`.

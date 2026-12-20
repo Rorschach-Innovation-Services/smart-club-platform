@@ -350,7 +350,8 @@ the server; the shared lists store only the names an operator chose to add.
   on an erase request.
 - **Uploads never committed.** A file uploaded but not committed (the tab closed mid-upload,
   or the commit refused it) sits under `scouting-pending/<slug>/` until a bucket lifecycle
-  rule deletes it, within a day. Nothing lists it and no one can download it in that time.
+  rule deletes it, within a day (its bytes then stay one more day as a noncurrent version, see
+  Retention). Nothing lists it and no one can download it in that time.
 
 ## Umpire and scorer registers {#officials}
 
@@ -413,6 +414,14 @@ Not automated in v1 — flagged as an operational follow-up.
 **Audit trail:** every audit row (headline, detail and pointers) expires **2 years (730 days)**
 after the change it records, through DynamoDB TTL; reads hide expired rows before TTL
 deletes them. Erasing a union deletes all of its audit rows at once.
+
+**Recovery copies (ADR 0029):** erased data does not vanish from the recovery layers at once.
+A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
+**30 days**; table rows stay in point-in-time recovery for **35 days**; on prod, the daily AWS
+Backup copy of the table and the Uploads bucket is kept **35 days** (no Vault Lock, so it can be
+deleted early if needed). None of these copies is served by the platform. A restore from any of
+them re-applies every erasure made after the recovery point before the data is used
+(`docs/runbooks/backups-and-recovery.md`).
 
 ### Retired document types
 
