@@ -31,6 +31,7 @@
  */
 import { test, before, after, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink, regUploadKey } from './reg-link-helper.js';
 import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
@@ -390,7 +391,7 @@ describe('directory-source creation fan-out (public registration naming an off-s
     const dst = `${prefix}-dst`;
     const dirId = `${prefix}-dir`;
     await repo.createClub(TENANT, mkClub(dst, `${prefix} Dest CC`));
-    await repo.putToken(`tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
     const cfg = await repo.getTenantConfig(TENANT);
     assert.ok(cfg, 'precondition: tenant config exists');
     await repo.putTenantConfig({
@@ -422,7 +423,7 @@ describe('directory-source creation fan-out (public registration naming an off-s
         team: teamKey,
         district: 'Ethekwini',
         idDocMeta: {
-          objectKey: `local/${TENANT}/${dst}/dir-${dirSeq}.png`,
+          objectKey: regUploadKey(TENANT, dst, `dir-${dirSeq}`),
           size: 100,
           contentType: 'image/png',
         },

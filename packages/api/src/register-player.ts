@@ -510,6 +510,21 @@ type Materialized = { kind: 'opened'; clearance: PlayerClearance };
 /** The basename shape of a public-link ID upload (POST /register/:clubId/id-doc/upload-url). */
 export const PUBLIC_REG_UPLOAD_RE = /\/reg-[0-9a-f-]{36}-id\.(pdf|jpg|png)$/;
 
+/**
+ * Whether `objectKey` is exactly a key POST /register/:clubId/id-doc/upload-url mints for this
+ * tenant and link club: `<tenant>/<clubId>/reg-<uuid>-id.<ext>`, or the same under `local/` in
+ * local mode. The registration submit accepts only these, so it can never record an object
+ * another route put under the club prefix (a doc-request PUT has no size bound), and the
+ * discard paths delete only what this route minted.
+ */
+export function isPublicRegUploadKey(tenant: string, clubId: string, objectKey: string): boolean {
+  const key = objectKey.startsWith('local/') ? objectKey.slice('local/'.length) : objectKey;
+  const prefix = `${tenant}/${clubId}/`;
+  if (!key.startsWith(prefix)) return false;
+  const rest = key.slice(prefix.length);
+  return !rest.includes('/') && PUBLIC_REG_UPLOAD_RE.test(`/${rest}`);
+}
+
 /** The write half of registerPlayerForClub (mutates `player`). Returns the clearance it opened.
  *  Every write branch is window-gated (assertRegistrationOpen): nothing is written while closed. */
 async function materialize(
