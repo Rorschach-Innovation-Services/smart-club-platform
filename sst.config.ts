@@ -302,6 +302,17 @@ export default $config({
     // so no link is minted (and no report notice sent) until it is set:
     //   sst secret set CaptainsReportLinkSecret $(openssl rand -hex 32) --stage <stage>
     const captainsReportLinkSecret = new sst.Secret('CaptainsReportLinkSecret', '');
+    // Per-kind signing keys for the public links (security plan Task 4.3, link-keys.ts):
+    // captain's report (/r/), squad selection (/sq/) and document request (/d/). Each value is
+    // `kid:secret[,kid:secret]`; the FIRST entry signs, every entry verifies. '' (the default)
+    // keeps signing legacy links with CaptainsReportLinkSecret, which also still verifies every
+    // link without a kid. Rotation: docs/runbooks/link-key-rotation.md.
+    //   sst secret set CaptainsReportLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    //   sst secret set SquadLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    //   sst secret set DocRequestLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    const captainsReportLinkKeys = new sst.Secret('CaptainsReportLinkKeys', '');
+    const squadLinkKeys = new sst.Secret('SquadLinkKeys', '');
+    const docRequestLinkKeys = new sst.Secret('DocRequestLinkKeys', '');
     // Template NAMES/languages are NOT secrets — they live in the code registry
     // packages/api/src/notify/whatsapp-templates.ts. A template name only changes when
     // the template is created/renamed in Meta (a code change, since the sender's param
@@ -594,6 +605,9 @@ export default $config({
           whatsappPhoneNumberId,
           opsDigestCell,
           captainsReportLinkSecret,
+          captainsReportLinkKeys,
+          squadLinkKeys,
+          docRequestLinkKeys,
         ],
         // A stored result opens captain's reports and emails the link (SES, eu-west-1).
         permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
@@ -616,6 +630,9 @@ export default $config({
           OPS_DIGEST_CELL: opsDigestCell.value,
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
           CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
+          CAPTAINS_REPORT_LINK_KEYS: captainsReportLinkKeys.value,
+          SQUAD_LINK_KEYS: squadLinkKeys.value,
+          DOC_REQUEST_LINK_KEYS: docRequestLinkKeys.value,
           CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
         },
       },
@@ -654,6 +671,9 @@ export default $config({
         medicoachSyncUrl,
         medicoachSyncSecret,
         captainsReportLinkSecret,
+        captainsReportLinkKeys,
+        squadLinkKeys,
+        docRequestLinkKeys,
         turnstileSecretKey,
       ],
       // SES isn't covered by `link` (it's not an SST resource), so grant it directly.
@@ -754,6 +774,9 @@ export default $config({
         // Captain's-report links (`${base}/r/<token>`) — tenant-independent page on the
         // platform host, like /verify (see captainsReportLinkBase).
         CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
+        CAPTAINS_REPORT_LINK_KEYS: captainsReportLinkKeys.value,
+        SQUAD_LINK_KEYS: squadLinkKeys.value,
+        DOC_REQUEST_LINK_KEYS: docRequestLinkKeys.value,
         CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
       },
       nodejs: { install: ['aws-jwt-verify'] },

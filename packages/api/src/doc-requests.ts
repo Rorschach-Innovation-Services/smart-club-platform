@@ -19,7 +19,12 @@
  * PII: the natural key never leaves the server (not in links, S3 keys, logs or responses); the
  * public page gets the first name and branding only. Stored send results drop addresses.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import {
+  linkKeyring,
+  signLinkPayload,
+  verifyLinkSignature,
+  type LinkKeyring,
+} from './link-keys.js';
 import { HttpError } from './auth.js';
 import { orgCopy } from './branding.js';
 import type * as RepoNs from './repo.js';
@@ -62,14 +67,16 @@ export interface DocRequestLinkPayload {
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
 
-/** `docreq-link.v1.` prefix: a squad or captain's-report token never verifies here. */
-function mac(secret: string, payload: string): Buffer {
-  return createHmac('sha256', secret).update(`docreq-link.v1.${payload}`).digest();
-}
-
-export function signDocRequestLinkToken(p: DocRequestLinkPayload, secret: string): string {
-  const payload = b64url(JSON.stringify(p));
-  return `${payload}.${b64url(mac(secret, payload))}`;
+/**
+ * Domain `docreq-link`, so a squad or captain's-report token never verifies here. Legacy v1
+ * with `secret` until the DocRequestLinkKeys keyring is set, then keyed (link-keys.ts).
+ */
+export function signDocRequestLinkToken(
+  p: DocRequestLinkPayload,
+  secret: string,
+  ring: LinkKeyring = linkKeyring('docreq'),
+): string {
+  return signLinkPayload('docreq-link', b64url(JSON.stringify(p)), secret, ring);
 }
 
 /** Valid up to and including `e`, expired after. */
@@ -81,23 +88,15 @@ export type DocRequestTokenCheck =
   | { ok: true; payload: DocRequestLinkPayload }
   | { ok: false; reason: 'invalid' | 'expired' };
 
+/** Legacy tokens check against `secret`, keyed ones against their kid (link-keys.ts). */
 export function verifyDocRequestLinkToken(
   token: string,
   secret: string,
   nowMs: number,
+  ring: LinkKeyring = linkKeyring('docreq'),
 ): DocRequestTokenCheck {
-  if (typeof token !== 'string' || token.length > 600) return { ok: false, reason: 'invalid' };
-  const [payload, sig, extra] = token.split('.');
-  if (!payload || !sig || extra !== undefined) return { ok: false, reason: 'invalid' };
-  const expected = mac(secret, payload);
-  let given: Buffer;
-  try {
-    given = Buffer.from(sig, 'base64url');
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected))
-    return { ok: false, reason: 'invalid' };
+  const payload = verifyLinkSignature('docreq', 'docreq-link', token, secret, ring);
+  if (payload === null) return { ok: false, reason: 'invalid' };
   let p: DocRequestLinkPayload;
   try {
     p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));

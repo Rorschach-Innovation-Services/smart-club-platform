@@ -27,7 +27,13 @@
  * a roster row here and then dropped: it is never stored on the report, never put in a token
  * and never logged. Log lines carry report ids (series/fixture/club ids) and counts only.
  */
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import {
+  linkKeyring,
+  signLinkPayload,
+  verifyLinkSignature,
+  type LinkKeyring,
+} from './link-keys.js';
 import {
   CONCERN_AREAS,
   RATING_CRITERIA,
@@ -328,34 +334,34 @@ export interface ReportLinkPayload {
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
 
-function mac(secret: string, payload: string): Buffer {
-  return createHmac('sha256', secret).update(`capreport-link.v1.${payload}`).digest();
-}
-
-/** `<base64url(payload)>.<base64url(hmac)>` */
-export function signReportLinkToken(p: ReportLinkPayload, secret: string): string {
-  const payload = b64url(JSON.stringify(p));
-  return `${payload}.${b64url(mac(secret, payload))}`;
+/**
+ * `<base64url(payload)>.<base64url(hmac)>` (legacy), or `<kid>.<payload>.<hmac>` once the
+ * CaptainsReportLinkKeys keyring is set (link-keys.ts). `secret` is the legacy shared key.
+ */
+export function signReportLinkToken(
+  p: ReportLinkPayload,
+  secret: string,
+  ring: LinkKeyring = linkKeyring('capreport'),
+): string {
+  return signLinkPayload('capreport-link', b64url(JSON.stringify(p)), secret, ring);
 }
 
 export type TokenCheck =
   | { ok: true; payload: ReportLinkPayload }
   | { ok: false; reason: 'invalid' | 'expired' };
 
-/** Verify a link token's signature (constant-time) and expiry. */
-export function verifyReportLinkToken(token: string, secret: string, nowMs: number): TokenCheck {
-  if (typeof token !== 'string' || token.length > 600) return { ok: false, reason: 'invalid' };
-  const [payload, sig, extra] = token.split('.');
-  if (!payload || !sig || extra !== undefined) return { ok: false, reason: 'invalid' };
-  const expected = mac(secret, payload);
-  let given: Buffer;
-  try {
-    given = Buffer.from(sig, 'base64url');
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected))
-    return { ok: false, reason: 'invalid' };
+/**
+ * Verify a link token's signature (constant-time) and expiry. A legacy token (no kid) checks
+ * against `secret`; a keyed one against its kid in the keyring.
+ */
+export function verifyReportLinkToken(
+  token: string,
+  secret: string,
+  nowMs: number,
+  ring: LinkKeyring = linkKeyring('capreport'),
+): TokenCheck {
+  const payload = verifyLinkSignature('capreport', 'capreport-link', token, secret, ring);
+  if (payload === null) return { ok: false, reason: 'invalid' };
   let p: ReportLinkPayload;
   try {
     p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
