@@ -13,6 +13,11 @@
  * counts only). Go-live gate: plausible `created` (mostly newly registered players) and no
  * surprise spike of `updated` diffs.
  *
+ * `--all` (the sync ref v2 re-push, contract §11.4 step 3) queues EVERY person smart club holds
+ * rows for instead, the inactive / pending / placeholder-only ones (sent as `remove`) included:
+ * medicoach may hold any of them, and each must be pushed once with `refV2` before the tenant is
+ * switched to v2-only. Check with `backfill-sync-ref-v2 --verify`.
+ *
  * `--confirm` (player sync must be on for the tenant) queues every eligible person. Players
  * the bundle already carried resolve by ref and come back `unchanged`/`updated`. Re-run it
  * after any import CLI that wrote players outside the API.
@@ -29,14 +34,12 @@
 import { pathToFileURL } from 'node:url';
 import { medicoachSyncSecret, medicoachSyncUrl } from '../env.js';
 import { syncRefPepper, syncRefV2Only, type SyncRefPepper } from '../sync-ref-v2.js';
+import type { PlayerSyncRefV2Ack } from '../types.js';
 import { playerSyncEnabled, unclassifiedLeagueKeys } from './player-placement.js';
-import {
-  PlayerPushEntrySchema,
-  type PlayerPushEntry,
-} from '../medicoach-sync-contract.js';
+import { PlayerPushEntrySchema, type PlayerPushEntry } from '../medicoach-sync-contract.js';
 import {
   buildPlayerEntry,
-  rowSyncRefV2Key,
+  entryRefV2,
   playerPushBatchSize,
   intentOf,
   loadPlayerSyncSnapshot,
@@ -47,7 +50,7 @@ import {
 
 type RepoModule = typeof import('../repo.js');
 
-const USAGE = 'usage: enqueue-players --tenant <t> [--confirm]';
+const USAGE = 'usage: enqueue-players --tenant <t> [--all] [--confirm]';
 
 export class UsageError extends Error {
   constructor(message: string) {
@@ -56,9 +59,10 @@ export class UsageError extends Error {
   }
 }
 
-export function parseArgs(argv: string[]): { tenant: string; confirm: boolean } {
+export function parseArgs(argv: string[]): { tenant: string; confirm: boolean; all: boolean } {
   let tenant: string | undefined;
   let confirm = false;
+  let all = false;
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--tenant') {
@@ -66,15 +70,22 @@ export function parseArgs(argv: string[]): { tenant: string; confirm: boolean } 
       if (!v || v.startsWith('--')) throw new UsageError('--tenant needs a value');
       tenant = v;
     } else if (flag === '--confirm') confirm = true;
+    else if (flag === '--all') all = true;
     else throw new UsageError(`unknown argument: ${flag}`);
   }
   if (!tenant) throw new UsageError('--tenant is required');
-  return { tenant, confirm };
+  return { tenant, confirm, all };
 }
 
 export interface BackfillPlan {
   /** Natural keys to queue (upsert intent, no unresolved possible duplicate). */
   eligible: string[];
+  /**
+   * EVERY person smart club holds rows for, the ones the flush would send `remove` included
+   * (inactive, pending, placeholder-only): `--all`, the sync ref v2 re-push (contract §11.4 step
+   * 3). Medicoach may hold any of them, and only a pushed dual-write teaches it the alias.
+   */
+  everyone: string[];
   counts: { persons: number; upsert: number; notEligible: number; possibleDuplicates: number };
   /** Fan-out tenants only: the local prediction of the add-only sides. */
   fanOut?: {
@@ -88,6 +99,7 @@ export interface BackfillPlan {
 /** Who the backfill queues, from one snapshot of the tenant. */
 export function planBackfill(snap: PlayerSyncSnapshot): BackfillPlan {
   const eligible: string[] = [];
+  const everyone: string[] = [];
   const counts = { persons: 0, upsert: 0, notEligible: 0, possibleDuplicates: 0 };
   const fanOut = snap.ctx.fanOut
     ? {
@@ -99,6 +111,7 @@ export function planBackfill(snap: PlayerSyncSnapshot): BackfillPlan {
     : undefined;
   for (const nk of [...snap.rowsByNk.keys()].sort()) {
     counts.persons++;
+    everyone.push(nk);
     const intent = intentOf(snap, nk);
     if (intent.op !== 'upsert') {
       counts.notEligible++;
@@ -115,7 +128,7 @@ export function planBackfill(snap: PlayerSyncSnapshot): BackfillPlan {
     if (possibleDuplicates(snap, nk, intent.primary).length) counts.possibleDuplicates++;
     eligible.push(nk);
   }
-  return { eligible, counts, ...(fanOut ? { fanOut } : {}) };
+  return { eligible, everyone, counts, ...(fanOut ? { fanOut } : {}) };
 }
 
 /**
@@ -131,6 +144,8 @@ export function predictionEntries(
   changedAt: string,
   /** Contract §11: the pepper (default the deployed one) — `refV2` rides on each entry. */
   pepper: SyncRefPepper | null = syncRefPepper(),
+  /** Contract §11: who medicoach acknowledged (v2-only for them alone); default none. */
+  acks: ReadonlyMap<string, Pick<PlayerSyncRefV2Ack, 'syncRefV2Key'>> = new Map(),
 ): { entries: PlayerPushEntry[]; unfit: { total: number; byClub: Map<string, number> } } {
   const v2Only = syncRefV2Only(snap.config, pepper);
   const entries: PlayerPushEntry[] = [];
@@ -140,10 +155,12 @@ export function predictionEntries(
     const intent = intentOf(snap, nk);
     if (intent.op === 'upsert' && possibleDuplicates(snap, nk, intent.primary).length) continue;
     const row = { naturalKey: nk, changedAt };
-    const entry = buildPlayerEntry(tenant, row, intent, {
-      key: rowSyncRefV2Key(snap, row, pepper),
-      v2Only,
-    });
+    const entry = buildPlayerEntry(
+      tenant,
+      row,
+      intent,
+      entryRefV2(snap, row, pepper, acks, v2Only),
+    );
     if (PlayerPushEntrySchema.safeParse(entry).success) {
       entries.push(entry);
       continue;
@@ -159,7 +176,7 @@ export function predictionEntries(
 }
 
 async function main(): Promise<void> {
-  const { tenant, confirm } = parseArgs(process.argv.slice(2));
+  const { tenant, confirm, all } = parseArgs(process.argv.slice(2));
   const repo: RepoModule = await import('../repo.js');
   const config = await repo.getTenantConfig(tenant);
   if (!config) throw new Error(`tenant ${tenant} not found`);
@@ -190,7 +207,14 @@ async function main(): Promise<void> {
       console.log('\n  MedicoachSyncUrl/Secret unset: no medicoach prediction (dry run only).');
       return;
     }
-    const { entries, unfit } = predictionEntries(tenant, snap, plan, new Date().toISOString());
+    const { entries, unfit } = predictionEntries(
+      tenant,
+      snap,
+      plan,
+      new Date().toISOString(),
+      syncRefPepper(),
+      await repo.listPlayerSyncRefV2Acks(tenant),
+    );
     if (unfit.total) {
       // The flush would hold these too ("does not fit the sync contract"); sending them in a
       // prediction batch would fail the whole batch of 50.
@@ -241,7 +265,10 @@ async function main(): Promise<void> {
       for (const [t, n] of [...missingTeams].sort()) line(t, n);
     }
     if (failedBatches) line('failed batches', failedBatches);
-    console.log('\n  dry run: nothing queued. Pass --confirm to queue the eligible players.');
+    if (all) line('--all would queue (every person, removals too)', plan.everyone.length);
+    console.log(
+      `\n  dry run: nothing queued. Pass --confirm to queue the ${all ? 'listed people' : 'eligible players'}.`,
+    );
     return;
   }
   if (!enabled)
@@ -249,8 +276,10 @@ async function main(): Promise<void> {
       'the player sync is off for this tenant (features.medicoachSync + ' +
         'integrations.medicoach.playerSync): nothing queued',
     );
-  const queued = await repo.recordPlayerSyncChange(tenant, plan.eligible, { config });
-  line('queued', queued);
+  const queued = await repo.recordPlayerSyncChange(tenant, all ? plan.everyone : plan.eligible, {
+    config,
+  });
+  line(all ? 'queued (--all: every person, removals too)' : 'queued', queued);
   console.log('  The 15-minute cron pushes them, about 500 per run ("Sync now" sends a first 50).');
 }
 

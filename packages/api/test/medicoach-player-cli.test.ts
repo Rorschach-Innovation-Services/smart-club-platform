@@ -66,11 +66,16 @@ const fakeRepo = (distinct: string[] = []) => ({
 });
 
 describe('enqueue-players', () => {
-  test('args: --tenant required, --confirm optional, anything else refused', () => {
-    assert.deepEqual(parseEnqueue(['--tenant', 'acme']), { tenant: 'acme', confirm: false });
+  test('args: --tenant required, --confirm and --all optional, anything else refused', () => {
+    assert.deepEqual(parseEnqueue(['--tenant', 'acme']), {
+      tenant: 'acme',
+      confirm: false,
+      all: false,
+    });
     assert.deepEqual(parseEnqueue(['--tenant', 'acme', '--confirm']), {
       tenant: 'acme',
       confirm: true,
+      all: false,
     });
     assert.throws(() => parseEnqueue([]), /--tenant is required/);
     assert.throws(() => parseEnqueue(['--tenant', 'acme', '--force']), /unknown argument/);

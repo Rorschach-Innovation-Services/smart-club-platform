@@ -8,13 +8,16 @@
  *   `v2.<pepperKid>.<lowercase hex HMAC-SHA256(pepperSecret, identity)>`
  *
  * where `identity` is EXACTLY the lowercased string `playerNaturalKey` hashes. The pepper is the
- * SST secret `SyncRefPepper` (env `SYNC_REF_PEPPER`), `<pepperKid>:<secret>`; medicoach holds the
- * same pepper(s).
+ * SST secret `SyncRefPepper` (env `SYNC_REF_PEPPER`), the ring `kid:secret[,kid:secret]` (current
+ * first, each secret ≥ 32 characters); medicoach holds the same ring. Smart club derives with the
+ * current (first) entry; a stored key keeps the kid it was derived under.
  *
  * Rollout: the v2 key is stored on each player row (`syncRefV2Key`, stamped on write and by
  * `scripts/backfill-sync-ref-v2.ts`) and pushed as `refV2` next to `ref` (dual-write). The
- * per-tenant switch `features.syncRefV2Only` (operator-only, absent = off) then makes `ref` the
- * v2 form and drops `refV2`; it never takes effect while the pepper is unset.
+ * per-tenant switch `features.syncRefV2Only` (operator-only, absent = off) then sends the v2 form
+ * ALONE, but only for a person whose dual-write medicoach acknowledged (so medicoach is known to
+ * hold the alias); everyone else keeps getting both refs. Switched on without a pepper, the player
+ * push is held (never a silent fall back to v1).
  *
  * PERSONAL DATA: an identity string holds the raw ID number and a v2 key is still a hash of it.
  * Never log either; counts only.
@@ -37,9 +40,16 @@ export interface SyncRefPepper {
   secret: string;
 }
 
+/** A pepper secret must be at least this long (as medicoach requires: `MIN_PEPPER_LENGTH`). */
+export const MIN_SYNC_REF_PEPPER_LENGTH = 32;
+
 /**
- * Parse `<pepperKid>:<secret>` (split on the first `:`). Empty ⇒ no pepper and no problem;
- * malformed ⇒ no pepper plus a problem (which never echoes the value). Never throws.
+ * Parse the pepper ring exactly as the contract (§11.1) and medicoach (`parsePepperRing`) do:
+ * `kid:secret[,kid:secret]`, current first. Each comma part is trimmed and split on its first
+ * `:`; a part with a bad kid, a secret under {@link MIN_SYNC_REF_PEPPER_LENGTH} characters or a
+ * repeated kid is dropped. Smart club derives with the first valid entry (the current one).
+ * Empty ⇒ no pepper and no problem; any dropped part, or nothing valid ⇒ a problem (which never
+ * echoes a value). Never throws.
  */
 export function parseSyncRefPepper(raw: string | null | undefined): {
   pepper: SyncRefPepper | null;
@@ -47,17 +57,40 @@ export function parseSyncRefPepper(raw: string | null | undefined): {
 } {
   const text = (raw ?? '').trim();
   if (!text) return { pepper: null, problem: null };
-  const at = text.indexOf(':');
-  const kid = at > 0 ? text.slice(0, at) : '';
-  const secret = at > 0 ? text.slice(at + 1) : '';
-  if (!SYNC_REF_PEPPER_KID_PATTERN.test(kid) || !secret)
+  const ring: SyncRefPepper[] = [];
+  let invalid = 0;
+  for (const part of text
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)) {
+    const at = part.indexOf(':');
+    const kid = at > 0 ? part.slice(0, at) : '';
+    const secret = at > 0 ? part.slice(at + 1) : '';
+    if (
+      !SYNC_REF_PEPPER_KID_PATTERN.test(kid) ||
+      secret.length < MIN_SYNC_REF_PEPPER_LENGTH ||
+      ring.some((r) => r.kid === kid)
+    ) {
+      invalid++;
+      continue;
+    }
+    ring.push({ kid, secret });
+  }
+  const shape =
+    'expected <pepperKid>:<secret>[,<pepperKid>:<secret>], pepperKid [a-z0-9-]{1,32}, ' +
+    `secret at least ${MIN_SYNC_REF_PEPPER_LENGTH} characters`;
+  if (!ring.length)
     return {
       pepper: null,
-      problem:
-        'SyncRefPepper is malformed (expected <pepperKid>:<secret>, pepperKid [a-z0-9-]{1,32}): ' +
-        'player pushes carry no refV2',
+      problem: `SyncRefPepper is malformed (${shape}): player pushes carry no refV2`,
     };
-  return { pepper: { kid, secret }, problem: null };
+  return {
+    pepper: ring[0],
+    problem: invalid
+      ? `SyncRefPepper has ${invalid} malformed entr${invalid === 1 ? 'y' : 'ies'} (${shape}), ` +
+        `dropped: deriving with pepper ${ring[0].kid}`
+      : null,
+  };
 }
 
 type Reporter = (level: 'warn' | 'error', problem: string) => void;
@@ -164,20 +197,42 @@ export function withSyncRefV2Key<T extends IdentityRow & { syncRefV2Key?: string
   return key ? { ...player, syncRefV2Key: key } : player;
 }
 
+/** Whether the tenant's operator switched it to v2-only (`features.syncRefV2Only`, absent = off). */
+export function syncRefV2OnlyRequested(config: TenantConfig | null | undefined): boolean {
+  return hasFeature(config, SYNC_REF_V2_ONLY_FEATURE);
+}
+
 /**
- * Whether the tenant emits v2 refs only (`features.syncRefV2Only`, absent = off). Never on
- * without a pepper: then refs stay v1 and the mismatch is reported loudly.
+ * Whether the tenant may emit v2-only entries now: switched on AND a pepper is set. Switched on
+ * WITHOUT a pepper is never silently v1: it is reported loudly here, and the player flush HOLDS
+ * the whole push ({@link syncRefV2Held}) until the pepper is back.
+ *
+ * Even when this is true, an entry goes out v2-only only for a person whose dual-write medicoach
+ * acknowledged (`PlayerSyncRefV2Ack`, see `entryRefV2` in medicoach-sync/players.ts); everyone
+ * else still gets both refs.
  */
 export function syncRefV2Only(
   config: TenantConfig | null | undefined,
   pepper: SyncRefPepper | null = syncRefPepper(),
 ): boolean {
-  if (!hasFeature(config, SYNC_REF_V2_ONLY_FEATURE)) return false;
+  if (!syncRefV2OnlyRequested(config)) return false;
   if (pepper) return true;
-  report(
-    'error',
-    `features.${SYNC_REF_V2_ONLY_FEATURE} is on for ${config?.tenant ?? '(unknown tenant)'} but ` +
-      'SyncRefPepper is unset: player refs stay v1',
-  );
+  report('error', syncRefV2HeldMessage(config?.tenant));
   return false;
+}
+
+/** The loud message for "v2-only is on but there is no usable pepper". Counts and slugs only. */
+export function syncRefV2HeldMessage(tenant: string | undefined): string {
+  return (
+    `features.${SYNC_REF_V2_ONLY_FEATURE} is on for ${tenant ?? '(unknown tenant)'} but ` +
+    'SyncRefPepper is unset or malformed: the player push is held until it is set'
+  );
+}
+
+/** True when the player push must be held: v2-only switched on and no usable pepper. */
+export function syncRefV2Held(
+  config: TenantConfig | null | undefined,
+  pepper: SyncRefPepper | null,
+): boolean {
+  return syncRefV2OnlyRequested(config) && !pepper;
 }

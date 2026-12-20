@@ -565,8 +565,9 @@ export const PlayerPushEntrySchema = z
     /**
      * Additive (contract §11, dual-write): the same person's v2 ref
      * `smartclub:<t>:player:v2.<pepperKid>.<hex>`, sent next to a v1 `ref` on every op while
-     * smart club migrates. Absent when smart club has no pepper (or no key for the person), and
-     * once a tenant emits v2 only (then `ref` itself is the v2 form). A hash of an ID number.
+     * smart club migrates. Absent when smart club has no key for the person, and on a v2-only
+     * tenant for a person whose dual-write medicoach already acknowledged (then `ref` itself is
+     * the v2 form). A hash of an ID number.
      */
     refV2: z.string().min(1).optional(),
     op: z.enum(['upsert', 'remove', 'erase']),

@@ -17,14 +17,17 @@ import {
   setSyncRefProblemReporter,
   syncRefPepper,
   syncRefV2Key,
+  syncRefV2Held,
   syncRefV2Only,
   withSyncRefV2Key,
+  MIN_SYNC_REF_PEPPER_LENGTH,
   SYNC_REF_V2_KEY_PATTERN,
   type SyncRefPepper,
 } from '../src/sync-ref-v2.js';
 import { PlayerPushEntrySchema } from '../src/medicoach-sync-contract.js';
 import {
   buildPlayerEntry,
+  entryRefV2,
   flushPlayerOutbox,
   rowSyncRefV2Key,
   type PlayerSyncSnapshot,
@@ -38,7 +41,10 @@ import {
   type RefV2BackfillRepo,
 } from '../scripts/backfill-sync-ref-v2.js';
 
+/** The shared known-answer pepper: short on purpose (contract §11.1), never parsed. */
 const PEPPER: SyncRefPepper = { kid: 'p1', secret: 'pepper-secret' };
+const S32 = 'pepper-secret-0123456789abcdef-xy';
+const S32B = 'next-pepper-secret-0123456789abcdef';
 const SA_ID = '0001015009087';
 const KAT = {
   identity: 'sa-id-0001015009087',
@@ -91,15 +97,37 @@ describe('identity and keys', () => {
     );
   });
 
-  test('pepper parsing: unset, well-formed, malformed', () => {
+  test('pepper parsing: the ring, as the contract and medicoach parse it', () => {
+    assert.equal(MIN_SYNC_REF_PEPPER_LENGTH, 32);
     assert.deepEqual(parseSyncRefPepper(''), { pepper: null, problem: null });
-    assert.deepEqual(parseSyncRefPepper('p1:pepper-secret'), { pepper: PEPPER, problem: null });
-    assert.deepEqual(parseSyncRefPepper('p1:a:b').pepper, { kid: 'p1', secret: 'a:b' });
-    for (const bad of ['nokid', ':secret', 'P1:x', 'p1:', `${'a'.repeat(33)}:x`, 'p_1:x']) {
+    assert.deepEqual(parseSyncRefPepper(`p1:${S32}`), {
+      pepper: { kid: 'p1', secret: S32 },
+      problem: null,
+    });
+    // A colon inside the secret stays in it (split on the FIRST colon of each part).
+    assert.deepEqual(parseSyncRefPepper(`p1:${S32}:b`).pepper, { kid: 'p1', secret: `${S32}:b` });
+    // A ring copied from medicoach: current first, next second. Smart club derives with the
+    // current entry, never with `<current>,<next>` glued together.
+    const ring = parseSyncRefPepper(` p1:${S32} , p2:${S32B} `);
+    assert.deepEqual(ring, { pepper: { kid: 'p1', secret: S32 }, problem: null });
+    // Malformed parts are dropped (and reported); the first valid one is used.
+    const partly = parseSyncRefPepper(`p0:short,p1:${S32},p1:${S32B}`);
+    assert.deepEqual(partly.pepper, { kid: 'p1', secret: S32 });
+    assert.match(partly.problem ?? '', /2 malformed entries/);
+    for (const bad of [
+      'nokid',
+      `:${S32}`,
+      `P1:${S32}`,
+      'p1:',
+      `p1:${'x'.repeat(31)}`,
+      `${'a'.repeat(33)}:${S32}`,
+      `p_1:${S32}`,
+    ]) {
       const r = parseSyncRefPepper(bad);
       assert.equal(r.pepper, null, bad);
       assert.match(r.problem ?? '', /malformed/);
       assert.ok(!(r.problem ?? '').includes(bad), 'never echoes the value');
+      assert.ok(!(r.problem ?? '').includes(S32));
     }
   });
 
@@ -112,8 +140,8 @@ describe('identity and keys', () => {
       assert.equal(syncRefPepper(), null);
       process.env.SYNC_REF_PEPPER = 'BAD';
       assert.equal(syncRefPepper(), null);
-      process.env.SYNC_REF_PEPPER = 'p1:pepper-secret';
-      assert.deepEqual(syncRefPepper(), PEPPER);
+      process.env.SYNC_REF_PEPPER = `p1:${S32}`;
+      assert.deepEqual(syncRefPepper(), { kid: 'p1', secret: S32 });
       assert.deepEqual(
         seen.map(([l]) => l),
         ['warn', 'error'],
@@ -199,6 +227,32 @@ describe('player push entries (dual-write)', () => {
     assert.equal(rowSyncRefV2Key({ rowsByNk: new Map() }, row, PEPPER), null);
   });
 
+  test('entryRefV2: v2-only only for a person acknowledged under this very key', () => {
+    const snap = { rowsByNk: new Map([[KAT.v1NaturalKey, [player()]]]) } as Pick<
+      PlayerSyncSnapshot,
+      'rowsByNk'
+    >;
+    const acked = new Map([[KAT.v1NaturalKey, { syncRefV2Key: KAT.v2Key }]]);
+    const none = new Map<string, { syncRefV2Key: string }>();
+    // Not acknowledged: both refs, even on a v2-only tenant.
+    assert.deepEqual(entryRefV2(snap, row, PEPPER, none, true), { key: KAT.v2Key, v2Only: false });
+    // Acknowledged: v2-only on a v2-only tenant, dual-write otherwise.
+    assert.deepEqual(entryRefV2(snap, row, PEPPER, acked, true), { key: KAT.v2Key, v2Only: true });
+    assert.deepEqual(entryRefV2(snap, row, PEPPER, acked, false), {
+      key: KAT.v2Key,
+      v2Only: false,
+    });
+    // A key that changed since the acknowledgement (a rotated pepper): back to both refs.
+    const rotated = new Map([[KAT.v1NaturalKey, { syncRefV2Key: 'v2.p0.' + 'c'.repeat(64) }]]);
+    assert.deepEqual(entryRefV2(snap, row, PEPPER, rotated, true), {
+      key: KAT.v2Key,
+      v2Only: false,
+    });
+    // No pepper: the acknowledged key still rides along, so a rollback never drops refV2.
+    assert.deepEqual(entryRefV2(snap, row, null, acked, false), { key: KAT.v2Key, v2Only: false });
+    assert.deepEqual(entryRefV2(snap, row, null, none, false), { key: null, v2Only: false });
+  });
+
   test('the v2-only switch: off by default; on needs the pepper', () => {
     const seen: string[] = [];
     const prev = setSyncRefProblemReporter((_l, p) => seen.push(p));
@@ -209,7 +263,10 @@ describe('player push entries (dual-write)', () => {
       assert.equal(syncRefV2Only(cfg({ syncRefV2Only: true }), PEPPER), true);
       assert.equal(syncRefV2Only(cfg({ syncRefV2Only: true }), null), false);
       assert.equal(seen.length, 1);
-      assert.match(seen[0], /syncRefV2Only is on for t1 but SyncRefPepper is unset/);
+      assert.match(seen[0], /syncRefV2Only is on for t1 but SyncRefPepper is unset or malformed/);
+      assert.equal(syncRefV2Held(cfg({ syncRefV2Only: true }), null), true);
+      assert.equal(syncRefV2Held(cfg({ syncRefV2Only: true }), PEPPER), false);
+      assert.equal(syncRefV2Held(cfg({}), null), false);
     } finally {
       setSyncRefProblemReporter(prev);
     }
@@ -235,7 +292,12 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
       op: 'erase',
     },
   ];
-  const run = async (features: Record<string, boolean>, pepper: SyncRefPepper | null) => {
+  const run = async (
+    features: Record<string, boolean>,
+    pepper: SyncRefPepper | null,
+    acks: Map<string, { naturalKey: string; syncRefV2Key: string; ackedAt: string }> = new Map(),
+  ) => {
+    const deletedAcks: string[] = [];
     const config = {
       tenant: T,
       features: { medicoachSync: true, ...features },
@@ -251,6 +313,10 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
         listAllClearances: async () => [],
         listPlayerDistinctPairs: async () => new Set<string>(),
         listPlayerSyncOptOuts: async () => new Set<string>(),
+        listPlayerSyncRefV2Acks: async () => acks,
+        deletePlayerSyncRefV2Ack: async (_t: string, nk: string) => {
+          deletedAcks.push(nk);
+        },
         deletePendingPlayerSyncIfUnchanged: async () => true,
       } as Record<string, unknown>,
       { get: (t, k) => t[k as string] ?? (async () => undefined) },
@@ -277,7 +343,7 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
       config,
       log: (l) => logs.push(l),
     });
-    return { players: bodies.flatMap((b) => b.players), summary, logs };
+    return { players: bodies.flatMap((b) => b.players), summary, logs, deletedAcks };
   };
 
   test('dual-write: the keyed tombstone sends refV2; the unkeyed one v1 only (counted)', async () => {
@@ -294,21 +360,54 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
     assert.ok(!logs.join('\n').includes(KAT.v2Key));
   });
 
-  test('v2-only: the v2 ref alone; switch on without a pepper stays v1', async () => {
-    const prev = setSyncRefProblemReporter(() => undefined);
+  test('v2-only: an acknowledged person alone goes v2-only; the erase clears the acknowledgement', async () => {
+    const acks = new Map([
+      [
+        KAT.v1NaturalKey,
+        { naturalKey: KAT.v1NaturalKey, syncRefV2Key: KAT.v2Key, ackedAt: '2026-12-20T09:00:00Z' },
+      ],
+    ]);
+    const on = await run({ syncRefV2Only: true }, PEPPER, acks);
+    assert.deepEqual(on.players[0], {
+      ref: KAT.refV2,
+      op: 'erase',
+      changedAt: '2026-12-20T10:00:00.000Z',
+    });
+    assert.deepEqual(on.deletedAcks, [KAT.v1NaturalKey]);
+    // Without an acknowledgement the same tombstone goes out with both refs.
+    const unacked = await run({ syncRefV2Only: true }, PEPPER);
+    assert.equal(unacked.players[0].ref, `smartclub:t1:player:${KAT.v1NaturalKey}`);
+    assert.equal(unacked.players[0].refV2, KAT.refV2);
+  });
+
+  test('v2-only without a pepper holds the push: nothing sent, never a silent v1', async () => {
+    const seen: string[] = [];
+    const prev = setSyncRefProblemReporter((_l, p) => seen.push(p));
     try {
-      const on = await run({ syncRefV2Only: true }, PEPPER);
-      assert.deepEqual(on.players[0], {
-        ref: KAT.refV2,
-        op: 'erase',
-        changedAt: '2026-12-20T10:00:00.000Z',
-      });
       const noPepper = await run({ syncRefV2Only: true }, null);
-      assert.equal(noPepper.players[0].ref, `smartclub:t1:player:${KAT.v1NaturalKey}`);
-      assert.equal('refV2' in noPepper.players[0], false);
+      assert.equal(noPepper.summary.status, 'held');
+      assert.equal(noPepper.players.length, 0);
+      assert.match(noPepper.logs.join('\n'), /player push is held/);
+      assert.match(seen.join('\n'), /SyncRefPepper is unset or malformed/);
+      // Without the switch, no pepper is just "no refV2" (dual-write never started).
+      const off = await run({}, null);
+      assert.equal(off.summary.status, 'ok');
+      assert.equal('refV2' in off.players[0], false);
     } finally {
       setSyncRefProblemReporter(prev);
     }
+  });
+});
+
+describe('enqueue-players --all (the step-3 re-push)', () => {
+  test('parses --all; default is the eligible set only', async () => {
+    const { parseArgs } = await import('../src/medicoach-sync/enqueue-players.js');
+    assert.deepEqual(parseArgs(['--tenant', 't1']), { tenant: 't1', confirm: false, all: false });
+    assert.deepEqual(parseArgs(['--tenant', 't1', '--all', '--confirm']), {
+      tenant: 't1',
+      confirm: true,
+      all: true,
+    });
   });
 });
 
@@ -321,10 +420,24 @@ describe('backfill-sync-ref-v2 (planning with fakes, no AWS)', () => {
 
   function fakeRepo(rows: Record<string, PlayerRegistration[]>) {
     const writes: Array<[string, string, string]> = [];
+    const acks = new Map<string, { naturalKey: string; syncRefV2Key: string; ackedAt: string }>();
+    const optedOut = new Set<string>();
+    /** Medicoach acknowledges every person under the key their rows now carry. */
+    const ackAll = () => {
+      for (const p of Object.values(rows).flat())
+        if (p.syncRefV2Key)
+          acks.set(p.naturalKey, {
+            naturalKey: p.naturalKey,
+            syncRefV2Key: p.syncRefV2Key,
+            ackedAt: '2026-12-20T10:00:00Z',
+          });
+    };
     const repo: RefV2BackfillRepo = {
       getTenantConfig: (async (t: string) => (t === T ? { tenant: T } : null)) as never,
       listClubs: (async () => Object.keys(rows).map((id) => ({ id }))) as never,
       listPlayers: (async (_t: string, clubId: string) => rows[clubId] ?? []) as never,
+      listPlayerSyncRefV2Acks: async () => acks,
+      listPlayerSyncOptOuts: async () => optedOut,
       setPlayerSyncRefV2KeyIfAbsent: async (_t, clubId, nk, key) => {
         const r = rows[clubId]?.find((p) => p.naturalKey === nk);
         if (!r || r.syncRefV2Key) return false;
@@ -333,7 +446,7 @@ describe('backfill-sync-ref-v2 (planning with fakes, no AWS)', () => {
         return true;
       },
     };
-    return { repo, writes };
+    return { repo, writes, acks, optedOut, ackAll };
   }
   const deps = (repo: RefV2BackfillRepo, apply: boolean, pepper: SyncRefPepper | null = PEPPER) => {
     const lines: string[] = [];
@@ -370,7 +483,7 @@ describe('backfill-sync-ref-v2 (planning with fakes, no AWS)', () => {
 
   test('dry run writes nothing and logs counts only; APPLY writes idempotently; --verify', async () => {
     const rows = { c1: [{ ...keyed }], c2: [{ ...missing }] };
-    const { repo, writes } = fakeRepo(rows);
+    const { repo, writes, acks, optedOut, ackAll } = fakeRepo(rows);
     const args = { stage: 'dev', tenant: T, verify: false };
 
     const dry = deps(repo, false);
@@ -386,8 +499,28 @@ describe('backfill-sync-ref-v2 (planning with fakes, no AWS)', () => {
     assert.match(verifyBefore.lines.join('\n'), /VERIFY FAILED: 1 player row/);
 
     const apply = deps(repo, true);
-    assert.equal(await runSyncRefV2Backfill({ ...args, verify: true }, apply.d), 0);
+    // Every row keyed now, but medicoach has acknowledged nobody: still the step-4 gate.
+    assert.equal(await runSyncRefV2Backfill({ ...args, verify: true }, apply.d), 1);
+    assert.match(apply.lines.join('\n'), /acknowledged 0 of 2 person/);
+    assert.match(apply.lines.join('\n'), /--all --confirm/);
     assert.equal(writes.length, 1);
+    ackAll();
+    // A stale acknowledgement (another key) does not count.
+    acks.set(missing.naturalKey, { ...acks.get(missing.naturalKey)!, syncRefV2Key: KAT.v2Key });
+    assert.equal(
+      await runSyncRefV2Backfill({ ...args, verify: true }, deps(repo, false, null).d),
+      1,
+    );
+    ackAll();
+    // An opted-out person is never pushed again, so is not waited for.
+    acks.delete(missing.naturalKey);
+    optedOut.add(missing.naturalKey);
+    assert.equal(
+      await runSyncRefV2Backfill({ ...args, verify: true }, deps(repo, false, null).d),
+      0,
+    );
+    optedOut.clear();
+    ackAll();
     assert.equal(rows.c2[0].syncRefV2Key, deriveSyncRefV2Key(missing, PEPPER));
     const again = deps(repo, true);
     assert.equal(await runSyncRefV2Backfill(args, again.d), 0);

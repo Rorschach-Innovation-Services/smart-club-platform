@@ -6,7 +6,8 @@
  *   npx sst shell --stage <stage> -- npx tsx packages/api/scripts/backfill-sync-ref-v2.ts \
  *     --stage <stage> --tenant <tenant>                    (DRY RUN: counts only)
  *   APPLY=1 npx sst shell --stage <stage> -- npx tsx … --stage <stage> --tenant <tenant>   (writes)
- *   … --verify     (after any writes: exit 1 if a row of the tenant still has no v2 key)
+ *   … --verify     (exit 1 if a row still has no v2 key, or medicoach has not acknowledged a
+ *                    person's dual-write under it: the gate before features.syncRefV2Only)
  *
  * Access pattern: the per-club player Query the other player backfills use (listClubs, then
  * listPlayers per club) — no table scan. Each write is conditional
@@ -18,8 +19,11 @@
  * would name someone else. `--verify` counts those as missing.
  *
  * Writes nothing medicoach sees: the player push already derives the same key from the row. For
- * medicoach to LEARN each person's v2 ref, every person must be pushed once with `refV2` (e.g.
- * `npm run enqueue-players -- <tenant> --confirm`) before the tenant is switched to v2 only.
+ * medicoach to LEARN each person's v2 ref, every person must be pushed once with `refV2`:
+ * `npm run enqueue-players -- --tenant <t> --all --confirm` (`--all` includes the people sent as
+ * `remove`). The flush records each acknowledgement (an applied answer to a push carrying
+ * `refV2`); `--verify` fails until every person (opted-out people aside) is acknowledged under
+ * the key their rows carry. Only then switch the tenant to v2-only.
  *
  * Refusals: `--stage` must equal the sst shell's stage; the pepper (`SyncRefPepper`) must be set
  * and well-formed for a dry run or APPLY (`--verify` alone needs none). Logs counts and club ids
@@ -120,7 +124,12 @@ export function planSyncRefV2Backfill(
 type RepoModule = typeof import('../src/repo.js');
 export type RefV2BackfillRepo = Pick<
   RepoModule,
-  'getTenantConfig' | 'listClubs' | 'listPlayers' | 'setPlayerSyncRefV2KeyIfAbsent'
+  | 'getTenantConfig'
+  | 'listClubs'
+  | 'listPlayers'
+  | 'setPlayerSyncRefV2KeyIfAbsent'
+  | 'listPlayerSyncRefV2Acks'
+  | 'listPlayerSyncOptOuts'
 >;
 
 export interface RefV2BackfillDeps {
@@ -148,7 +157,8 @@ export async function runSyncRefV2Backfill(
   deps: RefV2BackfillDeps,
 ): Promise<number> {
   const log = deps.log ?? ((l: string) => console.log(l));
-  const { deriveSyncRefV2Key, SYNC_REF_V2_KEY_PATTERN } = await import('../src/sync-ref-v2.js');
+  const { deriveSyncRefV2Key, personSyncRefV2Key, SYNC_REF_V2_KEY_PATTERN } =
+    await import('../src/sync-ref-v2.js');
   const isKey = (v: unknown) => typeof v === 'string' && SYNC_REF_V2_KEY_PATTERN.test(v);
   if (deps.stage !== args.stage) {
     log(`REFUSED: --stage=${args.stage} but sst shell stage is ${deps.stage ?? '(none)'}`);
@@ -214,8 +224,33 @@ export async function runSyncRefV2Backfill(
       0,
     );
     log(`verify: ${rows - lacking} of ${rows} player row(s) carry a v2 key`);
-    if (lacking) {
-      log(`VERIFY FAILED: ${lacking} player row(s) still lack a v2 key`);
+    // Medicoach must have ACKNOWLEDGED each person's dual-write under the key their rows carry
+    // (an applied answer to a push with refV2): only then does it hold the alias, and only then
+    // will the flush send that person v2-only. Opted-out people are never pushed again.
+    const [acks, optedOut] = await Promise.all([
+      deps.repo.listPlayerSyncRefV2Acks(args.tenant),
+      deps.repo.listPlayerSyncOptOuts(args.tenant),
+    ]);
+    const byNk = new Map<string, PlayerRegistration[]>();
+    for (const r of rosters)
+      for (const p of r.players) byNk.set(p.naturalKey, [...(byNk.get(p.naturalKey) ?? []), p]);
+    let persons = 0;
+    let unacked = 0;
+    for (const [nk, personRows] of byNk) {
+      if (optedOut.has(nk)) continue;
+      persons++;
+      const key = personSyncRefV2Key(personRows, null);
+      if (!key || acks.get(nk)?.syncRefV2Key !== key) unacked++;
+    }
+    log(`verify: medicoach acknowledged ${persons - unacked} of ${persons} person(s)`);
+    if (lacking || unacked) {
+      if (lacking) log(`VERIFY FAILED: ${lacking} player row(s) still lack a v2 key`);
+      if (unacked)
+        log(
+          `VERIFY FAILED: medicoach has not acknowledged ${unacked} person(s): run ` +
+            `enqueue-players -- --tenant ${args.tenant} --all --confirm, let the flush drain, ` +
+            'and check the admin page for held players. Do not switch this tenant to v2-only yet.',
+        );
       return 1;
     }
   }

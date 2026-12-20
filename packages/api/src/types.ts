@@ -2003,6 +2003,17 @@ export type PlayerSyncResolution =
  * resets the attempts; the row is deleted only while it still holds the `changedAt` that was
  * sent. No personal data is stored — the payload is rebuilt at flush — except `op: 'erase'`.
  */
+/**
+ * Sync ref v2 (contract §11): medicoach applied a push that carried this person's `refV2`, so it
+ * holds the alias. `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
+ * `playerSyncRefV2AckKey`.
+ */
+export interface PlayerSyncRefV2Ack {
+  naturalKey: string;
+  syncRefV2Key: string;
+  ackedAt: string;
+}
+
 export interface PendingPlayerSync {
   naturalKey: string;
   /** When the latest smart-club change happened (the push's `changedAt`). */

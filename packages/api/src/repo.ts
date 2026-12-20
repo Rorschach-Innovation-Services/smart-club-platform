@@ -125,6 +125,8 @@ import {
   playerDistinctListKey,
   playerSyncOptOutKey,
   playerSyncOptOutListKey,
+  playerSyncRefV2AckKey,
+  playerSyncRefV2AckListKey,
   reportOpenKey,
   reportOpenListKey,
   umpireKey,
@@ -231,6 +233,7 @@ import type {
   PendingPlayerSync,
   PlayerSyncResolution,
   PlayerSyncOptOut,
+  PlayerSyncRefV2Ack,
   PlayerSyncReview,
   ReportOpenMarker,
   Umpire,
@@ -4386,6 +4389,46 @@ export async function listPlayerSyncOptOuts(tenant: string): Promise<Set<string>
   return new Set(items.map((i) => String(i.sk).slice(skPrefix.length)));
 }
 
+/**
+ * Record that medicoach acknowledged this person's dual-write under `syncRefV2Key` (contract
+ * §11). Unconditional: the newest acknowledgement wins (a re-key after a pepper rotation).
+ */
+export async function putPlayerSyncRefV2Ack(
+  tenant: string,
+  ack: PlayerSyncRefV2Ack,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...ack, ...playerSyncRefV2AckKey(tenant, ack.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: string): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncRefV2AckKey(tenant, naturalKey) }),
+  );
+}
+
+/** Every acknowledged person, natural key → acknowledgement. One Query of the SYNC partition. */
+export async function listPlayerSyncRefV2Acks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncRefV2Ack>> {
+  const { pk, skPrefix } = playerSyncRefV2AckListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncRefV2Ack>();
+  for (const i of items) {
+    const ack = stripKeys<PlayerSyncRefV2Ack>(i);
+    if (ack?.naturalKey && ack.syncRefV2Key) out.set(ack.naturalKey, ack);
+  }
+  return out;
+}
+
 /** Every opt-out record (reason, note, who, when) — the admin page lists them. */
 export async function listPlayerSyncOptOutRecords(tenant: string): Promise<PlayerSyncOptOut[]> {
   const { pk, skPrefix } = playerSyncOptOutListKey(tenant);
@@ -4633,7 +4676,11 @@ export async function recordPlayerSyncErase(
   }
   if (playerSyncEnabled(await getTenantConfig(tenant)))
     await putPlayerSyncTombstone(tenant, naturalKey, at, opts);
-  else await deletePendingPlayerSync(tenant, naturalKey);
+  else {
+    await deletePendingPlayerSync(tenant, naturalKey);
+    // No erase goes out to clear it, and it names the person (a hash of the ID number).
+    await deletePlayerSyncRefV2Ack(tenant, naturalKey);
+  }
 }
 
 export async function putReportOpenMarker(tenant: string, marker: ReportOpenMarker): Promise<void> {
