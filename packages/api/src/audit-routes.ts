@@ -3,7 +3,8 @@
  *
  * One key per route registered in `index.ts`, `'METHOD /pattern'` exactly as Hono stores it.
  * Every mutating route (POST / PUT / PATCH / DELETE) MUST appear, either audited or with an
- * explicit `skip` reason; GET routes appear only when they are audited (link copies).
+ * explicit `skip` reason; GET routes appear only when they are audited (link copies, and the
+ * `read` routes that return personal information).
  * `test/audit-coverage.test.ts` walks `app.routes` and fails on a missing or stale key, so a
  * new route cannot ship unaudited.
  *
@@ -79,6 +80,12 @@ export interface AuditedRouteSpec {
   redactParams?: readonly string[];
   /** `operator` hides the entry from tenant admins (the operator portal's settings). */
   visibility?: 'operator';
+  /**
+   * A READ of personal information (ADR 0023, read audit): the entry is marked `kind: 'read'`.
+   * Only PII-bearing routes are listed (a club's players, the club list, document views). The
+   * entry carries counts and the default target only, never a value from the response.
+   */
+  read?: true;
 }
 
 export interface SkippedRouteSpec {
@@ -90,15 +97,15 @@ export type AuditRouteSpec = AuditedRouteSpec | SkippedRouteSpec;
 export const isSkipped = (s: AuditRouteSpec): s is SkippedRouteSpec => 'skip' in s;
 
 const PRESIGN = 'presigns an upload; the commit that uses it is audited';
-const VIEW = 'presigns a view of a stored document (document views are out of scope)';
 const PARSE = 'parses or previews; writes nothing';
 const HINTS = 'computes clash hints; writes nothing';
-const CERT_VIEW = `${VIEW}; a lazy first issue records clearance.certificate.issue itself`;
 
 const club = (param = 'id'): AuditEntitySpec => ({ type: 'club', param });
 const player: AuditEntitySpec = { type: 'player', param: 'nk' };
 const token = { tenant: 'handler', redactParams: ['token'] } as const;
 const platform = { tenant: 'param:slug', visibility: 'operator' } as const;
+/** A read of personal information (ADR 0023, read audit). */
+const read = { read: true } as const;
 
 /** `'METHOD /pattern'` → spec. Keep grouped as in index.ts. */
 export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
@@ -114,6 +121,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'PUT /me/name': { action: 'user.name.update' },
 
   // ── Clubs, players, rosters ──
+  // Reads of personal information (ADR 0023, read audit). A certificate view that lazily
+  // issues the certificate records clearance.certificate.issue itself (a change, not a read).
+  'GET /clubs': { action: 'clubs.read', ...read },
+  'GET /clubs/:id/players': { action: 'club.players.read', entity: club(), ...read },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
@@ -126,7 +137,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: player,
     club: 'id',
   },
-  'POST /clubs/:id/players/:nk/id-doc/view-url': { skip: VIEW },
+  'POST /clubs/:id/players/:nk/id-doc/view-url': {
+    action: 'player.id-doc.view',
+    entity: player,
+    club: 'id',
+    ...read,
+  },
   'DELETE /clubs/:id/players/:nk': { action: 'player.remove', entity: player, club: 'id' },
   'PUT /clubs/:id/players/:nk/veterans-club': {
     action: 'veterans-affiliation.set',
@@ -160,12 +176,17 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: { type: 'clearance', param: 'cid' },
     club: 'id',
   },
-  'POST /clubs/:id/clearances/:cid/certificate/view-url': { skip: CERT_VIEW },
+  'POST /clubs/:id/clearances/:cid/certificate/view-url': {
+    action: 'clearance.certificate.view',
+    entity: { type: 'clearance', param: 'cid' },
+    club: 'id',
+    ...read,
+  },
   'POST /clubs/:id/exco': { action: 'club.exco.update', entity: club() },
   'POST /clubs/:id/docs/:key/upload-url': { skip: PRESIGN },
   'PATCH /clubs/:id/docs/:key': { action: 'club.doc.update', entity: club() },
   'DELETE /clubs/:id/docs/:key/file': { action: 'club.doc.delete-file', entity: club() },
-  'POST /clubs/:id/docs/:key/view-url': { skip: VIEW },
+  'POST /clubs/:id/docs/:key/view-url': { action: 'club.doc.view', entity: club(), ...read },
   'POST /clubs/:id/reg-link': { action: 'link.mint', entity: club() },
   'POST /clubs/:id/notes': { action: 'club.note.add', entity: club() },
   'POST /clubs/:id/send-fixtures': { action: 'message.send-fixtures', entity: club() },
@@ -450,7 +471,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /platform/tenants/:slug/clubs/:clubId/committee-extract': {
     skip: 'extracts invite candidates from a stored document; writes nothing',
   },
-  'POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url': { skip: VIEW },
+  'POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url': {
+    action: 'club.doc.view',
+    entity: club('clubId'),
+    ...platform,
+    ...read,
+  },
   'POST /platform/tenants/:slug/clubs': { action: 'club.create', ...platform },
   'POST /platform/tenants/:slug/setup-complete': {
     action: 'tenant.setup-complete',
@@ -512,7 +538,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'clearance.override',
     entity: { type: 'clearance', param: 'cid' },
   },
-  'POST /admin/clearances/:cid/certificate/view-url': { skip: CERT_VIEW },
+  'POST /admin/clearances/:cid/certificate/view-url': {
+    action: 'clearance.certificate.view',
+    entity: { type: 'clearance', param: 'cid' },
+    ...read,
+  },
   'POST /admin/clearances/:cid/certificate/revoke': {
     action: 'clearance.certificate.revoke',
     entity: { type: 'clearance', param: 'cid' },

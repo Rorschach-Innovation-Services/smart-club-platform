@@ -2849,6 +2849,8 @@ app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
   const withCounts = clubs.map((club) => withPlayerCount(club));
+  // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
+  safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
 });
 

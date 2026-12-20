@@ -12,7 +12,93 @@
 import './instrument.js'; // MUST be first — inits Sentry (no-op without a DSN)
 import { Sentry } from './instrument.js';
 import type { PreTokenGenerationTriggerHandler } from 'aws-lambda';
-import { getUser, stampFirstLogin } from './repo.js';
+import { getUser, putAuditEntry, stampFirstLogin } from './repo.js';
+import { buildEntry, newAuditScope, type AuditRowSet } from './audit.js';
+import { PLATFORM_TENANT, type AuditActor, type Membership } from './types.js';
+
+/**
+ * Trigger sources that are a person signing in (ADR 0023, read audit). Token REFRESHES are not
+ * sign-ins: they fire every hour of an open session and would drown the feed.
+ */
+const SIGN_IN_SOURCES: ReadonlySet<string> = new Set([
+  'TokenGeneration_Authentication',
+  'TokenGeneration_HostedAuth',
+  'TokenGeneration_NewPasswordChallenge',
+  'TokenGeneration_AuthenticateDevice',
+]);
+
+/** At most this many tenants get a sign-in entry (one per distinct membership tenant). */
+const SIGN_IN_TENANT_CAP = 10;
+/** The sign-in entries must never hold up token issuance for longer than this. */
+const SIGN_IN_AUDIT_BUDGET_MS = 1500;
+
+/**
+ * The `user.sign-in` entries for one sign-in: one per distinct tenant the person belongs to (an
+ * operator's in the platform partition, operator-only), so each union's admins see their own
+ * members' sign-ins. Actor = the Cognito sub with an email/role snapshot, like every entry; no
+ * target and no values. Pure (exported for tests).
+ */
+export function signInAuditSets(
+  sub: string,
+  email: string | undefined,
+  memberships: readonly Membership[],
+  triggerSource: string,
+  at = new Date().toISOString(),
+): AuditRowSet[] {
+  if (!SIGN_IN_SOURCES.has(triggerSource)) return [];
+  const operator = memberships.some((m) => m.tenantId === PLATFORM_TENANT && m.role === 'operator');
+  const byTenant = new Map<string, Membership>();
+  for (const m of memberships) if (!byTenant.has(m.tenantId)) byTenant.set(m.tenantId, m);
+  const cleanEmail = email?.trim() || undefined;
+  return [...byTenant.values()].slice(0, SIGN_IN_TENANT_CAP).map((m) => {
+    const actor: AuditActor = {
+      kind: 'user',
+      key: sub,
+      sub,
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      role: m.role,
+      ...(operator ? { operator: true } : {}),
+      via: 'sign-in',
+    };
+    const scope = newAuditScope({
+      at,
+      tenant: m.tenantId,
+      actor,
+      action: 'user.sign-in',
+      visibility: m.tenantId === PLATFORM_TENANT ? 'operator' : 'tenant',
+    });
+    return buildEntry(scope, { status: 200, action: 'user.sign-in', kind: 'read' });
+  });
+}
+
+/** Write the sign-in entries, bounded in time. Never throws (fail-open, like every entry). */
+async function auditSignIn(sets: AuditRowSet[]): Promise<void> {
+  if (!sets.length) return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      Promise.all(sets.map((set) => putAuditEntry(set))),
+      new Promise<void>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('sign-in audit timed out')), SIGN_IN_AUDIT_BUDGET_MS);
+      }),
+    ]);
+  } catch (err) {
+    try {
+      Sentry.captureException(err);
+      console.error(
+        JSON.stringify({
+          msg: 'audit-write-failed',
+          action: 'user.sign-in',
+          error: err instanceof Error ? err.name : 'Error',
+        }),
+      );
+    } catch {
+      /* never let reporting break sign-in */
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 // ⚠️ Sign-in hot path. Deliberately NOT wrapped with Sentry.wrapHandler — that would
 // add flush latency to every token mint and could surface init errors on the auth
@@ -42,6 +128,18 @@ export const handler: PreTokenGenerationTriggerHandler = async (event) => {
       await stampFirstLogin(sub);
     } catch {
       // never let a status-stamp failure break sign-in
+    }
+  }
+
+  // Read audit (ADR 0023): who signed in, per tenant. Fail-open and time-bounded: an audit
+  // failure must never block token issuance.
+  if (sub) {
+    try {
+      await auditSignIn(
+        signInAuditSets(sub, event.request.userAttributes.email, memberships, event.triggerSource),
+      );
+    } catch {
+      // never let the sign-in audit break sign-in
     }
   }
 
