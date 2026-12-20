@@ -21,11 +21,13 @@
  */
 import {
   linkKeyring,
+  verifyingKeyring,
   signLinkPayload,
   verifyLinkSignature,
   type LinkKeyring,
 } from './link-keys.js';
 import { HttpError } from './auth.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import { orgCopy } from './branding.js';
 import type * as RepoNs from './repo.js';
 import type {
@@ -93,9 +95,13 @@ export function verifyDocRequestLinkToken(
   token: string,
   secret: string,
   nowMs: number,
-  ring: LinkKeyring = linkKeyring('docreq'),
+  ring: LinkKeyring = verifyingKeyring('docreq'),
+  legacyRefusedAfterMs?: number,
 ): DocRequestTokenCheck {
-  const payload = verifyLinkSignature('docreq', 'docreq-link', token, secret, ring);
+  const payload = verifyLinkSignature('docreq', 'docreq-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
   if (payload === null) return { ok: false, reason: 'invalid' };
   let p: DocRequestLinkPayload;
   try {
@@ -184,13 +190,20 @@ export type LinkedDocRequest = {
  * `completed`) so the page can say so; callers that write must check `request.status`.
  */
 export async function loadLinkedDocRequest(
-  repo: Pick<RepoModule, 'getDocRequestLink' | 'getDocRequest' | 'getPlayer'>,
+  repo: Pick<RepoModule, 'getDocRequestLink' | 'getDocRequest' | 'getPlayer'> &
+    Partial<Pick<RepoModule, 'getLinkLegacyConfig'>>,
   token: string,
   nowMs: number,
   secret: string,
 ): Promise<LinkedDocRequest> {
   const invalid = () => new HttpError(404, 'this link is not valid', { kind: 'invalid' });
-  const check = verifyDocRequestLinkToken(token, secret, nowMs);
+  const check = verifyDocRequestLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('docreq'),
+    await legacyRefusedAfterMs('docreq', repo.getLinkLegacyConfig),
+  );
   if (!check.ok) {
     if (check.reason === 'expired')
       throw new HttpError(410, 'this link has expired', { kind: 'expired' });

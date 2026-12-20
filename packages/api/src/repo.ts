@@ -75,6 +75,7 @@ import {
   userRateKey,
   readBreadthKey,
   readBreadthConfigKey,
+  linkLegacyConfigKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -654,6 +655,27 @@ export async function putReadBreadthConfig(config: Record<string, unknown>): Pro
     new PutCommand({
       TableName: TABLE,
       Item: { ...readBreadthConfigKey(), rowType: 'read-breadth-config', ...config },
+    }),
+  );
+}
+
+/** The stored legacy-link cutoff row (link-legacy.ts), or null when none is stored (off). */
+export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: linkLegacyConfigKey(), ConsistentRead: true }),
+  );
+  return stripKeys<Record<string, unknown>>(res.Item);
+}
+
+/** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
+export async function putLinkLegacyConfig(config: {
+  refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  updatedAt: string;
+}): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...linkLegacyConfigKey(), rowType: 'link-legacy-config', ...config },
     }),
   );
 }

@@ -30,10 +30,12 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import {
   linkKeyring,
+  verifyingKeyring,
   signLinkPayload,
   verifyLinkSignature,
   type LinkKeyring,
 } from './link-keys.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import {
   CONCERN_AREAS,
   RATING_CRITERIA,
@@ -358,9 +360,13 @@ export function verifyReportLinkToken(
   token: string,
   secret: string,
   nowMs: number,
-  ring: LinkKeyring = linkKeyring('capreport'),
+  ring: LinkKeyring = verifyingKeyring('capreport'),
+  legacyRefusedAfterMs?: number,
 ): TokenCheck {
-  const payload = verifyLinkSignature('capreport', 'capreport-link', token, secret, ring);
+  const payload = verifyLinkSignature('capreport', 'capreport-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
   if (payload === null) return { ok: false, reason: 'invalid' };
   let p: ReportLinkPayload;
   try {
@@ -2002,7 +2008,16 @@ export async function loadLinkedReport(
     }
   | { ok: false; status: 404 | 410; error: string }
 > {
-  const check = verifyReportLinkToken(token, secret, nowMs);
+  const check = verifyReportLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('capreport'),
+    await legacyRefusedAfterMs(
+      'capreport',
+      typeof repo.getLinkLegacyConfig === 'function' ? repo.getLinkLegacyConfig : undefined,
+    ),
+  );
   if (!check.ok)
     return check.reason === 'expired'
       ? {

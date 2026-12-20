@@ -12,6 +12,8 @@ const reports = await import('../src/captains-reports.js');
 const squad = await import('../src/squad-requests.js');
 const docs = await import('../src/doc-requests.js');
 const metrics = await import('../src/metrics.js');
+const legacyMod = await import('../src/link-legacy.js');
+const script = await import('../scripts/set-legacy-link-cutoff.js');
 
 const LEGACY = 'legacy-shared-captains-report-link-secret';
 const A = 'a'.repeat(64);
@@ -172,5 +174,121 @@ describe('keyring configuration', () => {
     assert.equal(keys.linkKeyring('capreport', env).current?.kid, 'r1');
     assert.equal(keys.linkKeyring('squad', env).current?.kid, 's1');
     assert.equal(keys.linkKeyring('docreq', env).current, null);
+  });
+});
+
+describe('the stored legacy cutoff (link-legacy.ts)', () => {
+  const legacyTok = () => reports.signReportLinkToken(report, LEGACY, keys.EMPTY_KEYRING);
+  const verify = (tok: string, r: ReturnType<typeof ring>, refusedAfterMs?: number) =>
+    reports.verifyReportLinkToken(tok, LEGACY, NOW, r, refusedAfterMs).ok;
+
+  test('a passed cutoff refuses legacy links of a keyed kind, and counts it', () => {
+    assert.equal(verify(legacyTok(), ring(`k1:${A}`), NOW - 1), false);
+    assert.equal(emf(keys.LINK_KEY_METRICS.legacyRefused).length, 1);
+    assert.equal(verify(legacyTok(), ring(`k1:${A}`), NOW + 1), true, 'not yet passed');
+    assert.equal(verify(legacyTok(), ring(`k1:${A}`)), true, 'no cutoff = off');
+  });
+
+  test('the cutoff never bites while the kind has no keyring (new links are still legacy)', () => {
+    assert.equal(verify(legacyTok(), keys.EMPTY_KEYRING, NOW - 1), true);
+  });
+
+  test('keyed links ignore the cutoff', () => {
+    const tok = reports.signReportLinkToken(report, LEGACY, ring(`k1:${A}`));
+    assert.equal(verify(tok, ring(`k1:${A}`), NOW - 1), true);
+  });
+
+  test('parse: per kind, bad values dropped', () => {
+    assert.deepEqual(
+      legacyMod.parseLegacyCutoffs({
+        refuseLegacyAfter: { squad: '2027-01-01T00:00:00.000Z', docreq: 'soon', capreport: '' },
+      }),
+      { squad: Date.parse('2027-01-01T00:00:00.000Z') },
+    );
+    assert.deepEqual(legacyMod.parseLegacyCutoffs(null), {});
+  });
+
+  test('an unreadable row is counted and treated as off, never thrown', async () => {
+    const got = await legacyMod.legacyRefusedAfterMs('squad', async () => {
+      throw new Error('ddb down');
+    });
+    assert.equal(got, undefined);
+    assert.equal(emf(legacyMod.LINK_LEGACY_METRICS.unreadable).length, 1);
+    assert.equal(await legacyMod.legacyRefusedAfterMs('squad', undefined), undefined);
+  });
+});
+
+describe('verifyingKeyring: a malformed keyring degrades verification', () => {
+  test('returns a no-key ring that still counts as keyed, and counts the fault', () => {
+    const r = keys.verifyingKeyring('squad', { SQUAD_LINK_KEYS: 'k1:short' });
+    assert.equal(r.current, null);
+    assert.equal(r.byKid.size, 0);
+    assert.equal(r.malformed, true);
+    assert.equal(emf(keys.LINK_KEY_METRICS.keyringInvalid).length, 1);
+    // Signing still refuses: sends must stop loudly.
+    assert.throws(
+      () => keys.linkKeyring('squad', { SQUAD_LINK_KEYS: 'k1:short' }),
+      keys.LinkKeyConfigError,
+    );
+  });
+
+  test('a malformed keyring keeps a passed legacy cutoff in force', () => {
+    const r = keys.verifyingKeyring('capreport', { CAPTAINS_REPORT_LINK_KEYS: 'junk' });
+    const tok = reports.signReportLinkToken(report, LEGACY, keys.EMPTY_KEYRING);
+    assert.equal(reports.verifyReportLinkToken(tok, LEGACY, NOW, r).ok, true);
+    assert.equal(reports.verifyReportLinkToken(tok, LEGACY, NOW, r, NOW - 1).ok, false);
+  });
+});
+
+describe('scripts/set-legacy-link-cutoff.ts', () => {
+  test('flags: one of --after / --clear with a known --kind; --list alone', () => {
+    assert.deepEqual(script.parseLegacyCutoffArgs(['--list']), {
+      list: true,
+      clear: false,
+      apply: false,
+    });
+    const a = script.parseLegacyCutoffArgs(['--kind=squad', '--after=2027-02-01', '--apply']);
+    assert.equal(a.after, '2027-02-01T00:00:00.000Z');
+    assert.throws(() => script.parseLegacyCutoffArgs(['--kind=other', '--clear']), /--kind/);
+    assert.throws(() => script.parseLegacyCutoffArgs(['--kind=squad']), /exactly one/);
+    assert.throws(
+      () => script.parseLegacyCutoffArgs(['--kind=squad', '--after=2027-02-01', '--clear']),
+      /exactly one/,
+    );
+    assert.throws(() => script.parseLegacyCutoffArgs(['--kind=squad', '--after=never']), /ISO/);
+  });
+
+  test('dry run writes nothing; --apply merges with the other kinds', async () => {
+    let row: Record<string, unknown> | null = {
+      refuseLegacyAfter: { docreq: '2027-01-01T00:00:00.000Z' },
+    };
+    const writes: unknown[] = [];
+    const repo = {
+      getLinkLegacyConfig: async () => row,
+      putLinkLegacyConfig: async (c: Record<string, unknown>) => {
+        writes.push(c);
+        row = c;
+      },
+    };
+    const log = () => {};
+    const now = () => new Date('2026-12-20T00:00:00.000Z');
+    const args = script.parseLegacyCutoffArgs(['--kind=squad', '--after=2027-02-01']);
+    assert.equal(await script.runLegacyCutoff(args, { repo, log, now }), 0);
+    assert.equal(writes.length, 0);
+    await script.runLegacyCutoff({ ...args, apply: true }, { repo, log, now });
+    assert.deepEqual(writes, [
+      {
+        refuseLegacyAfter: {
+          squad: '2027-02-01T00:00:00.000Z',
+          docreq: '2027-01-01T00:00:00.000Z',
+        },
+        updatedAt: '2026-12-20T00:00:00.000Z',
+      },
+    ]);
+    const clear = script.parseLegacyCutoffArgs(['--kind=docreq', '--clear', '--apply']);
+    await script.runLegacyCutoff(clear, { repo, log, now });
+    assert.deepEqual((row as { refuseLegacyAfter: unknown }).refuseLegacyAfter, {
+      squad: '2027-02-01T00:00:00.000Z',
+    });
   });
 });
