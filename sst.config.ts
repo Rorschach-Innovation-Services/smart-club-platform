@@ -568,16 +568,19 @@ export default $config({
     // policies by default) — check the count before the first deploy (runbook).
     const { readFileSync } = await import('node:fs');
     const indexHtmlScriptHashes = inlineScriptHashes(readFileSync('index.html', 'utf8'));
-    const spaCspValue = $output(sentryDsnWeb.value).apply((dsn) =>
-      spaCsp({
-        apiOrigins: spaApiOrigins(
-          isProd,
-          enabledVanity.map((v) => v.apiHost),
-          SHARED_API_HOST,
-        ),
-        inlineScriptHashes: indexHtmlScriptHashes,
-        reportUri: sentryCspReportUri(dsn),
-      }),
+    // S3 sources are the two buckets' own hosts (resolved at deploy), never a region wildcard.
+    const spaCspValue = $output([sentryDsnWeb.value, uploads.name, tutorialAssets.name]).apply(
+      ([dsn, uploadsBucket, tutorialsBucket]) =>
+        spaCsp({
+          apiOrigins: spaApiOrigins(
+            isProd,
+            enabledVanity.map((v) => v.apiHost),
+            SHARED_API_HOST,
+          ),
+          inlineScriptHashes: indexHtmlScriptHashes,
+          reportUri: sentryCspReportUri(dsn),
+          s3Buckets: [uploadsBucket, tutorialsBucket],
+        }),
     );
     const webSecurityHeaders = new aws.cloudfront.ResponseHeadersPolicy('WebSecurityHeaders', {
       name: `smart-club-${$app.stage}-web-security`,

@@ -67,7 +67,23 @@ describe('spaCsp', () => {
     apiOrigins: ['https://api.example.test'],
     inlineScriptHashes: ["'sha256-abc'"],
     reportUri: 'https://o1.ingest.de.sentry.io/api/2/security/?sentry_key=k',
+    s3Buckets: ['smart-club-prod-uploadsbucket-abc', 'smart-club-prod-tutorialassets-def'],
   });
+  const UPLOADS_HOST = 'https://smart-club-prod-uploadsbucket-abc.s3.af-south-1.amazonaws.com';
+  const TUTORIALS_HOST = 'https://smart-club-prod-tutorialassets-def.s3.af-south-1.amazonaws.com';
+
+  /** Does a CSP source list admit `url`? Host wildcards match one or more leading labels. */
+  const admits = (sources: string[], url: string) => {
+    const u = new URL(url);
+    return sources.some((src) => {
+      if (!/^https?:\/\//.test(src)) return false;
+      const s = new URL(src.replace('*.', 'wildcard-label.'));
+      if (s.protocol !== u.protocol) return false;
+      return src.includes('://*.')
+        ? u.hostname.endsWith(s.hostname.slice('wildcard-label'.length))
+        : u.hostname === s.hostname;
+    });
+  };
 
   it('names every origin the SPA calls', () => {
     const connect = directive(csp, 'connect-src');
@@ -76,7 +92,8 @@ describe('spaCsp', () => {
         "'self'",
         'https://api.example.test',
         'https://cognito-idp.af-south-1.amazonaws.com',
-        'https://*.s3.af-south-1.amazonaws.com',
+        UPLOADS_HOST,
+        TUTORIALS_HOST,
         'https://*.ingest.de.sentry.io',
         'https://challenges.cloudflare.com',
         'https://nominatim.openstreetmap.org',
@@ -89,6 +106,43 @@ describe('spaCsp', () => {
     ]);
     expect(directive(csp, 'frame-src')).toContain('https://challenges.cloudflare.com');
   });
+  it('pins S3 to the two buckets: no region wildcard and no path-style host', () => {
+    for (const name of ['img-src', 'media-src', 'connect-src', 'frame-src']) {
+      const sources = directive(csp, name);
+      expect(sources).toEqual(expect.arrayContaining([UPLOADS_HOST, TUTORIALS_HOST]));
+      expect(
+        sources.filter((src) => src.includes('amazonaws.com/') || src.includes('*.s3.')),
+      ).toEqual([]);
+      expect(sources).not.toContain('https://s3.af-south-1.amazonaws.com');
+      // An attacker-owned bucket in the same region is not admitted.
+      expect(admits(sources, 'https://attacker-bucket.s3.af-south-1.amazonaws.com/x')).toBe(false);
+    }
+    // The real presigned URL shapes are admitted.
+    expect(
+      admits(
+        directive(csp, 'connect-src'),
+        `${UPLOADS_HOST}/dolphins/c/reg-x-id.png?X-Amz-Signature=s`,
+      ),
+    ).toBe(true);
+    expect(admits(directive(csp, 'media-src'), `${TUTORIALS_HOST}/tutorials/01.mp4`)).toBe(true);
+  });
+
+  it("admits the club page's map tiles, read from the source (the host is templated)", () => {
+    const club = readFileSync('src/club.tsx', 'utf8');
+    const templates = [...club.matchAll(/tileLayer\(\s*'([^']+)'/g)].map((m) => m[1]);
+    expect(templates.length).toBeGreaterThan(0);
+    for (const t of templates) {
+      for (const sub of ['a', 'b', 'c']) {
+        const url = t
+          .replace('{s}', sub)
+          .replace('{z}', '1')
+          .replace('{x}', '2')
+          .replace('{y}', '3');
+        expect(admits(directive(csp, 'img-src'), url), url).toBe(true);
+      }
+    }
+  });
+
   it('never allows inline or eval script, plugins or a foreign base', () => {
     const script = directive(csp, 'script-src');
     expect(script).not.toContain("'unsafe-inline'");
@@ -101,7 +155,7 @@ describe('spaCsp', () => {
     expect(directive(csp, 'report-uri')).toEqual([
       'https://o1.ingest.de.sentry.io/api/2/security/?sentry_key=k',
     ]);
-    const bare = spaCsp({ apiOrigins: [], inlineScriptHashes: [] });
+    const bare = spaCsp({ apiOrigins: [], inlineScriptHashes: [], s3Buckets: [] });
     expect(bare).not.toContain('report-uri');
   });
 });

@@ -50,24 +50,34 @@ export interface SpaCspInput {
   inlineScriptHashes: string[];
   /** Sentry's CSP report endpoint for the web project, or '' for none. */
   reportUri?: string;
+  /**
+   * The S3 buckets the SPA talks to (Uploads and TutorialAssets), by bucket name. Each becomes its
+   * exact virtual-hosted host, never a region wildcard: `*.s3.<region>` would let an injected
+   * script send data to any attacker-owned bucket in the region, which is what connect-src is
+   * there to stop. SST names have no dots, so the SDK always presigns virtual-hosted URLs.
+   */
+  s3Buckets: string[];
 }
 
 /**
  * The SPA's Content-Security-Policy. Each source is here because the SPA's code uses it:
  *  - API: the tenant API hosts (src/api.ts apiBase()).
  *  - Cognito: Amplify's passwordless sign-in and token refresh (src/auth.tsx).
- *  - S3 (af-south-1): presigned PUT/GET to Uploads, presigned POST and the tutorial MP4s and
- *    tenant logos on TutorialAssets, PDF/ID previews in <iframe>/<img> (virtual-hosted URLs).
+ *  - S3 (af-south-1): presigned PUT/POST/GET to Uploads, presigned POST and the tutorial MP4s
+ *    and tenant logos on TutorialAssets, PDF/ID previews in <iframe>/<img>: the two buckets'
+ *    own virtual-hosted hosts only (`s3Buckets`).
  *  - Sentry (EU ingest, de.sentry.io): browser error events (src/sentry.ts).
  *  - Cloudflare Turnstile: script and its challenge frame (src/TurnstileWidget.tsx).
  *  - Google Fonts: Montserrat in index.html.
- *  - OpenStreetMap Nominatim: venue geocoding on the club page (src/club.tsx).
+ *  - OpenStreetMap: Nominatim venue geocoding and the Leaflet map tiles on the club page
+ *    (src/club.tsx; the tile host is templated, `{s}.tile.openstreetmap.org`).
  *  - data:/blob:: html-to-image exports, object URLs for downloads and previews.
  * 'unsafe-inline' stays on style-src only: React `style={…}` props and applyTheme's runtime CSS
  * variables need it, and inline styles cannot run script.
  */
 export function spaCsp(input: SpaCspInput): string {
-  const s3 = [`https://*.s3.${REGION}.amazonaws.com`, `https://s3.${REGION}.amazonaws.com`];
+  const s3 = input.s3Buckets.map((b) => `https://${b}.s3.${REGION}.amazonaws.com`);
+  const osmTiles = 'https://*.tile.openstreetmap.org';
   const sentry = 'https://*.ingest.de.sentry.io';
   const turnstile = 'https://challenges.cloudflare.com';
   const directives: Array<[string, string[]]> = [
@@ -75,7 +85,7 @@ export function spaCsp(input: SpaCspInput): string {
     ['script-src', ["'self'", ...input.inlineScriptHashes, turnstile]],
     ['style-src', ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com']],
     ['font-src', ["'self'", 'data:', 'https://fonts.gstatic.com']],
-    ['img-src', ["'self'", 'data:', 'blob:', ...s3]],
+    ['img-src', ["'self'", 'data:', 'blob:', ...s3, osmTiles]],
     ['media-src', ["'self'", 'blob:', ...s3]],
     [
       'connect-src',
