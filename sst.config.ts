@@ -190,38 +190,15 @@ export default $config({
     // commit refused) holds player names nobody can reach, so the rule expires it after a
     // day, for every tenant at once. Scoped to that prefix only: nothing else in this bucket
     // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
-    // under it). This is the only lifecycle configuration on Uploads; a second rule must be
-    // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
-    //
-    // With versioning on (above), an expiry or delete only adds a delete marker and keeps the
-    // bytes as a noncurrent version, so each rule also expires noncurrent versions: one day for
-    // the scouting staging prefix, UPLOADS_NONCURRENT_DAYS for everything else. The
-    // delete-marker rule tidies the markers left once a key's last version is gone.
-    const UPLOADS_NONCURRENT_DAYS = 30;
+    // under it). The public link uploads' `staging/` prefix expires after 2 days the same way
+    // (owner decision, Dec 2026). This is the only lifecycle configuration on Uploads; every
+    // rule lives in uploadsLifecycleRules() (infra/uploads.ts, pinned by
+    // src/uploadsBucket.test.ts), since the resource replaces the bucket's whole configuration.
+    // Versioning is on (above), so those rules also expire the noncurrent versions a delete leaves.
+    const { uploadsLifecycleRules } = await import('./infra/uploads');
     new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
       bucket: uploads.name,
-      rules: [
-        {
-          id: 'expire-scouting-pending',
-          status: 'Enabled',
-          filter: { prefix: 'scouting-pending/' },
-          expiration: { days: 1 },
-          noncurrentVersionExpiration: { noncurrentDays: 1 },
-          abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
-        },
-        {
-          id: 'expire-noncurrent-versions',
-          status: 'Enabled',
-          filter: { prefix: '' },
-          noncurrentVersionExpiration: { noncurrentDays: UPLOADS_NONCURRENT_DAYS },
-        },
-        {
-          id: 'remove-expired-delete-markers',
-          status: 'Enabled',
-          filter: { prefix: '' },
-          expiration: { expiredObjectDeleteMarker: true },
-        },
-      ],
+      rules: uploadsLifecycleRules(),
     });
 
     // ── AWS Backup (prod only, security plan Task 7.2) ──

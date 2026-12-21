@@ -511,18 +511,56 @@ type Materialized = { kind: 'opened'; clearance: PlayerClearance };
 export const PUBLIC_REG_UPLOAD_RE = /\/reg-[0-9a-f-]{36}-id\.(pdf|jpg|png)$/;
 
 /**
- * Whether `objectKey` is exactly a key POST /register/:clubId/id-doc/upload-url mints for this
- * tenant and link club: `<tenant>/<clubId>/reg-<uuid>-id.<ext>`, or the same under `local/` in
- * local mode. The registration submit accepts only these, so it can never record an object
- * another route put under the club prefix (a doc-request PUT has no size bound), and the
- * discard paths delete only what this route minted.
+ * The Uploads bucket's top-level prefix for PUBLIC (anonymous, link-authorised) uploads before
+ * their submit (owner decision, Dec 2026). The browser can only ever write here; the submit
+ * copies the bytes it checked to the final key and deletes the staged object, and a bucket
+ * lifecycle rule (infra/uploads.ts) expires anything left under it after 2 days. `staging` is
+ * a reserved tenant slug (tenant-validation.ts), so no tenant's own prefix falls under the rule.
  */
-export function isPublicRegUploadKey(tenant: string, clubId: string, objectKey: string): boolean {
-  const key = objectKey.startsWith('local/') ? objectKey.slice('local/'.length) : objectKey;
+export const PUBLIC_UPLOAD_STAGING_PREFIX = 'staging/';
+
+/** Split an optional dev:local `local/` marker off a key. */
+const splitLocal = (objectKey: string): { local: string; key: string } =>
+  objectKey.startsWith('local/')
+    ? { local: 'local/', key: objectKey.slice('local/'.length) }
+    : { local: '', key: objectKey };
+
+/** Whether `key` (no `local/`) is `<tenant>/<clubId>/reg-<uuid>-id.<ext>`, nothing nested. */
+function isRegBasenameUnder(tenant: string, clubId: string, key: string): boolean {
   const prefix = `${tenant}/${clubId}/`;
   if (!key.startsWith(prefix)) return false;
   const rest = key.slice(prefix.length);
   return !rest.includes('/') && PUBLIC_REG_UPLOAD_RE.test(`/${rest}`);
+}
+
+/**
+ * Whether `objectKey` is exactly a key POST /register/:clubId/id-doc/upload-url mints for this
+ * tenant and link club: `staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`, or the same under
+ * `local/` in local mode. The registration submit accepts only these, so it can never record an
+ * object another route put anywhere else, and the discard paths delete only what this route
+ * minted.
+ */
+export function isPublicRegUploadKey(tenant: string, clubId: string, objectKey: string): boolean {
+  const { key } = splitLocal(objectKey);
+  if (!key.startsWith(PUBLIC_UPLOAD_STAGING_PREFIX)) return false;
+  return isRegBasenameUnder(tenant, clubId, key.slice(PUBLIC_UPLOAD_STAGING_PREFIX.length));
+}
+
+/**
+ * The final key a staged registration upload is copied to on submit:
+ * `<tenant>/<clubId>/reg-<uuid>-id.<ext>` (keeping a `local/` marker). Only defined for a key
+ * isPublicRegUploadKey accepts; throws otherwise so a caller can never promote a foreign key.
+ */
+export function publicRegFinalKey(tenant: string, clubId: string, stagingKey: string): string {
+  if (!isPublicRegUploadKey(tenant, clubId, stagingKey))
+    throw new Error('not a staged registration upload key');
+  const { local, key } = splitLocal(stagingKey);
+  return `${local}${key.slice(PUBLIC_UPLOAD_STAGING_PREFIX.length)}`;
+}
+
+/** Whether `objectKey` is a promoted (final) registration upload key for this link club. */
+export function isPublicRegFinalKey(tenant: string, clubId: string, objectKey: string): boolean {
+  return isRegBasenameUnder(tenant, clubId, splitLocal(objectKey).key);
 }
 
 /** The write half of registerPlayerForClub (mutates `player`). Returns the clearance it opened.

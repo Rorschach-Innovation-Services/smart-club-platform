@@ -1050,6 +1050,8 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.deepEqual(plan.prefixes, [
       { prefix: `${PLAN}/scouting/`, objects: 1 },
       { prefix: `scouting-pending/${PLAN}/`, objects: 1 },
+      // Public link uploads not yet submitted (register-player.ts PUBLIC_UPLOAD_STAGING_PREFIX).
+      { prefix: `staging/${PLAN}/`, objects: 0 },
     ]);
     assert.deepEqual(members.map((m) => [m.sub, m.action]).sort(), [
       ['plan-multi', 'remove-membership'],
@@ -1085,7 +1087,7 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.deepEqual(afterwards.groups, []);
     assert.deepEqual(
       afterwards.prefixes.map((p) => p.objects),
-      [0, 0],
+      [0, 0, 0],
     );
   });
 

@@ -21,7 +21,7 @@ import dayjs from 'dayjs';
 import dayjsUtc from 'dayjs/plugin/utc.js';
 import dayjsCustomParseFormat from 'dayjs/plugin/customParseFormat.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   S3Client,
@@ -230,6 +230,7 @@ import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
 import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
 import { regLinkExpired, regLinkExpiry, regLinkNeedsMint } from './reg-links.js';
+import { unexpiringRefusedAfterMs } from './link-legacy.js';
 import { sourceIpOf, verifyTurnstile } from './turnstile.js';
 import { notePlayersRead } from './read-breadth.js';
 import { takeDailyAllowance } from './user-rate-limit.js';
@@ -349,7 +350,11 @@ import {
   DOC_FORMAT_MIME,
 } from './catalogue.js';
 import ExcelJS from 'exceljs';
-import { parseRosterSheet, findCrossClubDuplicates } from './roster-parse.js';
+import {
+  parseRosterSheet,
+  findCrossClubDuplicates,
+  rosterParseRowCapError,
+} from './roster-parse.js';
 import {
   registerPlayerForClub,
   resolveDeclaredPreviousClubId,
@@ -367,6 +372,9 @@ import {
   type ClearanceOpenedNotifier,
   type RegisterPlayerOutcome,
   isPublicRegUploadKey,
+  isPublicRegFinalKey,
+  publicRegFinalKey,
+  PUBLIC_UPLOAD_STAGING_PREFIX,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
 import { canarySendRefused, detectCanaryLookup, excludeCanaryPlayers } from './canary.js';
@@ -649,6 +657,32 @@ const UPLOADS_BUCKET = process.env.UPLOADS_BUCKET!;
 const TUTORIALS_BUCKET = process.env.TUTORIALS_BUCKET ?? '';
 const USER_POOL_ID = process.env.USER_POOL_ID!;
 const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/**
+ * Ceiling for EVERY signed-in presigned PUT (owner decision, Dec 2026): 15 MB. A presigned PUT
+ * has no policy, so the size is bounded by signing the declared byte length as the request's
+ * Content-Length (S3 refuses a body of any other size, the scouting presign's pattern): the
+ * client sends `size`, {@link signedPutSize} checks it against the route's own cap (never above
+ * this ceiling) and the presign pins it. The record routes (PATCH) keep their own size checks.
+ */
+export const SIGNED_IN_UPLOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+/** The declared upload size for a signed-in presigned PUT, or a typed 400. */
+function signedPutSize(raw: unknown, routeMaxBytes: number): number {
+  const max = Math.min(routeMaxBytes, SIGNED_IN_UPLOAD_MAX_BYTES);
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0)
+    throw new HttpError(
+      400,
+      'the file size is missing — reload the page and attach the file again',
+      { code: 'UPLOAD_SIZE_REQUIRED' },
+    );
+  if (raw > max)
+    throw new HttpError(400, `the file must be ${max / (1024 * 1024)} MB or smaller`, {
+      code: 'UPLOAD_TOO_LARGE',
+      maxBytes: max,
+    });
+  return raw;
+}
 
 /**
  * Dev-only local upload sink (self-serve onboarding): true only for `dev:local`
@@ -1336,7 +1370,22 @@ async function resolveRegLink(
   if (!club || club.playerRegLink?.token !== token) {
     throw new HttpError(404, 'invalid registration link');
   }
-  if (regLinkExpired(resolved)) {
+  const refused = regLinkExpired(
+    resolved,
+    Date.now(),
+    await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+  );
+  if (refused === 'retired') {
+    // A legacy link (no expiresAt) past the stored cutoff (link-legacy.ts): the owner retired
+    // every pre-expiry link. Same status and code as an expired link, so the page shows its
+    // "ask for a new one" state; the message says why.
+    throw new HttpError(
+      410,
+      'this registration link has been retired: ask your club for its new registration link',
+      { code: 'link_expired', reason: 'retired' },
+    );
+  }
+  if (refused) {
     throw new HttpError(410, 'this registration link has expired: ask your club for a new one', {
       code: 'link_expired',
     });
@@ -1488,22 +1537,25 @@ app.post('/register/:clubId', async (c) => {
   if (idDocMeta.contentType && !ID_DOC_TYPES.has(idDocMeta.contentType)) {
     throw new HttpError(400, 'ID document must be an image or PDF');
   }
-  // assertOwnObjectKey stays against the LINK club (`clubId`): that's where the presign
-  // minted the objectKey, and the token authorizes writes under its prefix. The stored
-  // idDocMeta.objectKey therefore lives under the link club's S3 prefix even when the
-  // player lands on a DIFFERENT club below — safe because every delete/purge path keys
-  // off the stored objectKey, never the club prefix, but non-obvious.
-  assertOwnObjectKey(resolved.tenant, clubId, idDocMeta.objectKey);
-  // And only a key THIS link's presign minted (`reg-<uuid>-id.<ext>` straight under the club
-  // prefix): any other object under the prefix, such as a doc-request upload whose PUT has no
-  // size bound, could be rewritten after the HEAD below.
+  // Only a key THIS link's presign minted: `staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`
+  // (register-player.ts). Public uploads land under the top-level `staging/` prefix and are
+  // copied to their final key below, so the browser never writes a key a row references, and
+  // any other object (under the club prefix or elsewhere) is refused before the HEAD.
   if (!isPublicRegUploadKey(resolved.tenant, clubId, idDocMeta.objectKey)) {
     throw new HttpError(400, 'ID document upload not found — please attach it again');
   }
+  const stagedKey = idDocMeta.objectKey;
+  // The final key stays against the LINK club (`clubId`): that's where the presign minted the
+  // objectKey, and the token authorizes writes under its prefix. The stored
+  // idDocMeta.objectKey therefore lives under the link club's S3 prefix even when the
+  // player lands on a DIFFERENT club below — safe because every delete/purge path keys
+  // off the stored objectKey, never the club prefix, but non-obvious.
+  const finalKey = publicRegFinalKey(resolved.tenant, clubId, stagedKey);
+  assertOwnObjectKey(resolved.tenant, clubId, finalKey);
   // The size and type the form sent are only a claim: HEAD the stored object and keep ITS
   // size and type (the doc-request link's completeDocRequestUpload does the same). An object
   // that is missing, empty, over 5 MB or not an image/PDF is refused, and a bad one deleted.
-  const storedDoc = await verifyPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
+  const storedDoc = await verifyPublicRegUpload(resolved.tenant, clubId, stagedKey);
   // Closed windows refuse before the club inbound/source caps are charged (the per-token counter
   // above already has been); the ID doc the form already uploaded is
   // referenced by nothing, so it is discarded (see discardPublicRegUpload).
@@ -1511,7 +1563,7 @@ app.post('/register/:clubId', async (c) => {
     assertRegistrationOpen(cfg);
   } catch (err) {
     if (err instanceof RegistrationClosedError) {
-      await discardPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
+      await discardPublicRegUpload(resolved.tenant, clubId, stagedKey);
     }
     throw err;
   }
@@ -1579,7 +1631,7 @@ app.post('/register/:clubId', async (c) => {
       : {}),
     ...(position ? { position } : {}),
     idDocMeta: {
-      objectKey: idDocMeta.objectKey,
+      objectKey: finalKey,
       size: storedDoc.size,
       contentType: storedDoc.contentType,
       uploadedAt: now(),
@@ -1658,6 +1710,11 @@ app.post('/register/:clubId', async (c) => {
   // player is found there; otherwise a plain active row on the chosen club's roster (plus a
   // best-effort off-system review when a free-text "Other" club survived promotion — by
   // construction NOT an exact on-system match, so it deserves the alert).
+  // Promote the staged upload to its final key now, just before the write that references it:
+  // the copy is pinned to the ETag the HEAD saw, so a re-POST through a replayed grant between
+  // the HEAD and here fails the copy instead of storing bytes nobody checked. Any refusal above
+  // leaves only the staged object, which the `staging/` lifecycle rule expires.
+  await promotePublicRegUpload(stagedKey, finalKey, storedDoc.etag);
   let result: RegisterPlayerOutcome;
   try {
     result = await registerPlayerForClub(resolved.tenant, destClub, fields, {
@@ -1670,11 +1727,10 @@ app.post('/register/:clubId', async (c) => {
       notifyClearanceOpened,
     });
   } catch (err: unknown) {
+    // Nothing references the promoted copy when the write fails: discard it (a window that
+    // closed between the check above and the write, a destination club gone, any other fault).
+    await discardPublicRegUpload(resolved.tenant, clubId, finalKey);
     if (err instanceof repo.DestinationClubGoneError) throw new HttpError(409, err.message);
-    // A window that closed between the check above and the write: same cleanup.
-    if (err instanceof RegistrationClosedError) {
-      await discardPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
-    }
     throw err;
   }
   // Deliberately ONE message for every conflict shape: an anonymous caller must not be
@@ -1686,6 +1742,8 @@ app.post('/register/:clubId', async (c) => {
     result.outcome === 'clearance-already-open' ||
     result.outcome === 'existing-registration-under-legacy-key'
   ) {
+    // No row took the promoted copy: discard it, or no erasure path could ever find it.
+    await discardPublicRegUpload(resolved.tenant, clubId, finalKey);
     throw new HttpError(409, 'already registered or a transfer is already in progress');
   }
   auditRegistration(destClub.id, result);
@@ -1733,12 +1791,75 @@ app.post('/register/:clubId', async (c) => {
  * output are touched (never a delete-anything primitive). Best effort: never throws.
  */
 /** HEAD of an uploaded object; replaced only by tests (S3 is an external service there). */
-type UploadHead = (objectKey: string) => Promise<{ size: number; contentType: string } | null>;
+type UploadHead = (
+  objectKey: string,
+) => Promise<{ size: number; contentType: string; etag?: string } | null>;
 let uploadHeadOverride: UploadHead | null = null;
 
 /** Tests only: answer upload HEADs without S3. Pass null to restore the real HEAD. */
 export function setUploadHeadForTests(fn: UploadHead | null): void {
   uploadHeadOverride = fn;
+}
+
+/** Copy of a staged public upload to its final key; replaced only by tests. */
+type UploadPromote = (stagedKey: string, finalKey: string, etag?: string) => Promise<void>;
+let uploadPromoteOverride: UploadPromote | null = null;
+
+/**
+ * Tests only: record (or fail) the staged-upload copy without S3. Pass null to restore the
+ * real copy. While a HEAD override is installed and no promote override is, the copy is a
+ * no-op: those suites have no S3 and reference objects that were never uploaded.
+ */
+export function setUploadPromoteForTests(fn: UploadPromote | null): void {
+  uploadPromoteOverride = fn;
+}
+
+/**
+ * Copy a staged public registration upload (`staging/…`) to its final key and delete the staged
+ * object. S3: CopyObject pinned to the HEAD's ETag (CopySourceIfMatch), so bytes rewritten
+ * after the check fail the copy (a 412, surfaced as "attach it again"); local: a file copy.
+ * The staged delete is best effort: the `staging/` lifecycle rule (infra/uploads.ts) expires it.
+ */
+async function promotePublicRegUpload(
+  stagedKey: string,
+  finalKey: string,
+  etag: string | undefined,
+): Promise<void> {
+  if (!uploadPromoteOverride && uploadHeadOverride) return;
+  try {
+    if (uploadPromoteOverride) {
+      await uploadPromoteOverride(stagedKey, finalKey, etag);
+      return;
+    }
+    if (stagedKey.startsWith('local/')) {
+      const target = localUploadPathForKey(finalKey);
+      await mkdir(path.dirname(target), { recursive: true });
+      await copyFile(localUploadPathForKey(stagedKey), target);
+    } else {
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: UPLOADS_BUCKET,
+          Key: finalKey,
+          CopySource: `${UPLOADS_BUCKET}/${stagedKey}`,
+          ...(etag ? { CopySourceIfMatch: etag } : {}),
+        }),
+      );
+    }
+  } catch (err) {
+    const name = (err as { name?: string })?.name;
+    const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (
+      name === 'PreconditionFailed' ||
+      status === 412 ||
+      name === 'NoSuchKey' ||
+      code === 'ENOENT'
+    ) {
+      throw new HttpError(400, 'ID document upload changed or vanished — please attach it again');
+    }
+    throw err;
+  }
+  await repo.deleteUploadObjects([stagedKey]);
 }
 
 /**
@@ -1751,7 +1872,7 @@ async function verifyPublicRegUpload(
   tenant: string,
   linkClubId: string,
   objectKey: string,
-): Promise<{ size: number; contentType: string }> {
+): Promise<{ size: number; contentType: string; etag?: string }> {
   const head = await (uploadHeadOverride ?? headUploadedObject)(objectKey);
   if (!head) throw new HttpError(400, 'ID document upload not found — please attach it again');
   if (head.size <= 0 || head.size > MAX_ID_DOC_BYTES || !ID_DOC_TYPES.has(head.contentType)) {
@@ -1766,7 +1887,12 @@ async function discardPublicRegUpload(
   linkClubId: string,
   objectKey: string,
 ): Promise<void> {
-  if (!isPublicRegUploadKey(tenant, linkClubId, objectKey)) return;
+  // Only a staged key this link's presign minted, or the final key the submit promoted it to.
+  if (
+    !isPublicRegUploadKey(tenant, linkClubId, objectKey) &&
+    !isPublicRegFinalKey(tenant, linkClubId, objectKey)
+  )
+    return;
   try {
     await repo.deleteUploadObjects([objectKey]);
   } catch (err) {
@@ -1823,10 +1949,13 @@ app.post('/register/:clubId/id-doc/upload-url', async (c) => {
   const contentType = typeof posted?.contentType === 'string' ? posted.contentType : undefined;
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
-  // Local mode has no S3 bucket: mint a `local/` key (trusted by assertOwnObjectKey on submit)
-  // and point the "presigned" POST at this server's own /local-uploads sink.
+  // The grant writes only under the top-level `staging/` prefix (register-player.ts
+  // PUBLIC_UPLOAD_STAGING_PREFIX); the submit copies the checked bytes to the final key.
+  const stagedKey = `${PUBLIC_UPLOAD_STAGING_PREFIX}${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
+  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" POST at this
+  // server's own /local-uploads sink.
   if (isLocalUploadsMode()) {
-    const localKey = `local/${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
+    const localKey = `local/${stagedKey}`;
     const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
     return c.json({
       objectKey: localKey,
@@ -1834,7 +1963,7 @@ app.post('/register/:clubId/id-doc/upload-url', async (c) => {
       post: { url, fields: { 'Content-Type': ct } },
     });
   }
-  const objectKey = `${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
+  const objectKey = stagedKey;
   const post = await createPresignedPost(s3, {
     Bucket: UPLOADS_BUCKET,
     Key: objectKey,
@@ -1895,7 +2024,15 @@ async function resolveSignupTenant(token: string | undefined): Promise<TenantCon
   if (!cfg || cfg.clubSignupLink?.token !== token) {
     throw new HttpError(404, 'invalid signup link');
   }
-  if (signupLinkExpired(resolved, 'club-signup')) throw expiredSignupLink();
+  if (
+    signupLinkExpired(
+      resolved,
+      'club-signup',
+      Date.now(),
+      await unexpiringRefusedAfterMs('club-signup', repo.getLinkLegacyConfig),
+    )
+  )
+    throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('club-signup') });
   return cfg;
 }
@@ -1921,7 +2058,15 @@ async function resolveOfficialSignup(
   const cfg = await repo.getTenantConfig(resolved.tenant);
   if (!cfg || cfg.officialSignupLinks?.[resolved.role]?.token !== token)
     throw new HttpError(404, 'invalid signup link');
-  if (signupLinkExpired(resolved, 'official-signup')) throw expiredSignupLink();
+  if (
+    signupLinkExpired(
+      resolved,
+      'official-signup',
+      Date.now(),
+      await unexpiringRefusedAfterMs('official-signup', repo.getLinkLegacyConfig),
+    )
+  )
+    throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('official-signup') });
   return { cfg, role: resolved.role };
 }
@@ -3399,7 +3544,13 @@ async function mintAndDeliverOnboarding(
   let justMinted = false;
   // No link yet, or an expired one (reg-links.ts): mint a fresh link rather than re-send a dead
   // one, and delete the expired token once the new pointer is stored.
-  if (regLinkNeedsMint(current.playerRegLink)) {
+  if (
+    regLinkNeedsMint(
+      current.playerRegLink,
+      Date.now(),
+      await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+    )
+  ) {
     const token = randomUUID();
     const createdAt = now();
     const expiry = regLinkExpiry(Date.parse(createdAt));
@@ -4192,6 +4343,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       ageGroupMap,
     }),
   }));
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request, refused before any roster read.
+  const tooMany = rosterParseRowCapError(parsed.map((p) => p.result));
+  if (tooMany) throw new HttpError(400, tooMany.message, tooMany.details);
 
   // Conflict annotation: this club's own roster (one query) + every other club's roster
   // indexed once (buildCrossClubIndex) — never a per-row × per-club read.
@@ -4372,9 +4526,10 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
+  const bytes = signedPutSize(size, MAX_ID_DOC_BYTES);
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA data-minimisation: the object key must not embed the natural key (now the
@@ -4382,7 +4537,12 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const objectKey = `${ra.tenant}/${id}/player-id-${randomUUID()}.${ext}`;
   const url = await getSignedUrl(
     s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
+    new PutObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: objectKey,
+      ContentType: ct,
+      ContentLength: bytes,
+    }),
     { expiresIn: 300 },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
@@ -5331,14 +5491,15 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
   // in S3. The presign locks the upload to the echoed type, so the client must PUT
   // with exactly this Content-Type.
   const mimes = acceptedMimes(docDef);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
   if (contentType !== undefined && !mimes[contentType]) {
     throw new HttpError(400, 'file type not accepted for this document');
   }
   const ct = contentType ?? 'application/pdf';
   if (!mimes[ct]) throw new HttpError(400, 'file type not accepted for this document');
+  const bytes = signedPutSize(size, MAX_DOC_BYTES);
   const objectKey = `${ra.tenant}/${id}/${key}-${randomUUID()}.${mimes[ct]}`;
   const url = await getSignedUrl(
     s3,
@@ -5346,6 +5507,7 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
       Bucket: UPLOADS_BUCKET,
       Key: objectKey,
       ContentType: ct,
+      ContentLength: bytes,
     }),
     { expiresIn: 300 },
   );
@@ -11338,7 +11500,7 @@ async function deleteUploadedObject(objectKey: string, tag = 'upload'): Promise<
 /** The stored object's real size + type (S3 HEAD; the local sink derives type from the ext). */
 async function headUploadedObject(
   objectKey: string,
-): Promise<{ size: number; contentType: string } | null> {
+): Promise<{ size: number; contentType: string; etag?: string } | null> {
   if (objectKey.startsWith('local/')) {
     if (!isLocalUploadsMode()) return null;
     try {
@@ -11353,7 +11515,7 @@ async function headUploadedObject(
   }
   try {
     const res = await s3.send(new HeadObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
-    return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? '' };
+    return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? '', etag: res.ETag };
   } catch (err) {
     const name = (err as { name?: string })?.name;
     if (name === 'NotFound' || name === 'NoSuchKey') return null;
@@ -15071,7 +15233,7 @@ app.post('/platform/tenants/:slug/tutorial-upload/abort', async (c) => {
 // ─────────────── Operator Scouting (ADR 0025): files, settings, derived source ───────────────
 
 /** Per-file cap for a scouting CSV — the dev:local sink's own limit, so both paths agree. */
-const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB
+const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB (under SIGNED_IN_UPLOAD_MAX_BYTES)
 const SCOUT_FILE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SCOUT_FILE_NAME_MAX = 200;
 
@@ -15772,12 +15934,15 @@ app.post('/platform/tenants/:slug/doc-intake/presign', async (c) => {
         return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
       }
       const objectKey = `${slug}/${item.clubId}/${item.docKey}-${randomUUID()}.${mimes[item.contentType]}`;
+      // The declared size (checked above, under the 15 MB ceiling) is signed as the
+      // Content-Length, so S3 refuses any other body (SIGNED_IN_UPLOAD_MAX_BYTES).
       const uploadUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: UPLOADS_BUCKET,
           Key: objectKey,
           ContentType: item.contentType,
+          ContentLength: Math.min(item.size, SIGNED_IN_UPLOAD_MAX_BYTES),
         }),
         { expiresIn: 300 },
       );
@@ -16263,6 +16428,10 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
     };
   });
 
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request (owner decision, Dec 2026).
+  const tooMany = rosterParseRowCapError(sheets);
+  if (tooMany) return noStore({ parseable: false, reason: tooMany.message, ...tooMany.details });
+
   return noStore({
     parseable: true,
     sheets,
@@ -16275,6 +16444,13 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
 /** Max rows accepted per roster-intake commit call — the review wizard batches per club
  *  well under this; it exists as a backstop against a runaway request. */
 const ROSTER_INTAKE_MAX_ITEMS = 500;
+/**
+ * Roster-intake rows ONE operator may commit per UTC day (owner decision, Dec 2026: the commit is
+ * metered like the clearance and export allowances, takeDailyAllowance). A whole union's
+ * onboarding is a few thousand rows; a stolen operator session cannot write tens of thousands of
+ * people. Over it: 429 `roster-intake-daily-cap`, counted as UserRateLimited{limiter=roster_intake}.
+ */
+export const ROSTER_INTAKE_ROWS_PER_DAY = 10_000;
 
 interface RosterIntakeCommitItem {
   clubId?: string;
@@ -16419,6 +16595,16 @@ app.post('/platform/tenants/:slug/roster-intake/commit', async (c) => {
     const err = validateRosterIntakeItem(items[i], clubIds, leagueKeys, i);
     if (err) throw new HttpError(400, err);
   }
+  // Metered per operator (every row, before any write; a refused batch takes nothing).
+  if (
+    items.length &&
+    !(await takeDailyAllowance(auth.sub, 'ROSTER_INTAKE', ROSTER_INTAKE_ROWS_PER_DAY, items.length))
+  )
+    throw new HttpError(
+      429,
+      `You can commit at most ${ROSTER_INTAKE_ROWS_PER_DAY} roster rows a day. Try again tomorrow.`,
+      { code: 'roster-intake-daily-cap' },
+    );
 
   const runNow = now();
   const yyyymmdd = runNow.slice(0, 10).replace(/-/g, '');

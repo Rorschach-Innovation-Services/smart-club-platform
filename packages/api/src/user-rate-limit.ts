@@ -115,14 +115,15 @@ export async function enforceUserRateLimit(
 }
 
 /**
- * Take one unit of a per-person DAILY allowance for a single action (UTC day). Returns false when
- * the day's allowance is used up; true otherwise, including when the counter could not be written
+ * Take `amount` units (default one) of a per-person DAILY allowance for a single action (UTC day).
+ * Returns false when they do not fit in what is left of the day's allowance (nothing is taken); true otherwise, including when the counter could not be written
  * (fail open, with the error metric).
  */
 export async function takeDailyAllowance(
   sub: string,
   action: string,
   limit: number,
+  amount = 1,
 ): Promise<boolean> {
   const day = Math.floor(clock() / DAY_MS);
   try {
@@ -131,6 +132,7 @@ export async function takeDailyAllowance(
       `${action}#${day}`,
       limit,
       Math.floor(((day + 2) * DAY_MS) / 1000),
+      amount,
     );
     if (!ok) emitMetric(METRICS.userRateLimited, { limiter: action.toLowerCase() });
     return ok;

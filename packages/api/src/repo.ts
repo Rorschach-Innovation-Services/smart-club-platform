@@ -594,16 +594,19 @@ export async function bumpUserCounter(
   bucket: string,
   limit: number,
   expiresAtSec: number,
+  amount = 1,
 ): Promise<boolean> {
+  // `amount` units at once (a metered batch): refused whole when they would pass the limit.
+  if (amount > limit) return false;
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: userRateKey(sub, bucket),
-        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :one',
-        ConditionExpression: 'attribute_not_exists(#n) OR #n < :limit',
+        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :amt',
+        ConditionExpression: 'attribute_not_exists(#n) OR #n <= :max',
         ExpressionAttributeNames: { '#n': 'n' },
-        ExpressionAttributeValues: { ':one': 1, ':limit': limit, ':exp': expiresAtSec },
+        ExpressionAttributeValues: { ':amt': amount, ':max': limit - amount, ':exp': expiresAtSec },
       }),
     );
     return true;
@@ -704,6 +707,10 @@ export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | n
 /** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
 export async function putLinkLegacyConfig(config: {
   refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  /** Per UUID-token link kind: when links with no expiry of their own stop (link-legacy.ts). */
+  refuseUnexpiringAfter?: Partial<
+    Record<'registration' | 'official-signup' | 'club-signup', string>
+  >;
   updatedAt: string;
 }): Promise<void> {
   await ddb.send(
@@ -12297,6 +12304,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // Public link uploads not yet submitted (`staging/<t>/…`, register-player.ts): a staged ID
+  // document is referenced by no row, so only this prefix reaches it before the lifecycle does.
+  prefixes.push(`staging/${tenant}/`);
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {

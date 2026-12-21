@@ -36,8 +36,9 @@ export async function putRegLink(
 
 /**
  * An object key in the shape POST /register/:clubId/id-doc/upload-url mints
- * (`[local/]<tenant>/<clubId>/reg-<uuid>-id.<ext>`), the only shape the registration submit
- * accepts. `seed` makes it deterministic, so a test can assert the stored key.
+ * (`[local/]staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`), the only shape the registration
+ * submit accepts. `seed` makes it deterministic, so a test can assert the stored key, which is
+ * the same key without `staging/` (regFinalKey): the submit copies the staged object there.
  */
 export function regUploadKey(
   tenant: string,
@@ -47,5 +48,8 @@ export function regUploadKey(
 ): string {
   const hex = createHash('sha256').update(seed).digest('hex');
   const uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-  return `${local ? 'local/' : ''}${tenant}/${clubId}/reg-${uuid}-id.${ext}`;
+  return `${local ? 'local/' : ''}staging/${tenant}/${clubId}/reg-${uuid}-id.${ext}`;
 }
+
+/** The final key the registration submit stores for a staged key (drops `staging/`). */
+export const regFinalKey = (stagedKey: string): string => stagedKey.replace('staging/', '');

@@ -14,6 +14,8 @@ const docs = await import('../src/doc-requests.js');
 const metrics = await import('../src/metrics.js');
 const legacyMod = await import('../src/link-legacy.js');
 const script = await import('../scripts/set-legacy-link-cutoff.js');
+const regLinks = await import('../src/reg-links.js');
+const signup = await import('../src/signup-links.js');
 
 const LEGACY = 'legacy-shared-captains-report-link-secret';
 const A = 'a'.repeat(64);
@@ -282,6 +284,7 @@ describe('scripts/set-legacy-link-cutoff.ts', () => {
           squad: '2027-02-01T00:00:00.000Z',
           docreq: '2027-01-01T00:00:00.000Z',
         },
+        refuseUnexpiringAfter: {},
         updatedAt: '2026-12-20T00:00:00.000Z',
       },
     ]);
@@ -290,5 +293,107 @@ describe('scripts/set-legacy-link-cutoff.ts', () => {
     assert.deepEqual((row as { refuseLegacyAfter: unknown }).refuseLegacyAfter, {
       squad: '2027-02-01T00:00:00.000Z',
     });
+  });
+});
+
+describe('unexpiring registration / signup links: the stored cutoff (owner decision, Dec 2026)', () => {
+  const CUT = Date.parse('2027-01-20T00:00:00.000Z');
+
+  test('the row parses per kind; a bad value is dropped; absent = off', async () => {
+    assert.deepEqual(
+      legacyMod.parseUnexpiringCutoffs({
+        refuseUnexpiringAfter: { registration: '2027-01-20T00:00:00.000Z', 'club-signup': 'nope' },
+      }),
+      { registration: CUT },
+    );
+    assert.deepEqual(legacyMod.parseUnexpiringCutoffs(null), {});
+    assert.equal(await legacyMod.unexpiringRefusedAfterMs('registration', undefined), undefined);
+    assert.equal(
+      await legacyMod.unexpiringRefusedAfterMs('official-signup', async () => ({
+        refuseUnexpiringAfter: { 'official-signup': '2027-01-20T00:00:00.000Z' },
+      })),
+      CUT,
+    );
+  });
+
+  test('an unreadable row is counted and reads as off', async () => {
+    const at = await legacyMod.unexpiringRefusedAfterMs('registration', async () => {
+      throw new Error('ddb down');
+    });
+    assert.equal(at, undefined);
+    assert.equal(emf('LinkLegacyConfigUnreadable').length, 1);
+  });
+
+  test('a legacy registration link works before the cutoff and is retired after it', () => {
+    assert.equal(regLinks.regLinkExpired({}, CUT - 1, CUT), false);
+    assert.equal(emf('RegLinkWithoutExpiry').length, 1);
+    assert.equal(regLinks.regLinkExpired({}, CUT, CUT), 'retired');
+    assert.equal(emf('RegLinkRetired').length, 1);
+    // No cutoff stored: as before, never refused.
+    assert.equal(regLinks.regLinkExpired({}, CUT + 1e12), false);
+    // A link with its own expiry ignores the cutoff entirely.
+    const own = Math.floor((CUT + 60_000) / 1000);
+    assert.equal(regLinks.regLinkExpired({ expiresAt: own }, CUT + 1, CUT), false);
+    assert.equal(regLinks.regLinkExpired({ expiresAt: own }, CUT + 120_000, CUT), 'expired');
+  });
+
+  test('the portal renews a legacy pointer once it is retired, never before', () => {
+    assert.equal(regLinks.regLinkNeedsMint({ token: 't' }, CUT - 1, CUT), false);
+    assert.equal(regLinks.regLinkNeedsMint({ token: 't' }, CUT, CUT), true);
+    assert.equal(regLinks.regLinkNeedsMint({ token: 't' }, CUT + 1e12), false);
+  });
+
+  test("a legacy signup link is judged by its kind's cutoff once one is stored", () => {
+    assert.equal(signup.signupLinkExpired({}, 'official-signup', CUT - 1, CUT), false);
+    assert.equal(signup.signupLinkExpired({}, 'official-signup', CUT, CUT), true);
+    assert.equal(emf('SignupLinkRetired').length, 1);
+    // A legacy token WITH a createdAt is judged by the cutoff too, once one is stored: an old
+    // one (createdAt + 30 days long past) works until the cutoff, then is refused.
+    const old = new Date(CUT - 90 * 24 * 3600 * 1000).toISOString();
+    assert.equal(signup.signupLinkExpired({ createdAt: old }, 'official-signup', CUT - 1), true);
+    assert.equal(
+      signup.signupLinkExpired({ createdAt: old }, 'official-signup', CUT - 1, CUT),
+      false,
+    );
+    assert.equal(signup.signupLinkExpired({ createdAt: old }, 'official-signup', CUT, CUT), true);
+    // A token minted with its own expiresAt ignores the cutoff.
+    const own = Math.floor((CUT + 60_000) / 1000);
+    assert.equal(
+      signup.signupLinkExpired({ expiresAt: own }, 'official-signup', CUT + 1, CUT),
+      false,
+    );
+  });
+
+  test('the script: --in-days sets now + n days on the unexpiring family, other kinds kept', async () => {
+    let row: Record<string, unknown> | null = {
+      refuseLegacyAfter: { squad: '2027-02-01T00:00:00.000Z' },
+      refuseUnexpiringAfter: { 'club-signup': '2027-03-01T00:00:00.000Z' },
+    };
+    const repo = {
+      getLinkLegacyConfig: async () => row,
+      putLinkLegacyConfig: async (c: Record<string, unknown>) => {
+        row = c;
+      },
+    };
+    const now = () => new Date('2026-12-21T00:00:00.000Z');
+    const args = script.parseLegacyCutoffArgs(['--kind=registration', '--in-days=30', '--apply']);
+    assert.equal(args.inDays, 30);
+    await script.runLegacyCutoff(args, { repo, log: () => {}, now });
+    assert.deepEqual(row, {
+      refuseLegacyAfter: { squad: '2027-02-01T00:00:00.000Z' },
+      refuseUnexpiringAfter: {
+        registration: '2027-01-20T00:00:00.000Z',
+        'club-signup': '2027-03-01T00:00:00.000Z',
+      },
+      updatedAt: '2026-12-21T00:00:00.000Z',
+    });
+    assert.throws(
+      () => script.parseLegacyCutoffArgs(['--kind=registration', '--in-days=30', '--clear']),
+      /exactly one/,
+    );
+    assert.throws(
+      () => script.parseLegacyCutoffArgs(['--kind=registration', '--in-days=x']),
+      /--in-days/,
+    );
   });
 });

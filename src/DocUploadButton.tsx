@@ -57,7 +57,12 @@ export function DocUploadButton({
       } else {
         // Use the server-echoed contentType for the PUT — it must match the
         // presigned ContentType exactly or S3 rejects the upload.
-        const { uploadUrl, objectKey, contentType } = await getDocUploadUrl(clubId, docKey, mime);
+        const { uploadUrl, objectKey, contentType } = await getDocUploadUrl(
+          clubId,
+          docKey,
+          mime,
+          file.size,
+        );
         await uploadToPresigned(uploadUrl, file, contentType);
         await onUploaded(docKey, { objectKey, size: file.size, contentType });
       }
