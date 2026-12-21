@@ -102,7 +102,13 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   expires noncurrent versions after 30 days (1 day under `scouting-pending/`) and removes expired
   delete markers.
 - **AWS Backup, prod only:** a vault `smart-club-prod`, a daily plan at 01:00 UTC kept 35 days,
-  covering the table and the Uploads bucket. **Vault Lock is off.**
+  covering the table and the Uploads bucket. **Owner decision (Dec 2026, decision 4):** a Vault
+  Lock in **governance** mode, min = max = 35 days (`BACKUP_VAULT_LOCK`, `infra/backups.ts`;
+  `changeableForDays` never set, pinned by `src/backups.test.ts`), and a **cross-account copy**
+  of each recovery point to the dedicated backup account Medicoach shares (vault
+  `smartclub-prod-copy`, 35 days). `BACKUP_ACCOUNT_ID` is a code constant holding the
+  placeholder `SET-ME-BACKUP-ACCOUNT-ID` until the owner creates the account: until then the
+  copy is a no-op and every prod synth warns. Owner steps: `docs/runbooks/backups-and-recovery.md`.
 - `.gitignore` now ignores every `packages/api/*.json` except the package and tsconfig files,
   every spreadsheet there, and root `*-backup-*.json` / `*.xlsx`. Three prod snapshots on the
   owner's laptop had escaped the per-script patterns.
@@ -138,24 +144,27 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
 2. **HSTS `includeSubDomains` / `preload`.** Safe for today's hosts (all under medicoach.co.za),
    but a future vanity host on a client's own apex would push HSTS onto the client's other
    subdomains.
-3. **Gateway CORS off (`cors: false`)** so the Lambda's `origins.ts` (which does drop
-   `*.cloudfront.net` and matches the wildcard suffix exactly) answers alone. Trade-offs: every
-   preflight becomes a Lambda run, and gateway-made errors (429 throttle, 503, 504) would reach
-   the browser without CORS headers, so the SPA sees a network error instead of the status.
-4. **Backups:** retention (35 days proposed), Vault Lock (off; governance vs compliance mode),
-   a cross-account copy, and re-erase-on-restore. A compliance-mode lock cannot be undone or
-   shortened even by the root user and would hold erased people's data for the full retention;
-   governance mode can be lifted by a privileged role. The Medicoach plan (Task 7.1) uses
-   governance until its erasure-ledger replay exists, then compliance; Smart Club has no such
-   ledger yet, so a lock should wait for one.
-5. **Versions on erasure:** keep the 30-day noncurrent window as documented retention, or make
-   the erase paths delete every version (a code change).
-6. **Admin and operator MFA:** see `docs/architecture/admin-mfa-design-note.md`.
+3. **Gateway CORS off: DECIDED (Dec 2026), applied.** `cors: false`; the Lambda's `origins.ts`
+   answers alone (see "API CORS" above for the per-route preflight check and the trade-offs).
+4. **Backups: DECIDED (Dec 2026), applied.** Retention 35 days; Vault Lock in **governance** mode,
+   35/35 days (a compliance-mode lock cannot be undone even by root and would hold erased
+   people's data for the full retention; governance can be lifted by a privileged role, which
+   pages); a cross-account copy to the **same** dedicated backup account as Medicoach (account id
+   a placeholder until the owner creates it); re-erase-on-restore stays the restore procedure.
+   A move to compliance mode needs an erasure-ledger replay first.
+5. **Versions on erasure: DECIDED (Dec 2026), applied.** Person erasure deletes every old
+   version and delete marker of the erased person's documents (`upload-versions.ts`).
+6. **Turnstile when Cloudflare is unreachable: DECIDED (Dec 2026), applied.** Fail OPEN with an
+   alarm (`TurnstileFailedOpen`, 1 in 5 minutes) on a network error, the 5 s timeout or an HTTP
+   5xx; a token Cloudflare failed is still refused (`packages/api/src/turnstile.ts`).
+7. **Admin and operator MFA:** see `docs/architecture/admin-mfa-design-note.md`.
 
 ## Deploy order
 
 API and SPA deploy together (one `sst deploy`). Before it: check the CloudFront response-headers
 policy count, the AWS Backup S3/DynamoDB opt-in for af-south-1, and run `sst diff --stage prod`
-(it should show the policy, the distribution's behaviour, the gateway CORS, the table setting,
-the bucket versioning + lifecycle, and the Backup vault, role (four policy attachments), plan and selection, nothing else). After it: the
+(it should show the policy, the distribution's behaviour, the gateway CORS removal, the table
+setting, the bucket versioning + lifecycle, the Backup vault, its governance lock (35/35), role
+(four policy attachments), plan (no copy action while `BACKUP_ACCOUNT_ID` is the placeholder) and
+selection, and the new alarms (`TurnstileFailedOpen`, `UploadVersionPurgeFailed`), nothing else). After it: the
 checks in `docs/runbooks/spa-security-headers.md` and `docs/runbooks/backups-and-recovery.md`.

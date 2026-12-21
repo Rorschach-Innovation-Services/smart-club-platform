@@ -227,16 +227,37 @@ export default $config({
     // ── AWS Backup (prod only, security plan Task 7.2) ──
     // A daily copy of the table and the Uploads bucket into a vault of its own, kept
     // BACKUP_RETENTION_DAYS. A second line behind PITR (35 days, same table, same account) and
-    // S3 versioning: a backup survives the table or the bucket being deleted. Vault Lock is OFF
-    // on purpose — a locked backup cannot be erased, which collides with POPIA erasure; the lock
-    // mode (governance vs compliance), the retention and a cross-account copy are owner
-    // decisions (ADR 0029). Before the first prod deploy, check that the af-south-1 Backup
-    // "S3" and "DynamoDB" resource types are opted in (docs/runbooks/backups-and-recovery.md).
-    const BACKUP_RETENTION_DAYS = 35;
+    // S3 versioning: a backup survives the table or the bucket being deleted. Owner decision
+    // (Dec 2026, ADR 0029 decision 4): a Vault Lock in GOVERNANCE mode, 35/35 days, and a
+    // cross-account copy to the dedicated backup account Medicoach shares (a no-op until
+    // BACKUP_ACCOUNT_ID is filled in). Settings and rationale: infra/backups.ts. Before the first
+    // prod deploy, check that the af-south-1 Backup "S3" and "DynamoDB" resource types are
+    // opted in (docs/runbooks/backups-and-recovery.md).
+    const { BACKUP_RETENTION_DAYS, BACKUP_VAULT_LOCK, BACKUP_ACCOUNT_ID, backupCopyAction } =
+      await import('./infra/backups');
     if (isProd) {
       const backupVault = new aws.backup.Vault('BackupVault', {
         name: `smart-club-${$app.stage}`,
       });
+      // Governance mode: `changeableForDays` is deliberately absent (its presence would make the
+      // lock compliance mode, irreversible). A privileged role can remove the lock, which pages.
+      new aws.backup.VaultLockConfiguration('BackupVaultLock', {
+        backupVaultName: backupVault.name,
+        minRetentionDays: BACKUP_VAULT_LOCK.minRetentionDays,
+        maxRetentionDays: BACKUP_VAULT_LOCK.maxRetentionDays,
+      });
+      const copyAction = backupCopyAction();
+      if (!copyAction) {
+        console.warn(
+          'AWS Backup cross-account copy is OFF: BACKUP_ACCOUNT_ID in infra/backups.ts is the placeholder (docs/runbooks/backups-and-recovery.md)',
+        );
+      } else {
+        // The copy must leave this account: refuse the prod account's own id at deploy.
+        aws.getCallerIdentityOutput().accountId.apply((own) => {
+          if (own === BACKUP_ACCOUNT_ID)
+            throw new Error('BACKUP_ACCOUNT_ID is the prod account itself, not the backup account');
+        });
+      }
       const backupRole = new aws.iam.Role('BackupRole', {
         assumeRolePolicy: JSON.stringify({
           Version: '2012-10-17',
@@ -272,6 +293,7 @@ export default $config({
             startWindow: 60,
             completionWindow: 240,
             lifecycle: { deleteAfter: BACKUP_RETENTION_DAYS },
+            ...(copyAction ? { copyActions: [copyAction] } : {}),
           },
         ],
       });

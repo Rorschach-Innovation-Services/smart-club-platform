@@ -417,12 +417,15 @@ deletes them. Erasing a union deletes all of its audit rows at once.
 
 **Recovery copies (ADR 0029):** erased data does not vanish from the recovery layers at once.
 A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
-**30 days**; table rows stay in point-in-time recovery for **35 days**; on prod, the daily AWS
-Backup copy of the table and the Uploads bucket is kept **35 days** (no Vault Lock, so it can be
-deleted early if needed). The bounds add up for files: AWS Backup copies the bucket's noncurrent
-versions too (assumed; not verified on this account), so a document erased today is still in the
-recovery point taken up to 30 days later, and that point is kept 35 days. The bound for an erased
-file is therefore **about 65 days**. A table row has no noncurrent copy for a later backup to
+**30 days**, EXCEPT on person erasure: erasing a person deletes every version and delete marker
+of their documents at once (owner decision, Dec 2026; `upload-versions.ts`); table rows stay in
+point-in-time recovery for **35 days**; on prod, the daily AWS Backup copy of the table and the
+Uploads bucket is kept **35 days**, under a governance-mode Vault Lock (deleted early only by
+removing the lock, which pages), and copied to the dedicated backup account for the same 35 days
+once that is set up. For an erased person's files the bound is therefore **35 days** (the
+recovery points taken before the erasure). For other deletions and overwrites it is still about
+65 days (a recovery point taken up to 30 days later can hold the noncurrent version, and is kept
+35 days). A table row has no noncurrent copy for a later backup to
 capture, so its bound stays 35 days (PITR, and the backups taken before the erasure). None of these copies is served by the platform. A restore from any of
 them re-applies every erasure made after the recovery point before the data is used
 (`docs/runbooks/backups-and-recovery.md`).
