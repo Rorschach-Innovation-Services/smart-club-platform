@@ -13,3 +13,8 @@ be0122eefcea9588ba9a2326efe70ac02c81067b:packages/api/src/lions-fixture-map.ts:g
 be0122eefcea9588ba9a2326efe70ac02c81067b:packages/api/src/lions-fixture-map.ts:generic-api-key:449
 be0122eefcea9588ba9a2326efe70ac02c81067b:packages/api/src/lions-fixture-map.ts:generic-api-key:497
 be0122eefcea9588ba9a2326efe70ac02c81067b:packages/api/src/lions-fixture-map.ts:generic-api-key:519
+# Reviewed 2026-12-21: test-only sync-ref peppers ('pepper-secret…') and a known-answer v2 key
+# (HMAC of the dummy ID 0001015009087 under the test pepper), not secrets.
+8dd3249c56d14caa1b9a1464b793935b586e1bc3:packages/api/test/medicoach-player-sync.int.test.ts:generic-api-key:959
+3e3c671ff34a1e48c50d34463eabe8b745849177:packages/api/test/medicoach-player-sync.int.test.ts:generic-api-key:1236
+f2935213413b197495a4fa04fc617d2df11251a7:packages/api/test/sync-ref-v2.test.ts:generic-api-key:46
