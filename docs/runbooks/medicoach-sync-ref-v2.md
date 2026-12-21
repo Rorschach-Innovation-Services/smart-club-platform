@@ -31,8 +31,8 @@ Medicoach by the v2 ref alone. Their canonical ref there is always the v1 one.
   32 characters, no repeated kid.
 - **Any malformed entry rejects the whole value** (an empty entry, e.g. a trailing comma,
   included). Smart Club then has no pepper: it reports the entry positions loudly (never a value),
-  sends no `refV2`, and holds the push on a v2-only tenant. Medicoach instead drops just the bad
-  entry, so fix the value for both sides.
+  sends no `refV2`, and holds the push on a v2-only tenant. Medicoach refuses the same value the
+  same way, so fix the value for both sides.
 - Smart Club derives with the first entry. A row's stored key keeps the kid it was derived
   under.
 - After a rotation, a person whose key changed is sent both refs again until Medicoach

@@ -1167,9 +1167,14 @@ hex64 = HMAC-SHA256(pepper[pepperKid], lowercase("sa-id-" + idNumber))
   rotation). Both sides MUST parse it with exactly this grammar:
   `ring = entry *("," entry)`; each entry is trimmed of surrounding whitespace and split on its
   FIRST `:` into `kid` and `secret`; `kid` matches `[a-z0-9-]{1,32}`; `secret` is at least 32
-  characters and cannot contain `,` (it may contain `:`); a repeated kid is invalid. An invalid
-  entry is dropped (fail closed) and reported, never used. A one-entry ring `kid:secret` is the
-  common case. The secret is a separate secret from the
+  characters and cannot contain `,` (it may contain `:`); a repeated kid is invalid. ANY
+  malformed entry, an empty one included (a leading, trailing or doubled comma), makes the
+  WHOLE value invalid: both sides refuse it, use no pepper at all and report it loudly, never
+  the value. Neither side drops the bad entry and keeps the rest, because dropping a bad first
+  entry would silently make the next pepper current. With no pepper, Smart Club's pushes carry
+  no `refV2` (a v2-only tenant's push is held), and Medicoach corroborates no v2 key (§11.3)
+  and refuses to run its alias backfill. An empty value is unset, not malformed. A one-entry
+  ring `kid:secret` is the common case. The secret is a separate secret from the
   `idNumberIdx` pepper. Merging the two later is a re-key migration of every v2 ref, so they are
   kept apart until a deliberate decision is made.
 - Known answer (both repos pin it): pepper secret `pepper-secret`, ID `0001015009087`, gives hex
