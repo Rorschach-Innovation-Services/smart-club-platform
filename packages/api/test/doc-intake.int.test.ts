@@ -193,6 +193,9 @@ describe('POST /platform/tenants/:slug/doc-intake/presign', () => {
     assert.equal(body.items[4].ok, false);
     assert.match(body.items[4].error!, /under 10 MB/);
     assert.equal(body.items[5].ok, true, 'the one well-formed row still succeeds');
+    // The declared size is signed as the PUT's Content-Length: S3 refuses any other body.
+    const signed = new URL(body.items[5].uploadUrl!).searchParams.get('X-Amz-SignedHeaders') ?? '';
+    assert.ok(signed.split(';').includes('content-length'), `signed headers: ${signed}`);
   });
 
   test('objectKey follows the tenant-side convention: <tenant>/<clubId>/<docKey>-<uuid>.<ext>', async () => {

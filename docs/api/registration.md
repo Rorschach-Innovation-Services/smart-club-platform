@@ -155,7 +155,9 @@ otherwise.
 response adds `clearance` and the row is `clearance-pending`. For an admin it is
 `{ id, fromClubId, fromClubName }`; for a rep it is `{ id }` only, and `lastClub` is left out of
 the player too, until the source club accepts (security plan Task 2.2). The ID document is attached afterwards through
-`POST /clubs/:id/players/:nk/id-doc/upload-url`.
+`POST /clubs/:id/players/:nk/id-doc/upload-url`. Its body is `{ contentType, size }`. `size`
+is required, 1 byte to 5 MB, and is signed as the PUT's Content-Length. A missing size is
+`400 UPLOAD_SIZE_REQUIRED` and an oversized one is `400 UPLOAD_TOO_LARGE`.
 
 ### Bulk routes: quick-add and spreadsheet
 
@@ -208,7 +210,9 @@ race?, team? }` for an RSA ID, which must pass the Luhn check, or
 
 Upload as `multipart/form-data` (`file` = the `.xlsx`, optional `ageGroupMap` as a JSON
 string), or JSON `{ dataBase64, ageGroupMap? }`. 2 MB cap; a legacy `.xls` is rejected with a
-"save it as .xlsx" message.
+"save it as .xlsx" message. At most **500 data rows** per request across every sheet. More is
+`400 { code: ROSTER_TOO_MANY_ROWS, rows, maxRows: 500 }` with a "split it into smaller sheets"
+message, refused before any roster read.
 
 Uses the operator roster-intake parser with the club forced to `:id`. It is strict on
 identity: a row without a valid RSA ID becomes an exception, never a dob-only row. A blank Age

@@ -406,12 +406,14 @@ export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
   request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
-export const getDocUploadUrl = (id: string, key: string, contentType?: string) =>
+// `size` (the file's byte length) is signed as the PUT's Content-Length: S3 refuses any
+// other body, and the API refuses a size over the document cap before signing.
+export const getDocUploadUrl = (id: string, key: string, contentType: string, size: number) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${id}/docs/${key}/upload-url`,
     {
       method: 'POST',
-      body: contentType ? { contentType } : undefined,
+      body: { contentType, size },
     },
   );
 export const markDocUploaded = (id: string, key: string, meta: Record<string, unknown>) =>
@@ -489,10 +491,15 @@ export type RegisterPlayerResponse = PlayerRegistration & {
 export const registerPlayer = (clubId: string, body: Record<string, unknown>) =>
   request<RegisterPlayerResponse>(`/clubs/${clubId}/players`, { method: 'POST', body });
 // Post-create ID document: presign a PUT, upload via uploadToPresigned, then record the meta.
-export const getPlayerIdDocUploadUrl = (clubId: string, naturalKey: string, contentType: string) =>
+export const getPlayerIdDocUploadUrl = (
+  clubId: string,
+  naturalKey: string,
+  contentType: string,
+  size: number,
+) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}/id-doc/upload-url`,
-    { method: 'POST', body: { contentType } },
+    { method: 'POST', body: { contentType, size } },
   );
 export const markPlayerIdDoc = (
   clubId: string,

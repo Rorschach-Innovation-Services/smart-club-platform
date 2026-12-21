@@ -347,7 +347,11 @@ import {
   DOC_FORMAT_MIME,
 } from './catalogue.js';
 import ExcelJS from 'exceljs';
-import { parseRosterSheet, findCrossClubDuplicates } from './roster-parse.js';
+import {
+  parseRosterSheet,
+  findCrossClubDuplicates,
+  rosterParseRowCapError,
+} from './roster-parse.js';
 import {
   registerPlayerForClub,
   resolveDeclaredPreviousClubId,
@@ -647,6 +651,32 @@ const UPLOADS_BUCKET = process.env.UPLOADS_BUCKET!;
 const TUTORIALS_BUCKET = process.env.TUTORIALS_BUCKET ?? '';
 const USER_POOL_ID = process.env.USER_POOL_ID!;
 const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/**
+ * Ceiling for EVERY signed-in presigned PUT (owner decision, Dec 2026): 15 MB. A presigned PUT
+ * has no policy, so the size is bounded by signing the declared byte length as the request's
+ * Content-Length (S3 refuses a body of any other size, the scouting presign's pattern): the
+ * client sends `size`, {@link signedPutSize} checks it against the route's own cap (never above
+ * this ceiling) and the presign pins it. The record routes (PATCH) keep their own size checks.
+ */
+export const SIGNED_IN_UPLOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+/** The declared upload size for a signed-in presigned PUT, or a typed 400. */
+function signedPutSize(raw: unknown, routeMaxBytes: number): number {
+  const max = Math.min(routeMaxBytes, SIGNED_IN_UPLOAD_MAX_BYTES);
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0)
+    throw new HttpError(
+      400,
+      'the file size is missing — reload the page and attach the file again',
+      { code: 'UPLOAD_SIZE_REQUIRED' },
+    );
+  if (raw > max)
+    throw new HttpError(400, `the file must be ${max / (1024 * 1024)} MB or smaller`, {
+      code: 'UPLOAD_TOO_LARGE',
+      maxBytes: max,
+    });
+  return raw;
+}
 
 /**
  * Dev-only local upload sink (self-serve onboarding): true only for `dev:local`
@@ -4082,6 +4112,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       ageGroupMap,
     }),
   }));
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request, refused before any roster read.
+  const tooMany = rosterParseRowCapError(parsed.map((p) => p.result));
+  if (tooMany) throw new HttpError(400, tooMany.message, tooMany.details);
 
   // Conflict annotation: this club's own roster (one query) + every other club's roster
   // indexed once (buildCrossClubIndex) — never a per-row × per-club read.
@@ -4262,9 +4295,10 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
+  const bytes = signedPutSize(size, MAX_ID_DOC_BYTES);
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA data-minimisation: the object key must not embed the natural key (now the
@@ -4272,7 +4306,12 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const objectKey = `${ra.tenant}/${id}/player-id-${randomUUID()}.${ext}`;
   const url = await getSignedUrl(
     s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
+    new PutObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: objectKey,
+      ContentType: ct,
+      ContentLength: bytes,
+    }),
     { expiresIn: 300 },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
@@ -5221,14 +5260,15 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
   // in S3. The presign locks the upload to the echoed type, so the client must PUT
   // with exactly this Content-Type.
   const mimes = acceptedMimes(docDef);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
   if (contentType !== undefined && !mimes[contentType]) {
     throw new HttpError(400, 'file type not accepted for this document');
   }
   const ct = contentType ?? 'application/pdf';
   if (!mimes[ct]) throw new HttpError(400, 'file type not accepted for this document');
+  const bytes = signedPutSize(size, MAX_DOC_BYTES);
   const objectKey = `${ra.tenant}/${id}/${key}-${randomUUID()}.${mimes[ct]}`;
   const url = await getSignedUrl(
     s3,
@@ -5236,6 +5276,7 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
       Bucket: UPLOADS_BUCKET,
       Key: objectKey,
       ContentType: ct,
+      ContentLength: bytes,
     }),
     { expiresIn: 300 },
   );
@@ -14956,7 +14997,7 @@ app.post('/platform/tenants/:slug/tutorial-upload/abort', async (c) => {
 // ─────────────── Operator Scouting (ADR 0025): files, settings, derived source ───────────────
 
 /** Per-file cap for a scouting CSV — the dev:local sink's own limit, so both paths agree. */
-const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB
+const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB (under SIGNED_IN_UPLOAD_MAX_BYTES)
 const SCOUT_FILE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SCOUT_FILE_NAME_MAX = 200;
 
@@ -15657,12 +15698,15 @@ app.post('/platform/tenants/:slug/doc-intake/presign', async (c) => {
         return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
       }
       const objectKey = `${slug}/${item.clubId}/${item.docKey}-${randomUUID()}.${mimes[item.contentType]}`;
+      // The declared size (checked above, under the 15 MB ceiling) is signed as the
+      // Content-Length, so S3 refuses any other body (SIGNED_IN_UPLOAD_MAX_BYTES).
       const uploadUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: UPLOADS_BUCKET,
           Key: objectKey,
           ContentType: item.contentType,
+          ContentLength: Math.min(item.size, SIGNED_IN_UPLOAD_MAX_BYTES),
         }),
         { expiresIn: 300 },
       );
@@ -16148,6 +16192,10 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
     };
   });
 
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request (owner decision, Dec 2026).
+  const tooMany = rosterParseRowCapError(sheets);
+  if (tooMany) return noStore({ parseable: false, reason: tooMany.message, ...tooMany.details });
+
   return noStore({
     parseable: true,
     sheets,
@@ -16160,6 +16208,13 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
 /** Max rows accepted per roster-intake commit call — the review wizard batches per club
  *  well under this; it exists as a backstop against a runaway request. */
 const ROSTER_INTAKE_MAX_ITEMS = 500;
+/**
+ * Roster-intake rows ONE operator may commit per UTC day (owner decision, Dec 2026: the commit is
+ * metered like the clearance and export allowances, takeDailyAllowance). A whole union's
+ * onboarding is a few thousand rows; a stolen operator session cannot write tens of thousands of
+ * people. Over it: 429 `roster-intake-daily-cap`, counted as UserRateLimited{limiter=roster_intake}.
+ */
+export const ROSTER_INTAKE_ROWS_PER_DAY = 10_000;
 
 interface RosterIntakeCommitItem {
   clubId?: string;
@@ -16304,6 +16359,16 @@ app.post('/platform/tenants/:slug/roster-intake/commit', async (c) => {
     const err = validateRosterIntakeItem(items[i], clubIds, leagueKeys, i);
     if (err) throw new HttpError(400, err);
   }
+  // Metered per operator (every row, before any write; a refused batch takes nothing).
+  if (
+    items.length &&
+    !(await takeDailyAllowance(auth.sub, 'ROSTER_INTAKE', ROSTER_INTAKE_ROWS_PER_DAY, items.length))
+  )
+    throw new HttpError(
+      429,
+      `You can commit at most ${ROSTER_INTAKE_ROWS_PER_DAY} roster rows a day. Try again tomorrow.`,
+      { code: 'roster-intake-daily-cap' },
+    );
 
   const runNow = now();
   const yyyymmdd = runNow.slice(0, 10).replace(/-/g, '');

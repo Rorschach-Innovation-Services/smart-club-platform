@@ -12,12 +12,35 @@ the meter to enforce, and what to look at when an alarm fires.
 | Reserved concurrency  | `sst.config.ts`                         | 50 on prod, 10 on other stages                                              | throttled invocations (the account pool is safe)   |
 | Per-user limiter      | `packages/api/src/user-rate-limit.ts`   | 300 signed-in requests a minute per Cognito `sub`                           | 429 `rate-limited`                                 |
 | Daily caps            | `packages/api/src/index.ts`             | 20 clearance requests and 300 club exports a day per person (UTC day)       | 429 `clearance-daily-limit` / `export-daily-limit` |
+| Roster-intake meter   | `packages/api/src/index.ts`             | 10,000 committed roster-intake rows a day per operator (UTC day), every row | 429 `roster-intake-daily-cap`                      |
+| Roster parse rows     | `packages/api/src/roster-parse.ts`      | 500 data rows per parse request (chair upload and operator intake)          | 400 / `parseable: false`, `ROSTER_TOO_MANY_ROWS`   |
+| Signed-in upload size | `packages/api/src/index.ts`             | 15 MB ceiling on every signed-in presigned PUT, signed as Content-Length    | 400 `UPLOAD_SIZE_REQUIRED` / `UPLOAD_TOO_LARGE`    |
 | Public route counters | unchanged                               | registration, signup and upload links                                       | 429                                                |
 | Read-breadth meter    | `packages/api/src/read-breadth.ts`      | relative to the caller's roster size (below); shadow unless the row says so | shadow: metric + log; enforce: 429                 |
 
 The offline stack (`LOCAL_AUTH=1`, never set in AWS) skips the per-minute limiter so the
 integration suites, which make thousands of requests as one dev identity, are not throttled. Its
 own suite (`packages/api/test/security-phase2.int.test.ts`) turns it on.
+
+### Owner decisions (Dec 2026): upload size, roster rows, intake meter
+
+- **Upload size.** A presigned PUT has no policy, so the ID-document and club-document presigns
+  (`/clubs/:id/players/:nk/id-doc/upload-url`, `/clubs/:id/docs/:key/upload-url`) now take the
+  file's `size` and sign it as the PUT's Content-Length. S3 then refuses any other body. A
+  missing size is `400 UPLOAD_SIZE_REQUIRED`. A size over the route's own cap is
+  `400 UPLOAD_TOO_LARGE`: 5 MB for ID documents, 10 MB for club documents, never above the
+  15 MB ceiling (`SIGNED_IN_UPLOAD_MAX_BYTES`). The doc-intake presign already took a size and
+  now signs it too. The scouting presign (12 MB) already did both. The record routes (`PATCH`) keep their own size checks.
+  The SPA sends `file.size`. A tab loaded before the release gets the size error until it is
+  reloaded (the SPA and the API deploy together).
+- **Roster rows.** One parse request holds at most 500 data rows across every worksheet. The
+  check runs before any roster read. A bigger sheet is refused with the row count and a
+  "split it" message, and no row is returned.
+- **Intake meter.** `takeDailyAllowance` (the clearance and export pattern) now takes an
+  amount. The roster-intake commit charges every row of the batch to the operator's
+  `ROSTER_INTAKE` day before any write, and a refused batch takes nothing. Refusals count as
+  `UserRateLimited{limiter=roster_intake}`. A storage error fails open with
+  `UserRateLimitError`, like the other allowances.
 
 ## Per-user limiter
 

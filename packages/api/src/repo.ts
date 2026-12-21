@@ -559,16 +559,19 @@ export async function bumpUserCounter(
   bucket: string,
   limit: number,
   expiresAtSec: number,
+  amount = 1,
 ): Promise<boolean> {
+  // `amount` units at once (a metered batch): refused whole when they would pass the limit.
+  if (amount > limit) return false;
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: userRateKey(sub, bucket),
-        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :one',
-        ConditionExpression: 'attribute_not_exists(#n) OR #n < :limit',
+        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :amt',
+        ConditionExpression: 'attribute_not_exists(#n) OR #n <= :max',
         ExpressionAttributeNames: { '#n': 'n' },
-        ExpressionAttributeValues: { ':one': 1, ':limit': limit, ':exp': expiresAtSec },
+        ExpressionAttributeValues: { ':amt': amount, ':max': limit - amount, ':exp': expiresAtSec },
       }),
     );
     return true;

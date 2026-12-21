@@ -109,11 +109,15 @@ stays viewable and removable — that is the cleanup path.
 
 ## `POST /clubs/:id/docs/:key/upload-url` — presigned upload
 
-Body: `{ contentType? }` — must be one of the doc's accepted types (absent ⇒ PDF).
-Returns a 5-minute S3 presigned PUT; the client must PUT with exactly this Content-Type.
+Body: `{ contentType?, size }`. `contentType` must be one of the doc's accepted types (absent ⇒
+PDF). `size` is the file's byte length, required, 1 byte to 10 MB (never above the 15 MB
+signed-in ceiling). It is signed as the PUT's Content-Length, so S3 refuses any other body.
+Returns a 5-minute S3 presigned PUT. The client must PUT with exactly this Content-Type and that
+many bytes.
 
 ```
 200 → { uploadUrl, objectKey, contentType }   400 unknown key / type not accepted
+400 { code: UPLOAD_SIZE_REQUIRED }   400 { code: UPLOAD_TOO_LARGE, maxBytes }
 ```
 
 Client uploads the file directly to `uploadUrl`, then calls the next route.
