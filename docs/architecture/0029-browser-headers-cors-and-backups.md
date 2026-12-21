@@ -117,9 +117,14 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   for up to 30 days. AWS Backup for S3 copies the bucket's versions, noncurrent ones included
   (not verified on this account; assume it does), so the daily recovery point taken on day 29
   still holds the erased document and keeps it 35 more days: the real bound is **about 65 days**
-  after erasure, not 35. The erase paths call `DeleteObject` without a version id, so they do not
-  purge versions. Recorded in the POPIA register as a
-  bounded retention, or changed (below).
+  after erasure, not 35. **Owner decision (Dec 2026, decision 5):** person erasure
+  (`erasePlayerData`) now also lists every version of the person's document keys and certificate
+  prefixes (`ListObjectVersions`) and deletes each version and delete marker by version id
+  (`packages/api/src/upload-versions.ts`), so the bucket no longer holds the erased person's
+  documents for 30 days; a failure is counted (`UploadVersionPurgeFailed`, alarmed) and the
+  30-day rule remains the backstop. The AWS Backup recovery points (and their cross-account
+  copies) taken before the erasure still hold them for up to 35 days: under the governance lock
+  they are deleted early only by removing the lock (break-glass, pages).
 - **Cost:** a few cents a month for noncurrent versions; AWS Backup charges for DynamoDB and S3
   backup storage (small data set) and per-object S3 backup requests.
 - **Quota:** the policy uses one of the account's custom CloudFront response-headers policies
