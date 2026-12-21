@@ -1203,9 +1203,13 @@ its v1 `ref`.
     entry v2-only, with the v2 ref as `ref` and no `refV2`, for every op of that person.
   - `conflict`: `refV2` is already the alias of another canonical ref. The old alias stays
     (Sentry `smartclub-sync-ref-alias-conflict`). Act: a Medicoach operator investigates; Smart
-    Club must not resend the entry in any form. Medicoach has no tool that repoints or removes
-    an alias: `backfill-smartclub-ref-v2-aliases.ts --verify --list` reports each conflict's
-    alias key, and the fix is a manual decision.
+    Club must not resend the entry in any form. `backfill-smartclub-ref-v2-aliases.ts --verify
+    --list` reports each conflict's alias key. The operator then runs
+    `repoint-smartclub-ref-alias.ts` (owner-run, dry run first): it repoints the alias at the
+    v1 ref Smart Club named, or deletes it. It refuses a target that is an erase tombstone,
+    missing, or in another tenant, and it never moves or deletes an erased person's alias (it
+    keeps reaching the tombstone until it expires). Once it has run, Smart Club resends the
+    entry in dual-write form.
   - `ref-not-v1`: `ref` is itself a v2 ref while `refV2` is sent (an alias always points at a
     v1 ref). Act: fix the entry's form; never resend it unchanged.
   Only `own-row` may be resent v2-only by an operator. A parser must still accept a message

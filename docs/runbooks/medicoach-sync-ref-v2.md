@@ -99,8 +99,9 @@ Squads move to v2 together with the player push (chosen over blocking step 5):
     §11.2): `REF_ALIAS_REFUSED: own-row: …` (the v2 ref has its own Medicoach mapping: the only
     case an operator may resend v2-only, the v2 ref as `ref`, no `refV2`);
     `REF_ALIAS_REFUSED: conflict: …` (the v2 ref is the alias of another ref: hand it to a
-    Medicoach operator, never resend); `REF_ALIAS_REFUSED: ref-not-v1: …` (the entry's form is
-    wrong). A bare `REF_ALIAS_REFUSED: …` (an older Medicoach) is treated like `conflict`.
+    Medicoach operator, who repoints or deletes the alias with `repoint-smartclub-ref-alias.ts`;
+    only then **Retry** the parked row, in dual-write form); `REF_ALIAS_REFUSED: ref-not-v1: …`
+    (the entry's form is wrong). A bare `REF_ALIAS_REFUSED: …` (an older Medicoach) is treated like `conflict`.
   - `REF_V2_UNALIASED:` to a v2-only entry: the acknowledgement is deleted and the entry is resent
     once, in the same run, in dual-write form (Sentry warning
     `medicoach-player-push-ref-v2-unaliased`). A second such answer is a normal failure.
