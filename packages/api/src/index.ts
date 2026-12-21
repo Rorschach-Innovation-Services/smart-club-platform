@@ -799,8 +799,10 @@ app.use(
     origin: (origin) => (origin && originAllowed(origin) ? origin : undefined),
     // x-dev-auth is the local-dev identity header, needed only by the offline stack (the API
     // trusts it only when LOCAL_AUTH=1 — see auth.ts), so prod does not advertise it. x-tenant
-    // stays: the SPA sends it on every stage and prod simply ignores it. In AWS the API
-    // Gateway's own CORS config answers first (sst.config.ts, infra/security-headers.ts).
+    // stays: the SPA sends it on every stage and prod simply ignores it. This middleware is the
+    // ONLY CORS answer: gateway CORS is off (owner decision, Dec 2026; API_GATEWAY_CORS in
+    // infra/security-headers.ts), so preflights for every route land here, before auth
+    // (test/cors-preflight.int.test.ts).
     allowHeaders:
       process.env.STAGE === 'prod'
         ? ['content-type', 'authorization', 'x-tenant']

@@ -54,7 +54,7 @@ export default $config({
     const {
       CSP_ENFORCE,
       HSTS_MAX_AGE_SECONDS,
-      apiGatewayCors,
+      API_GATEWAY_CORS,
       cspHeaderName,
       inlineScriptHashes,
       sentryCspReportUri,
@@ -468,12 +468,12 @@ export default $config({
     const API_THROTTLE_BURST = 100;
     const API_RESERVED_CONCURRENCY = isProd ? 50 : 10;
     const api = new sst.aws.ApiGatewayV2('Api', {
-      // Explicit CORS instead of SST's default (every origin, header and method). API Gateway
-      // answers preflights itself and replaces the Lambda's CORS headers, so this is the live
-      // config; packages/api/src/origins.ts is the Lambda's own check. Prod: https origins only
-      // (HTTP API cannot express `*.club.medicoach.co.za`), the three headers the SPA sends,
-      // no credentials. See apiGatewayCors() in infra/security-headers.ts.
-      cors: apiGatewayCors(isProd),
+      // Gateway CORS OFF (owner decision, Dec 2026; ADR 0029 decision 3): every request,
+      // preflights included, reaches the Lambda, whose Hono CORS middleware
+      // (packages/api/src/origins.ts) is the single source. SST's default would be every
+      // origin, header and method, so `false` must stay explicit. See API_GATEWAY_CORS in
+      // infra/security-headers.ts for the trade-offs.
+      cors: API_GATEWAY_CORS,
       // Prod: dedicated regional custom domain so the Host header carries the tenant
       // (raw execute-api hosts resolve to null). dns:false — CNAME added manually at
       // the external DNS provider. With a domain set, `api.url` becomes the custom URL,
@@ -1277,13 +1277,24 @@ export default $config({
       300,
       'Turnstile refused 25 or more form submissions in 5 minutes (scripted traffic)',
     );
-    // Cloudflare unreachable: the forms are refusing real people (the check fails closed).
+    // Cloudflare unreachable: the check FAILS OPEN (owner decision, Dec 2026), so the public
+    // forms are admitting submissions without a bot check. One is enough to page: the other
+    // guards (rate limits, the approval queue) still hold, but the outage must be seen.
+    signupAlarm(
+      'TurnstileFailedOpen',
+      'TurnstileFailedOpen',
+      1,
+      300,
+      'Cloudflare Turnstile unreachable: public forms are admitting submissions WITHOUT a bot check (fail open)',
+    );
+    // Cloudflare reachable but answering something that is not a verdict (misconfiguration):
+    // the check fails closed here, so the forms are refusing real people.
     signupAlarm(
       'TurnstileUnavailable',
       'TurnstileUnavailable',
       3,
       300,
-      'Turnstile verification unavailable: public forms are refusing submissions',
+      'Turnstile answered without a verdict: public forms are refusing submissions (fail closed)',
     );
     // A tenant's approval queue at 80% of MAX_PENDING_SIGNUPS (50, packages/api/src/index.ts):
     // 40 or more email-proven signups waiting. The depth is reported on each signup and each

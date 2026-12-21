@@ -27,13 +27,20 @@ curl -sI https://demo.club.medicoach.co.za/ | grep -i content-security-policy-re
 curl -sI https://dolphinspipeline.medicoach.co.za/register/some-club | grep -iE 'strict-transport|x-frame|content-security'
 # A refused API start (runtime-guard.ts) shows here as a 5xx: expect a 4xx (no token), never a 5xx.
 curl -s -o /dev/null -w '%{http_code}\n' https://api.club.medicoach.co.za/tenant/config
-# Gateway CORS: a https tenant origin passes, http localhost does not.
+# CORS (gateway CORS is OFF, the Lambda answers): a trusted tenant origin is echoed,
+# http localhost is not (prod), and neither is an unknown https origin.
 curl -si -X OPTIONS https://api.club.medicoach.co.za/tenant \
   -H 'Origin: https://demo.club.medicoach.co.za' -H 'Access-Control-Request-Method: GET' \
   -H 'Access-Control-Request-Headers: authorization,x-tenant' | grep -i access-control
 curl -si -X OPTIONS https://api.club.medicoach.co.za/tenant \
   -H 'Origin: http://localhost:3201' -H 'Access-Control-Request-Method: GET' | grep -i access-control
+curl -si -X OPTIONS https://api.club.medicoach.co.za/tenant \
+  -H 'Origin: https://evil.example' -H 'Access-Control-Request-Method: GET' | grep -i access-control
 ```
+
+The first must show `access-control-allow-origin: https://demo.club.medicoach.co.za`; the other
+two must show no `access-control-allow-origin` at all. Before this release the gateway admitted
+every `https://` origin; the Lambda now admits only the origins in `origins.ts`.
 
 Then sign in on a vanity host and a wildcard host, open a document preview, upload a document,
 start a Turnstile-protected form and play a tutorial video. Each should work exactly as before.

@@ -54,16 +54,23 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   (React style props, runtime theme variables). `object-src 'none'`, `base-uri 'self'`,
   `form-action 'self'`.
 
-### API CORS: explicit on the gateway, stage-aware in the Lambda
+### API CORS: gateway CORS off, the Lambda is the single source
 
-- The `ApiGatewayV2` now sets `cors` (`apiGatewayCors()`): prod allows `https://*` origins, the
-  headers `content-type`, `authorization`, `x-tenant`, the methods GET/POST/PUT/PATCH/DELETE, no
-  credentials, a one-hour preflight cache. Other stages keep `*` and add `x-dev-auth`.
-- **Not the enumerated list from `origins.ts`**, as the plan asked: HTTP API CORS accepts exact
+- **Owner decision (Dec 2026, decision 3 below): gateway CORS is OFF** (`cors: API_GATEWAY_CORS`,
+  i.e. `false`, in `sst.config.ts`; `infra/security-headers.ts`). The first version of this ADR
+  set an explicit gateway config (`https://*` on prod, because HTTP API CORS accepts exact
   origins, `*`, `https://*` or `http://*` and nothing in between, so it cannot express
-  `https://*.club.medicoach.co.za`, and wildcard tenants are created at runtime. An enumerated list
-  would cut every wildcard tenant off on prod. `https://*` drops plain-http origins (localhost) at
-  the gateway.
+  `https://*.club.medicoach.co.za`). With it off, every request, preflights included, reaches the
+  Lambda, and the Hono CORS middleware (`origins.ts`) answers alone: the enumerated vanity
+  origins and the exact wildcard club suffix.
+- Before removing the gateway config, the Lambda's preflight answer was checked for EVERY route:
+  `packages/api/test/cors-preflight.int.test.ts` sends an OPTIONS for each registered route and
+  method and requires 204, the trusted origin echoed, the method and the three SPA headers
+  allowed, an untrusted origin never echoed, and no auth middleware reached. The CORS middleware
+  is the first `app.use`, so a preflight never meets `authenticate`.
+- Trade-offs accepted: each preflight is a Lambda run (the browser caches it an hour), and an
+  error API Gateway makes itself (429 throttle, 503, 504) carries no CORS header, so the SPA sees
+  a network error instead of the status for those.
 - `originAllowed()` in `origins.ts` drops localhost and `*.cloudfront.net` when `STAGE=prod`, and
   the Hono CORS middleware stops advertising `x-dev-auth` there. That is the Lambda's own answer
   for any path the gateway does not intercept, and the ground truth if the owner turns gateway CORS

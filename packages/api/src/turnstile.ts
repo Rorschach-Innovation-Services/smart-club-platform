@@ -12,10 +12,18 @@
  * Turnstile widget, and always in dev:local and the tests), the check passes: it logs a
  * warning and counts `TurnstileUnconfigured`. That keeps every form working before the keys
  * exist. Once the secret is set the check is enforced:
- *   - no token, or Cloudflare says it failed → 403 `{ code: 'bot_check_failed' }`;
- *   - Cloudflare unreachable, slow (5 s) or answering garbage → 503 `{ code: 'bot_check_unavailable' }`
- *     (fail closed: a public form that admits everyone whenever Cloudflare blips is no check).
- * Every outcome but a pass is counted (`TurnstileFailed`, `TurnstileUnavailable`).
+ *   - no token, or Cloudflare says it failed (a real invalid, expired, reused or other-form
+ *     token) → 403 `{ code: 'bot_check_failed' }`, counted `TurnstileFailed`;
+ *   - Cloudflare CANNOT BE REACHED → FAIL OPEN (owner decision, Dec 2026): the form proceeds,
+ *     and the outage is loud: `TurnstileFailedOpen` (alarmed at 1 in 5 minutes in sst.config.ts,
+ *     on the SecurityAlarms topic) plus an error log line. "Cannot be reached" means the request
+ *     never got a verdict from Cloudflare: a network error (DNS, connect, TLS, reset), the 5 s
+ *     timeout, or an HTTP 5xx from Siteverify (Cloudflare's own outage). The other guards on
+ *     these routes (per-link and per-club rate limits, the signup approval queue) still apply.
+ *   - Cloudflare reachable but answering something that is not a verdict (a 2xx/4xx whose body
+ *     is not Siteverify JSON) → 503 `{ code: 'bot_check_unavailable' }`, counted
+ *     `TurnstileUnavailable` (fail closed: that is a misconfiguration, not an outage).
+ * A token that FAILED is never admitted by the fail-open path: only a missing verdict is.
  */
 import { HttpError } from './auth.js';
 import { emitMetric } from './metrics.js';
@@ -30,6 +38,8 @@ export const TURNSTILE_METRICS = {
   unconfigured: 'TurnstileUnconfigured',
   failed: 'TurnstileFailed',
   unavailable: 'TurnstileUnavailable',
+  /** Cloudflare could not be reached, so a form was admitted without a verdict (fail open). */
+  failedOpen: 'TurnstileFailedOpen',
 } as const;
 
 const TIMEOUT_MS = 5000;
@@ -54,9 +64,9 @@ interface SiteverifyResult {
 }
 
 /**
- * Check a form's Turnstile token. Resolves when the form may proceed; throws HttpError 403
- * (failed) or 503 (Cloudflare unavailable) otherwise. See the module comment for the
- * not-configured case.
+ * Check a form's Turnstile token. Resolves when the form may proceed (a pass, not configured,
+ * or Cloudflare unreachable: fail open, counted and alarmed); throws HttpError 403 (failed) or
+ * 503 (a reachable Cloudflare answering garbage) otherwise. See the module comment.
  */
 export async function verifyTurnstile(
   token: unknown,
@@ -83,16 +93,40 @@ export async function verifyTurnstile(
 
   const form = new URLSearchParams({ secret, response: token });
   if (remoteIp) form.set('remoteip', remoteIp);
-  let result: SiteverifyResult;
+  /** No verdict because Cloudflare could not be reached: let the form through, loudly. */
+  const failOpen = (reason: string, err?: unknown): void => {
+    emitMetric(TURNSTILE_METRICS.failedOpen, { Form: action });
+    console.error(
+      JSON.stringify({
+        msg: 'turnstile-failed-open',
+        action,
+        reason,
+        error: err instanceof Error ? err.name : undefined,
+        note: 'Cloudflare unreachable; form admitted without a bot check',
+      }),
+    );
+  };
+  let res: Response;
   try {
-    const res = await (fetchImpl ?? fetch)(SITEVERIFY_URL, {
+    res = await (fetchImpl ?? fetch)(SITEVERIFY_URL, {
       method: 'POST',
       body: form,
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
+  } catch (err) {
+    // Network error (DNS, connect, TLS, reset) or the timeout (TimeoutError / AbortError).
+    const name = err instanceof Error ? err.name : '';
+    return failOpen(name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'network', err);
+  }
+  if (res.status >= 500) return failOpen(`http-${res.status}`);
+  let result: SiteverifyResult;
+  try {
     result = (await res.json()) as SiteverifyResult;
     if (!result || typeof result.success !== 'boolean') throw new Error('unexpected response');
   } catch (err) {
+    // The body stream timing out mid-read is still "could not be reached".
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError'))
+      return failOpen('timeout', err);
     emitMetric(TURNSTILE_METRICS.unavailable, { Form: action });
     console.error(
       JSON.stringify({
