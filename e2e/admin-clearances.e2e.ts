@@ -3,6 +3,7 @@ import {
   signInAsAdmin,
   seedPendingClearance,
   seedRegistrationClearance,
+  getPlayerDetail,
   listPlayers,
   rejectViaApi,
   overrideViaApi,
@@ -305,8 +306,11 @@ test('rejecting a registration-origin (case C) clearance moves the player to the
       async () => (await listPlayers(request, prevClub)).find((p) => p.lastName === name)?.status,
     )
     .toBe('active');
-  const moved = (await listPlayers(request, prevClub)).find((p) => p.lastName === name);
-  expect(moved?.idDocMeta?.objectKey).toBe(clr.idDocObjectKey);
+  const movedRow = (await listPlayers(request, prevClub)).find((p) => p.lastName === name);
+  expect(movedRow, `the moved registration should be on ${prevClub}'s roster`).toBeTruthy();
+  // The roster list carries no ID-doc keys; the player's detail record does.
+  const moved = await getPlayerDetail(request, prevClub, movedRow!.naturalKey);
+  expect(moved.idDocMeta?.objectKey).toBe(clr.idDocObjectKey);
   expect((await listPlayers(request, linkClub)).find((p) => p.lastName === name)).toBeUndefined();
 
   // ── Reopen via the UI ── the registration moves back: clearance-pending at Verulam, gone from Phoenix.
