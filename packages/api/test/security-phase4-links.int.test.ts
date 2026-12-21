@@ -12,7 +12,7 @@ import { test, before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { putRegLink } from './reg-link-helper.js';
 import type { Server } from 'node:http';
-import { mkdtemp, mkdir, writeFile, access, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, writeFile, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { Club, PlayerRegistration } from '../src/types.js';
@@ -326,8 +326,8 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       assert.equal(row?.idDocMeta?.contentType, 'image/png');
       // The grant wrote under staging/; the submit copied it to the final key and removed it.
       assert.match(grant.objectKey, new RegExp(`^local/staging/${T}/p4-upload/reg-`));
-      const finalKey = grant.objectKey.replace('local/staging/', 'local/');
-      assert.equal(row?.idDocMeta?.objectKey, finalKey, 'the row names the final key');
+      const finalKey = row?.idDocMeta?.objectKey ?? '';
+      assert.match(finalKey, new RegExp(`^local/${T}/p4-upload/reg-[0-9a-f-]{36}-id\\.png$`));
       assert.equal(await exists(onDisk(finalKey)), true, 'the final copy exists');
       assert.equal(await exists(onDisk(grant.objectKey)), false, 'the staged object is gone');
     }));
@@ -350,10 +350,50 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       // The same person again: 409, and the second upload's promoted copy is discarded.
       const staged2 = staged.replace('0000000000f1', '0000000000f2');
       await writeFile(onDisk(staged2), Buffer.alloc(200));
-      const dup = await app.request('/register/p4-upload', body('8501015009084', staged2));
-      assert.equal(dup.status, 409);
-      assert.equal(await exists(onDisk(staged2.replace('local/staging/', 'local/'))), false);
-      assert.equal(await exists(onDisk(staged2)), false, 'the staged object is gone too');
+      const promoted: string[] = [];
+      index.setUploadPromoteForTests(async (from, to) => {
+        await copyFile(onDisk(from), onDisk(to));
+        promoted.push(to);
+      });
+      try {
+        const dup = await app.request('/register/p4-upload', body('8501015009084', staged2));
+        assert.equal(dup.status, 409);
+      } finally {
+        index.setUploadPromoteForTests(null);
+      }
+      assert.equal(promoted.length, 1);
+      assert.equal(await exists(onDisk(promoted[0])), false, 'the refused copy is gone');
+    }));
+
+  test("a double submit of one upload never deletes the registered player's document", () =>
+    inLocalUploads(async () => {
+      const staged = `local/staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000f4-id.png`;
+      await mkdir(path.dirname(onDisk(staged)), { recursive: true });
+      await writeFile(onDisk(staged), Buffer.alloc(200, 7));
+      // Both submits HEAD and copy the staged object before either deletes it: hold it in place.
+      index.setUploadPromoteForTests((from, to) => copyFile(onDisk(from), onDisk(to)));
+      const submit = () =>
+        app.request(
+          '/register/p4-upload',
+          json({
+            token: 'p4-upload-tok',
+            ...registration('9001015009086', {
+              objectKey: staged,
+              size: 200,
+              contentType: 'image/png',
+            }),
+          }),
+        );
+      try {
+        assert.equal((await submit()).status, 201);
+        assert.equal((await submit()).status, 409);
+      } finally {
+        index.setUploadPromoteForTests(null);
+      }
+      const rows = (await repo.listPlayers(T, 'p4-upload')) as PlayerRegistration[];
+      const key = rows.find((p) => p.idNumber === '9001015009086')?.idDocMeta?.objectKey;
+      assert.ok(key);
+      assert.equal(await exists(onDisk(key)), true, 'the document the row names still exists');
     }));
 
   test('a staged object rewritten after the HEAD fails the copy and records nothing', async () => {
