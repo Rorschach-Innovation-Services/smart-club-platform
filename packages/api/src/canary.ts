@@ -11,8 +11,10 @@
  * - **Detection.** No legitimate flow ever looks a canary up, so a registration or clearance
  *   lookup, or a chair roster parse, that resolves a canary natural key means someone is working
  *   from stolen data (an export, a backup) or probing ID numbers. A roster READ of a club holding
- *   a canary is reported too (before the canary is filtered out): canaries belong in a DECOY
- *   tenant no real member works in, so any such read is someone inside the decoy. {@link detectCanaryLookup} then raises
+ *   a canary is reported too (before the canary is filtered out): canaries live in a DECOY
+ *   tenant ONLY (owner decision, Dec 2026; no in-tenant decoys in real tenants, enforced by
+ *   the seeding CLI through the config row's `decoyTenants`), so any such read is someone
+ *   inside the decoy. {@link detectCanaryLookup} then raises
  *   `CanaryTouched`: an EMF metric (alarmed in `sst.config.ts`), a Sentry `fatal` event and one
  *   error log line. Detection fails OPEN: if the config cannot be read, the lookup carries on
  *   and the failure is reported.

@@ -513,6 +513,12 @@ export async function getTenantConfig(tenant: string): Promise<TenantConfig | nu
 export interface CanaryConfig {
   /** Natural keys (sha256 identity hashes) of canary players. Never a raw ID number. */
   naturalKeys: string[];
+  /**
+   * The decoy tenants canaries may live in (owner decision, Dec 2026: canaries live in a DECOY
+   * tenant only, never in a real tenant's club). The seeding CLI refuses any other tenant.
+   * Absent on a row written before the decision ⇒ no tenant is a declared decoy yet.
+   */
+  decoyTenants?: string[];
   updatedAt: string;
 }
 

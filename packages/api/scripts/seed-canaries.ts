@@ -2,7 +2,7 @@
  * Seed canary players (security plan Task 0.2, item 3). OPERATOR-RUN; dry run by default.
  *
  *   sst shell --stage <stage> -- npx tsx packages/api/scripts/seed-canaries.ts \
- *     --tenant=<slug> --club=<clubId> [--count=3] [--team=<leagueKey>] \
+ *     --tenant=<decoy slug> --club=<clubId> [--declare-decoy] [--count=3] [--team=<leagueKey>] \
  *     [--email=<monitored address with {n}>] [--cell=<monitored number>]     (dry run)
  *   … --apply                                                               (writes)
  *   … --list                                                                (config count only)
@@ -13,10 +13,18 @@
  * src/canary.ts), and the roster screens, exports, the Medicoach push and every message send
  * leave canaries out (failing closed).
  *
- * Where they go is the operator's call: the plan's design is a DECOY tenant + club created
- * through the operator portal like any other (so it looks real), then this CLI for its players.
- * Put them in a decoy tenant, never a real club: a roster READ of a club holding a canary also
- * raises `CanaryTouched`, so canaries in a real club alarm on every Players view of that club.
+ * Where they go (owner decision, Dec 2026): a DECOY TENANT only. There are no in-tenant decoys:
+ * a canary is never seeded into a real tenant's club. A roster READ of a club holding a canary
+ * raises `CanaryTouched`, so a canary in a real club would alarm on every Players view of it, and
+ * a decoy row among real members is one more stranger's "record" a real admin can see. The decoy
+ * tenant + club are created through the operator portal like any other (so they look real); this
+ * CLI then seeds the players. The script enforces it:
+ *
+ * - the tenant must be listed in the canary config row's `decoyTenants`;
+ * - `--declare-decoy` adds it to that list, and is refused unless the tenant holds no player that
+ *   is not already a canary (a real tenant always has real players). Declaring is recorded in the
+ *   same config write as the new canaries, so it never happens on a dry run.
+ *
  * The script itself holds no tenant, club, name or number: every value comes from the flags or
  * is generated at run time.
  *
@@ -32,7 +40,8 @@
  * player-sync hook (repo.createCanaryPlayer), so a canary is never queued for the push.
  * Re-runnable: each run adds `--count` new canaries.
  *
- * Exit status: 1 for a bad flag, an unknown tenant or club; else 0.
+ * Exit status: 1 for a bad flag, an unknown tenant or club, a tenant that is not a declared decoy,
+ * or a `--declare-decoy` of a tenant holding real players; else 0.
  */
 import { randomInt } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -41,7 +50,8 @@ import { computeIsMinor, dobFromSaId, playerNaturalKey } from '../src/player-ide
 import type { PlayerRegistration } from '../src/types.js';
 
 const USAGE =
-  'usage: seed-canaries --tenant=<slug> --club=<clubId> [--count=<1-10>] [--team=<leagueKey>] ' +
+  'usage: seed-canaries --tenant=<decoy slug> --club=<clubId> [--declare-decoy] [--count=<1-10>] ' +
+  '[--team=<leagueKey>] ' +
   '[--email=<address with {n}>] [--cell=<number>] [--apply] | --list';
 
 export interface SeedCanariesArgs {
@@ -53,17 +63,20 @@ export interface SeedCanariesArgs {
   cell?: string;
   apply: boolean;
   list: boolean;
+  /** Add the tenant to the config's `decoyTenants` (refused if it holds real players). */
+  declareDecoy: boolean;
 }
 
 /** Parse the CLI flags; throws (message = the reason) on anything bad or unknown. Pure. */
 export function parseSeedCanariesArgs(argv: string[]): SeedCanariesArgs {
-  const out: SeedCanariesArgs = { count: 3, apply: false, list: false };
+  const out: SeedCanariesArgs = { count: 3, apply: false, list: false, declareDecoy: false };
   for (const arg of argv) {
     const [flag, ...rest] = arg.split('=');
     const value = rest.join('=').trim();
     if (arg === '--apply') out.apply = true;
     else if (arg === '--dry-run') out.apply = false;
     else if (arg === '--list') out.list = true;
+    else if (arg === '--declare-decoy') out.declareDecoy = true;
     else if (flag === '--tenant' && value) out.tenant = value;
     else if (flag === '--club' && value) out.club = value;
     else if (flag === '--team' && value) out.team = value;
@@ -172,13 +185,36 @@ export async function runSeedCanaries(
   const log = deps.log ?? ((l: string) => console.log(l));
   const config = await repo.getCanaryConfig();
   const existing = new Set(config?.naturalKeys ?? []);
-  log(`table=${process.env.TABLE_NAME ?? '<unset>'} canaries configured: ${existing.size}`);
+  const decoys = new Set(config?.decoyTenants ?? []);
+  log(
+    `table=${process.env.TABLE_NAME ?? '<unset>'} canaries configured: ${existing.size}; ` +
+      `decoy tenants: ${decoys.size ? [...decoys].sort().join(', ') : 'none'}`,
+  );
   if (args.list) return 0;
 
   const tenant = args.tenant!;
   if (!(await repo.getTenantConfig(tenant))) {
     log(`tenant "${tenant}" has no CONFIG item — create it in the operator portal first`);
     return 1;
+  }
+  // Decoy tenant only (see the header): never a real tenant's club.
+  const declaring = !decoys.has(tenant);
+  if (declaring && !args.declareDecoy) {
+    log(
+      `tenant "${tenant}" is not a declared decoy tenant: canaries live in a decoy tenant only. ` +
+        'Create a decoy tenant in the operator portal and pass --declare-decoy on its first seed.',
+    );
+    return 1;
+  }
+  if (declaring) {
+    const real = await countRealPlayers(repo, tenant, existing);
+    if (real > 0) {
+      log(
+        `tenant "${tenant}" holds ${real} real player(s): refusing to declare it a decoy ` +
+          '(canaries are never seeded into a real tenant)',
+      );
+      return 1;
+    }
   }
   const club = await repo.getClub(tenant, args.club!);
   if (!club) {
@@ -199,6 +235,7 @@ export async function runSeedCanaries(
       `  ${p.firstName} ${p.lastName}  id=${maskId(p.idNumber!)}  nk=${p.naturalKey.slice(0, 8)}…`,
     );
   log(`  config: ${existing.size} → ${existing.size + rows.length} natural keys`);
+  if (declaring) log(`  decoy tenants: + ${tenant}`);
   if (!args.apply) {
     log('dry run: nothing written (add --apply to write)');
     return 0;
@@ -207,11 +244,25 @@ export async function runSeedCanaries(
   // Config FIRST (see the header): a canary row must never exist unlisted.
   await repo.putCanaryConfig({
     naturalKeys: [...existing, ...rows.map((p) => p.naturalKey)],
+    decoyTenants: [...new Set([...decoys, tenant])].sort(),
     updatedAt: new Date().toISOString(),
   });
   for (const p of rows) await repo.createCanaryPlayer(tenant, p);
   log(`wrote ${rows.length} canary player(s) and the config row`);
   return 0;
+}
+
+/** Players in the tenant that are not canaries already listed in the config. */
+async function countRealPlayers(
+  repo: RepoModule,
+  tenant: string,
+  canaryKeys: ReadonlySet<string>,
+): Promise<number> {
+  let real = 0;
+  for (const club of await repo.listClubs(tenant))
+    for (const p of await repo.listPlayers(tenant, club.id))
+      if (!canaryKeys.has(p.naturalKey)) real++;
+  return real;
 }
 
 async function main(argv: string[]): Promise<number> {
