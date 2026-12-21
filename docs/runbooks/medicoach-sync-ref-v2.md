@@ -93,10 +93,14 @@ Squads move to v2 together with the player push (chosen over blocking step 5):
     (`parkedReason: sync-key-forbidden`), no more of that op is sent this run, and Sentry gets
     `medicoach-player-push-sync-key-forbidden`. Fix the key, then **Retry once fixed** on the
     admin page. Any other 403 stops the run but leaves the rows queued.
-  - `REF_ALIAS_REFUSED:`: Medicoach refused the alias (a conflict, or the v2 ref has its own
-    mapping). Parked (`ref-alias-refused`), never acknowledged, Sentry
-    `medicoach-player-push-ref-alias-refused`. An operator decides; Smart Club does not resend
-    the person v2-as-ref by itself.
+  - `REF_ALIAS_REFUSED:`: Medicoach refused the alias. Parked (`ref-alias-refused`), never
+    acknowledged, Sentry `medicoach-player-push-ref-alias-refused`. An operator decides; Smart
+    Club does not resend the person v2-as-ref by itself. The message names the reason (contract
+    §11.2): `REF_ALIAS_REFUSED: own-row: …` (the v2 ref has its own Medicoach mapping: the only
+    case an operator may resend v2-only, the v2 ref as `ref`, no `refV2`);
+    `REF_ALIAS_REFUSED: conflict: …` (the v2 ref is the alias of another ref: hand it to a
+    Medicoach operator, never resend); `REF_ALIAS_REFUSED: ref-not-v1: …` (the entry's form is
+    wrong). A bare `REF_ALIAS_REFUSED: …` (an older Medicoach) is treated like `conflict`.
   - `REF_V2_UNALIASED:` to a v2-only entry: the acknowledgement is deleted and the entry is resent
     once, in the same run, in dual-write form (Sentry warning
     `medicoach-player-push-ref-v2-unaliased`). A second such answer is a normal failure.

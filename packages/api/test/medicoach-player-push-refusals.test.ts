@@ -44,10 +44,13 @@ const MC = {
     `SYNC_KEY_SCOPE_FORBIDDEN: this sync key lacks the ${scope} scope; not applied (configuration error: do not retry until the key carries the scope)`,
   unaliased:
     'REF_V2_UNALIASED: no alias for this v2 ref; resend it with the v1 ref as ref and this ref as refV2',
-  conflict: 'REF_ALIAS_REFUSED: refV2 is already the alias of another ref; not applied',
+  // `REF_ALIAS_REFUSED: <reason>: <text>` (contract §11.2: own-row / conflict / ref-not-v1).
+  conflict: 'REF_ALIAS_REFUSED: conflict: refV2 is already the alias of another ref; not applied',
   ownRow:
-    "REF_ALIAS_REFUSED: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied",
-  notV1: 'REF_ALIAS_REFUSED: ref must be the v1 ref when refV2 is sent',
+    "REF_ALIAS_REFUSED: own-row: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied",
+  notV1: 'REF_ALIAS_REFUSED: ref-not-v1: ref must be the v1 ref when refV2 is sent',
+  // An older medicoach (or an unknown reason): the bare prefix still parses.
+  bare: 'REF_ALIAS_REFUSED: refV2 is already the alias of another ref; not applied',
 };
 
 type Entry = { ref: string; refV2?: string; op: string };
@@ -166,7 +169,7 @@ describe('refusal codes: matched exactly as medicoach writes them', () => {
   test('the prefix with its colon, at the start of the message', () => {
     assert.equal(playerEntryRefusalCode(MC.scope('erase')), 'SYNC_KEY_SCOPE_FORBIDDEN');
     assert.equal(playerEntryRefusalCode(MC.unaliased), 'REF_V2_UNALIASED');
-    for (const m of [MC.conflict, MC.ownRow, MC.notV1])
+    for (const m of [MC.conflict, MC.ownRow, MC.notV1, MC.bare])
       assert.equal(playerEntryRefusalCode(m), 'REF_ALIAS_REFUSED');
     for (const m of [
       undefined,

@@ -795,8 +795,10 @@ export type SyncKeyRefusalCode = (typeof SYNC_KEY_REFUSAL_CODES)[number];
  *   until the key carries the scope, so never retried by itself.
  * - `REF_V2_UNALIASED` (§11.3): a v2-only erase/remove medicoach holds no alias for. Not
  *   applied; resend the entry in dual-write form (`ref` = v1, `refV2`).
- * - `REF_ALIAS_REFUSED` (§11.2): the `refV2 → ref` alias is refused (a conflict, or `refV2`
- *   has its own medicoach mapping). Not applied; an operator decides, never retried by itself.
+ * - `REF_ALIAS_REFUSED` (§11.2): the `refV2 → ref` alias is refused. Medicoach writes
+ *   `REF_ALIAS_REFUSED: <reason>: <text>` with `<reason>` one of `own-row` / `conflict` /
+ *   `ref-not-v1`; the bare `REF_ALIAS_REFUSED: <text>` still matches. Not applied; an operator
+ *   decides, never retried by itself.
  */
 export const PLAYER_ENTRY_REFUSAL_CODES = [
   'SYNC_KEY_SCOPE_FORBIDDEN',

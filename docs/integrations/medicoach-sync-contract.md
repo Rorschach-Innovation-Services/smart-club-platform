@@ -1194,13 +1194,23 @@ its v1 `ref`.
   `error` answer acknowledges nothing.
 - One athlete keeps ONE canonical ref. An alias never creates a second forward ref, so
   erase-on-last-ref and the erase tombstone work exactly as in §4.
-- An alias is never repointed. If `refV2` already names a different canonical ref, the old alias
-  stays, the entry is NOT applied, and the answer is `error` with `message` starting
-  `REF_ALIAS_REFUSED` (Sentry `smartclub-sync-ref-alias-conflict`).
-- The same refusal applies when `refV2` already has its own Medicoach mapping (a person created or
-  erased under the v2 ref alone), or when `ref` is itself a v2 ref (Sentry
-  `smartclub-sync-ref-alias-refused`). Aliasing would hide that mapping, so the person could never
-  be erased. Act: send that person's v2 ref as `ref`, with no `refV2`.
+- An alias is never repointed. A refused alias answers `error`, the entry is NOT applied, and
+  the `message` is `REF_ALIAS_REFUSED: <reason>: <text>`. `<reason>` is one of three fixed
+  values; `<text>` is for people and may change:
+  - `own-row`: `refV2` already has its own Medicoach mapping (a person created or erased under
+    the v2 ref alone). Aliasing would hide that mapping, so the person could never be erased
+    (Sentry `smartclub-sync-ref-alias-refused`). Act: a Smart Club operator may resend that
+    entry v2-only, with the v2 ref as `ref` and no `refV2`, for every op of that person.
+  - `conflict`: `refV2` is already the alias of another canonical ref. The old alias stays
+    (Sentry `smartclub-sync-ref-alias-conflict`). Act: a Medicoach operator investigates; Smart
+    Club must not resend the entry in any form. Medicoach has no tool that repoints or removes
+    an alias: `backfill-smartclub-ref-v2-aliases.ts --verify --list` reports each conflict's
+    alias key, and the fix is a manual decision.
+  - `ref-not-v1`: `ref` is itself a v2 ref while `refV2` is sent (an alias always points at a
+    v1 ref). Act: fix the entry's form; never resend it unchanged.
+  Only `own-row` may be resent v2-only by an operator. A parser must still accept a message
+  that is just `REF_ALIAS_REFUSED: <text>` (no known reason): treat it as needing a Medicoach
+  operator, like `conflict`.
 - An erase keeps the alias until the erase tombstone expires: the alias takes the tombstone's
   expiry, never a longer or shorter one. A late upsert under the v2 ref therefore reaches the v1
   tombstone and answers `stale`; it never recreates the player. A genuine re-registration (a
@@ -1249,7 +1259,7 @@ canonical ref, processes the entry under that ref, and echoes the SENT ref in th
 
 Rolling back step 4 (`syncRefV2Only` off) is UNSAFE once anyone is held under a v2 ref alone
 (Medicoach reports `smartclub-sync-ref-v2-unaliased`): their dual-write entries answer
-`REF_ALIAS_REFUSED`. Fix forward instead. If a rollback has happened, Smart Club sends each such
+`REF_ALIAS_REFUSED: own-row`. Fix forward instead. If a rollback has happened, Smart Club sends each such
 person's v2 ref as `ref`, with no `refV2`, for every op.
 
 Known gaps, recorded:
