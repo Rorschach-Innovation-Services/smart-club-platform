@@ -921,13 +921,16 @@ describe('sync key refusals (contract §10)', () => {
     await clearPlayerSync();
   });
 
-  for (const [label, refusal, expected] of [
+  for (const [label, refusal, expected, parkedFor] of [
     [
       'a tenant refusal',
       { status: 403, body: { error: { code: 'SYNC_KEY_TENANT_FORBIDDEN' } } },
       'medicoach answered HTTP 403 SYNC_KEY_TENANT_FORBIDDEN',
+      // A key refusal is permanent until the key is fixed: parked for the operator.
+      'sync-key-forbidden',
     ],
-    ['a 401 (signature or key)', { status: 401, body: {} }, 'medicoach answered HTTP 401'],
+    // A 401 may be a rotation in flight: queued, tried again next run.
+    ['a 401 (signature or key)', { status: 401, body: {} }, 'medicoach answered HTTP 401', null],
   ] as const) {
     test(`${label} stops the whole flush after one request`, async () => {
       await withBatchSize(1, async () => {
@@ -937,8 +940,30 @@ describe('sync key refusals (contract §10)', () => {
         const sum = await flush();
         assert.equal(pushes.length, 1);
         assert.equal(sum.counts.sent, 1);
-        assert.equal(sum.counts.unreached, 3);
-        for (const p of people) assert.equal((await rowOf(p.naturalKey))?.lastError, expected);
+        assert.equal(parkedFor ? sum.counts.blocked : sum.counts.unreached, 3);
+        for (const p of people) {
+          const row = await rowOf(p.naturalKey);
+          assert.equal(row?.lastError, expected);
+          assert.equal(row?.parked ?? false, parkedFor !== null);
+          assert.equal(row?.parkedReason, parkedFor ?? undefined);
+        }
+        if (parkedFor) {
+          // Not resent next run (no retry storm); the status shows them as blocked, not as
+          // waiting for a team; a new change to the person un-parks it.
+          await flush();
+          assert.equal(pushes.length, 1);
+          const status = (await (await call('GET', '/integrations/medicoach/status')).json()) as {
+            players: { parked: number; blocked: number; blockedError?: string };
+          };
+          assert.deepEqual(
+            [status.players.parked, status.players.blocked, status.players.blockedError],
+            [0, 3, expected],
+          );
+          await repo.putPendingPlayerSync(T, people[0].naturalKey, later());
+          const reset = await rowOf(people[0].naturalKey);
+          assert.equal(reset?.parked, undefined);
+          assert.equal(reset?.parkedReason, undefined);
+        }
       });
       await clearPlayerSync();
     });
@@ -996,10 +1021,11 @@ describe('sync ref v2: acknowledged dual-write gates v2-only (contract §11)', (
     const held = mkReal();
     await repo.createPlayer(T, p);
     await repo.createPlayer(T, held);
-    // Medicoach records no alias on needs-review: that person must keep getting both refs.
+    // An `error` answer acknowledges nothing (contract §11.2): that person must keep getting
+    // both refs. (Any other answer, needs-review included, would acknowledge.)
     answer = (e) =>
       e.ref === ref(held.naturalKey) || e.ref === v2Ref(held)
-        ? { status: 'needs-review', candidates: [] }
+        ? { status: 'error', message: 'could not apply; retry later' }
         : { status: 'created' };
     await flush({ pepper: PEPPER });
     const first = new Map(pushes[0].players.map((e) => [e.ref, e]));

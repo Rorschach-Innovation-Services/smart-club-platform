@@ -758,6 +758,28 @@ function PlayersPanel({
           </div>
         </div>
       )}
+      {(players.blocked ?? 0) > 0 && (
+        <div
+          className="insights-callout alert mcs-alert"
+          role="alert"
+          data-testid="mcs-players-blocked"
+        >
+          <div>
+            <strong>{players.blocked} player(s) are on hold until someone fixes the setup.</strong>{' '}
+            {players.blockedErrorText}
+          </div>
+          {players.blockedError && (
+            <Details>
+              <code>{players.blockedError}</code>
+            </Details>
+          )}
+          <div className="mcs-card-actions">
+            <Btn tone="outline" size="sm" disabled={busy !== null} onClick={() => retry('parked')}>
+              {busy === 'players-retry:parked' ? 'Retrying…' : 'Retry once fixed'}
+            </Btn>
+          </div>
+        </div>
+      )}
       {players.stuck > 0 && (
         <div className="insights-callout alert mcs-alert" role="alert">
           <div>

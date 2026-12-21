@@ -234,6 +234,7 @@ import type {
   PlayerSyncResolution,
   PlayerSyncOptOut,
   PlayerSyncRefV2Ack,
+  PlayerParkReason,
   PlayerSyncReview,
   ReportOpenMarker,
   Umpire,
@@ -4037,7 +4038,8 @@ export async function resetPendingSyncAttempts(
 // whole partition) remove them. Natural keys are hashed ID numbers: never log one.
 
 /** Fields a fresh change clears from a row (a parked / failed / tombstoned row starts over). */
-const PLAYER_ROW_RESET = 'parked, parkedAt, missingTeamRefs, lastError, lastAttemptAt';
+const PLAYER_ROW_RESET =
+  'parked, parkedAt, parkedReason, missingTeamRefs, lastError, lastAttemptAt';
 
 /**
  * Enqueue (or collapse onto) a person's outbox row: "this player changed at `changedAt`".
@@ -4226,8 +4228,11 @@ export async function markPendingPlayerSyncFailed(
 }
 
 /**
- * Park THIS change: medicoach lacks one of the player's teams, so resending every run only
- * repeats the personal data. Retried by the admin's retry or after a bundle top-up.
+ * Park THIS change: resending every run would only repeat the personal data. By default
+ * medicoach lacks one of the player's teams (retried by the admin's retry or after a bundle
+ * top-up); `opts.reason` names an operator refusal instead (contract §10 sync key, §11.2 ref
+ * alias), with its technical message (codes and statuses only — never a value) as `lastError`.
+ * A new change to the person un-parks the row (`PLAYER_ROW_RESET`).
  */
 export async function parkPendingPlayerSync(
   tenant: string,
@@ -4235,13 +4240,23 @@ export async function parkPendingPlayerSync(
   changedAt: string,
   missingTeamRefs: string[],
   at: string,
+  opts: { reason?: PlayerParkReason; error?: string } = {},
 ): Promise<void> {
+  const reason = opts.reason ?? 'unmapped-team';
   await updatePlayerRowIf(
     tenant,
     naturalKey,
     changedAt,
-    'SET parked = :t, parkedAt = :at, missingTeamRefs = :m, lastAttemptAt = :at REMOVE requeuedAt',
-    { ':t': true, ':at': at, ':m': missingTeamRefs.slice(0, 20) },
+    'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
+      (opts.error ? ', lastError = :e' : '') +
+      ' REMOVE requeuedAt',
+    {
+      ':t': true,
+      ':at': at,
+      ':r': reason,
+      ':m': missingTeamRefs.slice(0, 20),
+      ...(opts.error ? { ':e': opts.error.slice(0, 300) } : {}),
+    },
   );
 }
 

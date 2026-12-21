@@ -1402,6 +1402,13 @@ export type MedicoachPlayerSyncStatus =
       missingTeamRefs: string[];
       lastError?: string;
       lastErrorText?: string;
+      /**
+       * Parked until an operator acts: medicoach refused this union's sync key for their
+       * change, or refused the player's v2 ref alias. Not resent by themselves.
+       */
+      blocked?: number;
+      blockedError?: string;
+      blockedErrorText?: string;
     };
 /**
  * Read-time detail about one smart-club registration on a review card. Never the full ID:

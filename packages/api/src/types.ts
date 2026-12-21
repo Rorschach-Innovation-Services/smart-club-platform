@@ -2004,8 +2004,8 @@ export type PlayerSyncResolution =
  * sent. No personal data is stored — the payload is rebuilt at flush — except `op: 'erase'`.
  */
 /**
- * Sync ref v2 (contract §11): medicoach applied a push that carried this person's `refV2`, so it
- * holds the alias. `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
+ * Sync ref v2 (contract §11): medicoach answered (anything but `error`) a push that carried this
+ * person's `refV2`, so it holds the alias (§11.2). `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
  * `playerSyncRefV2AckKey`.
  */
 export interface PlayerSyncRefV2Ack {
@@ -2013,6 +2013,9 @@ export interface PlayerSyncRefV2Ack {
   syncRefV2Key: string;
   ackedAt: string;
 }
+
+/** Why a player-outbox row is parked (see `PendingPlayerSync.parkedReason`). */
+export type PlayerParkReason = 'unmapped-team' | 'sync-key-forbidden' | 'ref-alias-refused';
 
 export interface PendingPlayerSync {
   naturalKey: string;
@@ -2037,6 +2040,16 @@ export interface PendingPlayerSync {
   /** Medicoach lacks one of the player's teams: not resent every run (admin retry / top-up). */
   parked?: boolean;
   parkedAt?: string;
+  /**
+   * Why the row is parked; absent = `unmapped-team` (rows parked before this field existed).
+   * The other two need an operator, and the row is never resent until the admin's Retry or a
+   * new change to the person:
+   * - `sync-key-forbidden`: medicoach refused this union's sync key for this op (contract §10,
+   *   `SYNC_KEY_SCOPE_FORBIDDEN` / `SYNC_KEY_TENANT_FORBIDDEN`);
+   * - `ref-alias-refused`: medicoach refused the person's `refV2 → ref` alias (§11.2,
+   *   `REF_ALIAS_REFUSED`).
+   */
+  parkedReason?: PlayerParkReason;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */
@@ -2108,6 +2121,13 @@ export interface PlayerPushCounts {
   unreached?: number;
   /** Queued changes dropped unsent because the person opted out. Absent on older rows. */
   optedOut?: number;
+  /**
+   * Players parked for an operator: medicoach refused the sync key for their op (§10) or their
+   * ref alias (§11.2). Never resent by themselves. Absent on older rows.
+   */
+  blocked?: number;
+  /** v2-only entries medicoach answered `REF_V2_UNALIASED`, resent in dual-write form (§11.3). */
+  resentDualWrite?: number;
 }
 
 /** Who changed a fixture's schedule. `medicoach` = the Slice 3 inbound apply (never echoed). */

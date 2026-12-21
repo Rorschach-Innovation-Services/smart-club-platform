@@ -6644,8 +6644,16 @@ app.post('/integrations/medicoach/outbox/drop', async (c) => {
  * stuck (STUCK_ATTEMPTS+ failed pushes, still retried) and reviews waiting on an admin.
  */
 function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: number) {
-  const parked = rows.filter((r) => r.parked);
+  // Parked for an operator (contract §10 sync key, §11.2 ref alias): never resent by itself.
+  const isBlocked = (r: PendingPlayerSync) =>
+    r.parked === true &&
+    (r.parkedReason === 'sync-key-forbidden' || r.parkedReason === 'ref-alias-refused');
+  const blocked = rows.filter(isBlocked);
+  const parked = rows.filter((r) => r.parked && !isBlocked(r));
   const live = rows.filter((r) => !r.parked);
+  const blockedError = [...blocked].sort((a, b) =>
+    String(b.lastAttemptAt ?? '').localeCompare(String(a.lastAttemptAt ?? '')),
+  )[0]?.lastError;
   const stuck = live.filter((r) => r.attempts >= STUCK_ATTEMPTS);
   // Re-queued by an admin (retry / review resolution) and not sent yet.
   const queued = live.filter((r) => !!r.requeuedAt);
@@ -6663,6 +6671,8 @@ function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: 
     optedOut,
     missingTeamRefs: [...new Set(parked.flatMap((r) => r.missingTeamRefs ?? []))].sort(),
     ...(lastError ? { lastError, lastErrorText: explainSyncError(lastError) } : {}),
+    blocked: blocked.length,
+    ...(blockedError ? { blockedError, blockedErrorText: explainSyncError(blockedError) } : {}),
   };
 }
 

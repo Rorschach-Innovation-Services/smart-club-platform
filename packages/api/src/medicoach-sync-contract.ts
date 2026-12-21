@@ -786,6 +786,33 @@ export const SYNC_KEY_REFUSAL_CODES = [
 ] as const;
 export type SyncKeyRefusalCode = (typeof SYNC_KEY_REFUSAL_CODES)[number];
 
+/**
+ * Per-entry refusal codes medicoach puts at the START of a `/players` result's `message` when
+ * the status is `error` (the strict §4 result has no code field). Medicoach writes each as
+ * `${code}: <reason>` (`scopeRefusalMessage` in its sync-keys.ts; `REF_V2_UNALIASED` /
+ * `REF_ALIAS_REFUSED` in its players service), so they are matched as that exact prefix:
+ * - `SYNC_KEY_SCOPE_FORBIDDEN` (§10.1): the key lacks this op's scope. Not applied; permanent
+ *   until the key carries the scope, so never retried by itself.
+ * - `REF_V2_UNALIASED` (§11.3): a v2-only erase/remove medicoach holds no alias for. Not
+ *   applied; resend the entry in dual-write form (`ref` = v1, `refV2`).
+ * - `REF_ALIAS_REFUSED` (§11.2): the `refV2 → ref` alias is refused (a conflict, or `refV2`
+ *   has its own medicoach mapping). Not applied; an operator decides, never retried by itself.
+ */
+export const PLAYER_ENTRY_REFUSAL_CODES = [
+  'SYNC_KEY_SCOPE_FORBIDDEN',
+  'REF_V2_UNALIASED',
+  'REF_ALIAS_REFUSED',
+] as const;
+export type PlayerEntryRefusalCode = (typeof PLAYER_ENTRY_REFUSAL_CODES)[number];
+
+/** The refusal code of an `error` result's message, or null (any other error). */
+export function playerEntryRefusalCode(
+  message: string | null | undefined,
+): PlayerEntryRefusalCode | null {
+  const m = String(message ?? '');
+  return PLAYER_ENTRY_REFUSAL_CODES.find((code) => m.startsWith(`${code}:`)) ?? null;
+}
+
 /** A fresh nonce: 24 random bytes, base64url (32 characters). One per request, retries too. */
 export function newSyncNonce(): string {
   return randomBytes(24).toString('base64url');

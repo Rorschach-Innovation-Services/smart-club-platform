@@ -405,7 +405,8 @@ describe('401 advice for a keyed tenant', () => {
     assert.equal(flushStopFor('medicoach answered HTTP 403 SYNC_KEY_TENANT_FORBIDDEN'), 'all');
     assert.equal(flushStopFor('medicoach answered HTTP 401'), 'all');
     assert.equal(flushStopFor('medicoach answered HTTP 401 key sc-t1-1'), 'all');
-    assert.equal(flushStopFor('medicoach answered HTTP 403'), null);
+    // Any 403 stops the run (contract §10.3: a configuration error, never hot-retried).
+    assert.equal(flushStopFor('medicoach answered HTTP 403'), 'all');
     assert.equal(flushStopFor('medicoach answered HTTP 503'), null);
     assert.equal(flushStopFor('medicoach unreachable: TimeoutError'), null);
   });

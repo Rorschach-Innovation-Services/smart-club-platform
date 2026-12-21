@@ -34,6 +34,7 @@ import {
   parseTeamRef,
   medicoachHttpErrorMessage,
   parseMedicoachHttpError,
+  playerEntryRefusalCode,
   signRequest,
   type PlayerPushEntry,
   type PlayerPushResponse,
@@ -52,6 +53,7 @@ import type {
   PendingPlayerSync,
   PlayerSyncRefV2Ack,
   PlayerClearance,
+  PlayerParkReason,
   PlayerPushCounts,
   PlayerRegistration,
   PlayerReviewCandidate,
@@ -277,8 +279,9 @@ export function rowSyncRefV2Key(
  *   acknowledged, so an acknowledged person keeps getting `refV2` whatever the pepper does (a
  *   switch back to dual-write never drops it);
  * - v2-only ONLY when the tenant is v2-only AND medicoach acknowledged a dual-write under this
- *   very key. Anyone else (never acknowledged, answered `needs-review` / `unmapped-team` /
- *   `error`, or a key that changed since) gets both refs, so medicoach never meets a v2 ref it
+ *   very key (any answer other than `error` to a dual-write acknowledges it, contract §11.2).
+ *   Anyone else (never acknowledged, only ever answered `error`, or a key that changed since)
+ *   gets both refs, so medicoach never meets a v2 ref it
  *   holds no alias for, and no person is ever known to medicoach by the v2 ref alone.
  */
 export function entryRefV2(
@@ -294,16 +297,56 @@ export function entryRefV2(
   return { key, v2Only: tenantV2Only && key !== null && key === acked };
 }
 
-/** Statuses on which medicoach records the `refV2 → ref` alias (contract §11.2). */
-const ALIAS_RECORDED = new Set([
-  'created',
-  'linked',
-  'updated',
-  'unchanged',
-  'removed',
-  'erased',
-  'stale',
-]);
+/** Alert names (stable; counts, tenant and op only — never a ref). */
+export const SYNC_KEY_FORBIDDEN_EVENT = 'medicoach-player-push-sync-key-forbidden';
+export const REF_ALIAS_REFUSED_EVENT = 'medicoach-player-push-ref-alias-refused';
+export const REF_V2_UNALIASED_EVENT = 'medicoach-player-push-ref-v2-unaliased';
+
+type RefusalReporter = (
+  level: 'warn' | 'error',
+  event: string,
+  tenant: string,
+  line: string,
+) => void;
+
+let reportPlayerPushRefusal: RefusalReporter = (level, event, tenant, line) => {
+  if (level === 'error') console.error(`[medicoach-sync] ${tenant}: ${line}`);
+  else console.warn(`[medicoach-sync] ${tenant}: ${line}`);
+  // Lazy and fire-and-forget, like sync-ref-v2's reporter: never fails the flush.
+  void import('../instrument.js')
+    .then(({ Sentry }) =>
+      Sentry.captureMessage(event, {
+        level: level === 'error' ? 'error' : 'warning',
+        tags: { job: 'medicoach-player-push', tenant },
+        extra: { line },
+      }),
+    )
+    .catch(() => undefined);
+};
+
+/** Replace the refusal reporter (tests); returns the previous one. */
+export function setPlayerPushRefusalReporter(next: RefusalReporter): RefusalReporter {
+  const prev = reportPlayerPushRefusal;
+  reportPlayerPushRefusal = next;
+  return prev;
+}
+
+/** True for a whole-request 403 refusing this union's sync key (contract §10.3). */
+export function isSyncKeyForbidden(message: string): boolean {
+  const http = parseMedicoachHttpError(message);
+  return (
+    http?.status === 403 &&
+    (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN' || http.code === 'SYNC_KEY_TENANT_FORBIDDEN')
+  );
+}
+
+/** The v2 key of a v2 player ref of this tenant (`v2.<kid>.<hex>`), else null. */
+export function refV2KeyOf(tenant: string, ref: string): string | null {
+  const prefix = `smartclub:${tenant}:player:`;
+  if (!ref.startsWith(prefix)) return null;
+  const key = ref.slice(prefix.length);
+  return SYNC_REF_V2_KEY_PATTERN.test(key) ? key : null;
+}
 
 const optStr = (v: unknown): string | undefined =>
   typeof v === 'string' && v.trim() ? v.trim() : undefined;
@@ -475,7 +518,8 @@ const PUSH_OP_ORDER: ReadonlyArray<PlayerPushEntry['op']> = ['erase', 'remove', 
 /**
  * Whether a failed player batch means later batches would fail the same way, so the flush must
  * not send them (each would carry personal data to a request medicoach will refuse):
- * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
+ * - `all`: a 401 (our signature or this tenant's key), `SYNC_KEY_TENANT_FORBIDDEN`, or any
+ *   other 403 (contract §10.3: a 403 is a configuration error, never hot-retried);
  * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only this batch's operation;
  * - null: anything else (a timeout, a 5xx), where the next batch may well get through.
  */
@@ -483,7 +527,7 @@ export function flushStopFor(message: string): 'all' | 'op' | null {
   const http = parseMedicoachHttpError(message);
   if (!http) return null;
   if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
-  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
+  if (http.status === 401 || http.status === 403) return 'all';
   return null;
 }
 
@@ -625,23 +669,49 @@ export async function flushPlayerOutbox(
     );
   let requestError: string | undefined;
   const batchSize = playerPushBatchSize();
-  // One operation per batch (contract §10): medicoach checks a key's scopes for the WHOLE
-  // request, so a key without `erase` refuses any batch carrying one erase. Mixed batches would
-  // let one undeliverable erase sink the upserts and removes beside it, every run.
-  const batches: Array<{ op: PlayerPushEntry['op']; items: typeof sendable }> = [];
+  // One operation per batch (contract §10): medicoach checks a key's scopes per entry, and only
+  // a batch in which EVERY entry lacks its scope is a 403, so a mixed batch is the exception;
+  // one op per batch keeps one undeliverable op from sinking the others, every run.
+  type Item = (typeof sendable)[number];
+  const batches: Array<{ op: PlayerPushEntry['op']; items: Item[]; resend?: boolean }> = [];
   for (const op of PUSH_OP_ORDER) {
     const group = sendable.filter((b) => b.entry.op === op);
     for (let i = 0; i < group.length; i += batchSize)
       batches.push({ op, items: group.slice(i, i + batchSize) });
   }
-  // A refusal that every later batch would meet too: `all` (the key, or our signature) or one
-  // operation (a missing scope). Those rows stay queued with the reason; nothing more is sent.
-  let refusedAll: string | null = null;
+  // A refusal every later batch would meet too: `all` (the key, or our signature) or one
+  // operation (a missing scope). Nothing more is sent for it this run.
+  let refusedAll: { message: string; park: boolean } | null = null;
   const refusedOps = new Map<PlayerPushEntry['op'], string>();
-  for (const { op, items: batch } of batches) {
-    const refused = refusedAll ?? refusedOps.get(op);
-    if (refused) {
-      for (const b of batch) await failRow(b.row, refused, true);
+  /**
+   * Park a row for an operator (contract §10 key / §11.2 alias refusal): never resent by itself,
+   * so a refusal costs one request per change, never one every 15 minutes. Loud (counts only).
+   */
+  const block = async (row: PendingPlayerSync, reason: PlayerParkReason, error: string) => {
+    counts.blocked = (counts.blocked ?? 0) + 1;
+    await repo.parkPendingPlayerSync(tenant, row.naturalKey, row.changedAt, [], at(), {
+      reason,
+      error,
+    });
+  };
+  const alerts = new Map<string, { level: 'warn' | 'error'; count: number; op: string }>();
+  const alert = (event: string, level: 'warn' | 'error', op: string) => {
+    const key = `${event}#${level}#${op}`;
+    const a = alerts.get(key) ?? { level, count: 0, op };
+    a.count++;
+    alerts.set(key, a);
+  };
+  for (let bi = 0; bi < batches.length; bi++) {
+    const { op, items: batch, resend } = batches[bi];
+    if (refusedAll) {
+      for (const b of batch)
+        if (refusedAll.park) await block(b.row, 'sync-key-forbidden', refusedAll.message);
+        else await failRow(b.row, refusedAll.message, true);
+      continue;
+    }
+    const refusedOp = refusedOps.get(op);
+    if (refusedOp) {
+      for (const b of batch) await block(b.row, 'sync-key-forbidden', refusedOp);
       continue;
     }
     counts.sent += batch.length;
@@ -657,24 +727,78 @@ export async function flushPlayerOutbox(
       const message = err instanceof Error ? err.message : 'push failed';
       log(`[medicoach-sync] ${tenant}: player push failed — ${message}`);
       requestError ??= message;
-      for (const b of batch) await failRow(b.row, message, true);
       const stop = flushStopFor(message);
+      // A whole-request 403 is a configuration error (contract §10.3: never hot-retried): the
+      // rows are parked for the operator, not retried every run.
+      const forbidden = isSyncKeyForbidden(message);
+      for (const b of batch)
+        if (forbidden) await block(b.row, 'sync-key-forbidden', message);
+        else await failRow(b.row, message, true);
+      if (forbidden) alert(SYNC_KEY_FORBIDDEN_EVENT, 'error', stop === 'op' ? op : 'all');
       if (stop === 'all') {
-        refusedAll = message;
+        refusedAll = { message, park: forbidden };
         log(`[medicoach-sync] ${tenant}: player push stopped for this run — ${message}`);
       } else if (stop === 'op') refusedOps.set(op, message);
       continue;
     }
-    for (const { row, entry, intent, dualKey } of batch) {
+    const resendItems: Item[] = [];
+    for (const item of batch) {
+      const { row, entry, intent, dualKey } = item;
       const r = results.get(entry.ref);
       if (!r) {
         await failRow(row, 'medicoach returned no result for this player');
         continue;
       }
+      // Contract §11.2: ANY answer other than `error` to a real-run entry carrying `refV2`
+      // acknowledges its alias (`needs-review` and `unmapped-team` included). An applied erase
+      // ends the person on medicoach instead: the acknowledgement goes, so a re-registration
+      // starts again from dual-write.
+      if (r.status !== 'error') {
+        if (entry.op === 'erase') {
+          if (acks.has(row.naturalKey)) {
+            await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
+            acks.delete(row.naturalKey);
+          }
+        } else if (dualKey && acks.get(row.naturalKey)?.syncRefV2Key !== dualKey) {
+          const ack = { naturalKey: row.naturalKey, syncRefV2Key: dualKey, ackedAt: at() };
+          await repo.putPlayerSyncRefV2Ack(tenant, ack);
+          acks.set(row.naturalKey, ack);
+        }
+      }
       switch (r.status) {
-        case 'error':
-          await failRow(row, r.message || 'medicoach reported an error');
+        case 'error': {
+          const code = playerEntryRefusalCode(r.message);
+          const message = r.message || 'medicoach reported an error';
+          if (code === 'SYNC_KEY_SCOPE_FORBIDDEN') {
+            // §10.1: permanent until the key carries the scope. Park; send no more of this op.
+            await block(row, 'sync-key-forbidden', message);
+            alert(SYNC_KEY_FORBIDDEN_EVENT, 'error', entry.op);
+            refusedOps.set(entry.op, message);
+          } else if (code === 'REF_ALIAS_REFUSED') {
+            // §11.2: the alias is refused (conflict, or the v2 ref has its own mapping). An
+            // operator decides; never retried by itself, never acknowledged.
+            await block(row, 'ref-alias-refused', message);
+            alert(REF_ALIAS_REFUSED_EVENT, 'error', entry.op);
+          } else if (code === 'REF_V2_UNALIASED' && !resend && !entry.refV2 && dualKey === null) {
+            // §11.3: medicoach holds no alias for this v2-only ref. The acknowledgement was
+            // wrong (or the alias is gone): drop it, and resend this entry once, now, in
+            // dual-write form (`ref` = v1, `refV2`).
+            alert(REF_V2_UNALIASED_EVENT, 'warn', entry.op);
+            const key = refV2KeyOf(tenant, entry.ref);
+            if (acks.has(row.naturalKey)) {
+              await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
+              acks.delete(row.naturalKey);
+            }
+            const dual = key ? buildPlayerEntry(tenant, row, intent, { key, v2Only: false }) : null;
+            if (dual && PlayerPushEntrySchema.safeParse(dual).success)
+              resendItems.push({ row, entry: dual, intent, dualKey: key });
+            else await failRow(row, message);
+          } else {
+            if (code === 'REF_V2_UNALIASED') alert(REF_V2_UNALIASED_EVENT, 'error', entry.op);
+            await failRow(row, message);
+          }
           break;
+        }
         case 'unmapped-team':
           counts.parked++;
           await repo.parkPendingPlayerSync(
@@ -705,20 +829,6 @@ export async function flushPlayerOutbox(
         default: {
           // created | linked | updated | unchanged | removed | erased | stale: done.
           counts[r.status]++;
-          // Contract §11: an applied erase ends the person on medicoach (the alias stays there);
-          // the acknowledgement goes, so a re-registration starts again from dual-write. Any
-          // other applied answer to a dual-write means medicoach now holds the alias.
-          if (ALIAS_RECORDED.has(r.status)) {
-            if (entry.op === 'erase') {
-              if (acks.has(row.naturalKey))
-                await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
-            } else if (dualKey && acks.get(row.naturalKey)?.syncRefV2Key !== dualKey)
-              await repo.putPlayerSyncRefV2Ack(tenant, {
-                naturalKey: row.naturalKey,
-                syncRefV2Key: dualKey,
-                ackedAt: at(),
-              });
-          }
           if (entry.op === 'erase' && row.eraseFirst && row.op !== 'erase') {
             // The owed erase went out; the row stays for the re-registration's upsert.
             await repo.clearPendingPlayerSyncEraseFirst(tenant, row.naturalKey, row.changedAt);
@@ -729,6 +839,16 @@ export async function flushPlayerOutbox(
         }
       }
     }
+    if (resendItems.length) {
+      counts.resentDualWrite = (counts.resentDualWrite ?? 0) + resendItems.length;
+      batches.splice(bi + 1, 0, { op, items: resendItems, resend: true });
+    }
+  }
+  for (const [key, a] of alerts) {
+    const event = key.slice(0, key.indexOf('#'));
+    const line = `${event}: ${a.count} player entr${a.count === 1 ? 'y' : 'ies'} (op ${a.op})`;
+    log(`[medicoach-sync] ${tenant}: ${line}`);
+    reportPlayerPushRefusal(a.level, event, tenant, line);
   }
 
   if (
