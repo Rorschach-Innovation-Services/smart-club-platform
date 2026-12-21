@@ -127,6 +127,8 @@ import {
   playerSyncOptOutListKey,
   playerSyncRefV2AckKey,
   playerSyncRefV2AckListKey,
+  playerSyncV2OnlyMarkKey,
+  playerSyncV2OnlyMarkListKey,
   reportOpenKey,
   reportOpenListKey,
   umpireKey,
@@ -234,6 +236,7 @@ import type {
   PlayerSyncResolution,
   PlayerSyncOptOut,
   PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
   PlayerParkReason,
   PlayerSyncReview,
   ReportOpenMarker,
@@ -4039,7 +4042,7 @@ export async function resetPendingSyncAttempts(
 
 /** Fields a fresh change clears from a row (a parked / failed / tombstoned row starts over). */
 const PLAYER_ROW_RESET =
-  'parked, parkedAt, parkedReason, missingTeamRefs, lastError, lastAttemptAt';
+  'parked, parkedAt, parkedReason, refusedRefV2Key, missingTeamRefs, lastError, lastAttemptAt';
 
 /**
  * Enqueue (or collapse onto) a person's outbox row: "this player changed at `changedAt`".
@@ -4240,22 +4243,27 @@ export async function parkPendingPlayerSync(
   changedAt: string,
   missingTeamRefs: string[],
   at: string,
-  opts: { reason?: PlayerParkReason; error?: string } = {},
+  opts: { reason?: PlayerParkReason; error?: string; refusedRefV2Key?: string | null } = {},
 ): Promise<void> {
   const reason = opts.reason ?? 'unmapped-team';
+  // The refused v2 key only rides on a §11.2 alias refusal; any other park clears it.
+  const key = reason === 'ref-alias-refused' ? opts.refusedRefV2Key : null;
   await updatePlayerRowIf(
     tenant,
     naturalKey,
     changedAt,
     'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
       (opts.error ? ', lastError = :e' : '') +
-      ' REMOVE requeuedAt',
+      (key ? ', refusedRefV2Key = :k' : '') +
+      ' REMOVE requeuedAt' +
+      (key ? '' : ', refusedRefV2Key'),
     {
       ':t': true,
       ':at': at,
       ':r': reason,
       ':m': missingTeamRefs.slice(0, 20),
       ...(opts.error ? { ':e': opts.error.slice(0, 300) } : {}),
+      ...(key ? { ':k': key } : {}),
     },
   );
 }
@@ -4424,6 +4432,49 @@ export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: strin
   await ddb.send(
     new DeleteCommand({ TableName: TABLE, Key: playerSyncRefV2AckKey(tenant, naturalKey) }),
   );
+}
+
+/**
+ * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`).
+ * Unconditional: the newest choice wins. Only the admin route writes it, never the flush.
+ */
+export async function putPlayerSyncV2OnlyMark(
+  tenant: string,
+  mark: PlayerSyncV2OnlyMark,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...mark, ...playerSyncV2OnlyMarkKey(tenant, mark.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncV2OnlyMark(
+  tenant: string,
+  naturalKey: string,
+): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncV2OnlyMarkKey(tenant, naturalKey) }),
+  );
+}
+
+/** Every person an admin chose v2-only for: natural key → mark. One SYNC-partition Query. */
+export async function listPlayerSyncV2OnlyMarks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncV2OnlyMark>> {
+  const { pk, skPrefix } = playerSyncV2OnlyMarkListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncV2OnlyMark>();
+  for (const i of items) {
+    const mark = stripKeys<PlayerSyncV2OnlyMark>(i);
+    if (mark?.naturalKey && mark.syncRefV2Key) out.set(mark.naturalKey, mark);
+  }
+  return out;
 }
 
 /** Every acknowledged person, natural key → acknowledgement. One Query of the SYNC partition. */
@@ -4695,6 +4746,7 @@ export async function recordPlayerSyncErase(
     await deletePendingPlayerSync(tenant, naturalKey);
     // No erase goes out to clear it, and it names the person (a hash of the ID number).
     await deletePlayerSyncRefV2Ack(tenant, naturalKey);
+    await deletePlayerSyncV2OnlyMark(tenant, naturalKey);
   }
 }
 

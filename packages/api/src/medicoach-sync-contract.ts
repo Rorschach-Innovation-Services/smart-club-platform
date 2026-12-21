@@ -815,6 +815,34 @@ export function playerEntryRefusalCode(
   return PLAYER_ENTRY_REFUSAL_CODES.find((code) => m.startsWith(`${code}:`)) ?? null;
 }
 
+/** The fixed `<reason>` of a `REF_ALIAS_REFUSED: <reason>: <text>` message (contract §11.2). */
+export const REF_ALIAS_REFUSED_REASONS = ['own-row', 'conflict', 'ref-not-v1'] as const;
+export type RefAliasRefusedReason = (typeof REF_ALIAS_REFUSED_REASONS)[number];
+
+/**
+ * The own-row refusal exactly as medicoach wrote it before the reasons were added (medicoach
+ * players service `ensureRefAlias`, before c36dbf26a). Older medicoach builds wrote this text in
+ * the own-row case only, so this one message, byte for byte, still counts as `own-row`. Any other
+ * bare message is treated as `conflict`, as §11.2 says.
+ */
+export const LEGACY_REF_ALIAS_OWN_ROW_MESSAGE =
+  "REF_ALIAS_REFUSED: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied";
+
+/**
+ * Why medicoach refused an alias (§11.2), or null when the message is not a `REF_ALIAS_REFUSED`.
+ * A message with no known reason is `conflict` (needs a medicoach operator), except the legacy
+ * own-row message above. Only `own-row` may be resent v2-only, and only by an admin.
+ */
+export function refAliasRefusedReason(
+  message: string | null | undefined,
+): RefAliasRefusedReason | null {
+  const m = String(message ?? '');
+  if (playerEntryRefusalCode(m) !== 'REF_ALIAS_REFUSED') return null;
+  if (m === LEGACY_REF_ALIAS_OWN_ROW_MESSAGE) return 'own-row';
+  const rest = m.slice('REF_ALIAS_REFUSED:'.length);
+  return REF_ALIAS_REFUSED_REASONS.find((r) => rest.startsWith(` ${r}:`)) ?? 'conflict';
+}
+
 /** A fresh nonce: 24 random bytes, base64url (32 characters). One per request, retries too. */
 export function newSyncNonce(): string {
   return randomBytes(24).toString('base64url');

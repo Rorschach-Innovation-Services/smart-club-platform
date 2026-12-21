@@ -109,6 +109,43 @@ Squads move to v2 together with the player push (chosen over blocking step 5):
     expiring alias after a re-registration), is a normal failure: retried next run, dual-write.
   - A new change to a parked person un-parks the row.
 
+## A player on hold for their ID reference (`REF_ALIAS_REFUSED`, contract §11.2)
+
+The admin page lists each player parked `ref-alias-refused` in the Players panel, under the
+on-hold notice, with the reason read from Medicoach's message
+(`GET /integrations/medicoach/players/alias-refused`; admins of the tenant only). A refusal with no known reason is shown as `conflict`. The one exception is
+Medicoach's own-row message from before the reasons existed, matched byte for byte
+(`LEGACY_REF_ALIAS_OWN_ROW_MESSAGE` in `medicoach-sync-contract.ts`): older Medicoach builds wrote
+that text in the own-row case only.
+
+- **`own-row`**: Medicoach holds the person under their v2 ref alone, so a dual-write is refused
+  every time. An admin may press **Send with v2 ref only** and confirm
+  (`POST /integrations/medicoach/players/:nk/send-v2-only`). It:
+  - records a per-person mark (`PLAYERSYNCV2ONLY#<naturalKey>` in the SYNC partition: the v2 key,
+    who (`by`, the admin's email) and when (`at`)), audits it on the player
+    (`medicoach.refMode`: `dual-write` → `v2-only`), and sends a Sentry warning
+    `medicoach-player-push-v2-only-by-admin` (tenant and a count only, never a natural key, ref or
+    ID number);
+  - un-parks the row and sends it at once (like a review resolution; a failure leaves it queued
+    for the next sync, still marked).
+
+  From then on every op of that person (upsert, remove, erase) goes out with the v2 ref as `ref`
+  and no `refV2`, whatever `syncRefV2Only` says and with no acknowledgement needed. This only
+  holds while the person's v2 key is still the marked one: after a pepper rotation the mark is not
+  used and the person goes dual-write again (and is refused again if Medicoach still holds the old
+  v2 ref alone). An applied erase deletes the mark, as it deletes the acknowledgement. A
+  `REF_V2_UNALIASED` answer to a marked entry is a normal failure, never resent dual-write (that
+  would only be refused own-row again). Run logs count these sends as `v2OnlyByAdmin`.
+  This is the way out for a POPIA erase that was refused own-row.
+- **`conflict`**: the v2 ref is the alias of ANOTHER person. A v2-only send would reach that
+  person, so the page has no send button and the route refuses with 409. Hand it to a Medicoach
+  operator (`repoint-smartclub-ref-alias.ts`, above). Only after they confirm the fix, press
+  **Retry once fixed**: the row is resent in dual-write form.
+- **`ref-not-v1`**: the entry's form was wrong. Never resent: **Retry once fixed** skips it, as it
+  skips own-row rows. A new change to the person un-parks it, as for any parked row.
+
+Nothing marks a person by itself: the mark is written only by the admin route.
+
 ## Rollback
 
 Set `features.syncRefV2Only` to `false`; no deploy is needed. This is safe at any point. Every

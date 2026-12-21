@@ -1232,6 +1232,258 @@ describe('sync ref v2: acknowledged dual-write gates v2-only (contract §11)', (
   });
 });
 
+describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
+  const PEPPER = { kid: 'p1', secret: 'pepper-secret-0123456789abcdef-xyz' };
+  let v2: typeof import('../src/sync-ref-v2.js');
+  let identity: typeof import('../src/player-identity.js');
+  const prevPepper = process.env.SYNC_REF_PEPPER;
+  // Medicoach's own messages (players service ensureRefAlias, c36dbf26a), byte for byte.
+  const OWN_ROW =
+    "REF_ALIAS_REFUSED: own-row: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied";
+  const LEGACY_OWN_ROW =
+    "REF_ALIAS_REFUSED: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied";
+  const CONFLICT =
+    'REF_ALIAS_REFUSED: conflict: refV2 is already the alias of another ref; not applied';
+  const NOT_V1 = 'REF_ALIAS_REFUSED: ref-not-v1: ref must be the v1 ref when refV2 is sent';
+  const OTHER_T = 'lions';
+  const OTHER_ADMIN = devAuth('admin@lions.test', [
+    { tenantId: OTHER_T, role: 'admin', clubIds: [] },
+  ]);
+  let alerts: Array<{ event: string; line: string; tenant: string }> = [];
+  let prevReporter: ReturnType<typeof players.setPlayerPushRefusalReporter>;
+  before(async () => {
+    v2 = await import('../src/sync-ref-v2.js');
+    identity = await import('../src/player-identity.js');
+    process.env.SYNC_REF_PEPPER = `${PEPPER.kid}:${PEPPER.secret}`;
+    await repo.putTenantConfig({ ...config(true), tenant: OTHER_T } as TenantConfig);
+  });
+  after(() => {
+    if (prevPepper === undefined) delete process.env.SYNC_REF_PEPPER;
+    else process.env.SYNC_REF_PEPPER = prevPepper;
+  });
+  beforeEach(() => {
+    alerts = [];
+    prevReporter = players.setPlayerPushRefusalReporter((_l, event, tenant, line) =>
+      alerts.push({ event, tenant, line }),
+    );
+  });
+  const restoreReporter = () => players.setPlayerPushRefusalReporter(prevReporter);
+  const mkReal = (over: Partial<PlayerRegistration> = {}): PlayerRegistration => {
+    const p = mkPlayer(over);
+    return { ...p, naturalKey: identity.playerNaturalKey(p) };
+  };
+  const keyOf = (p: PlayerRegistration) => v2.syncRefV2Key(identity.playerIdentity(p), PEPPER);
+  const v2Ref = (p: PlayerRegistration) => `smartclub:${T}:player:${keyOf(p)}`;
+  const cleanup = async () => {
+    restoreReporter();
+    for (const nk of (await repo.listPlayerSyncV2OnlyMarks(T)).keys())
+      await repo.deletePlayerSyncV2OnlyMark(T, nk);
+    for (const nk of (await repo.listPlayerSyncRefV2Acks(T)).keys())
+      await repo.deletePlayerSyncRefV2Ack(T, nk);
+    await clearPlayerSync();
+    await repo.putTenantConfig(config(true));
+  };
+  /** A person medicoach refused the alias of with `message` (dual-write entries only). */
+  const refused = async (message: string, over: Partial<PlayerRegistration> = {}) => {
+    await repo.putTenantConfig(config(true));
+    const p = mkReal(over);
+    await repo.createPlayer(T, p);
+    answer = (e) => (e.refV2 ? { status: 'error', message } : { status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const row = await rowOf(p.naturalKey);
+    assert.equal(row?.parkedReason, 'ref-alias-refused');
+    return p;
+  };
+  const sendV2Only = (nk: string, auth = ADMIN) =>
+    call(
+      'POST',
+      `/integrations/medicoach/players/${encodeURIComponent(nk)}/send-v2-only`,
+      undefined,
+      auth,
+    );
+
+  test('the refusal stores the refused v2 key; the list names the reason and the action', async () => {
+    const own = await refused(OWN_ROW);
+    assert.equal((await rowOf(own.naturalKey))?.refusedRefV2Key, keyOf(own));
+    const conflict = await refused(CONFLICT);
+    const list = (await (
+      await call('GET', '/integrations/medicoach/players/alias-refused')
+    ).json()) as Array<{
+      naturalKey: string;
+      reason: string;
+      canSendV2Only: boolean;
+      name: string;
+    }>;
+    const byNk = new Map(list.map((r) => [r.naturalKey, r]));
+    assert.deepEqual(
+      [byNk.get(own.naturalKey)?.reason, byNk.get(own.naturalKey)?.canSendV2Only],
+      ['own-row', true],
+    );
+    assert.deepEqual(
+      [byNk.get(conflict.naturalKey)?.reason, byNk.get(conflict.naturalKey)?.canSendV2Only],
+      ['conflict', false],
+    );
+    assert.equal(byNk.get(own.naturalKey)?.name, `${own.firstName} ${own.lastName}`);
+    const rep = await call(
+      'GET',
+      '/integrations/medicoach/players/alias-refused',
+      undefined,
+      REP_SOLO,
+    );
+    assert.equal(rep.status, 403);
+    await cleanup();
+  });
+
+  test('tenancy and roles: only an admin of the tenant; another tenant cannot reach the row', async () => {
+    const p = await refused(OWN_ROW);
+    // Unauthenticated, wrong role, platform operator (no tenant membership), other tenant's admin.
+    const anon = await app.request(
+      `/integrations/medicoach/players/${p.naturalKey}/send-v2-only`,
+      { method: 'POST', headers: { 'x-tenant': T } },
+    );
+    assert.equal(anon.status, 401);
+    assert.equal((await sendV2Only(p.naturalKey, REP_SOLO)).status, 403);
+    assert.equal((await sendV2Only(p.naturalKey, OPERATOR)).status, 403);
+    assert.equal((await sendV2Only(p.naturalKey, OTHER_ADMIN)).status, 403);
+    // The other tenant's admin on their own tenant: T's row is not theirs.
+    const cross = await app.request(
+      `/integrations/medicoach/players/${p.naturalKey}/send-v2-only`,
+      { method: 'POST', headers: { ...headers(OTHER_ADMIN), 'x-tenant': OTHER_T } },
+    );
+    assert.equal(cross.status, 404);
+    // Nothing changed for T: still parked, no mark, nothing sent, nothing reported.
+    assert.equal((await rowOf(p.naturalKey))?.parked, true);
+    assert.equal((await repo.listPlayerSyncV2OnlyMarks(T)).size, 0);
+    assert.equal((await repo.listPlayerSyncV2OnlyMarks(OTHER_T)).size, 0);
+    assert.equal(alerts.filter((a) => a.event === players.V2_ONLY_BY_ADMIN_EVENT).length, 0);
+    await cleanup();
+  });
+
+  test('refused for any row that is not an own-row refusal; never automatic', async () => {
+    for (const message of [CONFLICT, NOT_V1, 'REF_ALIAS_REFUSED: something new; not applied']) {
+      const p = await refused(message);
+      const res = await sendV2Only(p.naturalKey);
+      assert.equal(res.status, 409, message);
+      assert.equal((await rowOf(p.naturalKey))?.parked, true);
+    }
+    // A plain unmapped-team park, a live row and an unknown person.
+    await repo.putTenantConfig(config(true));
+    const team = mkReal();
+    await repo.createPlayer(T, team);
+    answer = () => ({ status: 'unmapped-team', missingTeamRefs: [] });
+    await flush({ pepper: PEPPER });
+    assert.equal((await sendV2Only(team.naturalKey)).status, 409);
+    const live = mkReal();
+    await repo.createPlayer(T, live);
+    assert.equal((await sendV2Only(live.naturalKey)).status, 409);
+    assert.equal((await sendV2Only('f'.repeat(64))).status, 404);
+    // No refusal ever marks anyone by itself.
+    assert.equal((await repo.listPlayerSyncV2OnlyMarks(T)).size, 0);
+    await cleanup();
+  });
+
+  for (const [label, message] of [
+    ['own-row', OWN_ROW],
+    ['the legacy own-row message (older medicoach)', LEGACY_OWN_ROW],
+  ] as const)
+    test(`${label}: marked (who, when), un-parked and sent at once with the v2 ref only`, async () => {
+      const p = await refused(message);
+      pushes.length = 0;
+      answer = () => ({ status: 'updated' });
+      const res = await sendV2Only(p.naturalKey);
+      assert.equal(res.status, 200, await res.clone().text());
+      assert.deepEqual(await res.json(), { status: 'sent', sent: 1, queued: 0, review: 0 });
+      const entry = pushes.at(-1)!.players[0];
+      assert.equal(entry.ref, v2Ref(p));
+      assert.equal('refV2' in entry, false, 'no refV2');
+      assert.equal(entry.op, 'upsert');
+      const mark = (await repo.listPlayerSyncV2OnlyMarks(T)).get(p.naturalKey);
+      assert.equal(mark?.syncRefV2Key, keyOf(p));
+      assert.equal(mark?.by, 'admin@test');
+      assert.ok(mark?.at && !Number.isNaN(Date.parse(mark.at)));
+      assert.equal(await rowOf(p.naturalKey), null);
+      // Loud, with counts only: never the natural key, a ref or an ID number.
+      const loud = alerts.filter((a) => a.event === players.V2_ONLY_BY_ADMIN_EVENT);
+      assert.equal(loud.length, 1);
+      assert.equal(loud[0].tenant, T);
+      for (const secret of [p.naturalKey, keyOf(p), p.idNumber])
+        assert.ok(!loud[0].line.includes(secret as string));
+      // Every later op of that person goes out v2-only too (contract §11.2: every op).
+      await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+      await flush({ pepper: PEPPER });
+      const next = pushes.at(-1)!.players[0];
+      assert.deepEqual([next.ref, 'refV2' in next], [v2Ref(p), false]);
+      await cleanup();
+    });
+
+  test('erase (POPIA): an erase refused own-row goes out v2-only once marked, then the mark goes', async () => {
+    const p = await refused(OWN_ROW);
+    // The person is erased while parked: the tombstone (an erase) is refused own-row too.
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    pushes.length = 0;
+    answer = (e) => (e.refV2 ? { status: 'error', message: OWN_ROW } : { status: 'erased' });
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes[0].players[0].op, 'erase');
+    assert.equal(pushes[0].players[0].refV2, v2Ref(p), 'the first erase is dual-write');
+    const tomb = await rowOf(p.naturalKey);
+    assert.deepEqual([tomb?.op, tomb?.parkedReason], ['erase', 'ref-alias-refused']);
+    // The list shows an erasure waiting.
+    const list = (await (
+      await call('GET', '/integrations/medicoach/players/alias-refused')
+    ).json()) as Array<{ naturalKey: string; op: string }>;
+    assert.equal(list.find((r) => r.naturalKey === p.naturalKey)?.op, 'erase');
+
+    const res = await sendV2Only(p.naturalKey);
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.equal(((await res.json()) as { status: string }).status, 'sent');
+    const erase = pushes.at(-1)!.players[0];
+    assert.deepEqual([erase.op, erase.ref, 'refV2' in erase], ['erase', v2Ref(p), false]);
+    // Applied: the tombstone is gone, and so is the mark (it names the person).
+    assert.equal(await rowOf(p.naturalKey), null);
+    assert.equal((await repo.listPlayerSyncV2OnlyMarks(T)).has(p.naturalKey), false);
+    await cleanup();
+  });
+
+  test('a send that fails leaves the person marked and queued; the cron sends v2-only', async () => {
+    const p = await refused(OWN_ROW);
+    httpFail = 503;
+    const res = await sendV2Only(p.naturalKey);
+    assert.equal(((await res.json()) as { status: string }).status, 'queued');
+    assert.ok((await repo.listPlayerSyncV2OnlyMarks(T)).has(p.naturalKey));
+    assert.equal((await rowOf(p.naturalKey))?.parked, undefined);
+    httpFail = null;
+    answer = () => ({ status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const last = pushes.at(-1)!.players[0];
+    assert.deepEqual([last.ref, 'refV2' in last], [v2Ref(p), false]);
+    assert.equal(await rowOf(p.naturalKey), null);
+    await cleanup();
+  });
+
+  test('Retry never resends own-row or ref-not-v1; it resends a conflict once medicoach fixed it', async () => {
+    const own = await refused(OWN_ROW);
+    const notV1 = await refused(NOT_V1);
+    const conflict = await refused(CONFLICT);
+    const bare = await refused(
+      'REF_ALIAS_REFUSED: refV2 is already the alias of another ref; not applied',
+    );
+    const retry = await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    assert.deepEqual(await retry.json(), { requeued: 2 });
+    assert.equal((await rowOf(own.naturalKey))?.parked, true);
+    assert.equal((await rowOf(notV1.naturalKey))?.parked, true);
+    assert.equal((await rowOf(conflict.naturalKey))?.parked, undefined);
+    assert.equal((await rowOf(bare.naturalKey))?.parked, undefined);
+    // The resend is dual-write (contract §11.2: after the repoint, resend in dual-write form).
+    pushes.length = 0;
+    answer = () => ({ status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const sent = pushes.flatMap((x) => x.players);
+    assert.equal(sent.length, 2);
+    for (const e of sent) assert.ok(e.refV2, 'dual-write');
+    await cleanup();
+  });
+});
+
 describe('admin + operator surface', () => {
   test('Sync now flushes the player outbox after the schedule outbox', async () => {
     const p = mkPlayer();

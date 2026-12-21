@@ -1463,6 +1463,20 @@ export interface MedicoachPlayerOptOut {
   by: string;
   at: string;
 }
+/**
+ * A person whose ref alias medicoach refused (contract §11.2) — PERSONAL DATA, admin only.
+ * `own-row` can be sent with the v2 ref only (`canSendV2Only`); `conflict` / `ref-not-v1` need
+ * a medicoach operator.
+ */
+export interface MedicoachPlayerAliasRefused {
+  naturalKey: string;
+  name: string | null;
+  club: string | null;
+  op: 'erase' | 'change';
+  reason: 'own-row' | 'conflict' | 'ref-not-v1';
+  canSendV2Only: boolean;
+  parkedAt: string | null;
+}
 export type MedicoachPlayerResolution =
   | { action: 'link'; medicoachPlayerId: string }
   | { action: 'create'; acknowledgedCandidates: string[] }
@@ -1635,6 +1649,14 @@ export const resolveMedicoachPlayerReview = (
   request<MedicoachResolveResult>(
     `/integrations/medicoach/player-reviews/${encodeURIComponent(naturalKey)}/resolve`,
     { method: 'POST', body: resolution },
+  );
+export const getMedicoachPlayersAliasRefused = () =>
+  request<MedicoachPlayerAliasRefused[]>('/integrations/medicoach/players/alias-refused');
+/** "Send with v2 ref only" for one own-row person (contract §11.2); sent at once if it can be. */
+export const sendMedicoachPlayerV2Only = (naturalKey: string) =>
+  request<MedicoachResolveResult>(
+    `/integrations/medicoach/players/${encodeURIComponent(naturalKey)}/send-v2-only`,
+    { method: 'POST' },
   );
 /** Un-park / restart player rows so the next sync sends them again. */
 export const retryMedicoachPlayers = (scope: 'parked' | 'stuck' | 'all') =>

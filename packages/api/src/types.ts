@@ -2014,6 +2014,21 @@ export interface PlayerSyncRefV2Ack {
   ackedAt: string;
 }
 
+/**
+ * Sync ref v2 (contract §11.2 `own-row`): an admin chose "Send with v2 ref only" for a person
+ * medicoach refused the alias of because the v2 ref has its own medicoach mapping. Every op of
+ * that person (upsert, remove, erase) then goes out with the v2 ref as `ref` and no `refV2`,
+ * while their v2 key is still `syncRefV2Key` (never logged). Never written automatically.
+ * Deleted once an erase is applied. See keys.ts `playerSyncV2OnlyMarkKey`.
+ */
+export interface PlayerSyncV2OnlyMark {
+  naturalKey: string;
+  syncRefV2Key: string;
+  /** Who chose it (the admin's email) and when. */
+  by: string;
+  at: string;
+}
+
 /** Why a player-outbox row is parked (see `PendingPlayerSync.parkedReason`). */
 export type PlayerParkReason = 'unmapped-team' | 'sync-key-forbidden' | 'ref-alias-refused';
 
@@ -2050,6 +2065,11 @@ export interface PendingPlayerSync {
    *   `REF_ALIAS_REFUSED`).
    */
   parkedReason?: PlayerParkReason;
+  /**
+   * `ref-alias-refused` only: the v2 key the refused entry carried as `refV2` (a hash of the ID
+   * number, never logged), so the admin's "Send with v2 ref only" marks exactly that key.
+   */
+  refusedRefV2Key?: string;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */
@@ -2128,6 +2148,8 @@ export interface PlayerPushCounts {
   blocked?: number;
   /** v2-only entries medicoach answered `REF_V2_UNALIASED`, resent in dual-write form (§11.3). */
   resentDualWrite?: number;
+  /** Entries sent v2-only because an admin chose "Send with v2 ref only" (§11.2 `own-row`). */
+  v2OnlyByAdmin?: number;
 }
 
 /** Who changed a fixture's schedule. `medicoach` = the Slice 3 inbound apply (never echoed). */

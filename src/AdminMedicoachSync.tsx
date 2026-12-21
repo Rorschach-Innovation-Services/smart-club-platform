@@ -662,6 +662,113 @@ function OptedOutDetails() {
   );
 }
 
+/** Why medicoach refused a person's ref alias (contract §11.2), in the admin's words. */
+const ALIAS_REFUSED_TEXT: Record<api.MedicoachPlayerAliasRefused['reason'], string> = {
+  'own-row':
+    'Medicoach already holds this player under their new ID reference alone. Their changes can ' +
+    'be sent with that reference only.',
+  conflict:
+    'Needs a Medicoach operator: their new ID reference already belongs to another player in ' +
+    'Medicoach. Nothing is sent for them until a Medicoach operator has fixed it; then use ' +
+    'Retry once fixed.',
+  'ref-not-v1':
+    'Needs a Medicoach operator: Medicoach refused the form of the reference sent. Nothing is ' +
+    'sent for them from here.',
+};
+
+/**
+ * The players parked because medicoach refused their ref alias (contract §11.2), one per row.
+ * Only `own-row` has a per-player action ("Send with v2 ref only", confirmed first). The others
+ * need a medicoach operator; a `conflict` is resent by the bulk Retry once that operator fixed it.
+ */
+function AliasRefusedList({
+  busy,
+  run,
+}: {
+  busy: string | null;
+  run: (
+    key: string,
+    fn: () => Promise<unknown>,
+    ok: string | ((r: unknown) => [string, string?]),
+    fail: string,
+  ) => Promise<void>;
+}) {
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const list = useQuery({
+    queryKey: qk.medicoachPlayersAliasRefused(),
+    queryFn: api.getMedicoachPlayersAliasRefused,
+  });
+  if (list.isLoading) return <div className="mcs-note">Loading the players on hold…</div>;
+  if (list.isError) return <div className="mcs-note">Couldn’t load the players on hold.</div>;
+  if (!list.data?.length) return null;
+  const send = (nk: string) =>
+    run(
+      `players-v2-only:${nk}`,
+      () => api.sendMedicoachPlayerV2Only(nk),
+      (r) => {
+        const st = (r as api.MedicoachResolveResult).status;
+        return [
+          st === 'sent'
+            ? 'Sent to medicoach with the v2 reference only'
+            : st === 'review'
+              ? 'Medicoach needs a decision about this player: see For your review'
+              : 'Queued: it goes out with the v2 reference only on the next sync',
+        ];
+      },
+      "Couldn't send with the v2 reference only",
+    ).finally(() => setConfirming(null));
+  return (
+    <ul className="mcs-list" aria-label="Players on hold for their ID reference">
+      {list.data.map((p) => (
+        <li key={p.naturalKey} data-testid="mcs-alias-refused">
+          <div>
+            <div className="mcs-card-title">
+              {p.name || 'Unknown player'}
+              {p.op === 'erase' ? ' (erasure waiting)' : ''}
+            </div>
+            <div className="ump-sub">
+              {[p.club, p.parkedAt ? `since ${dateText(p.parkedAt)}` : '']
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+            <div className="ump-sub">{ALIAS_REFUSED_TEXT[p.reason]}</div>
+          </div>
+          {p.canSendV2Only && (
+            <div className="mcs-card-actions">
+              {confirming === p.naturalKey ? (
+                <>
+                  <Btn
+                    tone="ink"
+                    size="sm"
+                    disabled={busy !== null}
+                    onClick={() => send(p.naturalKey)}
+                  >
+                    {busy === `players-v2-only:${p.naturalKey}`
+                      ? 'Sending…'
+                      : 'Confirm: send with v2 ref only'}
+                  </Btn>
+                  <Btn tone="outline" size="sm" onClick={() => setConfirming(null)}>
+                    Cancel
+                  </Btn>
+                </>
+              ) : (
+                <Btn
+                  tone="outline"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => setConfirming(p.naturalKey)}
+                >
+                  Send with v2 ref only
+                </Btn>
+              )}
+            </div>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 /** The Players panel (ADR 0019): counts, retry for parked/stuck, and the review list. */
 function PlayersPanel({
   players,
@@ -774,11 +881,17 @@ function PlayersPanel({
               <code>{players.blockedError}</code>
             </Details>
           )}
+          <AliasRefusedList busy={busy} run={run} />
           <div className="mcs-card-actions">
             <Btn tone="outline" size="sm" disabled={busy !== null} onClick={() => retry('parked')}>
               {busy === 'players-retry:parked' ? 'Retrying…' : 'Retry once fixed'}
             </Btn>
           </div>
+          <p className="mcs-note">
+            Retry once fixed resends players whose sync key was refused, and players whose ID
+            reference a Medicoach operator has fixed. Use it for those only after Medicoach confirms
+            the fix. It never resends a player who has the Send with v2 ref only button.
+          </p>
         </div>
       )}
       {players.stuck > 0 && (

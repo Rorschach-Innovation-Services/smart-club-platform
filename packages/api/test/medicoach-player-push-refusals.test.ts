@@ -11,11 +11,16 @@
  */
 import { test, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { playerEntryRefusalCode } from '../src/medicoach-sync-contract.js';
+import {
+  LEGACY_REF_ALIAS_OWN_ROW_MESSAGE,
+  playerEntryRefusalCode,
+  refAliasRefusedReason,
+} from '../src/medicoach-sync-contract.js';
 import {
   REF_ALIAS_REFUSED_EVENT,
   REF_V2_UNALIASED_EVENT,
   SYNC_KEY_FORBIDDEN_EVENT,
+  applyV2OnlyMark,
   flushPlayerOutbox,
   isPlayerRowBlocked,
   isSyncKeyForbidden,
@@ -26,6 +31,7 @@ import type {
   PendingPlayerSync,
   PlayerParkReason,
   PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
   SyncLogEntry,
   TenantConfig,
 } from '../src/types.js';
@@ -72,9 +78,15 @@ const erase = (c: string) => row(c, { op: 'erase' });
 /** A person with no player rows left: their intent is `remove` (no snapshot needed). */
 const remove = (c: string) => row(c);
 
-function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
+function world(
+  rows: PendingPlayerSync[],
+  acks: PlayerSyncRefV2Ack[] = [],
+  marks: PlayerSyncV2OnlyMark[] = [],
+) {
   const outbox = new Map(rows.map((r) => [r.naturalKey, { ...r }]));
   const ackStore = new Map(acks.map((a) => [a.naturalKey, a]));
+  const markStore = new Map(marks.map((m) => [m.naturalKey, m]));
+  const refusedKeys = new Map<string, string | undefined>();
   const parked = new Map<string, { reason: PlayerParkReason; error?: string }>();
   const failed = new Map<string, string>();
   const logs: SyncLogEntry[] = [];
@@ -92,6 +104,10 @@ function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
       listPlayerDistinctPairs: async () => new Set<string>(),
       listPlayerSyncOptOuts: async () => new Set<string>(),
       listPlayerSyncRefV2Acks: async () => new Map(ackStore),
+      listPlayerSyncV2OnlyMarks: async () => new Map(markStore),
+      deletePlayerSyncV2OnlyMark: async (_t: string, k: string) => {
+        markStore.delete(k);
+      },
       putPlayerSyncRefV2Ack: async (_t: string, a: PlayerSyncRefV2Ack) => {
         ackStore.set(a.naturalKey, a);
       },
@@ -110,9 +126,10 @@ function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
         _c: string,
         _m: string[],
         _at: string,
-        opts: { reason?: PlayerParkReason; error?: string } = {},
+        opts: { reason?: PlayerParkReason; error?: string; refusedRefV2Key?: string | null } = {},
       ) => {
         parked.set(k, { reason: opts.reason ?? 'unmapped-team', error: opts.error });
+        refusedKeys.set(k, opts.refusedRefV2Key ?? undefined);
         const r = outbox.get(k);
         if (r) Object.assign(r, { parked: true, parkedReason: opts.reason ?? 'unmapped-team' });
       },
@@ -144,7 +161,7 @@ function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
       log: () => undefined,
     });
   };
-  return { outbox, ackStore, parked, failed, logs, requests, flush };
+  return { outbox, ackStore, markStore, refusedKeys, parked, failed, logs, requests, flush };
 }
 
 const all = (status: string, message?: string) => (players: Entry[]) =>
@@ -468,5 +485,124 @@ describe('§11.2: any answer other than error acknowledges a dual-write entry', 
     await w.flush(all('removed'), { syncRefV2Only: true });
     assert.equal(w.requests[0][0].ref, v1Ref('a'));
     assert.equal(w.requests[0][0].refV2, v2Ref('a'));
+  });
+});
+
+describe('§11.2 refusal reasons: own-row / conflict / ref-not-v1, matched exactly', () => {
+  test('the fixed reasons; a bare message is conflict; the legacy own-row text byte for byte', () => {
+    assert.equal(refAliasRefusedReason(MC.ownRow), 'own-row');
+    assert.equal(refAliasRefusedReason(MC.conflict), 'conflict');
+    assert.equal(refAliasRefusedReason(MC.notV1), 'ref-not-v1');
+    assert.equal(refAliasRefusedReason(MC.bare), 'conflict');
+    // Older medicoach (before the reasons): its own-row message, pinned byte for byte.
+    assert.equal(
+      LEGACY_REF_ALIAS_OWN_ROW_MESSAGE,
+      "REF_ALIAS_REFUSED: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied",
+    );
+    assert.equal(refAliasRefusedReason(LEGACY_REF_ALIAS_OWN_ROW_MESSAGE), 'own-row');
+    // Anything that is not exactly it is a conflict (needs a medicoach operator).
+    for (const m of [
+      `${LEGACY_REF_ALIAS_OWN_ROW_MESSAGE} `,
+      LEGACY_REF_ALIAS_OWN_ROW_MESSAGE.replace('medicoach', 'Medicoach'),
+      LEGACY_REF_ALIAS_OWN_ROW_MESSAGE.slice(0, -1),
+      'REF_ALIAS_REFUSED: own-row',
+      'REF_ALIAS_REFUSED: own-rowx: x',
+      'REF_ALIAS_REFUSED:own-row: x',
+      'REF_ALIAS_REFUSED: OWN-ROW: x',
+      'REF_ALIAS_REFUSED: something new: x',
+    ])
+      assert.equal(refAliasRefusedReason(m), 'conflict', m);
+    for (const m of [
+      undefined,
+      '',
+      MC.unaliased,
+      MC.scope('erase'),
+      ' REF_ALIAS_REFUSED: own-row: x',
+    ])
+      assert.equal(refAliasRefusedReason(m), null, String(m));
+  });
+
+  test('an alias refusal stores the refused v2 key on the park; other parks do not', async () => {
+    const w = world([remove('a'), remove('b')]);
+    await w.flush((players) =>
+      players.map((p) =>
+        p.ref === v1Ref('a')
+          ? { ref: p.ref, status: 'error', message: MC.ownRow }
+          : { ref: p.ref, status: 'error', message: MC.scope('remove') },
+      ),
+    );
+    assert.equal(w.refusedKeys.get(nk('a')), v2Key('a'));
+    assert.equal(w.parked.get(nk('b'))?.reason, 'sync-key-forbidden');
+    assert.equal(w.refusedKeys.get(nk('b')), undefined);
+  });
+});
+
+describe('§11.2 own-row: an admin-marked person goes out v2-only for every op', () => {
+  const mark = (c: string, key = v2Key(c)): PlayerSyncV2OnlyMark => ({
+    naturalKey: nk(c),
+    syncRefV2Key: key,
+    by: 'admin@test',
+    at: '2026-12-21T10:00:00.000Z',
+  });
+
+  test('applyV2OnlyMark: the marked key only; no mark, a bad key or another key changes nothing', () => {
+    const dual = { key: v2Key('a'), v2Only: false };
+    assert.deepEqual(applyV2OnlyMark(dual, mark('a')), {
+      key: v2Key('a'),
+      v2Only: true,
+      byAdmin: true,
+    });
+    // No pepper here (no key derivable): the marked key is what medicoach holds.
+    assert.deepEqual(applyV2OnlyMark({ key: null, v2Only: false }, mark('a')), {
+      key: v2Key('a'),
+      v2Only: true,
+      byAdmin: true,
+    });
+    assert.deepEqual(applyV2OnlyMark(dual, undefined), { ...dual, byAdmin: false });
+    assert.deepEqual(applyV2OnlyMark(dual, mark('a', v2Key('b'))), { ...dual, byAdmin: false });
+    assert.deepEqual(applyV2OnlyMark(dual, mark('a', 'not-a-key')), { ...dual, byAdmin: false });
+  });
+
+  test('remove and erase go v2-only (dual-write off, never acknowledged); an applied erase drops the mark', async () => {
+    const w = world([remove('a'), erase('b'), remove('c')], [], [mark('a'), mark('b')]);
+    const summary = await w.flush((players) =>
+      players.map((p) => ({ ref: p.ref, status: p.op === 'erase' ? 'erased' : 'removed' })),
+    );
+    const sent = new Map(w.requests.flat().map((e) => [e.ref, e]));
+    for (const c of ['a', 'b']) {
+      const e = sent.get(v2Ref(c));
+      assert.ok(e, `${c} sent by the v2 ref`);
+      assert.equal('refV2' in e!, false, `${c}: no refV2`);
+    }
+    assert.equal(sent.get(v1Ref('c'))?.refV2, v2Ref('c'), 'an unmarked person stays dual-write');
+    assert.equal(summary.counts.v2OnlyByAdmin, 2);
+    assert.equal(w.markStore.has(nk('b')), false, 'the erase ended the person: mark gone');
+    assert.equal(w.markStore.has(nk('a')), true, 'a remove keeps it (every later op)');
+    assert.equal(w.ackStore.size, 1, 'only the dual-write entry is acknowledged');
+    assert.ok(w.ackStore.has(nk('c')));
+  });
+
+  test('a mark for another key is not used (the key changed since): dual-write as before', async () => {
+    const w = world([remove('a')], [], [mark('a', v2Key('z'))]);
+    const summary = await w.flush(all('removed'));
+    assert.equal(w.requests[0][0].ref, v1Ref('a'));
+    assert.equal(w.requests[0][0].refV2, v2Ref('a'));
+    assert.equal(summary.counts.v2OnlyByAdmin, undefined);
+  });
+
+  test('an error keeps the mark; REF_V2_UNALIASED to a marked entry is never resent dual-write', async () => {
+    const w = world([erase('a')], [], [mark('a')]);
+    await w.flush(all('error', MC.unaliased));
+    assert.equal(w.requests.length, 1, 'no dual-write resend: it would only be refused own-row');
+    assert.equal(w.failed.get(nk('a')), MC.unaliased);
+    assert.ok(w.markStore.has(nk('a')));
+    assert.deepEqual(
+      alerts.map((a) => [a.level, a.event]),
+      [['error', REF_V2_UNALIASED_EVENT]],
+    );
+    // Retried next run, still v2-only.
+    await w.flush(all('erased'));
+    assert.deepEqual([w.requests[1][0].ref, 'refV2' in w.requests[1][0]], [v2Ref('a'), false]);
+    assert.equal(w.markStore.size, 0);
   });
 });

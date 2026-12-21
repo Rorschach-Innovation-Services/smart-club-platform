@@ -52,6 +52,7 @@ import type {
   Club,
   PendingPlayerSync,
   PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
   PlayerClearance,
   PlayerParkReason,
   PlayerPushCounts,
@@ -297,10 +298,27 @@ export function entryRefV2(
   return { key, v2Only: tenantV2Only && key !== null && key === acked };
 }
 
+/**
+ * An admin's "Send with v2 ref only" (contract §11.2 `own-row`) applied to one entry: v2-only
+ * under the marked key while the person's key is still that key (or none can be derived here,
+ * e.g. no pepper). A key that changed since (a pepper rotation) leaves the mark unused, and the
+ * entry goes out as it otherwise would.
+ */
+export function applyV2OnlyMark(
+  v2: PlayerRefV2,
+  mark: Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'> | undefined,
+): PlayerRefV2 & { byAdmin: boolean } {
+  if (!mark || !SYNC_REF_V2_KEY_PATTERN.test(mark.syncRefV2Key)) return { ...v2, byAdmin: false };
+  if (v2.key !== null && v2.key !== mark.syncRefV2Key) return { ...v2, byAdmin: false };
+  return { key: mark.syncRefV2Key, v2Only: true, byAdmin: true };
+}
+
 /** Alert names (stable; counts, tenant and op only — never a ref). */
 export const SYNC_KEY_FORBIDDEN_EVENT = 'medicoach-player-push-sync-key-forbidden';
 export const REF_ALIAS_REFUSED_EVENT = 'medicoach-player-push-ref-alias-refused';
 export const REF_V2_UNALIASED_EVENT = 'medicoach-player-push-ref-v2-unaliased';
+/** An admin chose "Send with v2 ref only" for a person (§11.2 `own-row`). */
+export const V2_ONLY_BY_ADMIN_EVENT = 'medicoach-player-push-v2-only-by-admin';
 
 type RefusalReporter = (
   level: 'warn' | 'error',
@@ -323,6 +341,19 @@ let reportPlayerPushRefusal: RefusalReporter = (level, event, tenant, line) => {
     )
     .catch(() => undefined);
 };
+
+/**
+ * Loud record of an admin's "Send with v2 ref only" (log + Sentry warning). Tenant and a count
+ * only: never the person, their natural key or a ref.
+ */
+export function reportV2OnlyByAdmin(tenant: string): void {
+  reportPlayerPushRefusal(
+    'warn',
+    V2_ONLY_BY_ADMIN_EVENT,
+    tenant,
+    `${V2_ONLY_BY_ADMIN_EVENT}: 1 person marked to send with the v2 ref only (reason own-row)`,
+  );
+}
 
 /** Replace the refusal reporter (tests); returns the previous one. */
 export function setPlayerPushRefusalReporter(next: RefusalReporter): RefusalReporter {
@@ -621,6 +652,8 @@ export async function flushPlayerOutbox(
   const snap = await loadPlayerSyncSnapshot(repo, tenant, { config, now: now() });
   const optedOut = await repo.listPlayerSyncOptOuts(tenant);
   const acks = await repo.listPlayerSyncRefV2Acks(tenant);
+  // §11.2 own-row: people an admin chose "Send with v2 ref only" for.
+  const marks = (await repo.listPlayerSyncV2OnlyMarks(tenant)) ?? new Map();
   let v2Missing = 0;
 
   // Build every entry; hold possible duplicates; drop what cannot fit the contract.
@@ -630,6 +663,8 @@ export async function flushPlayerOutbox(
     intent: SyncIntent | null;
     /** The v2 key the entry carries as `refV2` (dual-write), else null. */
     dualKey: string | null;
+    /** Sent v2-only because an admin chose "Send with v2 ref only" (§11.2 own-row). */
+    byAdmin: boolean;
   }> = [];
   for (const row of rows) {
     const erasing = row.op === 'erase' || row.eraseFirst === true;
@@ -659,7 +694,10 @@ export async function flushPlayerOutbox(
         continue;
       }
     }
-    const v2 = entryRefV2(snap, row, pepper, acks, v2Only);
+    const v2 = applyV2OnlyMark(
+      entryRefV2(snap, row, pepper, acks, v2Only),
+      marks.get(row.naturalKey),
+    );
     if (pepper && !v2.key) v2Missing++;
     const entry = buildPlayerEntry(tenant, row, intent, v2);
     const check = PlayerPushEntrySchema.safeParse(entry);
@@ -668,8 +706,21 @@ export async function flushPlayerOutbox(
       await failRow(row, `the player does not fit the sync contract (${fields.join(', ')})`);
       continue;
     }
-    sendable.push({ row, entry, intent, dualKey: entry.refV2 ? v2.key : null });
+    sendable.push({
+      row,
+      entry,
+      intent,
+      dualKey: entry.refV2 ? v2.key : null,
+      byAdmin: v2.byAdmin,
+    });
+    if (v2.byAdmin) counts.v2OnlyByAdmin = (counts.v2OnlyByAdmin ?? 0) + 1;
   }
+  // Counts only: never who.
+  if (counts.v2OnlyByAdmin)
+    log(
+      `[medicoach-sync] ${tenant}: ${counts.v2OnlyByAdmin} player change(s) sent with the v2 ref ` +
+        'only, as an admin chose (contract §11.2 own-row)',
+    );
 
   // Counts only: a person without a v2 key goes out with the v1 ref alone (in v2-only mode too:
   // medicoach knows them by v1, so that is safe; the backfill gives them a key).
@@ -698,11 +749,18 @@ export async function flushPlayerOutbox(
    * Park a row for an operator (contract §10 key / §11.2 alias refusal): never resent by itself,
    * so a refusal costs one request per change, never one every 15 minutes. Loud (counts only).
    */
-  const block = async (row: PendingPlayerSync, reason: PlayerParkReason, error: string) => {
+  const block = async (
+    row: PendingPlayerSync,
+    reason: PlayerParkReason,
+    error: string,
+    refusedRefV2Key: string | null = null,
+  ) => {
     counts.blocked = (counts.blocked ?? 0) + 1;
     await repo.parkPendingPlayerSync(tenant, row.naturalKey, row.changedAt, [], at(), {
       reason,
       error,
+      // §11.2: the refused key, so an admin's "Send with v2 ref only" marks exactly that key.
+      ...(refusedRefV2Key ? { refusedRefV2Key } : {}),
     });
   };
   const alerts = new Map<string, { level: 'warn' | 'error'; count: number; op: string }>();
@@ -754,7 +812,7 @@ export async function flushPlayerOutbox(
     }
     const resendItems: Item[] = [];
     for (const item of batch) {
-      const { row, entry, intent, dualKey } = item;
+      const { row, entry, intent, dualKey, byAdmin } = item;
       const r = results.get(entry.ref);
       if (!r) {
         await failRow(row, 'medicoach returned no result for this player');
@@ -769,6 +827,11 @@ export async function flushPlayerOutbox(
           if (acks.has(row.naturalKey)) {
             await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
             acks.delete(row.naturalKey);
+          }
+          // The person is ended on medicoach: an admin's v2-only choice goes with them.
+          if (marks.has(row.naturalKey)) {
+            await repo.deletePlayerSyncV2OnlyMark(tenant, row.naturalKey);
+            marks.delete(row.naturalKey);
           }
         } else if (dualKey && acks.get(row.naturalKey)?.syncRefV2Key !== dualKey) {
           const ack = { naturalKey: row.naturalKey, syncRefV2Key: dualKey, ackedAt: at() };
@@ -788,9 +851,15 @@ export async function flushPlayerOutbox(
           } else if (code === 'REF_ALIAS_REFUSED') {
             // §11.2: the alias is refused (conflict, or the v2 ref has its own mapping). An
             // operator decides; never retried by itself, never acknowledged.
-            await block(row, 'ref-alias-refused', message);
+            await block(row, 'ref-alias-refused', message, dualKey);
             alert(REF_ALIAS_REFUSED_EVENT, 'error', entry.op);
-          } else if (code === 'REF_V2_UNALIASED' && !resend && !entry.refV2 && dualKey === null) {
+          } else if (
+            code === 'REF_V2_UNALIASED' &&
+            !resend &&
+            !byAdmin &&
+            !entry.refV2 &&
+            dualKey === null
+          ) {
             // §11.3: medicoach holds no alias for this v2-only ref. The acknowledgement was
             // wrong (or the alias is gone): drop it, and resend this entry once, now, in
             // dual-write form (`ref` = v1, `refV2`).
@@ -802,7 +871,7 @@ export async function flushPlayerOutbox(
             }
             const dual = key ? buildPlayerEntry(tenant, row, intent, { key, v2Only: false }) : null;
             if (dual && PlayerPushEntrySchema.safeParse(dual).success)
-              resendItems.push({ row, entry: dual, intent, dualKey: key });
+              resendItems.push({ row, entry: dual, intent, dualKey: key, byAdmin: false });
             else await failRow(row, message);
           } else {
             if (code === 'REF_V2_UNALIASED') alert(REF_V2_UNALIASED_EVENT, 'error', entry.op);
