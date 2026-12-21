@@ -104,12 +104,21 @@ the API checks it with `https://challenges.cloudflare.com/turnstile/v0/siteverif
 write, and requires the answer's `action` to be the form's (`club-signup`,
 `official-signup`, `player-registration`).
 
-| Outcome                                             | Answer                                    | Metric                  |
-| --------------------------------------------------- | ----------------------------------------- | ----------------------- |
-| Passed                                              | the route continues                       | none                    |
-| Missing, malformed, failed, or another form's       | `403 { code: "bot_check_failed" }`        | `TurnstileFailed`       |
-| Cloudflare unreachable, timed out (5 s), or garbled | `503 { code: "bot_check_unavailable" }`   | `TurnstileUnavailable`  |
-| **No secret configured**                            | **passes**, logs `turnstile-unconfigured` | `TurnstileUnconfigured` |
+| Outcome                                                        | Answer                                                        | Metric                  |
+| -------------------------------------------------------------- | ------------------------------------------------------------- | ----------------------- |
+| Passed                                                         | the route continues                                           | none                    |
+| Missing, malformed, failed, or another form's                  | `403 { code: "bot_check_failed" }`                            | `TurnstileFailed`       |
+| Cloudflare unreachable: network error, 5 s timeout or HTTP 5xx | **passes** (fail open), logs `turnstile-failed-open`, alarmed | `TurnstileFailedOpen`   |
+| Cloudflare reachable but answering without a verdict (garbled) | `503 { code: "bot_check_unavailable" }`                       | `TurnstileUnavailable`  |
+| **No secret configured**                                       | **passes**, logs `turnstile-unconfigured`                     | `TurnstileUnconfigured` |
+
+> **Cloudflare unreachable fails OPEN (owner decision, Dec 2026).** When Siteverify cannot be
+> reached (a network error, the 5 s timeout, or an HTTP 5xx), the form proceeds without a bot
+> check rather than locking every public form for the length of a Cloudflare outage. It is loud:
+> each one counts `TurnstileFailedOpen`, which pages through the `TurnstileFailedOpen` alarm (1 in
+> 5 minutes, `SecurityAlarms` topic), and logs `turnstile-failed-open`. Only a missing verdict is
+> admitted: a token Cloudflare FAILED is always refused with `403 bot_check_failed`, and the
+> routes' rate limits and the signup approval queue still apply.
 
 > **Not configured means not checked.** With the `TurnstileSecretKey` secret empty (the
 > default on every stage) the check passes every request, writes a `turnstile-unconfigured`
@@ -219,7 +228,7 @@ collision check → queue cap → login → pending row → token re-check.
 409 → { error, code: "name_taken" }
 410 → { code: "link_expired" }, or "this sign-up link is no longer valid" (revoked mid-request)
 429 → too many signups this hour or today through this link, or too many signups waiting
-503 → { code: "bot_check_unavailable" }
+503 → { code: "bot_check_unavailable" } (Cloudflare answered without a verdict; unreachable fails open)
 ```
 
 ## The approval queue (admin-only)

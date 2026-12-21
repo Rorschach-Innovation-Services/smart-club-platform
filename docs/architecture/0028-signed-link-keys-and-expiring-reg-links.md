@@ -31,11 +31,16 @@ Club and official signup links already gained a 30-day expiry and a POST-body to
 - New links store `expiresAt` (epoch seconds, also the table TTL) on the `TOKEN#` item and the
   ISO time on `club.playerRegLink`. The public routes answer an expired link with
   `410 link_expired` (`reg-links.ts`).
-- **Links minted before this change keep working.** Unlike the signup links, which expire 30
-  days after `createdAt`, a legacy registration link has no derived expiry: chairs shared these
-  with whole squads, and expiring every one on deploy day would lock players out mid-season. Each
-  use is counted (`RegLinkWithoutExpiry`). **The owner decides** when, or whether, legacy links
-  stop working; doing so is a one-line change in `regLinkExpired`, after the count is low.
+- **Links minted before this change keep working until a stored cutoff.** Unlike the signup
+  links, which expire 30 days after `createdAt`, a legacy registration link has no derived
+  expiry: chairs shared these with whole squads, and expiring every one on deploy day would lock
+  players out mid-season. Each use is counted (`RegLinkWithoutExpiry`). **Owner decision (Dec
+  2026):** legacy registration and official-signup links stop 30 days after the deploy. The
+  cutoff is a stored row, not code: `refuseUnexpiringAfter.<kind>` on `PLATFORM#SECURITY` /
+  `LINK_LEGACY` (`link-legacy.ts`), default deploy + 30 days, the actual date set by the owner
+  with `scripts/set-legacy-link-cutoff.ts` (runbook §6). After it a legacy link answers `410
+link_expired` (`reason: 'retired'`), counted as `RegLinkRetired` / `SignupLinkRetired`; for a
+  legacy signup link the cutoff replaces its `createdAt` + 30 days. No row = no change.
 - Renewal is automatic: the portal mints a fresh link when a chair or admin opens an expired
   one, and the onboarding send mints instead of re-sending a dead link. The old token is
   deleted in both cases, as manual regeneration always did.
@@ -85,6 +90,16 @@ Club and official signup links already gained a 30-day expiry and a POST-body to
 - The submit HEADs the object and stores the size and type S3 reports; a missing object is a 400,
   and an empty, oversized or non-image/PDF object is deleted and refused. This mirrors the
   document-request link's `completeDocRequestUpload`.
+- **Public uploads are staged (owner decision, Dec 2026).** The grant writes only under the
+  bucket's top-level `staging/` prefix (`staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`); the
+  submit accepts only that shape, HEADs it, then copies it to the final key
+  (`<tenant>/<clubId>/reg-<uuid>-id.<ext>`, CopyObject pinned to the HEAD's ETag) and deletes the
+  staged object. A lifecycle rule expires `staging/` after 2 days (`infra/uploads.ts`), so an
+  upload never submitted does not outlive the attempt, and a browser grant can never write a key
+  a row references. `staging` is a reserved tenant slug and tenant erasure clears
+  `staging/<tenant>/`. The bucket's CORS is bucket-wide, so the existing POST rule covers the new
+  prefix. The document-request link's upload moves to `staging/` on its own branch
+  (`feat/security-doc-request-post`).
 
 ## Consequences
 

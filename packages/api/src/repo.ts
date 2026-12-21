@@ -24,6 +24,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { readdir, rm } from 'node:fs/promises';
+import { purgeObjectVersions } from './upload-versions.js';
 import path from 'node:path';
 import {
   clubKey,
@@ -340,6 +341,39 @@ export async function deleteUploadObjects(objectKeys: string[]): Promise<void> {
   }
 }
 
+type UploadVersionPurge = (objectKeys: string[], prefixes: string[]) => Promise<unknown>;
+let uploadVersionPurgeOverride: UploadVersionPurge | null = null;
+
+/** Tests only: record the erasure's version purge instead of calling S3. Null restores it. */
+export function setUploadVersionPurgeForTests(fn: UploadVersionPurge | null): void {
+  uploadVersionPurgeOverride = fn;
+}
+
+/**
+ * Delete every version and delete marker of these upload keys and prefixes (POPIA erasure on the
+ * versioned bucket, upload-versions.ts). Skipped under dev:local (the disk sink has no
+ * versions). Never throws.
+ */
+export async function purgeUploadVersions(
+  objectKeys: string[],
+  prefixes: string[] = [],
+): Promise<void> {
+  if (uploadVersionPurgeOverride) {
+    await uploadVersionPurgeOverride(objectKeys, prefixes);
+    return;
+  }
+  if (process.env.STAGE === 'local' && process.env.LOCAL_UPLOADS_DIR) return;
+  const r = await purgeObjectVersions(s3, UPLOADS_BUCKET, objectKeys, prefixes);
+  console.log(
+    JSON.stringify({
+      msg: 'erase: upload versions purged',
+      versions: r.versions,
+      deleteMarkers: r.deleteMarkers,
+      failures: r.failures,
+    }),
+  );
+}
+
 /** The S3 prefix every artifact of one clearance lives under (its certificate PDFs). */
 export const clearanceObjectPrefix = (tenant: string, fromClubId: string, clearanceId: string) =>
   `${tenant}/${fromClubId}/clearances/${clearanceId}/`;
@@ -560,16 +594,19 @@ export async function bumpUserCounter(
   bucket: string,
   limit: number,
   expiresAtSec: number,
+  amount = 1,
 ): Promise<boolean> {
+  // `amount` units at once (a metered batch): refused whole when they would pass the limit.
+  if (amount > limit) return false;
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: userRateKey(sub, bucket),
-        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :one',
-        ConditionExpression: 'attribute_not_exists(#n) OR #n < :limit',
+        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :amt',
+        ConditionExpression: 'attribute_not_exists(#n) OR #n <= :max',
         ExpressionAttributeNames: { '#n': 'n' },
-        ExpressionAttributeValues: { ':one': 1, ':limit': limit, ':exp': expiresAtSec },
+        ExpressionAttributeValues: { ':amt': amount, ':max': limit - amount, ':exp': expiresAtSec },
       }),
     );
     return true;
@@ -670,6 +707,10 @@ export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | n
 /** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
 export async function putLinkLegacyConfig(config: {
   refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  /** Per UUID-token link kind: when links with no expiry of their own stop (link-legacy.ts). */
+  refuseUnexpiringAfter?: Partial<
+    Record<'registration' | 'official-signup' | 'club-signup', string>
+  >;
   updatedAt: string;
 }): Promise<void> {
   await ddb.send(
@@ -12263,6 +12304,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // Public link uploads not yet submitted (`staging/<t>/…`, register-player.ts): a staged ID
+  // document is referenced by no row, so only this prefix reaches it before the lifecycle does.
+  prefixes.push(`staging/${tenant}/`);
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {
@@ -13291,6 +13335,13 @@ export async function erasePlayerData(
   // ── S3 (artifacts named only by the rows about to go) ──
   await deleteUploadObjects(uniqueObjects);
   await deleteUploadPrefixes(prefixes);
+  // The bucket is versioned, so the deletes above (and deletePlayer's for the row docs) only add
+  // delete markers. Owner decision (Dec 2026): erasure also removes EVERY old version and delete
+  // marker of the person's documents now, rather than after the 30-day noncurrent rule
+  // (upload-versions.ts). The row docs are included here, before their rows go, so a re-run
+  // still finds them; deletePlayer's later DeleteObject then leaves only an empty marker, which
+  // the remove-expired-delete-markers rule tidies. Never throws (counted when it fails).
+  await purgeUploadVersions([...new Set([...uniqueObjects, ...rowDocs])], prefixes);
 
   // ── Clearance / review / request rows ──
   const unique = uniqueKeys(keys);

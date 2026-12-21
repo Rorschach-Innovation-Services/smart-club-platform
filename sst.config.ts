@@ -54,7 +54,7 @@ export default $config({
     const {
       CSP_ENFORCE,
       HSTS_MAX_AGE_SECONDS,
-      apiGatewayCors,
+      API_GATEWAY_CORS,
       cspHeaderName,
       inlineScriptHashes,
       sentryCspReportUri,
@@ -190,53 +190,51 @@ export default $config({
     // commit refused) holds player names nobody can reach, so the rule expires it after a
     // day, for every tenant at once. Scoped to that prefix only: nothing else in this bucket
     // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
-    // under it). This is the only lifecycle configuration on Uploads; a second rule must be
-    // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
-    //
-    // With versioning on (above), an expiry or delete only adds a delete marker and keeps the
-    // bytes as a noncurrent version, so each rule also expires noncurrent versions: one day for
-    // the scouting staging prefix, UPLOADS_NONCURRENT_DAYS for everything else. The
-    // delete-marker rule tidies the markers left once a key's last version is gone.
-    const UPLOADS_NONCURRENT_DAYS = 30;
+    // under it). The public link uploads' `staging/` prefix expires after 2 days the same way
+    // (owner decision, Dec 2026). This is the only lifecycle configuration on Uploads; every
+    // rule lives in uploadsLifecycleRules() (infra/uploads.ts, pinned by
+    // src/uploadsBucket.test.ts), since the resource replaces the bucket's whole configuration.
+    // Versioning is on (above), so those rules also expire the noncurrent versions a delete leaves.
+    const { uploadsLifecycleRules } = await import('./infra/uploads');
     new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
       bucket: uploads.name,
-      rules: [
-        {
-          id: 'expire-scouting-pending',
-          status: 'Enabled',
-          filter: { prefix: 'scouting-pending/' },
-          expiration: { days: 1 },
-          noncurrentVersionExpiration: { noncurrentDays: 1 },
-          abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
-        },
-        {
-          id: 'expire-noncurrent-versions',
-          status: 'Enabled',
-          filter: { prefix: '' },
-          noncurrentVersionExpiration: { noncurrentDays: UPLOADS_NONCURRENT_DAYS },
-        },
-        {
-          id: 'remove-expired-delete-markers',
-          status: 'Enabled',
-          filter: { prefix: '' },
-          expiration: { expiredObjectDeleteMarker: true },
-        },
-      ],
+      rules: uploadsLifecycleRules(),
     });
 
     // ── AWS Backup (prod only, security plan Task 7.2) ──
     // A daily copy of the table and the Uploads bucket into a vault of its own, kept
     // BACKUP_RETENTION_DAYS. A second line behind PITR (35 days, same table, same account) and
-    // S3 versioning: a backup survives the table or the bucket being deleted. Vault Lock is OFF
-    // on purpose — a locked backup cannot be erased, which collides with POPIA erasure; the lock
-    // mode (governance vs compliance), the retention and a cross-account copy are owner
-    // decisions (ADR 0029). Before the first prod deploy, check that the af-south-1 Backup
-    // "S3" and "DynamoDB" resource types are opted in (docs/runbooks/backups-and-recovery.md).
-    const BACKUP_RETENTION_DAYS = 35;
+    // S3 versioning: a backup survives the table or the bucket being deleted. Owner decision
+    // (Dec 2026, ADR 0029 decision 4): a Vault Lock in GOVERNANCE mode, 35/35 days, and a
+    // cross-account copy to the dedicated backup account Medicoach shares (a no-op until
+    // BACKUP_ACCOUNT_ID is filled in). Settings and rationale: infra/backups.ts. Before the first
+    // prod deploy, check that the af-south-1 Backup "S3" and "DynamoDB" resource types are
+    // opted in (docs/runbooks/backups-and-recovery.md).
+    const { BACKUP_RETENTION_DAYS, BACKUP_VAULT_LOCK, BACKUP_ACCOUNT_ID, backupCopyAction } =
+      await import('./infra/backups');
     if (isProd) {
       const backupVault = new aws.backup.Vault('BackupVault', {
         name: `smart-club-${$app.stage}`,
       });
+      // Governance mode: `changeableForDays` is deliberately absent (its presence would make the
+      // lock compliance mode, irreversible). A privileged role can remove the lock, which pages.
+      new aws.backup.VaultLockConfiguration('BackupVaultLock', {
+        backupVaultName: backupVault.name,
+        minRetentionDays: BACKUP_VAULT_LOCK.minRetentionDays,
+        maxRetentionDays: BACKUP_VAULT_LOCK.maxRetentionDays,
+      });
+      const copyAction = backupCopyAction();
+      if (!copyAction) {
+        console.warn(
+          'AWS Backup cross-account copy is OFF: BACKUP_ACCOUNT_ID in infra/backups.ts is the placeholder (docs/runbooks/backups-and-recovery.md)',
+        );
+      } else {
+        // The copy must leave this account: refuse the prod account's own id at deploy.
+        aws.getCallerIdentityOutput().accountId.apply((own) => {
+          if (own === BACKUP_ACCOUNT_ID)
+            throw new Error('BACKUP_ACCOUNT_ID is the prod account itself, not the backup account');
+        });
+      }
       const backupRole = new aws.iam.Role('BackupRole', {
         assumeRolePolicy: JSON.stringify({
           Version: '2012-10-17',
@@ -272,6 +270,7 @@ export default $config({
             startWindow: 60,
             completionWindow: 240,
             lifecycle: { deleteAfter: BACKUP_RETENTION_DAYS },
+            ...(copyAction ? { copyActions: [copyAction] } : {}),
           },
         ],
       });
@@ -468,12 +467,12 @@ export default $config({
     const API_THROTTLE_BURST = 100;
     const API_RESERVED_CONCURRENCY = isProd ? 50 : 10;
     const api = new sst.aws.ApiGatewayV2('Api', {
-      // Explicit CORS instead of SST's default (every origin, header and method). API Gateway
-      // answers preflights itself and replaces the Lambda's CORS headers, so this is the live
-      // config; packages/api/src/origins.ts is the Lambda's own check. Prod: https origins only
-      // (HTTP API cannot express `*.club.medicoach.co.za`), the three headers the SPA sends,
-      // no credentials. See apiGatewayCors() in infra/security-headers.ts.
-      cors: apiGatewayCors(isProd),
+      // Gateway CORS OFF (owner decision, Dec 2026; ADR 0029 decision 3): every request,
+      // preflights included, reaches the Lambda, whose Hono CORS middleware
+      // (packages/api/src/origins.ts) is the single source. SST's default would be every
+      // origin, header and method, so `false` must stay explicit. See API_GATEWAY_CORS in
+      // infra/security-headers.ts for the trade-offs.
+      cors: API_GATEWAY_CORS,
       // Prod: dedicated regional custom domain so the Host header carries the tenant
       // (raw execute-api hosts resolve to null). dns:false — CNAME added manually at
       // the external DNS provider. With a domain set, `api.url` becomes the custom URL,
@@ -1235,6 +1234,17 @@ export default $config({
       'The read-breadth meter failed 5 or more times in 5 minutes and is not counting',
     );
 
+    // POPIA erasure could not delete an erased person's old S3 object versions
+    // (packages/api/src/upload-versions.ts). The 30-day noncurrent rule still removes them, but
+    // the erasure was not complete when it reported done, so one failure pages.
+    securityMetricAlarm(
+      'UploadVersionPurgeFailed',
+      'UploadVersionPurgeFailed',
+      1,
+      300,
+      "An erasure could not delete an erased person's old document versions (S3); re-run it",
+    );
+
     // ── Signup abuse alarms (security plan Task 1.2) ──
     // Custom metrics from packages/api/src/{turnstile,signup-links}.ts and POST /club-signup
     // (namespace SmartClub, dimension Stage; see packages/api/src/metrics.ts). They go to the
@@ -1277,13 +1287,24 @@ export default $config({
       300,
       'Turnstile refused 25 or more form submissions in 5 minutes (scripted traffic)',
     );
-    // Cloudflare unreachable: the forms are refusing real people (the check fails closed).
+    // Cloudflare unreachable: the check FAILS OPEN (owner decision, Dec 2026), so the public
+    // forms are admitting submissions without a bot check. One is enough to page: the other
+    // guards (rate limits, the approval queue) still hold, but the outage must be seen.
+    signupAlarm(
+      'TurnstileFailedOpen',
+      'TurnstileFailedOpen',
+      1,
+      300,
+      'Cloudflare Turnstile unreachable: public forms are admitting submissions WITHOUT a bot check (fail open)',
+    );
+    // Cloudflare reachable but answering something that is not a verdict (misconfiguration):
+    // the check fails closed here, so the forms are refusing real people.
     signupAlarm(
       'TurnstileUnavailable',
       'TurnstileUnavailable',
       3,
       300,
-      'Turnstile verification unavailable: public forms are refusing submissions',
+      'Turnstile answered without a verdict: public forms are refusing submissions (fail closed)',
     );
     // A tenant's approval queue at 80% of MAX_PENDING_SIGNUPS (50, packages/api/src/index.ts):
     // 40 or more email-proven signups waiting. The depth is reported on each signup and each

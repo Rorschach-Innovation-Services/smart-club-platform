@@ -54,16 +54,23 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   (React style props, runtime theme variables). `object-src 'none'`, `base-uri 'self'`,
   `form-action 'self'`.
 
-### API CORS: explicit on the gateway, stage-aware in the Lambda
+### API CORS: gateway CORS off, the Lambda is the single source
 
-- The `ApiGatewayV2` now sets `cors` (`apiGatewayCors()`): prod allows `https://*` origins, the
-  headers `content-type`, `authorization`, `x-tenant`, the methods GET/POST/PUT/PATCH/DELETE, no
-  credentials, a one-hour preflight cache. Other stages keep `*` and add `x-dev-auth`.
-- **Not the enumerated list from `origins.ts`**, as the plan asked: HTTP API CORS accepts exact
+- **Owner decision (Dec 2026, decision 3 below): gateway CORS is OFF** (`cors: API_GATEWAY_CORS`,
+  i.e. `false`, in `sst.config.ts`; `infra/security-headers.ts`). The first version of this ADR
+  set an explicit gateway config (`https://*` on prod, because HTTP API CORS accepts exact
   origins, `*`, `https://*` or `http://*` and nothing in between, so it cannot express
-  `https://*.club.medicoach.co.za`, and wildcard tenants are created at runtime. An enumerated list
-  would cut every wildcard tenant off on prod. `https://*` drops plain-http origins (localhost) at
-  the gateway.
+  `https://*.club.medicoach.co.za`). With it off, every request, preflights included, reaches the
+  Lambda, and the Hono CORS middleware (`origins.ts`) answers alone: the enumerated vanity
+  origins and the exact wildcard club suffix.
+- Before removing the gateway config, the Lambda's preflight answer was checked for EVERY route:
+  `packages/api/test/cors-preflight.int.test.ts` sends an OPTIONS for each registered route and
+  method and requires 204, the trusted origin echoed, the method and the three SPA headers
+  allowed, an untrusted origin never echoed, and no auth middleware reached. The CORS middleware
+  is the first `app.use`, so a preflight never meets `authenticate`.
+- Trade-offs accepted: each preflight is a Lambda run (the browser caches it an hour), and an
+  error API Gateway makes itself (429 throttle, 503, 504) carries no CORS header, so the SPA sees
+  a network error instead of the status for those.
 - `originAllowed()` in `origins.ts` drops localhost and `*.cloudfront.net` when `STAGE=prod`, and
   the Hono CORS middleware stops advertising `x-dev-auth` there. That is the Lambda's own answer
   for any path the gateway does not intercept, and the ground truth if the owner turns gateway CORS
@@ -95,7 +102,13 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   expires noncurrent versions after 30 days (1 day under `scouting-pending/`) and removes expired
   delete markers.
 - **AWS Backup, prod only:** a vault `smart-club-prod`, a daily plan at 01:00 UTC kept 35 days,
-  covering the table and the Uploads bucket. **Vault Lock is off.**
+  covering the table and the Uploads bucket. **Owner decision (Dec 2026, decision 4):** a Vault
+  Lock in **governance** mode, min = max = 35 days (`BACKUP_VAULT_LOCK`, `infra/backups.ts`;
+  `changeableForDays` never set, pinned by `src/backups.test.ts`), and a **cross-account copy**
+  of each recovery point to the dedicated backup account Medicoach shares (vault
+  `smartclub-prod-copy`, 35 days). `BACKUP_ACCOUNT_ID` is a code constant holding the
+  placeholder `SET-ME-BACKUP-ACCOUNT-ID` until the owner creates the account: until then the
+  copy is a no-op and every prod synth warns. Owner steps: `docs/runbooks/backups-and-recovery.md`.
 - `.gitignore` now ignores every `packages/api/*.json` except the package and tsconfig files,
   every spreadsheet there, and root `*-backup-*.json` / `*.xlsx`. Three prod snapshots on the
   owner's laptop had escaped the per-script patterns.
@@ -110,9 +123,14 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   for up to 30 days. AWS Backup for S3 copies the bucket's versions, noncurrent ones included
   (not verified on this account; assume it does), so the daily recovery point taken on day 29
   still holds the erased document and keeps it 35 more days: the real bound is **about 65 days**
-  after erasure, not 35. The erase paths call `DeleteObject` without a version id, so they do not
-  purge versions. Recorded in the POPIA register as a
-  bounded retention, or changed (below).
+  after erasure, not 35. **Owner decision (Dec 2026, decision 5):** person erasure
+  (`erasePlayerData`) now also lists every version of the person's document keys and certificate
+  prefixes (`ListObjectVersions`) and deletes each version and delete marker by version id
+  (`packages/api/src/upload-versions.ts`), so the bucket no longer holds the erased person's
+  documents for 30 days; a failure is counted (`UploadVersionPurgeFailed`, alarmed) and the
+  30-day rule remains the backstop. The AWS Backup recovery points (and their cross-account
+  copies) taken before the erasure still hold them for up to 35 days: under the governance lock
+  they are deleted early only by removing the lock (break-glass, pages).
 - **Cost:** a few cents a month for noncurrent versions; AWS Backup charges for DynamoDB and S3
   backup storage (small data set) and per-object S3 backup requests.
 - **Quota:** the policy uses one of the account's custom CloudFront response-headers policies
@@ -126,24 +144,27 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
 2. **HSTS `includeSubDomains` / `preload`.** Safe for today's hosts (all under medicoach.co.za),
    but a future vanity host on a client's own apex would push HSTS onto the client's other
    subdomains.
-3. **Gateway CORS off (`cors: false`)** so the Lambda's `origins.ts` (which does drop
-   `*.cloudfront.net` and matches the wildcard suffix exactly) answers alone. Trade-offs: every
-   preflight becomes a Lambda run, and gateway-made errors (429 throttle, 503, 504) would reach
-   the browser without CORS headers, so the SPA sees a network error instead of the status.
-4. **Backups:** retention (35 days proposed), Vault Lock (off; governance vs compliance mode),
-   a cross-account copy, and re-erase-on-restore. A compliance-mode lock cannot be undone or
-   shortened even by the root user and would hold erased people's data for the full retention;
-   governance mode can be lifted by a privileged role. The Medicoach plan (Task 7.1) uses
-   governance until its erasure-ledger replay exists, then compliance; Smart Club has no such
-   ledger yet, so a lock should wait for one.
-5. **Versions on erasure:** keep the 30-day noncurrent window as documented retention, or make
-   the erase paths delete every version (a code change).
-6. **Admin and operator MFA:** see `docs/architecture/admin-mfa-design-note.md`.
+3. **Gateway CORS off: DECIDED (Dec 2026), applied.** `cors: false`; the Lambda's `origins.ts`
+   answers alone (see "API CORS" above for the per-route preflight check and the trade-offs).
+4. **Backups: DECIDED (Dec 2026), applied.** Retention 35 days; Vault Lock in **governance** mode,
+   35/35 days (a compliance-mode lock cannot be undone even by root and would hold erased
+   people's data for the full retention; governance can be lifted by a privileged role, which
+   pages); a cross-account copy to the **same** dedicated backup account as Medicoach (account id
+   a placeholder until the owner creates it); re-erase-on-restore stays the restore procedure.
+   A move to compliance mode needs an erasure-ledger replay first.
+5. **Versions on erasure: DECIDED (Dec 2026), applied.** Person erasure deletes every old
+   version and delete marker of the erased person's documents (`upload-versions.ts`).
+6. **Turnstile when Cloudflare is unreachable: DECIDED (Dec 2026), applied.** Fail OPEN with an
+   alarm (`TurnstileFailedOpen`, 1 in 5 minutes) on a network error, the 5 s timeout or an HTTP
+   5xx; a token Cloudflare failed is still refused (`packages/api/src/turnstile.ts`).
+7. **Admin and operator MFA:** see `docs/architecture/admin-mfa-design-note.md`.
 
 ## Deploy order
 
 API and SPA deploy together (one `sst deploy`). Before it: check the CloudFront response-headers
 policy count, the AWS Backup S3/DynamoDB opt-in for af-south-1, and run `sst diff --stage prod`
-(it should show the policy, the distribution's behaviour, the gateway CORS, the table setting,
-the bucket versioning + lifecycle, and the Backup vault, role (four policy attachments), plan and selection, nothing else). After it: the
+(it should show the policy, the distribution's behaviour, the gateway CORS removal, the table
+setting, the bucket versioning + lifecycle, the Backup vault, its governance lock (35/35), role
+(four policy attachments), plan (no copy action while `BACKUP_ACCOUNT_ID` is the placeholder) and
+selection, and the new alarms (`TurnstileFailedOpen`, `UploadVersionPurgeFailed`), nothing else). After it: the
 checks in `docs/runbooks/spa-security-headers.md` and `docs/runbooks/backups-and-recovery.md`.

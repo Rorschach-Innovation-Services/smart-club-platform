@@ -150,38 +150,19 @@ export function cspHeaderName(enforce: boolean = CSP_ENFORCE): string {
   return enforce ? 'Content-Security-Policy' : 'Content-Security-Policy-Report-Only';
 }
 
-export interface ApiGatewayCors {
-  allowOrigins: string[];
-  allowHeaders: string[];
-  allowMethods: Array<'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'>;
-  allowCredentials: false;
-  maxAge: '1 hour';
-}
-
 /**
- * The API Gateway's CORS config. With a CORS config set, API Gateway answers every preflight
- * itself and REPLACES the Lambda's CORS headers (AWS docs), so this — not origins.ts — is what
- * browsers see. Until now it was SST's default: every origin, header and method.
+ * The API Gateway's CORS config: OFF (owner decision, Dec 2026; ADR 0029 decision 3).
  *
- * Why the origin rule is `https://*` on prod and not the enumerated list in origins.ts: HTTP API
- * CORS accepts exact origins, `*`, `https://*` or `http://*`, and nothing in between. It cannot
- * say `https://*.club.medicoach.co.za`, and wildcard tenants are created at runtime, so an
- * enumerated list would cut off every wildcard tenant on prod. `https://*` drops plain-http
- * origins (localhost) at the gateway; origins.ts drops `*.cloudfront.net` and localhost in the
- * Lambda. The API takes a bearer token, never a cookie (allowCredentials stays false), so CORS
- * is not what protects its data. ADR 0029 records the stricter option (gateway CORS off, the
- * Lambda's origins.ts answering alone) as an owner decision.
+ * With a CORS config set, API Gateway answers every preflight itself and REPLACES the Lambda's
+ * CORS headers, and HTTP API CORS can only say exact origins, `*`, `https://*` or `http://*`, so
+ * prod had to admit `https://*`. With it off, every request (preflights included) reaches the
+ * Lambda, whose Hono CORS middleware (`originAllowed()` in packages/api/src/origins.ts) is the
+ * single source: the enumerated vanity origins and the exact wildcard club suffix, no
+ * `*.cloudfront.net` or localhost on prod, and no `x-dev-auth` header on prod.
+ * packages/api/test/cors-preflight.int.test.ts proves it answers OPTIONS on every route.
+ *
+ * Accepted trade-offs: each preflight is a Lambda run (cached an hour by the browser, maxAge
+ * 3600), and an error API Gateway makes itself (a 429 throttle, a 503 or 504) carries no CORS
+ * header, so the SPA sees a network error instead of the status for those.
  */
-export function apiGatewayCors(isProd: boolean): ApiGatewayCors {
-  return {
-    allowOrigins: isProd ? ['https://*'] : ['*'],
-    // x-tenant: the SPA sends it on every stage (prod ignores it, auth.ts). x-dev-auth is the
-    // offline stack's identity header, never needed on a deployed prod.
-    allowHeaders: isProd
-      ? ['content-type', 'authorization', 'x-tenant']
-      : ['content-type', 'authorization', 'x-tenant', 'x-dev-auth'],
-    allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-    allowCredentials: false,
-    maxAge: '1 hour',
-  };
-}
+export const API_GATEWAY_CORS = false as const;

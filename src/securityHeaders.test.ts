@@ -1,13 +1,13 @@
 /**
  * infra/security-headers.ts (security plan Task 6.2, ADR 0029): the SPA's CSP and the API
- * Gateway's CORS config per stage. Pure helpers, so no SST is needed.
+ * Gateway's CORS setting (off). Pure helpers, so no SST is needed.
  */
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
   CSP_ENFORCE,
-  apiGatewayCors,
+  API_GATEWAY_CORS,
   cspHeaderName,
   inlineScriptHashes,
   sentryCspReportUri,
@@ -21,21 +21,15 @@ const directive = (csp: string, name: string): string[] => {
   return part ? part.split(' ').slice(1) : [];
 };
 
-describe('apiGatewayCors', () => {
-  it('prod: https origins only, no x-dev-auth, no credentials', () => {
-    const cors = apiGatewayCors(true);
-    expect(cors.allowOrigins).toEqual(['https://*']);
-    expect(cors.allowOrigins).not.toContain('*');
-    expect(cors.allowHeaders).toEqual(['content-type', 'authorization', 'x-tenant']);
-    expect(cors.allowCredentials).toBe(false);
+describe('API_GATEWAY_CORS', () => {
+  it('is off, so the Lambda (origins.ts) answers every preflight on its own', () => {
+    // SST's default for an omitted `cors` is every origin, header and method: it must stay an
+    // explicit false. packages/api/test/cors-preflight.int.test.ts covers the Lambda side.
+    expect(API_GATEWAY_CORS).toBe(false);
   });
-  it('other stages keep every origin and the offline identity header', () => {
-    const cors = apiGatewayCors(false);
-    expect(cors.allowOrigins).toEqual(['*']);
-    expect(cors.allowHeaders).toContain('x-dev-auth');
-  });
-  it('allows every method the SPA sends', () => {
-    expect(apiGatewayCors(true).allowMethods).toEqual(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+  it('sst.config.ts passes it to the gateway', () => {
+    const config = readFileSync(new URL('../sst.config.ts', import.meta.url), 'utf8');
+    expect(config).toMatch(/cors: API_GATEWAY_CORS,/);
   });
 });
 

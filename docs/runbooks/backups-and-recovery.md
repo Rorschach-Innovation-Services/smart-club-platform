@@ -3,15 +3,56 @@
 Background: [ADR 0029](../architecture/0029-browser-headers-cors-and-backups.md) (security plan
 Task 7.2). Three layers protect prod data:
 
-| Layer                       | Covers            | Window                 | Where                                   |
-| --------------------------- | ----------------- | ---------------------- | --------------------------------------- |
-| DynamoDB PITR               | `Data` table      | 35 days, to the second | the table itself (same account)         |
-| S3 versioning + lifecycle   | `Uploads` bucket  | 30 days per version    | the bucket itself                       |
-| AWS Backup, daily 01:00 UTC | table + `Uploads` | 35 days per point      | vault `smart-club-prod` (no Vault Lock) |
+| Layer                       | Covers            | Window                 | Where                                                                   |
+| --------------------------- | ----------------- | ---------------------- | ----------------------------------------------------------------------- |
+| DynamoDB PITR               | `Data` table      | 35 days, to the second | the table itself (same account)                                         |
+| S3 versioning + lifecycle   | `Uploads` bucket  | 30 days per version    | the bucket itself                                                       |
+| AWS Backup, daily 01:00 UTC | table + `Uploads` | 35 days per point      | vault `smart-club-prod`, governance Vault Lock 35/35                    |
+| Cross-account copy          | each daily point  | 35 days per point      | backup account, vault `smartclub-prod-copy` (no-op until set up, below) |
 
-The windows stack for erased data: a recovery point can hold a version that was already
-noncurrent, so an erased file can survive about 65 days in total (30 + 35). See the POPIA
-register in `docs/guides/popia-compliance.md`.
+Erased data: person erasure deletes every S3 version and delete marker of the erased person's
+documents at once (owner decision, Dec 2026; `packages/api/src/upload-versions.ts`), so the
+bucket does not keep them. Recovery points taken BEFORE the erasure still hold them for up to 35
+days (and their copies in the backup account, the same). See the POPIA register in
+`docs/guides/popia-compliance.md`. If the `UploadVersionPurgeFailed` alarm fires, re-run that
+erasure: the 30-day noncurrent rule is only the backstop.
+
+## Vault Lock (governance, 35/35 days)
+
+Owner decision (Dec 2026). `infra/backups.ts` sets `BACKUP_VAULT_LOCK` (min = max = 35 days, the
+plan's `deleteAfter`) and never `changeableForDays`, so the lock is **governance** mode: no
+recovery point can be deleted or have its retention changed before 35 days unless a privileged
+role first removes the lock (`aws backup delete-backup-vault-lock-configuration
+--backup-vault-name smart-club-prod`). Do that only for a recorded reason (an erasure that must
+reach a recovery point early, an incident), note it in the erasure log, then re-apply the lock
+by redeploying. Moving to compliance mode (irreversible) needs an erasure-ledger replay first and
+is a reviewed change to `infra/backups.ts` and its test.
+
+## Cross-account copy: owner setup (the SAME backup account as Medicoach)
+
+The copy target is the dedicated backup account Medicoach uses, with a vault per product. Until
+these steps are done, `BACKUP_ACCOUNT_ID` in `infra/backups.ts` is the placeholder
+`SET-ME-BACKUP-ACCOUNT-ID`, the copy is a no-op and every prod synth warns. Any value that is not
+a 12-digit id fails the synth, and the prod account's own id fails the deploy.
+
+1. **The account:** use the backup account created for Medicoach (do not create a second one).
+2. **Management account:** AWS Backup, Settings: cross-account backup on (already on if
+   Medicoach's copy is set up).
+3. **In the backup account, af-south-1:** opt in DynamoDB and S3 (AWS Backup, Settings, Service
+   opt-in), then create the vault `smartclub-prod-copy`.
+4. **Its access policy** allows only Smart Club's prod account to copy in. Print it with
+   `npx tsx -e "import('./infra/backups.ts').then(m => console.log(m.destinationVaultAccessPolicy('<prod account id>')))"`
+   and apply it (`aws backup put-backup-vault-access-policy --backup-vault-name smartclub-prod-copy --policy file://…`).
+5. **Lock the destination vault the same way:** `aws backup put-backup-vault-lock-configuration
+--backup-vault-name smartclub-prod-copy --min-retention-days 35 --max-retention-days 35`
+   (no `--changeable-for-days`: governance).
+6. **Set the id:** a reviewed commit replacing the placeholder in `infra/backups.ts` with the
+   backup account's 12-digit id, then `sst deploy --stage prod`. `sst diff` shows the plan rule
+   gaining one copy action.
+7. **Next morning:** the copy job for the daily point shows COMPLETED (AWS Backup, Jobs, Copy
+   jobs). If the copy is refused because of the vault's encryption key, the source vault needs a
+   customer-managed KMS key shared with the backup account; record that and raise it before
+   continuing.
 
 The table also has deletion protection on prod: `DeleteTable` fails until it is switched off.
 

@@ -473,13 +473,15 @@ describe('Turnstile', () => {
     assert.equal((await submit({ ...form('Mike'), turnstileToken: 'ok' })).status, 403);
   });
 
-  test('Cloudflare unreachable is a 503 (fails closed)', async () => {
+  test('Cloudflare unreachable fails OPEN: the signup files, counted for the alarm', async () => {
+    lines.length = 0;
     answer = async () => {
-      throw new Error('network down');
+      throw new TypeError('fetch failed');
     };
     const res = await submit({ ...form('November'), turnstileToken: 'ok' });
-    assert.equal(res.status, 503);
-    assert.equal(((await res.json()) as { code: string }).code, 'bot_check_unavailable');
+    assert.equal(res.status, 202, 'owner decision: an outage must not lock the forms');
+    assert.ok(lines.some((l) => l.includes('"TurnstileFailedOpen"')));
+    assert.ok(!lines.some((l) => l.includes('"TurnstileFailed"')), 'not counted as a failure');
   });
 
   test('a passed check files the signup', async () => {

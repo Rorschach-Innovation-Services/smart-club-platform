@@ -104,7 +104,7 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig(T);
   teamKey = ((await repo.getTenantConfig(T))?.leagues ?? [])[0]?.key ?? '';
-  for (const id of ['p4-club', 'p4-legacy', 'p4-expired', 'p4-upload', 'p4-pointer'])
+  for (const id of ['p4-club', 'p4-legacy', 'p4-expired', 'p4-upload', 'p4-pointer', 'p4-cutoff'])
     await repo.createClub(T, club(id, `Club ${id}`));
   uploadsDir = await mkdtemp(path.join(tmpdir(), 'p4-uploads-'));
 });
@@ -200,7 +200,7 @@ describe('player registration link expiry', () => {
       json({
         token: 'p4-body-tok',
         ...registration('9501015009085', {
-          objectKey: `${T}/p4-legacy/reg-00000000-0000-4000-8000-000000000001-id.png`,
+          objectKey: `staging/${T}/p4-legacy/reg-00000000-0000-4000-8000-000000000001-id.png`,
           size: 100,
           contentType: 'image/png',
         }),
@@ -231,7 +231,7 @@ describe("a registration token works only while it is the club's current link", 
         json({
           token,
           ...registration('9101015009086', {
-            objectKey: `${T}/p4-pointer/reg-00000000-0000-4000-8000-0000000000dd-id.png`,
+            objectKey: `staging/${T}/p4-pointer/reg-00000000-0000-4000-8000-0000000000dd-id.png`,
             size: 100,
             contentType: 'image/png',
           }),
@@ -324,11 +324,68 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       const row = rows.find((p) => p.idNumber === '8001015009087');
       assert.equal(row?.idDocMeta?.size, 1234, 'the HEAD size, not the claimed 1 byte');
       assert.equal(row?.idDocMeta?.contentType, 'image/png');
+      // The grant wrote under staging/; the submit copied it to the final key and removed it.
+      assert.match(grant.objectKey, new RegExp(`^local/staging/${T}/p4-upload/reg-`));
+      const finalKey = grant.objectKey.replace('local/staging/', 'local/');
+      assert.equal(row?.idDocMeta?.objectKey, finalKey, 'the row names the final key');
+      assert.equal(await exists(onDisk(finalKey)), true, 'the final copy exists');
+      assert.equal(await exists(onDisk(grant.objectKey)), false, 'the staged object is gone');
     }));
+
+  test('a refused registration leaves no promoted copy behind', () =>
+    inLocalUploads(async () => {
+      const staged = `local/staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000f1-id.png`;
+      await mkdir(path.dirname(onDisk(staged)), { recursive: true });
+      await writeFile(onDisk(staged), Buffer.alloc(200));
+      const body = (idNumber: string, objectKey: string) =>
+        json({
+          token: 'p4-upload-tok',
+          ...registration(idNumber, { objectKey, size: 200, contentType: 'image/png' }),
+        });
+      // First registration of this ID number lands.
+      assert.equal(
+        (await app.request('/register/p4-upload', body('8501015009084', staged))).status,
+        201,
+      );
+      // The same person again: 409, and the second upload's promoted copy is discarded.
+      const staged2 = staged.replace('0000000000f1', '0000000000f2');
+      await writeFile(onDisk(staged2), Buffer.alloc(200));
+      const dup = await app.request('/register/p4-upload', body('8501015009084', staged2));
+      assert.equal(dup.status, 409);
+      assert.equal(await exists(onDisk(staged2.replace('local/staging/', 'local/'))), false);
+      assert.equal(await exists(onDisk(staged2)), false, 'the staged object is gone too');
+    }));
+
+  test('a staged object rewritten after the HEAD fails the copy and records nothing', async () => {
+    index.setUploadPromoteForTests(async () => {
+      const err = new Error('At least one of the pre-conditions you specified did not hold');
+      err.name = 'PreconditionFailed';
+      throw err;
+    });
+    try {
+      const res = await app.request(
+        '/register/p4-upload',
+        json({
+          token: 'p4-upload-tok',
+          ...registration('3001015009083', {
+            objectKey: `staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000f3-id.png`,
+            size: 100,
+            contentType: 'image/png',
+          }),
+        }),
+      );
+      assert.equal(res.status, 400);
+      assert.match(((await res.json()) as { error: string }).error, /attach it again/);
+      const rows = (await repo.listPlayers(T, 'p4-upload')) as PlayerRegistration[];
+      assert.ok(!rows.some((p) => p.idNumber === '3001015009083'));
+    } finally {
+      index.setUploadPromoteForTests(null);
+    }
+  });
 
   test('an oversized object is refused and deleted', () =>
     inLocalUploads(async () => {
-      const objectKey = `local/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000aa-id.pdf`;
+      const objectKey = `local/staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000aa-id.pdf`;
       await mkdir(path.dirname(onDisk(objectKey)), { recursive: true });
       await writeFile(onDisk(objectKey), Buffer.alloc(5 * 1024 * 1024 + 1));
       const res = await app.request(
@@ -350,7 +407,7 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
 
   test('an upload that never arrived is refused', () =>
     inLocalUploads(async () => {
-      const objectKey = `local/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000bb-id.png`;
+      const objectKey = `local/staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000bb-id.png`;
       const res = await app.request(
         '/register/p4-upload',
         json({
@@ -369,11 +426,15 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       return acceptAnyUpload(key);
     });
     // Under the club prefix, but minted by another route (a doc-request PUT has no size bound),
-    // nested below the prefix, or under another club: all refused before any HEAD.
+    // nested below the prefix, under another club, or the FINAL key shape (outside staging/,
+    // which a browser grant never writes): all refused before any HEAD.
     for (const objectKey of [
       `${T}/p4-upload/player-id-00000000-0000-4000-8000-0000000000ee`,
       `${T}/p4-upload/nested/reg-00000000-0000-4000-8000-0000000000ee-id.png`,
       `${T}/p4-upload/compliance.pdf`,
+      `${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000ee-id.png`,
+      `staging/${T}/p4-club/reg-00000000-0000-4000-8000-0000000000ee-id.png`,
+      `staging/other/p4-upload/reg-00000000-0000-4000-8000-0000000000ee-id.png`,
     ]) {
       const res = await app.request(
         '/register/p4-upload',
@@ -395,7 +456,7 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
       json({
         token: 'p4-upload-tok',
         ...registration('5001015009080', {
-          objectKey: `${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000cc-id.png`,
+          objectKey: `staging/${T}/p4-upload/reg-00000000-0000-4000-8000-0000000000cc-id.png`,
           size: 100,
           contentType: 'image/png',
         }),
@@ -403,5 +464,58 @@ describe('public ID upload: presigned POST and HEAD verification', () => {
     );
     assert.equal(res.status, 400);
     assert.match(((await res.json()) as { error: string }).error, /image\/PDF/);
+  });
+});
+
+describe('legacy registration links: the stored cutoff (owner decision, Dec 2026)', () => {
+  const DAY = 86_400_000;
+  const setCutoff = (iso: string | undefined) =>
+    repo.putLinkLegacyConfig({
+      refuseLegacyAfter: {},
+      refuseUnexpiringAfter: iso ? { registration: iso } : {},
+      updatedAt: new Date().toISOString(),
+    });
+  before(() => putRegLink(repo, 'p4-cutoff-tok', T, 'p4-cutoff', '2025-01-01T00:00:00.000Z'));
+  after(() => setCutoff(undefined));
+
+  test('before the cutoff a legacy link works on every route', async () => {
+    await setCutoff(new Date(Date.now() + 30 * DAY).toISOString());
+    assert.equal((await app.request('/register/p4-cutoff?t=p4-cutoff-tok')).status, 200);
+    assert.equal(emf('RegLinkWithoutExpiry').length, 1);
+    assert.equal(emf('RegLinkRetired').length, 0);
+  });
+
+  test('after it the page, the upload and the submit answer 410 link_expired, retired', async () => {
+    await setCutoff(new Date(Date.now() - 1000).toISOString());
+    const page = await app.request('/register/p4-cutoff?t=p4-cutoff-tok');
+    assert.equal(page.status, 410);
+    const body = (await page.json()) as { code?: string; reason?: string; error: string };
+    assert.equal(body.code, 'link_expired');
+    assert.equal(body.reason, 'retired');
+    assert.match(body.error, /retired: ask your club/);
+    const up = await app.request(
+      '/register/p4-cutoff/id-doc/upload-url',
+      json({ token: 'p4-cutoff-tok', contentType: 'image/png' }),
+    );
+    assert.equal(up.status, 410);
+    const submit = await app.request(
+      '/register/p4-cutoff',
+      json({ token: 'p4-cutoff-tok', ...registration('9501015009085', { objectKey: 'x' }) }),
+    );
+    assert.equal(submit.status, 410);
+    assert.equal(emf('RegLinkRetired').length, 3, 'each refusal is counted');
+  });
+
+  test('an expiring link ignores the cutoff', async () => {
+    await setCutoff(new Date(Date.now() - 1000).toISOString());
+    await putRegLink(
+      repo,
+      'p4-cutoff-new',
+      T,
+      'p4-cutoff',
+      new Date().toISOString(),
+      Math.floor(Date.now() / 1000) + 3600,
+    );
+    assert.equal((await app.request('/register/p4-cutoff?t=p4-cutoff-new')).status, 200);
   });
 });

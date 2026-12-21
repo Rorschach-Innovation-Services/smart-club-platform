@@ -334,6 +334,43 @@ describe('POST /clubs/:id/roster/parse', () => {
     assert.equal(body.sheets[0].rows.length, 4);
   });
 
+  test('more than 500 data rows is refused with a clear, typed 400 (no row returned)', async () => {
+    const wb = new ExcelJS.Workbook();
+    // Two sheets: the cap counts the whole request, not one sheet.
+    for (const [name, n] of [
+      ['Seniors', 300],
+      ['More', 201],
+    ] as const) {
+      const ws = wb.addWorksheet(name);
+      ws.addRow(['First Name', 'Last Name', 'ID Number', 'Gender']);
+      for (let i = 0; i < n; i++) ws.addRow([`P${i}`, name, '9001015009087', 'Male']);
+    }
+    const form = new FormData();
+    form.append(
+      'file',
+      new Blob([Buffer.from(await wb.xlsx.writeBuffer())], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'roster.xlsx',
+    );
+    const res = await app.request('/clubs/home/roster/parse', {
+      method: 'POST',
+      headers: authHeaders(REP_HOME),
+      body: form,
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as {
+      error: string;
+      code?: string;
+      rows?: number;
+      maxRows?: number;
+    };
+    assert.equal(body.code, 'ROSTER_TOO_MANY_ROWS');
+    assert.equal(body.rows, 501);
+    assert.equal(body.maxRows, 500);
+    assert.match(body.error, /upload at most 500 at a time/);
+  });
+
   test('a rep cannot parse for a club outside their scope (403)', async () => {
     const res = await parseMultipart(REP_OTHER, 'home');
     assert.equal(res.status, 403);

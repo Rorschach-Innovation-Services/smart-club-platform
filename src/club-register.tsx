@@ -349,7 +349,7 @@ export function RegisterPlayerForm({
     if (idFile) {
       try {
         const ct = idFile.type || 'application/pdf';
-        const grant = await getPlayerIdDocUploadUrl(club.id, res.naturalKey, ct);
+        const grant = await getPlayerIdDocUploadUrl(club.id, res.naturalKey, ct, idFile.size);
         await uploadToPresigned(grant.uploadUrl, idFile, grant.contentType);
         await markPlayerIdDoc(club.id, res.naturalKey, {
           objectKey: grant.objectKey,

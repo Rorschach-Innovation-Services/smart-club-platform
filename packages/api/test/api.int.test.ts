@@ -1452,6 +1452,7 @@ describe('compliance doc view-url + replace', () => {
       headers: headers(ADMIN),
       body: JSON.stringify({
         contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: 2048,
       }),
     });
     assert.equal(docx.status, 200);
@@ -1468,16 +1469,25 @@ describe('compliance doc view-url + replace', () => {
     const bogus = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
-      body: JSON.stringify({ contentType: 'application/zip' }),
+      body: JSON.stringify({ contentType: 'application/zip', size: 2048 }),
     });
     assert.equal(bogus.status, 400);
 
+    // No body at all: the size is required now (it is signed as the Content-Length).
     const noBody = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
     });
-    assert.equal(noBody.status, 200);
-    const noBodyRes = (await noBody.json()) as { objectKey: string; contentType: string };
+    assert.equal(noBody.status, 400);
+    assert.equal(((await noBody.json()) as { code?: string }).code, 'UPLOAD_SIZE_REQUIRED');
+
+    const noType = await app.request('/clubs/docclub/docs/agm/upload-url', {
+      method: 'POST',
+      headers: headers(ADMIN),
+      body: JSON.stringify({ size: 2048 }),
+    });
+    assert.equal(noType.status, 200);
+    const noBodyRes = (await noType.json()) as { objectKey: string; contentType: string };
     assert.ok(noBodyRes.objectKey.endsWith('.pdf'), 'missing type falls back to pdf');
     assert.equal(noBodyRes.contentType, 'application/pdf');
   });
@@ -1930,7 +1940,11 @@ describe('public registration ID-doc upload-url', () => {
     };
     assert.equal(body.uploadUrl, undefined, 'no unbounded presigned PUT any more');
     assert.ok(body.post.url.startsWith('http'), 'returns the POST target');
-    assert.match(body.objectKey, /^dolphins\/regclub\/reg-.*-id\.jpg$/, 'own tenant/club prefix');
+    assert.match(
+      body.objectKey,
+      /^staging\/dolphins\/regclub\/reg-.*-id\.jpg$/,
+      'the staging prefix, then own tenant/club',
+    );
     assert.equal(body.contentType, 'image/jpeg');
     assert.equal(body.post.fields.key, body.objectKey);
     assert.equal(body.post.fields['Content-Type'], 'image/jpeg');
@@ -1991,7 +2005,7 @@ describe('public registration ID-doc upload-url', () => {
       );
       assert.equal(res.status, 200);
       const body = (await res.json()) as { objectKey: string; post: { url: string } };
-      assert.match(body.objectKey, /^local\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
+      assert.match(body.objectKey, /^local\/staging\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
       assert.equal(body.post.url, `http://localhost/local-uploads/${body.objectKey}`);
     } finally {
       if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
@@ -4540,7 +4554,8 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     assert.equal(dest?.cell, '0830000002', 'activated row is the registration, not a copy');
     assert.equal(
       dest?.previousIdDocMeta?.objectKey,
-      keyA,
+      // The submit stores the promoted key (the staged one without `staging/`).
+      keyA.replace('staging/', ''),
       'source club’s vetted ID doc carried over as evidence',
     );
     const source = (await repo.listPlayers('dolphins', 'rc-a')).find(
