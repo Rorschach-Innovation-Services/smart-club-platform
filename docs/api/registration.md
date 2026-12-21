@@ -63,9 +63,17 @@ Security plan Task 4.3 ([ADR 0028](../architecture/0028-signed-link-keys-and-exp
   `TOKEN#` item, which is also the table TTL, and the ISO time on the club's `playerRegLink`
   pointer (`{ token, createdAt, expiresAt }`). Every public route below answers an expired link
   with `410 { code: 'link_expired' }`, counted as `RegLinkExpired`.
-- A link minted **before** this change has no `expiresAt` and **keeps working** until the owner
-  decides otherwise. Each use is counted as `RegLinkWithoutExpiry`, so the owner can see how
-  many old links are still in circulation. Regenerating the link replaces it with an expiring one.
+- A link minted **before** this change has no `expiresAt` and keeps working **until the stored
+  cutoff** (`refuseUnexpiringAfter.registration` on the `PLATFORM#SECURITY` / `LINK_LEGACY` row,
+  `link-legacy.ts`). The owner decided (Dec 2026) that legacy links stop **30 days after the
+  deploy**: the documented default is deploy + 30 days, set straight after the deploy with
+  `scripts/set-legacy-link-cutoff.ts --kind=registration --in-days=30 --apply`, and the owner
+  sets the actual date. Before the cutoff each use is counted as `RegLinkWithoutExpiry`; after it
+  every public route answers `410 { code: 'link_expired', reason: 'retired' }` ("this
+  registration link has been retired: ask your club for its new registration link"), counted
+  as `RegLinkRetired`, and the onboarding send mints a fresh link instead of re-sending it. With
+  no cutoff stored, legacy links keep working. Regenerating the link replaces it with an
+  expiring one.
 - Renewal is automatic: when a chair or admin opens the link in the portal and it has expired,
   the portal mints a new one (`POST /clubs/:id/reg-link`, which deletes the old token). The
   affiliation onboarding send does the same instead of re-sending an expired link.
@@ -93,7 +101,11 @@ club-directory entries (real clubs not on the system yet) as `{ id, name, direct
 ### `POST /register/:clubId/id-doc/upload-url` — presign the ID document
 
 Body `{ token, contentType }` (JPEG, PNG or PDF; anything else falls back to PDF).
-`200 → { objectKey, contentType, post: { url, fields } }`: a presigned S3 **POST** that expires
+`200 → { objectKey, contentType, post: { url, fields } }`. The `objectKey` is a **staging** key,
+`staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>` (`local/staging/…` in dev:local): public uploads
+land under the bucket's top-level `staging/` prefix, which a lifecycle rule expires after 2 days
+(`infra/uploads.ts`), and only the submit copies them to their final key. The grant is a
+presigned S3 **POST** that expires
 after 5 minutes. Its policy allows 1 byte to 5 MB (`content-length-range`) and only the
 returned Content-Type, so S3 itself refuses an oversized or retyped file. Send `fields` first
 and the file as the last part (`file`) of a multipart form to `url`.
@@ -107,12 +119,17 @@ fails at the upload step until it is reloaded.
 Body: the token (`token`), the same field set as the chair's single form (below), and a
 **required** `idDocMeta` `{ objectKey, size, contentType }` from the presign step (non-empty,
 under 5 MB, image or PDF). The `objectKey` must be exactly a key the presign above mints for
-this link's club (`<tenant>/<clubId>/reg-<uuid>-id.<ext>`); any other key, even one under the
-club's prefix, is a 400 ("upload not found"), so an object another route wrote (such as a
-document-request upload) can never be recorded here. The server then **HEADs the stored
-object** and records the size and type S3 holds, not the ones the form sent: a missing object
-is a 400 ("upload not found"), and an empty, oversized or non-image/PDF object is deleted and
-refused with a 400. Two link-only fields:
+this link's club (`staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`); any other key, even one
+under the club's prefix or the final key shape, is a 400 ("upload not found"), so an object
+another route wrote (such as a document-request upload) can never be recorded here. The server
+then **HEADs the staged object** and records the size and type S3 holds, not the ones the form
+sent: a missing object is a 400 ("upload not found"), and an empty, oversized or non-image/PDF
+object is deleted and refused with a 400. Just before the write, the staged object is **copied
+to its final key** `<tenant>/<clubId>/reg-<uuid>-id.<ext>` (CopyObject pinned to the HEAD's
+ETag, so bytes rewritten after the check fail the copy with a 400 "attach it again") and the
+staged object is deleted; the stored `idDocMeta.objectKey` is the final key. A registration the
+write refuses (409 duplicate, window closed, club gone) deletes the promoted copy. Two
+link-only fields:
 
 - `currentClubId`: register onto a club **other than** the link's club. The link club still
   owns the token, rate limit and ID-doc key.

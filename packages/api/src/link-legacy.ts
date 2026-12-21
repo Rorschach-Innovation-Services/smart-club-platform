@@ -55,3 +55,61 @@ export async function legacyRefusedAfterMs(
     return undefined;
   }
 }
+
+// ───────────── Unexpiring registration and signup links (owner decision, Dec 2026) ─────────────
+//
+// The same row also holds, per UUID-token link kind, the time after which a link that carries
+// NO expiry of its own stops working:
+//
+//   { refuseUnexpiringAfter: { registration?: ISO, 'official-signup'?: ISO, 'club-signup'?: ISO } }
+//
+// "Unexpiring" means a token minted before its kind stored an `expiresAt`: a registration token
+// with no `expiresAt` (minted before Task 4.3, reg-links.ts), or a signup token with no
+// `expiresAt` (Task 1.2, signup-links.ts; for those the cutoff replaces the derived
+// `createdAt` + 30 days). Tokens that carry an `expiresAt` keep their own and ignore this.
+//
+// The owner's decision: legacy registration and official-signup links stop working 30 days after
+// the deploy. The default to set is therefore deploy time + 30 days
+// (`scripts/set-legacy-link-cutoff.ts --kind=registration --in-days=30 --apply` right after the
+// deploy, and the same for `official-signup`); the owner picks the actual date. Absent row, kind
+// or value = off (the links keep working and are counted), exactly as before. A failed read is
+// counted (`LinkLegacyConfigUnreadable`) and read as off, for the reason the module comment gives.
+
+/** The UUID-token link kinds whose pre-expiry links the row can retire. */
+export type UnexpiringLinkKind = 'registration' | 'official-signup' | 'club-signup';
+export const UNEXPIRING_LINK_KINDS: readonly UnexpiringLinkKind[] = [
+  'registration',
+  'official-signup',
+  'club-signup',
+];
+
+/** Parse the stored row's `refuseUnexpiringAfter` into per-kind epoch ms. Bad values dropped. */
+export function parseUnexpiringCutoffs(
+  row: Record<string, unknown> | null | undefined,
+): Partial<Record<UnexpiringLinkKind, number>> {
+  const raw = (row?.refuseUnexpiringAfter ?? {}) as Record<string, unknown>;
+  const out: Partial<Record<UnexpiringLinkKind, number>> = {};
+  for (const kind of UNEXPIRING_LINK_KINDS) {
+    const v = raw[kind];
+    if (v === undefined || v === null || v === '') continue;
+    const ms = typeof v === 'string' ? Date.parse(v) : NaN;
+    if (Number.isFinite(ms)) out[kind] = ms;
+    else console.error(`unexpiring link cutoff for ${kind} is not an ISO time; ignored`);
+  }
+  return out;
+}
+
+/** This kind's unexpiring-link cutoff in epoch ms, or undefined (off). Never throws. */
+export async function unexpiringRefusedAfterMs(
+  kind: UnexpiringLinkKind,
+  read: LinkLegacyReader | undefined,
+): Promise<number | undefined> {
+  if (!read) return undefined;
+  try {
+    return parseUnexpiringCutoffs(await read())[kind];
+  } catch (err) {
+    console.error('unexpiring link cutoff unreadable; treating as off', err);
+    emitMetric(LINK_LEGACY_METRICS.unreadable, { LinkKind: kind });
+    return undefined;
+  }
+}

@@ -25,6 +25,11 @@
  *
  * DELETE and HEAD stay absent: deletes and size checks happen server-side.
  *
+ * Prefixes: S3 CORS is bucket-wide, so it needs no per-prefix entry. The public link uploads
+ * now POST to `staging/<tenant>/<clubId>/…` (owner decision, Dec 2026) and the submit copies the
+ * object server-side (CopyObject, no browser request), so the POST method above is still the
+ * only browser verb the staged path needs. Pinned in src/uploadsBucket.test.ts.
+ *
  * Origins are NOT TutorialAssets' '*': this bucket holds PII, so they are the tenant web
  * origins only.
  *  - prod: the enumerated vanity/custom domains plus the wildcard club suffix (S3 allows one
@@ -53,4 +58,47 @@ export function uploadsBucketCors(isProd: boolean, prodOrigins: string[]): Uploa
       ? [...prodOrigins, 'https://*.club.medicoach.co.za']
       : ['https://*.cloudfront.net', 'http://localhost:3201'],
   };
+}
+
+/** One rule of the Uploads bucket's lifecycle configuration (aws.s3.BucketLifecycleConfigurationV2). */
+export interface UploadsLifecycleRule {
+  id: string;
+  status: 'Enabled';
+  filter: { prefix: string };
+  expiration: { days: number };
+  abortIncompleteMultipartUpload: { daysAfterInitiation: number };
+}
+
+/**
+ * The Uploads bucket's WHOLE lifecycle configuration. The resource replaces the bucket's entire
+ * lifecycle configuration, so every rule lives here (pinned by src/uploadsBucket.test.ts) and a
+ * new one is added to this list, never as a second resource.
+ *
+ *  - `scouting-pending/` (ADR 0025): a presigned scouting CSV PUT lands here and its commit
+ *    copies it to `<slug>/scouting/…`. Expired after 1 day.
+ *  - `staging/` (owner decision, Dec 2026): PUBLIC link uploads (the registration link's ID
+ *    document, and the document-request link once its branch moves it here) land here, and the
+ *    submit copies the checked bytes to the final key. An upload never submitted (tab closed,
+ *    submit refused) is an ID document nobody can reach, so it expires after 2 days.
+ *
+ * Both prefixes are reserved tenant slugs (packages/api/src/tenant-validation.ts), so no
+ * tenant's own objects fall under either rule. Nothing else in this bucket expires.
+ */
+export function uploadsLifecycleRules(): UploadsLifecycleRule[] {
+  return [
+    {
+      id: 'expire-scouting-pending',
+      status: 'Enabled',
+      filter: { prefix: 'scouting-pending/' },
+      expiration: { days: 1 },
+      abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+    },
+    {
+      id: 'expire-public-staging',
+      status: 'Enabled',
+      filter: { prefix: 'staging/' },
+      expiration: { days: 2 },
+      abortIncompleteMultipartUpload: { daysAfterInitiation: 2 },
+    },
+  ];
 }

@@ -88,3 +88,27 @@ sst shell --stage <stage> -- npx tsx packages/api/scripts/set-legacy-link-cutoff
 ```
 
 The cutoff does nothing for a kind with no keyring, because its new links are still legacy.
+
+## 6. Retiring registration and signup links with no expiry (stored cutoff)
+
+The same row holds a second family of cutoffs, for the UUID-token links: `registration`,
+`official-signup` and `club-signup` (`refuseUnexpiringAfter.<kind>`, `link-legacy.ts`). After the
+cutoff, a link of that kind minted before link expiry existed (no `expiresAt`) is refused with
+`410 link_expired` and counted (`RegLinkRetired` / `SignupLinkRetired`); for the signup kinds
+the cutoff replaces the derived `createdAt` + 30 days. Links minted with an `expiresAt` ignore it.
+
+**Owner decision (Dec 2026): legacy registration and official-signup links stop 30 days after
+the deploy.** The default is deploy + 30 days; run straight after the deploy, per stage:
+
+```
+sst shell --stage <stage> -- npx tsx packages/api/scripts/set-legacy-link-cutoff.ts \
+  --kind=registration --in-days=30            # dry run: prints the date it would store
+… --kind=registration --in-days=30 --apply
+… --kind=official-signup --in-days=30 --apply
+```
+
+The owner may pick another date with `--after=<ISO time>`, or undo with `--clear --apply`.
+`club-signup` is supported the same way but was not part of the decision. With no cutoff stored
+nothing changes. Watch `RegLinkWithoutExpiry` / `SignupLinkWithoutExpiry` before the date to see
+how many such links are still in use; the portal and the onboarding send mint a fresh link once
+a legacy one is retired.

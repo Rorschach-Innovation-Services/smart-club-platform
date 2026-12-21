@@ -463,7 +463,7 @@ describe('enforcement while closed', () => {
         idDocMeta: { objectKey, size: 100, contentType: 'image/png' },
       });
 
-      const ownKey = `local/${TENANT}/${dst}/reg-${randomUUID()}-id.png`;
+      const ownKey = `local/staging/${TENANT}/${dst}/reg-${randomUUID()}-id.png`;
       const own = await put(ownKey);
       await assertClosed409(await register(dst, identity(), doc(ownKey)), closedWindows()[0]);
       assert.equal(await exists(own), false, 'the unreferenced upload is gone');

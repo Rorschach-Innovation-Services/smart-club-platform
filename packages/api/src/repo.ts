@@ -670,6 +670,10 @@ export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | n
 /** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
 export async function putLinkLegacyConfig(config: {
   refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  /** Per UUID-token link kind: when links with no expiry of their own stop (link-legacy.ts). */
+  refuseUnexpiringAfter?: Partial<
+    Record<'registration' | 'official-signup' | 'club-signup', string>
+  >;
   updatedAt: string;
 }): Promise<void> {
   await ddb.send(
@@ -12263,6 +12267,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // Public link uploads not yet submitted (`staging/<t>/…`, register-player.ts): a staged ID
+  // document is referenced by no row, so only this prefix reaches it before the lifecycle does.
+  prefixes.push(`staging/${tenant}/`);
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {

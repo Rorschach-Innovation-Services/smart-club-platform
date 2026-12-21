@@ -11,9 +11,14 @@
  * Legacy links. A link minted before this change has no `expiresAt`, and unlike the signup
  * links it does NOT expire 30 days after `createdAt`: chairs shared these links with whole
  * squads, and expiring them all on deploy day would lock players out mid-season. They keep
- * working until the owner decides otherwise, and each use is counted (`RegLinkWithoutExpiry`)
- * so the owner can see how many are still in use. Regenerating the link in the portal (or
- * the portal's automatic renewal of an expired one) replaces a legacy link with an expiring one.
+ * working until the stored cutoff (`refuseUnexpiringAfter.registration` on the
+ * `PLATFORM#SECURITY` / `LINK_LEGACY` row, link-legacy.ts), and each use is counted
+ * (`RegLinkWithoutExpiry`) so the owner can see how many are still in use. The owner decided
+ * (Dec 2026) that they stop 30 days after the deploy: the documented default for the cutoff is
+ * deploy + 30 days, and the owner sets the actual date. Past it, a legacy link answers 410
+ * `link_expired` with a "retired" message and is counted (`RegLinkRetired`). Regenerating the
+ * link in the portal (or the portal's automatic renewal of an expired one) replaces a legacy
+ * link with an expiring one.
  *
  * Auto-rotation. The portal renews an expired link when a chair or admin opens it (the SPA's
  * RegLinkModal callers), and the affiliation onboarding send mints a fresh link instead of
@@ -31,37 +36,51 @@ export const REG_LINK_METRICS = {
   withoutExpiry: 'RegLinkWithoutExpiry',
   /** A registration token was refused because it had expired. */
   expired: 'RegLinkExpired',
+  /** A legacy registration token (no `expiresAt`) was refused: past the stored cutoff. */
+  retired: 'RegLinkRetired',
 } as const;
 
 /** Expiry for a link minted at `createdAtMs`: epoch seconds for TOKEN#, ISO for the pointer. */
 export const regLinkExpiry = signupLinkExpiry;
 
 /**
- * Whether a stored registration token has expired at `nowMs`. A legacy token (no `expiresAt`)
- * never expires here; it is counted instead.
+ * Whether a stored registration token is refused at `nowMs`: `'expired'` past its own
+ * `expiresAt`, `'retired'` for a legacy token (no `expiresAt`) once `unexpiringCutoffMs` (the
+ * stored cutoff, link-legacy.ts) has passed, else false. A legacy token before the cutoff, or
+ * with no cutoff stored, is let through and counted.
  */
-export function regLinkExpired(token: { expiresAt?: number }, nowMs = Date.now()): boolean {
+export function regLinkExpired(
+  token: { expiresAt?: number },
+  nowMs = Date.now(),
+  unexpiringCutoffMs?: number,
+): false | 'expired' | 'retired' {
   if (typeof token.expiresAt !== 'number' || !Number.isFinite(token.expiresAt)) {
+    if (unexpiringCutoffMs !== undefined && unexpiringCutoffMs <= nowMs) {
+      emitMetric(REG_LINK_METRICS.retired);
+      return 'retired';
+    }
     emitMetric(REG_LINK_METRICS.withoutExpiry);
     return false;
   }
   if (token.expiresAt * 1000 <= nowMs) {
     emitMetric(REG_LINK_METRICS.expired);
-    return true;
+    return 'expired';
   }
   return false;
 }
 
 /**
  * Whether a club's `playerRegLink` pointer needs a new link: absent, or past its `expiresAt`.
- * A legacy pointer (no `expiresAt`) is still usable.
+ * A legacy pointer (no `expiresAt`) is still usable until `unexpiringCutoffMs` (the stored
+ * cutoff) has passed.
  */
 export function regLinkNeedsMint(
   link: { token: string; expiresAt?: string } | undefined,
   nowMs = Date.now(),
+  unexpiringCutoffMs?: number,
 ): boolean {
   if (!link?.token) return true;
-  if (!link.expiresAt) return false;
+  if (!link.expiresAt) return unexpiringCutoffMs !== undefined && unexpiringCutoffMs <= nowMs;
   const at = Date.parse(link.expiresAt);
   return Number.isFinite(at) && at <= nowMs;
 }

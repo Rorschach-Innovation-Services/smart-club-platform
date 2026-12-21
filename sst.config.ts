@@ -167,19 +167,14 @@ export default $config({
     // commit refused) holds player names nobody can reach, so the rule expires it after a
     // day, for every tenant at once. Scoped to that prefix only: nothing else in this bucket
     // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
-    // under it). This is the only lifecycle configuration on Uploads; a second rule must be
-    // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
+    // under it). The public link uploads' `staging/` prefix expires after 2 days the same way
+    // (owner decision, Dec 2026). This is the only lifecycle configuration on Uploads; every
+    // rule lives in uploadsLifecycleRules() (infra/uploads.ts, pinned by
+    // src/uploadsBucket.test.ts), since the resource replaces the bucket's whole configuration.
+    const { uploadsLifecycleRules } = await import('./infra/uploads');
     new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
       bucket: uploads.name,
-      rules: [
-        {
-          id: 'expire-scouting-pending',
-          status: 'Enabled',
-          filter: { prefix: 'scouting-pending/' },
-          expiration: { days: 1 },
-          abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
-        },
-      ],
+      rules: uploadsLifecycleRules(),
     });
     // Virtual-hosted-style HTTPS endpoint (af-south-1). DEFAULT_TUTORIALS builds
     // `${TUTORIALS_BASE_URL}/tutorials/<file>` from this.
