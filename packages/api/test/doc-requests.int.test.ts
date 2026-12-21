@@ -16,7 +16,7 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
@@ -560,7 +560,7 @@ describe('public link', () => {
       post: { url: string; fields: Record<string, string> };
     };
     const { objectKey } = grant;
-    assert.match(objectKey, /^docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
+    assert.match(objectKey, /^staging\/docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
     assert.ok(!objectKey.includes(p.naturalKey));
     // A presigned POST, never the old size-unbounded PUT.
     assert.equal(grant.uploadUrl, undefined, 'no presigned PUT url');
@@ -645,7 +645,10 @@ describe('public link', () => {
         objectKey: string;
         post: { url: string; fields: Record<string, string> };
       };
-      assert.match(grant.objectKey, /^local\/docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
+      assert.match(
+        grant.objectKey,
+        /^local\/staging\/docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/,
+      );
       // Submit the multipart form exactly as the SPA does: fields first, the file last.
       const form = new FormData();
       for (const [k, v] of Object.entries(grant.post.fields)) form.append(k, v);
@@ -660,8 +663,31 @@ describe('public link', () => {
       });
       assert.equal(done.status, 200, await done.text());
       const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
-      assert.equal(row?.idDocMeta?.objectKey, grant.objectKey);
+      // Promoted out of staging/: the final key is recorded, the staged file is gone.
+      const finalKey = grant.objectKey.replace('local/staging/', 'local/');
+      assert.equal(row?.idDocMeta?.objectKey, finalKey);
       assert.equal(row?.idDocMeta?.size, 4321, 'the stored size, never a claimed one');
+      const onDisk = (k: string) => path.join(dir, k.slice('local/'.length));
+      await assert.doesNotReject(stat(onDisk(finalKey)));
+      await assert.rejects(stat(onDisk(grant.objectKey)));
+
+      // A second complete is refused with the typed code; the first document stays.
+      const second = await app.request(`/doc-request-link/${token}/complete`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          objectKey: grant.objectKey.replace(/[0-9a-f]{12}\.png$/, '0'.repeat(12) + '.png'),
+        }),
+      });
+      assert.equal(second.status, 409);
+      assert.equal(
+        ((await second.json()) as { code?: string }).code,
+        'DOC_REQUEST_ALREADY_COMPLETED',
+      );
+      assert.equal(
+        (await repo.getPlayer(TENANT, 'alpha', p.naturalKey))?.idDocMeta?.objectKey,
+        finalKey,
+      );
     } finally {
       if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
       else process.env.LOCAL_UPLOADS_DIR = prev;
@@ -690,7 +716,7 @@ describe('completion', () => {
     });
     const found = await linked(p, 'idem-c1-00001');
     const log: string[] = [];
-    const newKey = `docreq/alpha/player-id-${'1'.repeat(8)}-1111-1111-1111-${'1'.repeat(12)}.png`;
+    const newKey = `staging/docreq/alpha/player-id-${'1'.repeat(8)}-1111-1111-1111-${'1'.repeat(12)}.png`;
     await dr.completeDocRequestUpload(
       {
         repo: {
@@ -704,6 +730,9 @@ describe('completion', () => {
           },
         },
         headObject: okHead,
+        promoteObject: async (from, to) => {
+          log.push(`promote:${from}->${to}`);
+        },
         deleteObject: async (k) => {
           log.push(`delete:${k}`);
         },
@@ -713,9 +742,14 @@ describe('completion', () => {
       found,
       newKey,
     );
-    assert.deepEqual(log, ['write', 'delete:docreq/alpha/player-id-old.png']);
+    const finalKey = newKey.replace('staging/', '');
+    assert.deepEqual(log, [
+      `promote:${newKey}->${finalKey}`,
+      'write',
+      'delete:docreq/alpha/player-id-old.png',
+    ]);
     const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
-    assert.equal(row?.idDocMeta?.objectKey, newKey);
+    assert.equal(row?.idDocMeta?.objectKey, finalKey);
     assert.equal(row?.idDocMeta?.size, 1234, 'size comes from the stored object, not the client');
     const req = await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc');
     assert.equal(req?.status, 'completed');
@@ -728,7 +762,7 @@ describe('completion', () => {
   test('retries once on a version conflict; nothing is deleted when the write never lands', async () => {
     const p = mkPlayer('alpha', { email: 'c2@example.com' });
     const found = await linked(p, 'idem-c2-00001');
-    const key = `docreq/alpha/player-id-${'2'.repeat(8)}-2222-2222-2222-${'2'.repeat(12)}.pdf`;
+    const key = `staging/docreq/alpha/player-id-${'2'.repeat(8)}-2222-2222-2222-${'2'.repeat(12)}.pdf`;
     let calls = 0;
     const deletes: string[] = [];
     const deps = {
@@ -741,6 +775,7 @@ describe('completion', () => {
         },
       },
       headObject: async () => ({ size: 50, contentType: 'application/pdf' }),
+      promoteObject: async () => {},
       deleteObject: async (k: string) => {
         deletes.push(k);
       },
@@ -762,6 +797,7 @@ describe('completion', () => {
     });
     const found2 = await linked(q, 'idem-c3-00001');
     const del2: string[] = [];
+    const key3 = key.replace(/2/g, '3');
     await assert.rejects(
       dr.completeDocRequestUpload(
         {
@@ -777,11 +813,16 @@ describe('completion', () => {
           },
         },
         found2,
-        key.replace(/2/g, '3'),
+        key3,
       ),
       (err: { status?: number }) => err.status === 409,
     );
-    assert.deepEqual(del2, []);
+    // The kept document is never touched; only the unused promoted copy is removed, and the
+    // claim is released so the player can try again at once.
+    assert.deepEqual(del2, [key3.replace('staging/', '')]);
+    const req2 = await repo.getDocRequest(TENANT, q.naturalKey, 'idDoc');
+    assert.equal(req2?.status, 'pending');
+    assert.equal(req2?.uploadClaimKey, undefined);
   });
 
   test('staleness guard: a document that arrived after the request wins', async () => {
@@ -796,12 +837,13 @@ describe('completion', () => {
       },
     });
     const deletes: string[] = [];
-    const key = `docreq/alpha/player-id-${'4'.repeat(8)}-4444-4444-4444-${'4'.repeat(12)}.png`;
+    const key = `staging/docreq/alpha/player-id-${'4'.repeat(8)}-4444-4444-4444-${'4'.repeat(12)}.png`;
     await assert.rejects(
       dr.completeDocRequestUpload(
         {
           repo,
           headObject: okHead,
+          promoteObject: async () => {},
           deleteObject: async (k) => {
             deletes.push(k);
           },
@@ -814,7 +856,11 @@ describe('completion', () => {
       (err: { status?: number; details?: { kind?: string } }) =>
         err.status === 409 && err.details?.kind === 'on_file',
     );
-    assert.deepEqual(deletes, [key], 'only the new (unused) upload is removed');
+    assert.deepEqual(
+      deletes,
+      [key.replace('staging/', '')],
+      'only the new (unused) promoted copy is removed',
+    );
     const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
     assert.equal(row?.idDocMeta?.objectKey, 'docreq/alpha/player-id-console.png');
     assert.equal((await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc'))?.status, 'completed');
@@ -826,6 +872,7 @@ describe('completion', () => {
     const deps = {
       repo,
       headObject: async () => ({ size: 6 * 1024 * 1024, contentType: 'image/png' }),
+      promoteObject: async () => {},
       deleteObject: async () => {},
       now: () => new Date().toISOString(),
       isVersionConflict: () => false,
@@ -834,7 +881,17 @@ describe('completion', () => {
       dr.completeDocRequestUpload(deps, found, 'docreq/beta/player-id-x.png'),
       (e: { status?: number }) => e.status === 400,
     );
-    const key = `docreq/alpha/player-id-${'5'.repeat(8)}-5555-5555-5555-${'5'.repeat(12)}.png`;
+    // A final-shaped (unstaged) key of the right club is refused too: only a staged upload
+    // this link minted can be completed.
+    await assert.rejects(
+      dr.completeDocRequestUpload(
+        deps,
+        found,
+        `docreq/alpha/player-id-${'5'.repeat(8)}-5555-5555-5555-${'5'.repeat(12)}.png`,
+      ),
+      (e: { status?: number }) => e.status === 400,
+    );
+    const key = `staging/docreq/alpha/player-id-${'5'.repeat(8)}-5555-5555-5555-${'5'.repeat(12)}.png`;
     await assert.rejects(
       dr.completeDocRequestUpload(deps, found, key),
       (e: { status?: number }) => e.status === 400,
@@ -847,6 +904,154 @@ describe('completion', () => {
       ),
       (e: { status?: number }) => e.status === 400,
     );
+  });
+
+  // ── First upload wins (owner decision, Dec 2026) ──
+  const uuidKey = (d: string, ext = 'png') =>
+    `staging/docreq/alpha/player-id-${d.repeat(8)}-${d.repeat(4)}-${d.repeat(4)}-${d.repeat(4)}-${d.repeat(12)}.${ext}`;
+  const isAlreadyCompleted = (e: { status?: number; details?: { code?: string } }) =>
+    e.status === 409 && e.details?.code === dr.DOC_REQUEST_ALREADY_COMPLETED;
+  const trackingDeps = (deletes: string[], promotes: string[] = []) => ({
+    repo,
+    headObject: okHead,
+    promoteObject: async (from: string, to: string) => {
+      await new Promise((r) => setTimeout(r, 5)); // widen the race window
+      promotes.push(`${from}->${to}`);
+    },
+    deleteObject: async (k: string) => {
+      deletes.push(k);
+    },
+    now: () => new Date().toISOString(),
+    isVersionConflict: (e: unknown) => e instanceof repo.VersionConflictError,
+  });
+
+  test('a second complete after the first is refused (409 typed code); the first is kept', async () => {
+    const p = mkPlayer('alpha', { email: 'w1@example.com' });
+    const found = await linked(p, 'idem-w1-00001');
+    const deletes: string[] = [];
+    await dr.completeDocRequestUpload(trackingDeps(deletes), found, uuidKey('a'));
+    // The same (stale) link context, as a second tab would still hold it.
+    await assert.rejects(
+      dr.completeDocRequestUpload(trackingDeps(deletes), found, uuidKey('b')),
+      isAlreadyCompleted,
+    );
+    const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
+    assert.equal(row?.idDocMeta?.objectKey, uuidKey('a').replace('staging/', ''));
+    assert.deepEqual(deletes, [uuidKey('b')], 'only the refused upload is deleted');
+    // Through the route the request now reads completed; a reload refuses with the same code.
+    const res = await app.request(`/doc-request-link/${await tokenFor(p)}/complete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ objectKey: uuidKey('c') }),
+    });
+    assert.equal(res.status, 409);
+    const body = (await res.json()) as { code?: string; kind?: string };
+    assert.equal(body.code, 'DOC_REQUEST_ALREADY_COMPLETED');
+    assert.equal(body.kind, 'completed', 'the page still renders its "already completed" state');
+  });
+
+  test('two concurrent completes: exactly one wins, the other is refused and cleaned up', async () => {
+    const p = mkPlayer('alpha', { email: 'w2@example.com' });
+    const found = await linked(p, 'idem-w2-00001');
+    const deletes: string[] = [];
+    const promotes: string[] = [];
+    const results = await Promise.allSettled([
+      dr.completeDocRequestUpload(trackingDeps(deletes, promotes), found, uuidKey('d')),
+      dr.completeDocRequestUpload(trackingDeps(deletes, promotes), found, uuidKey('e')),
+    ]);
+    const won = results.filter((r) => r.status === 'fulfilled');
+    const lost = results.filter((r) => r.status === 'rejected') as PromiseRejectedResult[];
+    assert.equal(won.length, 1);
+    assert.equal(lost.length, 1);
+    assert.ok(isAlreadyCompleted(lost[0].reason));
+    const winner = results[0].status === 'fulfilled' ? uuidKey('d') : uuidKey('e');
+    const loser = winner === uuidKey('d') ? uuidKey('e') : uuidKey('d');
+    const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
+    assert.equal(row?.idDocMeta?.objectKey, winner.replace('staging/', ''));
+    assert.deepEqual(promotes, [`${winner}->${winner.replace('staging/', '')}`], 'one promote');
+    assert.deepEqual(deletes, [loser]);
+    assert.equal((await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc'))?.status, 'completed');
+  });
+
+  test('a live claim by another upload refuses; the same key retries; a stale claim is taken over', async () => {
+    const p = mkPlayer('alpha', { email: 'w3@example.com' });
+    const found = await linked(p, 'idem-w3-00001');
+    const { requestId } = found.request;
+    const claim = (objectKey: string, at: Date) =>
+      repo.claimDocRequestUpload(TENANT, p.naturalKey, 'idDoc', {
+        requestId,
+        objectKey,
+        at: at.toISOString(),
+        staleBefore: new Date(at.getTime() - dr.DOC_REQUEST_CLAIM_STALE_MS).toISOString(),
+      });
+    // Another upload holds a fresh claim (its complete is in flight).
+    assert.equal(await claim(uuidKey('f'), new Date()), true);
+    const deletes: string[] = [];
+    await assert.rejects(
+      dr.completeDocRequestUpload(trackingDeps(deletes), found, uuidKey('1')),
+      isAlreadyCompleted,
+    );
+    assert.deepEqual(deletes, [uuidKey('1')], 'the in-flight upload is never deleted');
+    // Its own retry (same key) keeps the claim and completes.
+    const q = mkPlayer('alpha', { email: 'w4@example.com' });
+    const foundQ = await linked(q, 'idem-w4-00001');
+    assert.equal(
+      await repo.claimDocRequestUpload(TENANT, q.naturalKey, 'idDoc', {
+        requestId: foundQ.request.requestId,
+        objectKey: uuidKey('2'),
+        at: new Date().toISOString(),
+        staleBefore: new Date(Date.now() - dr.DOC_REQUEST_CLAIM_STALE_MS).toISOString(),
+      }),
+      true,
+    );
+    await dr.completeDocRequestUpload(trackingDeps([]), foundQ, uuidKey('2'));
+    assert.equal((await repo.getDocRequest(TENANT, q.naturalKey, 'idDoc'))?.status, 'completed');
+    // A claim older than the stale window (a complete that died) is taken over.
+    const r = mkPlayer('alpha', { email: 'w5@example.com' });
+    const foundR = await linked(r, 'idem-w5-00001');
+    assert.equal(
+      await repo.claimDocRequestUpload(TENANT, r.naturalKey, 'idDoc', {
+        requestId: foundR.request.requestId,
+        objectKey: uuidKey('3'),
+        at: new Date(Date.now() - dr.DOC_REQUEST_CLAIM_STALE_MS - 1000).toISOString(),
+        staleBefore: new Date(0).toISOString(),
+      }),
+      true,
+    );
+    await dr.completeDocRequestUpload(trackingDeps([]), foundR, uuidKey('4'));
+    const rowR = await repo.getPlayer(TENANT, 'alpha', r.naturalKey);
+    assert.equal(rowR?.idDocMeta?.objectKey, uuidKey('4').replace('staging/', ''));
+  });
+
+  test('a failed promote releases the claim and writes nothing', async () => {
+    const p = mkPlayer('alpha', { email: 'w6@example.com' });
+    const found = await linked(p, 'idem-w6-00001');
+    await assert.rejects(
+      dr.completeDocRequestUpload(
+        {
+          ...trackingDeps([]),
+          promoteObject: async () => {
+            throw Object.assign(new Error('changed'), { status: 400 });
+          },
+        },
+        found,
+        uuidKey('5'),
+      ),
+    );
+    const req = await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc');
+    assert.equal(req?.status, 'pending');
+    assert.equal(req?.uploadClaimKey, undefined, 'claim released');
+    assert.equal((await repo.getPlayer(TENANT, 'alpha', p.naturalKey))?.idDocMeta, undefined);
+    // So a fresh upload is accepted at once.
+    await dr.completeDocRequestUpload(trackingDeps([]), found, uuidKey('6'));
+  });
+
+  test('the admin list never exposes the upload claim', async () => {
+    const res = await app.request('/admin/doc-requests', { headers: headers(ADMIN) });
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(!text.includes('uploadClaim'));
+    assert.ok(!text.includes('staging/'));
   });
 
   test('the console PATCH id-doc completes a pending request', async () => {

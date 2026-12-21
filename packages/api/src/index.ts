@@ -21,7 +21,7 @@ import dayjs from 'dayjs';
 import dayjsUtc from 'dayjs/plugin/utc.js';
 import dayjsCustomParseFormat from 'dayjs/plugin/customParseFormat.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   S3Client,
@@ -403,6 +403,7 @@ import {
   DOC_REQUEST_UPLOADS_PER_HOUR,
   aggregateDocRequestStatus,
   completeDocRequestUpload,
+  DOC_REQUEST_STAGING_PREFIX,
   docRequestLinkPayload,
   docRequestSkipReason,
   fmtDocRequestExpiry,
@@ -11275,8 +11276,9 @@ app.post('/squad-link/:token/forward', async (c) => {
 
 /* ─── Player document requests (public `/doc-request-link/:token`, the `/d/<token>` page) ───
    The token (HMAC, `docreq-link.v1.`) is the capability. GET resolves state; upload-url
-   presigns under the club's prefix (10/hour per link); complete validates the stored object
-   itself and writes `idDocMeta`. Logic and terminal states live in doc-requests.ts. */
+   presigns under `staging/` + the club's prefix (10/hour per link); complete validates the
+   stored object itself, claims the request (first upload wins, a second is refused with 409
+   DOC_REQUEST_ALREADY_COMPLETED), copies it to its final key and writes `idDocMeta`. Logic and terminal states live in doc-requests.ts. */
 
 async function linkedDocRequest(c: Context<HonoEnv>) {
   c.header('Cache-Control', 'no-store');
@@ -11336,7 +11338,7 @@ async function deleteUploadedObject(objectKey: string, tag = 'upload'): Promise<
 /** The stored object's real size + type (S3 HEAD; the local sink derives type from the ext). */
 async function headUploadedObject(
   objectKey: string,
-): Promise<{ size: number; contentType: string } | null> {
+): Promise<{ size: number; contentType: string; etag?: string } | null> {
   if (objectKey.startsWith('local/')) {
     if (!isLocalUploadsMode()) return null;
     try {
@@ -11351,12 +11353,60 @@ async function headUploadedObject(
   }
   try {
     const res = await s3.send(new HeadObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
-    return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? '' };
+    return {
+      size: res.ContentLength ?? 0,
+      contentType: res.ContentType ?? '',
+      ...(res.ETag ? { etag: res.ETag } : {}),
+    };
   } catch (err) {
     const name = (err as { name?: string })?.name;
     if (name === 'NotFound' || name === 'NoSuchKey') return null;
     throw err;
   }
+}
+
+/**
+ * Copy a staged link upload (`staging/…`) to its final key, then delete the staged object.
+ * S3: CopyObject pinned to the HEAD's ETag (CopySourceIfMatch), so bytes rewritten after the
+ * check fail the copy (a 412, surfaced as "attach it again"); local: a file copy. The staged
+ * delete is best effort: the `staging/` lifecycle rule expires it.
+ */
+async function promoteStagedUpload(
+  stagedKey: string,
+  finalKey: string,
+  etag: string | undefined,
+): Promise<void> {
+  try {
+    if (stagedKey.startsWith('local/')) {
+      if (!isLocalUploadsMode()) throw new HttpError(400, 'upload not found — please try again');
+      const target = localUploadPathForKey(finalKey);
+      await mkdir(path.dirname(target), { recursive: true });
+      await copyFile(localUploadPathForKey(stagedKey), target);
+    } else {
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: UPLOADS_BUCKET,
+          Key: finalKey,
+          CopySource: `${UPLOADS_BUCKET}/${stagedKey}`,
+          ...(etag ? { CopySourceIfMatch: etag } : {}),
+        }),
+      );
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    const name = (err as { name?: string })?.name;
+    const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (
+      name === 'PreconditionFailed' ||
+      status === 412 ||
+      name === 'NoSuchKey' ||
+      code === 'ENOENT'
+    )
+      throw new HttpError(400, 'your upload changed or vanished — please attach it again');
+    throw err;
+  }
+  await deleteUploadedObject(stagedKey, 'doc-request');
 }
 
 app.get('/doc-request-link/:token', async (c) => {
@@ -11398,7 +11448,8 @@ app.post('/doc-request-link/:token/upload-url', async (c) => {
   // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" POST at this
   // server's own /local-uploads sink (same branch as the register flow).
   if (isLocalUploadsMode()) {
-    const localKey = `local/${tenant}/${request.clubId}/${name}`;
+    // Staged like the S3 key below: complete copies it to its final key.
+    const localKey = `local/${DOC_REQUEST_STAGING_PREFIX}${tenant}/${request.clubId}/${name}`;
     const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
     return c.json({
       objectKey: localKey,
@@ -11406,7 +11457,9 @@ app.post('/doc-request-link/:token/upload-url', async (c) => {
       post: { url, fields: { 'Content-Type': ct } },
     });
   }
-  const objectKey = `${tenant}/${request.clubId}/${name}`;
+  // A public upload lands under `staging/` (expired after 2 days by the bucket lifecycle rule)
+  // and is copied to its final key only on complete.
+  const objectKey = `${DOC_REQUEST_STAGING_PREFIX}${tenant}/${request.clubId}/${name}`;
   const post = await createPresignedPost(s3, {
     Bucket: UPLOADS_BUCKET,
     Key: objectKey,
@@ -11427,6 +11480,7 @@ app.post('/doc-request-link/:token/complete', async (c) => {
     {
       repo,
       headObject: headUploadedObject,
+      promoteObject: promoteStagedUpload,
       deleteObject: (objectKey) => deleteUploadedObject(objectKey, 'doc-request'),
       now,
       isVersionConflict: (err) => err instanceof VersionConflictError,
