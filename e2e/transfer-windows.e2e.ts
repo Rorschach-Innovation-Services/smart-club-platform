@@ -16,6 +16,7 @@ import {
   seedRegistrationClearance,
   signInAsRep,
   signInAsAdmin,
+  stageRegIdDoc,
   uniqueIdNumber,
 } from './helpers';
 
@@ -112,6 +113,8 @@ const queuedName = `WindowQueued-${RUN}`;
 // rep later tries to request.
 const repName = `WindowRep-${RUN}`;
 let repIdNumber = '';
+// ID documents staged while open, one per closed-window submit (each submit consumes its own).
+const closedSubmitKeys: string[] = [];
 
 test('while unrestricted, a transfer clearance is seeded and a player is added', async ({
   request,
@@ -125,6 +128,15 @@ test('while unrestricted, a transfer clearance is seeded and a player is added',
   expect(clr.status).toBe('pending');
   expect((await getPlayerByName(request, TO.id, queuedName))?.status).toBe('clearance-pending');
   repIdNumber = (await createActivePlayer(request, FROM.id, { name: repName })).idNumber;
+  // Two ID documents uploaded now, while the window is open — a person who opened the form
+  // before registration closed. Once it is closed the upload route refuses too (asserted later),
+  // and the submit checks the upload before the closed-window refusal, so the closed-window
+  // submits below need an upload that already exists.
+  const token = await mintRegLink(request, TO.id);
+  closedSubmitKeys.push(
+    await stageRegIdDoc(request, TO.id, token),
+    await stageRegIdDoc(request, TO.id, token),
+  );
 });
 
 test('the operator saves a future window, which closes registration today', async ({
@@ -175,6 +187,7 @@ test('the public registration page is closed and nothing can be submitted or rec
   const fresh = await registerViaApi(request, TO.id, token, {
     name: freshName,
     idNumber: uniqueIdNumber(),
+    idDocObjectKey: closedSubmitKeys.shift(),
   });
   expect(fresh.status(), await fresh.text()).toBe(409);
   expect(await fresh.json()).toMatchObject({
@@ -189,6 +202,7 @@ test('the public registration page is closed and nothing can be submitted or rec
     name: moverName,
     idNumber: uniqueIdNumber(),
     lastClubId: FROM.id,
+    idDocObjectKey: closedSubmitKeys.shift(),
   });
   expect(mover.status(), await mover.text()).toBe(409);
   expect(await mover.json()).toMatchObject({ error: CLOSED_MSG, transferWindow: { closed: true } });

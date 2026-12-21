@@ -12,6 +12,8 @@ import {
   mintRegLink,
   signInAsRep,
   DDB_ENDPOINT,
+  E2E_ID_PNG,
+  stageRegIdDoc,
 } from './helpers';
 
 /**
@@ -110,8 +112,16 @@ async function openPlayers(page: Page): Promise<void> {
   await dismissOnboarding(page);
 }
 
-/** A public sa-id registration body (local/ ID-doc key: the route skips the S3 ownership check). */
-const publicBody = (p: { first: string; last: string; id: string }) => ({
+/**
+ * A public sa-id registration body. Its ID document is staged through the real upload first
+ * (stageRegIdDoc) — the submit refuses any other key — so the request reaches the identity checks.
+ * One staged upload per body: the submit consumes it.
+ */
+const publicBody = async (
+  request: APIRequestContext,
+  token: string,
+  p: { first: string; last: string; id: string },
+) => ({
   firstName: p.first,
   lastName: p.last,
   idType: 'sa-id',
@@ -124,8 +134,8 @@ const publicBody = (p: { first: string; last: string; id: string }) => ({
   district: 'Durban Central',
   lastClub: '—',
   idDocMeta: {
-    objectKey: `local/${TENANT}/legacy-guard-${RUN}-${p.last}.png`,
-    size: 100,
+    objectKey: await stageRegIdDoc(request, PUBLIC_LINK, token),
+    size: E2E_ID_PNG.length,
     contentType: 'image/png',
   },
 });
@@ -148,7 +158,7 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
     {
       headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
-      data: publicBody(PUBLIC),
+      data: await publicBody(request, token, PUBLIC),
     },
   );
   expect(legacyRes.status()).toBe(409);
@@ -156,12 +166,18 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   const dup = { first: 'Dup', last: `Plain${tag}`, id: rsaId() };
   const first = await request.post(
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
-    { headers: { 'content-type': 'application/json', 'x-tenant': TENANT }, data: publicBody(dup) },
+    {
+      headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
+      data: await publicBody(request, token, dup),
+    },
   );
   expect(first.status(), await first.text()).toBe(201);
   const again = await request.post(
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
-    { headers: { 'content-type': 'application/json', 'x-tenant': TENANT }, data: publicBody(dup) },
+    {
+      headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
+      data: await publicBody(request, token, dup),
+    },
   );
   expect(again.status()).toBe(409);
   expect(legacyBody, 'legacy-key 409 is byte-identical to the generic duplicate 409').toBe(
@@ -170,13 +186,13 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   expect(legacyBody).not.toContain(await getClubName(request, LEGACY_AT));
 
   // Browser: the person fills the real form. Nothing is stubbed: the ID document goes through
-  // the real local-mode presign and is PUT to the stack's /local-uploads sink, then the
-  // registration POST runs for real.
+  // the real local-mode presign and is POSTed (multipart, like an S3 presigned POST) to the
+  // stack's /local-uploads sink, then the registration POST runs for real.
   const presigned = page.waitForResponse(
     (r) => /\/register\/[^/]+\/id-doc\/upload-url/.test(r.url()) && r.request().method() === 'POST',
   );
   const uploaded = page.waitForResponse(
-    (r) => r.url().includes('/local-uploads/local/') && r.request().method() === 'PUT',
+    (r) => r.url().includes('/local-uploads/local/') && r.request().method() === 'POST',
   );
 
   await page.goto(`/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`);
@@ -201,14 +217,14 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
 
   const presign = await presigned;
   expect(presign.status(), await presign.text()).toBe(200);
-  const { uploadUrl, objectKey } = (await presign.json()) as {
-    uploadUrl: string;
+  const { post, objectKey } = (await presign.json()) as {
+    post: { url: string; fields: Record<string, string> };
     objectKey: string;
   };
-  expect(objectKey).toMatch(new RegExp(`^local/${TENANT}/[^/]+/reg-[0-9a-f-]+-id\\.pdf$`));
-  expect(uploadUrl).toContain(`/local-uploads/${objectKey}`);
-  const put = await uploaded;
-  expect(put.ok(), `local upload PUT answered ${put.status()}`).toBe(true);
+  expect(objectKey).toMatch(new RegExp(`^local/staging/${TENANT}/[^/]+/reg-[0-9a-f-]+-id\\.pdf$`));
+  expect(post.url).toContain(`/local-uploads/${objectKey}`);
+  const upload = await uploaded;
+  expect(upload.ok(), `local upload POST answered ${upload.status()}`).toBe(true);
 
   await expect(
     page.getByText('This person is already registered, or a transfer is already in progress.'),
