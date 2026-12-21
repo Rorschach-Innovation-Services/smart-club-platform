@@ -273,7 +273,12 @@ describe('RegisterPlayerForm', () => {
     fireEvent.change(getByLabelText('ID document'), { target: { files: [file] } });
     fireEvent.click(getByRole('button', { name: /register player/i }));
     await waitFor(() => expect(onDone).toHaveBeenCalled());
-    expect(getPlayerIdDocUploadUrl).toHaveBeenCalledWith('alpha', 'nk-sipho', 'application/pdf');
+    expect(getPlayerIdDocUploadUrl).toHaveBeenCalledWith(
+      'alpha',
+      'nk-sipho',
+      'application/pdf',
+      file.size,
+    );
     expect(uploadToPresigned).toHaveBeenCalledWith('https://s3/put', file, 'application/pdf');
     expect(markPlayerIdDoc).toHaveBeenCalledWith('alpha', 'nk-sipho', {
       objectKey: 'k/obj.pdf',

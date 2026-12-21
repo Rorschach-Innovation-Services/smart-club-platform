@@ -1452,6 +1452,7 @@ describe('compliance doc view-url + replace', () => {
       headers: headers(ADMIN),
       body: JSON.stringify({
         contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: 2048,
       }),
     });
     assert.equal(docx.status, 200);
@@ -1468,16 +1469,25 @@ describe('compliance doc view-url + replace', () => {
     const bogus = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
-      body: JSON.stringify({ contentType: 'application/zip' }),
+      body: JSON.stringify({ contentType: 'application/zip', size: 2048 }),
     });
     assert.equal(bogus.status, 400);
 
+    // No body at all: the size is required now (it is signed as the Content-Length).
     const noBody = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
     });
-    assert.equal(noBody.status, 200);
-    const noBodyRes = (await noBody.json()) as { objectKey: string; contentType: string };
+    assert.equal(noBody.status, 400);
+    assert.equal(((await noBody.json()) as { code?: string }).code, 'UPLOAD_SIZE_REQUIRED');
+
+    const noType = await app.request('/clubs/docclub/docs/agm/upload-url', {
+      method: 'POST',
+      headers: headers(ADMIN),
+      body: JSON.stringify({ size: 2048 }),
+    });
+    assert.equal(noType.status, 200);
+    const noBodyRes = (await noType.json()) as { objectKey: string; contentType: string };
     assert.ok(noBodyRes.objectKey.endsWith('.pdf'), 'missing type falls back to pdf');
     assert.equal(noBodyRes.contentType, 'application/pdf');
   });
