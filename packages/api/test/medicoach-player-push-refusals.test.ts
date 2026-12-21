@@ -606,3 +606,32 @@ describe('§11.2 own-row: an admin-marked person goes out v2-only for every op',
     assert.equal(w.markStore.size, 0);
   });
 });
+
+describe('§11.2 release: a row the admin released from an alias refusal goes out dual-write', () => {
+  const ack = (c: string): PlayerSyncRefV2Ack => ({
+    naturalKey: nk(c),
+    syncRefV2Key: v2Key(c),
+    ackedAt: '2026-12-19T00:00:00.000Z',
+  });
+
+  test('resendDualWrite beats an acknowledgement on a v2-only tenant, and a mark', async () => {
+    const mark: PlayerSyncV2OnlyMark = {
+      naturalKey: nk('b'),
+      syncRefV2Key: v2Key('b'),
+      by: 'admin@test',
+      at: '2026-12-21T10:00:00.000Z',
+    };
+    const w = world(
+      [row('a', { resendDualWrite: true }), row('b', { resendDualWrite: true }), remove('c')],
+      [ack('a'), ack('c')],
+      [mark],
+    );
+    const summary = await w.flush(all('removed'), { syncRefV2Only: true });
+    const sent = new Map(w.requests.flat().map((e) => [e.ref, e]));
+    for (const c of ['a', 'b']) assert.equal(sent.get(v1Ref(c))?.refV2, v2Ref(c), c);
+    // Without the stamp the acknowledged person goes v2-only, as before.
+    assert.ok(sent.get(v2Ref('c')));
+    assert.equal('refV2' in sent.get(v2Ref('c'))!, false);
+    assert.equal(summary.counts.v2OnlyByAdmin, undefined);
+  });
+});

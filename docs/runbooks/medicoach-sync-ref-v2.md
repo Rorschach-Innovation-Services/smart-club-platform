@@ -141,19 +141,25 @@ that text in the own-row case only.
 - **`conflict`**: the v2 ref is the alias of ANOTHER person. A v2-only send would reach that
   person, so the page has no send button and the route refuses with 409. Hand it to a Medicoach
   operator (`repoint-smartclub-ref-alias.ts`, above). Only after they confirm the fix, press
-  **Retry once fixed**: the row is resent in dual-write form.
+  **Retry once fixed**: the latest change is resent in dual-write form.
 - **`ref-not-v1`**: the entry's form was wrong (`ref` was itself a v2 ref next to `refV2`). Smart
-  Club never sends that form, so treat it as a Smart Club bug. Never resent: **Retry once fixed**
-  skips it, as it skips own-row rows, and there is no button to release it. Once the fix is
-  deployed, a developer releases the row (`repo.retryPendingPlayerSync`); the next sync sends it.
+  Club never sends that form, so treat it as a Smart Club bug. The row is held until the fix is
+  deployed; then press **Retry once fixed**: the latest change is resent in dual-write form (the
+  v1 ref as `ref`, `refV2`), the correct form.
+
+**Retry once fixed** skips own-row rows only. Every other row it releases from an alias refusal is
+stamped `resendDualWrite`: its next send is dual-write even for an acknowledged person on a v2-only
+tenant (never v2-only, which would go through the alias just repointed or never written). The
+stamp stays through a newer change and is cleared when the row parks again or the send succeeds.
 
 A new change to a person parked `ref-alias-refused`, of any reason, never releases the row (it
 would only be refused again, or, for a conflict, sent before Medicoach's fix). The row stays
 parked, takes the newer change's `changedAt` and records `changedWhileParkedAt`; the page shows
 "A newer change is waiting". An erase (POPIA) is recorded the same way: the tombstone keeps the
 park, and goes out when the admin releases the row (Send with v2 ref only for own-row; Retry once
-Medicoach has fixed a conflict). A re-registration over a held erase keeps the erase first. The
-admin's release sends the latest state, then clears `changedWhileParkedAt`.
+Medicoach has fixed a conflict, or once Smart Club has fixed a ref-not-v1). A re-registration
+over a held erase keeps the erase first. The admin's release sends the latest state, then clears
+`changedWhileParkedAt`.
 
 Nothing marks a person by itself: the mark is written only by the admin route.
 

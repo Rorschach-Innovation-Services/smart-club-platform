@@ -1591,7 +1591,7 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
     await cleanup();
   });
 
-  test('Retry never resends own-row or ref-not-v1; it resends a conflict once medicoach fixed it', async () => {
+  test('Retry releases everything but own-row: conflict, bare and ref-not-v1, dual-write', async () => {
     const own = await refused(OWN_ROW);
     const notV1 = await refused(NOT_V1);
     const conflict = await refused(CONFLICT);
@@ -1599,18 +1599,63 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
       'REF_ALIAS_REFUSED: refV2 is already the alias of another ref; not applied',
     );
     const retry = await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
-    assert.deepEqual(await retry.json(), { requeued: 2 });
-    assert.equal((await rowOf(own.naturalKey))?.parked, true);
-    assert.equal((await rowOf(notV1.naturalKey))?.parked, true);
-    assert.equal((await rowOf(conflict.naturalKey))?.parked, undefined);
-    assert.equal((await rowOf(bare.naturalKey))?.parked, undefined);
-    // The resend is dual-write (contract §11.2: after the repoint, resend in dual-write form).
+    assert.deepEqual(await retry.json(), { requeued: 3 });
+    assert.equal((await rowOf(own.naturalKey))?.parked, true, 'own-row has its own action');
+    for (const p of [notV1, conflict, bare]) {
+      const row = await rowOf(p.naturalKey);
+      assert.deepEqual([row?.parked, row?.resendDualWrite], [undefined, true]);
+    }
+    assert.equal((await rowOf(own.naturalKey))?.resendDualWrite, undefined);
+    // Each goes out dual-write: the v1 ref as `ref`, the v2 ref as `refV2`.
     pushes.length = 0;
     answer = () => ({ status: 'updated' });
     await flush({ pepper: PEPPER });
-    const sent = pushes.flatMap((x) => x.players);
-    assert.equal(sent.length, 2);
-    for (const e of sent) assert.ok(e.refV2, 'dual-write');
+    const sent = new Map(pushes.flatMap((x) => x.players).map((e) => [e.ref, e]));
+    assert.equal(sent.size, 3);
+    for (const p of [notV1, conflict, bare])
+      assert.equal(sent.get(ref(p.naturalKey))?.refV2, v2Ref(p));
+    await cleanup();
+  });
+
+  test('ref-not-v1 after the Smart Club fix: Retry resends the latest change dual-write, even acknowledged on a v2-only tenant', async () => {
+    const p = await refused(NOT_V1);
+    // Held through a newer change.
+    await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+    assert.equal((await rowOf(p.naturalKey))?.parked, true);
+    // An acknowledgement under this key on a v2-only tenant would normally mean v2-only.
+    await repo.putPlayerSyncRefV2Ack(T, {
+      naturalKey: p.naturalKey,
+      syncRefV2Key: keyOf(p),
+      ackedAt: '2026-12-20T00:00:00.000Z',
+    });
+    await repo.putTenantConfig(
+      config(true, { features: { medicoachSync: true, syncRefV2Only: true } }),
+    );
+    await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    pushes.length = 0;
+    answer = () => ({ status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const e = pushes[0].players[0];
+    assert.deepEqual(
+      [e.ref, e.refV2, e.cell],
+      [ref(p.naturalKey), v2Ref(p), '0827654321'],
+      'dual-write with the v1 ref as ref',
+    );
+    assert.equal(await rowOf(p.naturalKey), null);
+    await cleanup();
+  });
+
+  test('refused again after the release: parked again, the dual-write stamp cleared', async () => {
+    const p = await refused(NOT_V1);
+    await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    assert.equal((await rowOf(p.naturalKey))?.resendDualWrite, true);
+    answer = (e) => (e.refV2 ? { status: 'error', message: NOT_V1 } : { status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const row = await rowOf(p.naturalKey);
+    assert.deepEqual(
+      [row?.parked, row?.parkedReason, row?.resendDualWrite],
+      [true, 'ref-alias-refused', undefined],
+    );
     await cleanup();
   });
 });

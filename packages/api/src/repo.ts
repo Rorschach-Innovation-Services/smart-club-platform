@@ -4354,7 +4354,7 @@ export async function parkPendingPlayerSync(
     'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
       (opts.error ? ', lastError = :e' : '') +
       (key ? ', refusedRefV2Key = :k' : '') +
-      ' REMOVE requeuedAt, changedWhileParkedAt' +
+      ' REMOVE requeuedAt, changedWhileParkedAt, resendDualWrite' +
       (key ? '' : ', refusedRefV2Key'),
     {
       ':t': true,
@@ -4380,15 +4380,27 @@ export async function clearPendingPlayerSyncEraseFirst(
  * Un-park and restart a row (the admin's Retry): it goes out on the next flush with the same
  * `changedAt` (medicoach never applied it). Returns false when there is no such row.
  */
-export async function retryPendingPlayerSync(tenant: string, naturalKey: string): Promise<boolean> {
+export async function retryPendingPlayerSync(
+  tenant: string,
+  naturalKey: string,
+  opts: { dualWrite?: boolean } = {},
+): Promise<boolean> {
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: pendingPlayerSyncKey(tenant, naturalKey),
-        UpdateExpression: `SET attempts = :zero, requeuedAt = :at REMOVE ${PLAYER_ROW_RESET}`,
+        // `dualWrite`: a row released from a §11.2 alias refusal goes out dual-write next.
+        UpdateExpression:
+          'SET attempts = :zero, requeuedAt = :at' +
+          (opts.dualWrite ? ', resendDualWrite = :t' : '') +
+          ` REMOVE ${PLAYER_ROW_RESET}`,
         ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: { ':zero': 0, ':at': new Date().toISOString() },
+        ExpressionAttributeValues: {
+          ':zero': 0,
+          ':at': new Date().toISOString(),
+          ...(opts.dualWrite ? { ':t': true } : {}),
+        },
       }),
     );
     return true;

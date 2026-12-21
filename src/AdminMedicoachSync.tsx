@@ -672,14 +672,16 @@ const ALIAS_REFUSED_TEXT: Record<api.MedicoachPlayerAliasRefused['reason'], stri
     'Medicoach. Nothing is sent for them until a Medicoach operator has fixed it; then use ' +
     'Retry once fixed.',
   'ref-not-v1':
-    'Needs a Medicoach operator: Medicoach refused the form of the reference sent. Nothing is ' +
-    'sent for them from here.',
+    'Needs a Medicoach operator: Medicoach refused the form of the reference Smart Club sent ' +
+    '(a Smart Club fault). Once Smart Club has fixed it, use Retry once fixed: their latest ' +
+    'change goes out in the correct form.',
 };
 
 /**
  * The players parked because medicoach refused their ref alias (contract §11.2), one per row.
  * Only `own-row` has a per-player action ("Send with v2 ref only", confirmed first). The others
- * need a medicoach operator; a `conflict` is resent by the bulk Retry once that operator fixed it.
+ * are released by the bulk Retry: a `conflict` once a medicoach operator fixed the alias, a
+ * `ref-not-v1` once the Smart Club fix is out; both then go out dual-write.
  */
 function AliasRefusedList({
   busy,
@@ -893,9 +895,10 @@ function PlayersPanel({
             </Btn>
           </div>
           <p className="mcs-note">
-            Retry once fixed resends players whose sync key was refused, and players whose ID
-            reference a Medicoach operator has fixed. Use it for those only after Medicoach confirms
-            the fix. It never resends a player who has the Send with v2 ref only button.
+            Retry once fixed resends players whose sync key was refused, players whose ID
+            reference a Medicoach operator has fixed, and players refused for the form of the
+            reference once Smart Club has fixed it. Use it only after the fix is confirmed. It never resends a
+            player who has the Send with v2 ref only button.
           </p>
         </div>
       )}

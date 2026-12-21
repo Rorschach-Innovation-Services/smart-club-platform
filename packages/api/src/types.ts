@@ -2078,6 +2078,12 @@ export interface PendingPlayerSync {
    * admin releases the row). Cleared on release or a new park.
    */
   changedWhileParkedAt?: string;
+  /**
+   * Released by the admin's Retry from a §11.2 alias refusal (a conflict after medicoach's
+   * repoint, a ref-not-v1 after the Smart Club fix): the next send is dual-write (`ref` = v1,
+   * `refV2`), never v2-only. Kept through a newer change; cleared when the row parks again.
+   */
+  resendDualWrite?: boolean;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */

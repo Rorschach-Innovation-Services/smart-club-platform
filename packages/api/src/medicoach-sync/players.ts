@@ -694,10 +694,11 @@ export async function flushPlayerOutbox(
         continue;
       }
     }
-    const v2 = applyV2OnlyMark(
-      entryRefV2(snap, row, pepper, acks, v2Only),
-      marks.get(row.naturalKey),
-    );
+    const computed = entryRefV2(snap, row, pepper, acks, v2Only);
+    // Released by the admin's Retry from a §11.2 alias refusal: dual-write, never v2-only.
+    const v2 = row.resendDualWrite
+      ? { key: computed.key, v2Only: false, byAdmin: false }
+      : applyV2OnlyMark(computed, marks.get(row.naturalKey));
     if (pepper && !v2.key) v2Missing++;
     const entry = buildPlayerEntry(tenant, row, intent, v2);
     const check = PlayerPushEntrySchema.safeParse(entry);

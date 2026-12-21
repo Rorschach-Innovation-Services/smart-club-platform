@@ -6702,20 +6702,18 @@ app.post('/integrations/medicoach/players/retry', async (c) => {
   let requeued = 0;
   for (const r of await repo.listPendingPlayerSync(tenant)) {
     // A §11.2 alias refusal: own-row has its own admin action (send with the v2 ref only; a
-    // dual-write resend is only refused again) and ref-not-v1 is never resent unchanged. A
-    // conflict (or a refusal with no known reason) is resent, dual-write, once a medicoach
-    // operator has repointed or deleted the alias: that is this Retry.
-    if (
-      r.parked &&
-      r.parkedReason === 'ref-alias-refused' &&
-      (refAliasRefusedReason(r.lastError) ?? 'conflict') !== 'conflict'
-    )
-      continue;
+    // dual-write resend is only refused again), so Retry skips it. A conflict (or a refusal with
+    // no known reason), once a medicoach operator repointed or deleted the alias, and a
+    // ref-not-v1, once the Smart Club fix is out, are released by this Retry and resent in
+    // dual-write form (the v1 ref as `ref`, `refV2`), whatever the acknowledgement says.
+    const aliasHeld = r.parked === true && r.parkedReason === 'ref-alias-refused';
+    if (aliasHeld && refAliasRefusedReason(r.lastError) === 'own-row') continue;
     const stuck = !r.parked && r.attempts >= STUCK_ATTEMPTS;
     if (scope === 'parked' && !r.parked) continue;
     if (scope === 'stuck' && !stuck) continue;
     if (scope === 'all' && !r.parked && !stuck) continue;
-    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey)) requeued++;
+    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey, { dualWrite: aliasHeld }))
+      requeued++;
   }
   // Counts only: which people were re-queued is not named (bulk, operational).
   auditSet({ counts: { requeued } });
@@ -6725,8 +6723,8 @@ app.post('/integrations/medicoach/players/retry', async (c) => {
 /**
  * The people whose ref alias medicoach refused (contract §11.2), one row each, for the admin
  * page: `own-row` may be sent with the v2 ref only (POST …/send-v2-only); `conflict` (and a
- * refusal with no known reason) needs a medicoach operator first, then the bulk Retry resends it
- * dual-write; `ref-not-v1` is never resent unchanged. Personal data (names): admins only, like
+ * refusal with no known reason) needs a medicoach operator first, and `ref-not-v1` a Smart Club
+ * fix; then the bulk Retry resends either, dual-write. Personal data (names): admins only, like
  * the rest of /integrations. The natural key is the person's handle for the action, as on the
  * review routes.
  */
