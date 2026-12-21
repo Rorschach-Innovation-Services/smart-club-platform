@@ -19,6 +19,7 @@
  * PII: the natural key never leaves the server (not in links, S3 keys, logs or responses); the
  * public page gets the first name and branding only. Stored send results drop addresses.
  */
+import { randomUUID } from 'node:crypto';
 import {
   linkKeyring,
   verifyingKeyring,
@@ -296,11 +297,18 @@ export function docRequestObjectKeyOk(tenant: string, clubId: string, objectKey:
   return false;
 }
 
-/** The final key of a staged link upload: the same name without the `staging/` segment. */
-export const docRequestFinalKey = (stagedKey: string): string =>
-  stagedKey.startsWith(`local/${DOC_REQUEST_STAGING_PREFIX}`)
-    ? `local/${stagedKey.slice(`local/${DOC_REQUEST_STAGING_PREFIX}`.length)}`
-    : stagedKey.slice(DOC_REQUEST_STAGING_PREFIX.length);
+/**
+ * A NEW final key for one complete of a staged link upload:
+ * `<tenant>/<clubId>/player-id-<fresh uuid>.<ext>` (keeping a `local/` marker). Never derived
+ * from the staged name: two completes of one upload both hold its claim, and sharing a final
+ * object would let the refused one delete the document the player's row names. Call only with
+ * a key docRequestObjectKeyOk accepts.
+ */
+export function docRequestFinalKey(stagedKey: string): string {
+  const local = stagedKey.startsWith('local/') ? 'local/' : '';
+  const key = stagedKey.slice(local.length + DOC_REQUEST_STAGING_PREFIX.length);
+  return `${local}${key.slice(0, key.lastIndexOf('/'))}/player-id-${randomUUID()}${key.slice(key.lastIndexOf('.'))}`;
+}
 
 const alreadyCompleted = () =>
   new HttpError(409, 'a document was already uploaded for this request', {

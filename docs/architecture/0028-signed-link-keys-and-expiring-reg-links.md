@@ -119,7 +119,8 @@ link_expired` (`reason: 'retired'`), counted as `RegLinkRetired` / `SignupLinkRe
   presign key is `staging/<tenant>/<clubId>/player-id-<uuid>.<ext>`. `complete` accepts only that
   shape. It HEADs the object and claims the request row for that key with a conditional write.
   It then copies the object to the final key (`<tenant>/<clubId>/…`, pinned to the HEAD's ETag),
-  deletes the staged copy and records the final key. A second complete is refused with
+  deletes the staged copy and records the final key. The final uuid is fresh for every complete,
+  so two completes of one upload never share an object. A second complete is refused with
   `409 { code: 'DOC_REQUEST_ALREADY_COMPLETED', kind: 'completed' }` and its upload is deleted:
   a double tap, a second device or a replay. The first document is kept. A retry of the same key
   keeps the claim. A claim older than 2 minutes (a complete that died) can be taken over. Any

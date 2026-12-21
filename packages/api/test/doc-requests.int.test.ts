@@ -664,8 +664,8 @@ describe('public link', () => {
       assert.equal(done.status, 200, await done.text());
       const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
       // Promoted out of staging/: the final key is recorded, the staged file is gone.
-      const finalKey = grant.objectKey.replace('local/staging/', 'local/');
-      assert.equal(row?.idDocMeta?.objectKey, finalKey);
+      const finalKey = row?.idDocMeta?.objectKey ?? '';
+      assert.match(finalKey, /^local\/docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
       assert.equal(row?.idDocMeta?.size, 4321, 'the stored size, never a claimed one');
       const onDisk = (k: string) => path.join(dir, k.slice('local/'.length));
       await assert.doesNotReject(stat(onDisk(finalKey)));
@@ -742,7 +742,8 @@ describe('completion', () => {
       found,
       newKey,
     );
-    const finalKey = newKey.replace('staging/', '');
+    const finalKey = log[0].split('->')[1];
+    assert.match(finalKey, /^docreq\/alpha\/player-id-[0-9a-f-]{36}\.png$/);
     assert.deepEqual(log, [
       `promote:${newKey}->${finalKey}`,
       'write',
@@ -797,6 +798,7 @@ describe('completion', () => {
     });
     const found2 = await linked(q, 'idem-c3-00001');
     const del2: string[] = [];
+    const promoted: string[] = [];
     const key3 = key.replace(/2/g, '3');
     await assert.rejects(
       dr.completeDocRequestUpload(
@@ -807,6 +809,9 @@ describe('completion', () => {
             updatePlayer: async () => {
               throw new repo.VersionConflictError();
             },
+          },
+          promoteObject: async (_from: string, to: string) => {
+            promoted.push(to);
           },
           deleteObject: async (k) => {
             del2.push(k);
@@ -819,7 +824,8 @@ describe('completion', () => {
     );
     // The kept document is never touched; only the unused promoted copy is removed, and the
     // claim is released so the player can try again at once.
-    assert.deepEqual(del2, [key3.replace('staging/', '')]);
+    assert.equal(promoted.length, 1);
+    assert.deepEqual(del2, promoted);
     const req2 = await repo.getDocRequest(TENANT, q.naturalKey, 'idDoc');
     assert.equal(req2?.status, 'pending');
     assert.equal(req2?.uploadClaimKey, undefined);
@@ -837,13 +843,16 @@ describe('completion', () => {
       },
     });
     const deletes: string[] = [];
+    const promoted: string[] = [];
     const key = `staging/docreq/alpha/player-id-${'4'.repeat(8)}-4444-4444-4444-${'4'.repeat(12)}.png`;
     await assert.rejects(
       dr.completeDocRequestUpload(
         {
           repo,
           headObject: okHead,
-          promoteObject: async () => {},
+          promoteObject: async (_from, to) => {
+            promoted.push(to);
+          },
           deleteObject: async (k) => {
             deletes.push(k);
           },
@@ -856,11 +865,8 @@ describe('completion', () => {
       (err: { status?: number; details?: { kind?: string } }) =>
         err.status === 409 && err.details?.kind === 'on_file',
     );
-    assert.deepEqual(
-      deletes,
-      [key.replace('staging/', '')],
-      'only the new (unused) promoted copy is removed',
-    );
+    assert.equal(promoted.length, 1);
+    assert.deepEqual(deletes, promoted, 'only the new (unused) promoted copy is removed');
     const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
     assert.equal(row?.idDocMeta?.objectKey, 'docreq/alpha/player-id-console.png');
     assert.equal((await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc'))?.status, 'completed');
@@ -929,14 +935,15 @@ describe('completion', () => {
     const p = mkPlayer('alpha', { email: 'w1@example.com' });
     const found = await linked(p, 'idem-w1-00001');
     const deletes: string[] = [];
-    await dr.completeDocRequestUpload(trackingDeps(deletes), found, uuidKey('a'));
+    const promotes: string[] = [];
+    await dr.completeDocRequestUpload(trackingDeps(deletes, promotes), found, uuidKey('a'));
     // The same (stale) link context, as a second tab would still hold it.
     await assert.rejects(
       dr.completeDocRequestUpload(trackingDeps(deletes), found, uuidKey('b')),
       isAlreadyCompleted,
     );
     const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
-    assert.equal(row?.idDocMeta?.objectKey, uuidKey('a').replace('staging/', ''));
+    assert.deepEqual(promotes, [`${uuidKey('a')}->${row?.idDocMeta?.objectKey}`]);
     assert.deepEqual(deletes, [uuidKey('b')], 'only the refused upload is deleted');
     // Through the route the request now reads completed; a reload refuses with the same code.
     const res = await app.request(`/doc-request-link/${await tokenFor(p)}/complete`, {
@@ -967,10 +974,28 @@ describe('completion', () => {
     const winner = results[0].status === 'fulfilled' ? uuidKey('d') : uuidKey('e');
     const loser = winner === uuidKey('d') ? uuidKey('e') : uuidKey('d');
     const row = await repo.getPlayer(TENANT, 'alpha', p.naturalKey);
-    assert.equal(row?.idDocMeta?.objectKey, winner.replace('staging/', ''));
-    assert.deepEqual(promotes, [`${winner}->${winner.replace('staging/', '')}`], 'one promote');
+    assert.deepEqual(promotes, [`${winner}->${row?.idDocMeta?.objectKey}`], 'one promote');
     assert.deepEqual(deletes, [loser]);
     assert.equal((await repo.getDocRequest(TENANT, p.naturalKey, 'idDoc'))?.status, 'completed');
+  });
+
+  test('two concurrent completes of ONE upload never delete the recorded document', async () => {
+    const p = mkPlayer('alpha', { email: 'w7@example.com' });
+    const found = await linked(p, 'idem-w7-00001');
+    const deletes: string[] = [];
+    const promotes: string[] = [];
+    // The same key keeps its claim, so both get as far as their own promoted copy.
+    const results = await Promise.allSettled([
+      dr.completeDocRequestUpload(trackingDeps(deletes, promotes), found, uuidKey('6')),
+      dr.completeDocRequestUpload(trackingDeps(deletes, promotes), found, uuidKey('6')),
+    ]);
+    assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+    assert.equal(promotes.length, 2);
+    const key = (await repo.getPlayer(TENANT, 'alpha', p.naturalKey))?.idDocMeta?.objectKey;
+    assert.ok(key);
+    assert.ok(promotes.includes(`${uuidKey('6')}->${key}`));
+    assert.ok(!deletes.includes(key), 'the document the row names is never deleted');
+    assert.equal(deletes.length, 1, 'only the refused copy is deleted');
   });
 
   test('a live claim by another upload refuses; the same key retries; a stale claim is taken over', async () => {
@@ -1018,9 +1043,10 @@ describe('completion', () => {
       }),
       true,
     );
-    await dr.completeDocRequestUpload(trackingDeps([]), foundR, uuidKey('4'));
+    const promotesR: string[] = [];
+    await dr.completeDocRequestUpload(trackingDeps([], promotesR), foundR, uuidKey('4'));
     const rowR = await repo.getPlayer(TENANT, 'alpha', r.naturalKey);
-    assert.equal(rowR?.idDocMeta?.objectKey, uuidKey('4').replace('staging/', ''));
+    assert.deepEqual(promotesR, [`${uuidKey('4')}->${rowR?.idDocMeta?.objectKey}`]);
   });
 
   test('a failed promote releases the claim and writes nothing', async () => {
