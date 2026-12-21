@@ -4538,6 +4538,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const clr = (await repo.listClearancesForSource('dolphins', 'rc-a')).find(
       (x) => x.idNumber === 'RC9001',
     )!;
+    // The submit promoted the upload to a key of its own; the row is where that key lives.
+    const sourceDocKey = (await repo.listPlayers('dolphins', 'rc-a')).find(
+      (p) => p.idNumber === 'RC9001',
+    )?.idDocMeta?.objectKey;
     const res = await app.request(`/clubs/rc-a/clearances/${clr.id}`, {
       method: 'PATCH',
       headers: headers(REP_RCA),
@@ -4552,10 +4556,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const dest = (await repo.listPlayers('dolphins', 'rc-b')).find((p) => p.idNumber === 'RC9001');
     assert.equal(dest?.status, 'active');
     assert.equal(dest?.cell, '0830000002', 'activated row is the registration, not a copy');
+    assert.ok(sourceDocKey);
     assert.equal(
       dest?.previousIdDocMeta?.objectKey,
-      // The submit stores the promoted key (the staged one without `staging/`).
-      keyA.replace('staging/', ''),
+      sourceDocKey,
       'source club’s vetted ID doc carried over as evidence',
     );
     const source = (await repo.listPlayers('dolphins', 'rc-a')).find(

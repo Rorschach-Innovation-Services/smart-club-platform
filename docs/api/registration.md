@@ -127,7 +127,8 @@ sent: a missing object is a 400 ("upload not found"), and an empty, oversized or
 object is deleted and refused with a 400. Just before the write, the staged object is **copied
 to its final key** `<tenant>/<clubId>/reg-<uuid>-id.<ext>` (CopyObject pinned to the HEAD's
 ETag, so bytes rewritten after the check fail the copy with a 400 "attach it again") and the
-staged object is deleted; the stored `idDocMeta.objectKey` is the final key. A registration the
+staged object is deleted; the stored `idDocMeta.objectKey` is the final key. Its uuid is new
+for every submit, so a double tap can never delete the document the registered row names. A registration the
 write refuses (409 duplicate, window closed, club gone) deletes the promoted copy. Two
 link-only fields:
 

@@ -547,15 +547,19 @@ export function isPublicRegUploadKey(tenant: string, clubId: string, objectKey: 
 }
 
 /**
- * The final key a staged registration upload is copied to on submit:
- * `<tenant>/<clubId>/reg-<uuid>-id.<ext>` (keeping a `local/` marker). Only defined for a key
- * isPublicRegUploadKey accepts; throws otherwise so a caller can never promote a foreign key.
+ * A NEW final key for one submit of a staged registration upload:
+ * `<tenant>/<clubId>/reg-<fresh uuid>-id.<ext>` (keeping a `local/` marker). Never derived from
+ * the staged name: two submits of one upload (a double tap) must not share a final object, or
+ * the one refused as a duplicate deletes the document the registered player's row names. Only
+ * for a key isPublicRegUploadKey accepts; throws otherwise so a caller can never promote a
+ * foreign key.
  */
 export function publicRegFinalKey(tenant: string, clubId: string, stagingKey: string): string {
   if (!isPublicRegUploadKey(tenant, clubId, stagingKey))
     throw new Error('not a staged registration upload key');
   const { local, key } = splitLocal(stagingKey);
-  return `${local}${key.slice(PUBLIC_UPLOAD_STAGING_PREFIX.length)}`;
+  const ext = key.slice(key.lastIndexOf('.') + 1);
+  return `${local}${tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
 }
 
 /** Whether `objectKey` is a promoted (final) registration upload key for this link club. */
