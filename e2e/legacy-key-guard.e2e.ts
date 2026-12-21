@@ -243,7 +243,7 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   expect(await rowsNamed(request, LEGACY_AT, PUBLIC.last)).toHaveLength(1);
 });
 
-test('chair single register: the dialog names the club holding the legacy-key row', async ({
+test('chair single register: the refusal never names the club holding the legacy-key row', async ({
   page,
   request,
 }) => {
@@ -262,12 +262,12 @@ test('chair single register: the dialog names the club holding the legacy-key ro
   await dialog.getByRole('button', { name: /register player/i }).click();
 
   const alert = dialog.getByRole('alert');
+  // A chair must not learn which club holds an ID number (security plan Task 2.2): only an
+  // admin's refusal names the club.
   await expect(alert).toContainText(
-    `This ID is already registered at ${legacyClub} under an older record.`,
+    'This ID is already registered under an older record; ask the union office to resolve it.',
   );
-  await expect(alert).toContainText(
-    'Ask the union office to resolve the duplicate before registering this player.',
-  );
+  await expect(alert).not.toContainText(legacyClub);
   await expect(dialog).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('chair-single.png'), fullPage: true });
 
@@ -293,8 +293,10 @@ test('chair quick-add: the legacy-ID row errors, the clean row is registered', a
   const rowError = dialog.getByText(/under an older record — union office must resolve/);
   await expect(rowError).toBeVisible();
   await expect(
-    dialog.getByRole('note').filter({ hasText: 'Ask the union office to resolve the duplicate' }),
+    dialog.getByRole('note').filter({ hasText: 'ask the union office to resolve it' }),
   ).toHaveCount(1);
+  // A chair is never told which club holds the ID (security plan Task 2.2).
+  await expect(dialog).not.toContainText(await getClubName(request, LEGACY_AT));
   // Where the reason lands relative to what the chair can see without scrolling the grid.
   const errBox = await rowError.boundingBox();
   const vp = page.viewportSize();
@@ -365,12 +367,14 @@ test('roster upload: the review flags a legacy-ID row and leaves it out; the cle
 
   // UI1: /roster/parse consults the ID index, so the review already says what the commit would
   // refuse — the row is flagged (short form + the full reason as a note) and starts excluded.
-  expect(reviewNote).toMatch(new RegExp(`Already at ${legacyClub} under an older record`, 'i'));
+  expect(reviewNote).toMatch(/Already registered under an older record/i);
+  // A chair is never told which club holds the ID (security plan Task 2.2).
+  expect(reviewNote).not.toContain(legacyClub);
   expect(reviewNote).not.toMatch(/new registration/i);
   await expect(
     reviewRow
       .getByRole('note')
-      .filter({ hasText: 'Ask the union office to resolve the duplicate' }),
+      .filter({ hasText: 'ask the union office to resolve it' }),
   ).toBeVisible();
 
   await dialog.getByRole('button', { name: /Register 1 player\b/ }).click();
