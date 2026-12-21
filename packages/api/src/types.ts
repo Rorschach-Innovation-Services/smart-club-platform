@@ -2062,7 +2062,9 @@ export interface PendingPlayerSync {
    * - `sync-key-forbidden`: medicoach refused this union's sync key for this op (contract §10,
    *   `SYNC_KEY_SCOPE_FORBIDDEN` / `SYNC_KEY_TENANT_FORBIDDEN`);
    * - `ref-alias-refused`: medicoach refused the person's `refV2 → ref` alias (§11.2,
-   *   `REF_ALIAS_REFUSED`).
+   *   `REF_ALIAS_REFUSED`). A new change (an erase included) does NOT release it: only the
+   *   admin's Retry (a conflict, after medicoach's repoint) or "Send with v2 ref only"
+   *   (own-row) does; the change is recorded (`changedWhileParkedAt`).
    */
   parkedReason?: PlayerParkReason;
   /**
@@ -2070,6 +2072,12 @@ export interface PendingPlayerSync {
    * number, never logged), so the admin's "Send with v2 ref only" marks exactly that key.
    */
   refusedRefV2Key?: string;
+  /**
+   * `ref-alias-refused` only: a newer change to the person arrived while the row was held (a
+   * new change never releases it; `changedAt` moved to that change, which goes out once an
+   * admin releases the row). Cleared on release or a new park.
+   */
+  changedWhileParkedAt?: string;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */

@@ -1476,6 +1476,8 @@ export interface MedicoachPlayerAliasRefused {
   reason: 'own-row' | 'conflict' | 'ref-not-v1';
   canSendV2Only: boolean;
   parkedAt: string | null;
+  /** A newer change arrived while held; it goes out once released. Absent from older APIs. */
+  newerChangeWaiting?: boolean;
 }
 export type MedicoachPlayerResolution =
   | { action: 'link'; medicoachPlayerId: string }

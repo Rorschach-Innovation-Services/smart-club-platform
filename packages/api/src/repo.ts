@@ -4042,7 +4042,20 @@ export async function resetPendingSyncAttempts(
 
 /** Fields a fresh change clears from a row (a parked / failed / tombstoned row starts over). */
 const PLAYER_ROW_RESET =
-  'parked, parkedAt, parkedReason, refusedRefV2Key, missingTeamRefs, lastError, lastAttemptAt';
+  'parked, parkedAt, parkedReason, refusedRefV2Key, missingTeamRefs, lastError, lastAttemptAt, ' +
+  'changedWhileParkedAt';
+
+/**
+ * A row parked for a §11.2 alias refusal (`ref-alias-refused`): a new change never releases it.
+ * Only an admin does: the bulk Retry (a conflict, after medicoach's repoint script ran) or "Send
+ * with v2 ref only" (own-row). The newer change is recorded on the row and goes out then.
+ */
+const ALIAS_HELD = '(parked = :held AND parkedReason = :rar)';
+const ALIAS_HELD_VALUES = { ':held': true, ':rar': 'ref-alias-refused' };
+
+/** True when the stored row is parked for a §11.2 alias refusal (see {@link ALIAS_HELD}). */
+const isAliasHeld = (r: Record<string, unknown> | undefined) =>
+  r?.parked === true && r.parkedReason === 'ref-alias-refused';
 
 /**
  * Enqueue (or collapse onto) a person's outbox row: "this player changed at `changedAt`".
@@ -4078,9 +4091,14 @@ export async function putPendingPlayerSync(
         UpdateExpression:
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero, ` +
           `eraseFirst = :t${resolutionSet} REMOVE #op, ${PLAYER_ROW_RESET}${resolutionRemove}`,
-        ConditionExpression: '#op = :erase AND changedAt < :c',
+        ConditionExpression: `#op = :erase AND changedAt < :c AND NOT ${ALIAS_HELD}`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':t': true, ':erase': 'erase' },
+        ExpressionAttributeValues: {
+          ...values,
+          ...ALIAS_HELD_VALUES,
+          ':t': true,
+          ':erase': 'erase',
+        },
       }),
     );
     return;
@@ -4096,12 +4114,65 @@ export async function putPendingPlayerSync(
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero` +
           `${resolutionSet} REMOVE ${PLAYER_ROW_RESET}${resolutionRemove}`,
         ConditionExpression:
-          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR #op <> :erase))',
+          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR ' +
+          `#op <> :erase) AND NOT ${ALIAS_HELD})`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':erase': 'erase' },
+        ExpressionAttributeValues: { ...values, ...ALIAS_HELD_VALUES, ':erase': 'erase' },
+      }),
+    );
+    return;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+  // Neither applied: an equal / older change (a no-op), or a row held for a §11.2 alias refusal.
+  // One read tells them apart, so the extra cost falls on those rows only.
+  const held = (
+    await ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        ConsistentRead: true,
+        ProjectionExpression: 'parked, parkedReason, changedAt, #op',
+        ExpressionAttributeNames: { '#op': 'op' },
+      }),
+    )
+  ).Item;
+  if (!isAliasHeld(held) || !(String(held?.changedAt ?? '') < c)) return;
+  // Still parked, never resent by itself: the row takes the newer `changedAt` (the flush rebuilds
+  // the latest state when an admin releases it) and records that a change is waiting. A held
+  // erase tombstone a re-registration replaces still sends the erase first. No `requeuedAt`: the
+  // row is not queued.
+  const erase = held?.op === 'erase';
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        UpdateExpression:
+          'SET changedAt = :c, enqueuedAt = :c, attempts = :zero, changedWhileParkedAt = :c' +
+          (erase ? ', eraseFirst = :t' : '') +
+          (opts.resolution ? ', resolution = :r' : '') +
+          (erase || opts.resolution === null
+            ? ` REMOVE ${[erase ? '#op' : '', opts.resolution === null ? 'resolution' : '']
+                .filter(Boolean)
+                .join(', ')}`
+            : ''),
+        ConditionExpression:
+          `${ALIAS_HELD} AND changedAt < :c AND ` +
+          (erase ? '#op = :erase' : '(attribute_not_exists(#op) OR #op <> :erase)'),
+        ExpressionAttributeNames: { '#op': 'op' },
+        ExpressionAttributeValues: {
+          ':c': c,
+          ':zero': 0,
+          ':erase': 'erase',
+          ...ALIAS_HELD_VALUES,
+          ...(erase ? { ':t': true } : {}),
+          ...(opts.resolution ? { ':r': opts.resolution } : {}),
+        },
       }),
     );
   } catch (err) {
+    // Released or replaced since the read: that writer's state stands (as for any lost race).
     if (!isCcf(err)) throw err;
   }
 }
@@ -4117,6 +4188,7 @@ export async function putPlayerSyncTombstone(
   opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   const c = isoInstant(changedAt);
+  const key = pendingPlayerSyncKey(tenant, naturalKey);
   const row: PendingPlayerSync = {
     naturalKey,
     changedAt: c,
@@ -4126,12 +4198,39 @@ export async function putPlayerSyncTombstone(
     // Contract §11: the rows that carry the v2 key are gone; the erase still sends it.
     ...(opts.syncRefV2Key ? { syncRefV2Key: opts.syncRefV2Key } : {}),
   };
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...row, ...pendingPlayerSyncKey(tenant, naturalKey) },
-    }),
-  );
+  // A row held for a §11.2 alias refusal stays held: the erase is recorded but waits for the
+  // admin (Send with v2 ref only for own-row; Retry after medicoach's fix for a conflict). The
+  // condition keeps the read and the write together; a lost race is retried once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prev = (
+      await ddb.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }))
+    ).Item as (PendingPlayerSync & Record<string, unknown>) | undefined;
+    const held = isAliasHeld(prev);
+    const keep: Partial<PendingPlayerSync> = held
+      ? {
+          parked: true,
+          parkedReason: 'ref-alias-refused',
+          changedWhileParkedAt: c,
+          ...(prev?.parkedAt ? { parkedAt: prev.parkedAt } : {}),
+          ...(prev?.refusedRefV2Key ? { refusedRefV2Key: prev.refusedRefV2Key } : {}),
+          ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+          ...(prev?.lastAttemptAt ? { lastAttemptAt: prev.lastAttemptAt } : {}),
+        }
+      : {};
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          Item: { ...row, ...keep, ...key },
+          ConditionExpression: held ? ALIAS_HELD : `attribute_not_exists(pk) OR NOT ${ALIAS_HELD}`,
+          ExpressionAttributeValues: ALIAS_HELD_VALUES,
+        }),
+      );
+      return;
+    } catch (err) {
+      if (!isCcf(err) || attempt === 1) throw err;
+    }
+  }
 }
 
 export async function listPendingPlayerSync(tenant: string): Promise<PendingPlayerSync[]> {
@@ -4255,7 +4354,7 @@ export async function parkPendingPlayerSync(
     'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
       (opts.error ? ', lastError = :e' : '') +
       (key ? ', refusedRefV2Key = :k' : '') +
-      ' REMOVE requeuedAt' +
+      ' REMOVE requeuedAt, changedWhileParkedAt' +
       (key ? '' : ', refusedRefV2Key'),
     {
       ':t': true,

@@ -732,6 +732,11 @@ function AliasRefusedList({
                 .join(' · ')}
             </div>
             <div className="ump-sub">{ALIAS_REFUSED_TEXT[p.reason]}</div>
+            {p.newerChangeWaiting && (
+              <div className="ump-sub">
+                A newer change is waiting. It goes out once this player is released.
+              </div>
+            )}
           </div>
           {p.canSendV2Only && (
             <div className="mcs-card-actions">

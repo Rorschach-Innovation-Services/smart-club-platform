@@ -6750,6 +6750,8 @@ app.get('/integrations/medicoach/players/alias-refused', async (c) => {
         reason,
         canSendV2Only: reason === 'own-row',
         parkedAt: r.parkedAt ?? null,
+        // A newer change arrived while held; it goes out once the row is released.
+        newerChangeWaiting: !!r.changedWhileParkedAt,
       };
     }),
   );

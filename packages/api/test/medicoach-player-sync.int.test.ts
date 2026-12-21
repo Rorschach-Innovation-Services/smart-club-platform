@@ -1416,23 +1416,28 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
       await cleanup();
     });
 
-  test('erase (POPIA): an erase refused own-row goes out v2-only once marked, then the mark goes', async () => {
+  test('erase (POPIA) of a held own-row person: recorded, held, then sent v2-only once marked', async () => {
     const p = await refused(OWN_ROW);
-    // The person is erased while parked: the tombstone (an erase) is refused own-row too.
+    const before = (await rowOf(p.naturalKey))!;
+    // Erased while held: the tombstone keeps the park (a new change never releases it).
     await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
-    pushes.length = 0;
-    answer = (e) => (e.refV2 ? { status: 'error', message: OWN_ROW } : { status: 'erased' });
-    await flush({ pepper: PEPPER });
-    assert.equal(pushes[0].players[0].op, 'erase');
-    assert.equal(pushes[0].players[0].refV2, v2Ref(p), 'the first erase is dual-write');
     const tomb = await rowOf(p.naturalKey);
-    assert.deepEqual([tomb?.op, tomb?.parkedReason], ['erase', 'ref-alias-refused']);
-    // The list shows an erasure waiting.
+    assert.deepEqual(
+      [tomb?.op, tomb?.parked, tomb?.parkedReason, tomb?.lastError, tomb?.refusedRefV2Key],
+      ['erase', true, 'ref-alias-refused', OWN_ROW, keyOf(p)],
+    );
+    assert.ok(tomb?.changedWhileParkedAt);
+    assert.ok(tomb!.changedAt > before.changedAt);
+    pushes.length = 0;
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0, 'held: nothing sent by itself');
     const list = (await (
       await call('GET', '/integrations/medicoach/players/alias-refused')
-    ).json()) as Array<{ naturalKey: string; op: string }>;
-    assert.equal(list.find((r) => r.naturalKey === p.naturalKey)?.op, 'erase');
+    ).json()) as Array<{ naturalKey: string; op: string; newerChangeWaiting: boolean }>;
+    const listed = list.find((r) => r.naturalKey === p.naturalKey);
+    assert.deepEqual([listed?.op, listed?.newerChangeWaiting], ['erase', true]);
 
+    answer = (e) => (e.refV2 ? { status: 'error', message: OWN_ROW } : { status: 'erased' });
     const res = await sendV2Only(p.naturalKey);
     assert.equal(res.status, 200, await res.clone().text());
     assert.equal(((await res.json()) as { status: string }).status, 'sent');
@@ -1441,6 +1446,132 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
     // Applied: the tombstone is gone, and so is the mark (it names the person).
     assert.equal(await rowOf(p.naturalKey), null);
     assert.equal((await repo.listPlayerSyncV2OnlyMarks(T)).has(p.naturalKey), false);
+    await cleanup();
+  });
+
+  test('an erase refused own-row (dual-write tombstone) is sent v2-only once marked', async () => {
+    await repo.putTenantConfig(config(true));
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    answer = () => ({ status: 'created' });
+    await flush({ pepper: PEPPER });
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    pushes.length = 0;
+    answer = (e) => (e.refV2 ? { status: 'error', message: OWN_ROW } : { status: 'erased' });
+    await flush({ pepper: PEPPER });
+    assert.deepEqual([pushes[0].players[0].op, pushes[0].players[0].refV2], ['erase', v2Ref(p)]);
+    assert.equal((await rowOf(p.naturalKey))?.parkedReason, 'ref-alias-refused');
+    await sendV2Only(p.naturalKey);
+    const erase = pushes.at(-1)!.players[0];
+    assert.deepEqual([erase.op, erase.ref, 'refV2' in erase], ['erase', v2Ref(p), false]);
+    assert.equal(await rowOf(p.naturalKey), null);
+    await cleanup();
+  });
+
+  for (const [label, message] of [
+    ['conflict', CONFLICT],
+    ['a bare prefix', 'REF_ALIAS_REFUSED: refV2 is already the alias of another ref; not applied'],
+    ['own-row', OWN_ROW],
+    ['the legacy own-row message', LEGACY_OWN_ROW],
+    ['ref-not-v1', NOT_V1],
+  ] as const)
+    test(`${label}: a new change never un-parks the row; it is recorded and waits`, async () => {
+      const p = await refused(message);
+      const before = (await rowOf(p.naturalKey))!;
+      // An older change is a no-op, as for any row.
+      await repo.putPendingPlayerSync(T, p.naturalKey, '2020-01-01T00:00:00.000Z');
+      assert.equal((await rowOf(p.naturalKey))?.changedWhileParkedAt, undefined);
+      // A newer one (a real player edit through the repo hook) is recorded, still held.
+      await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+      const held = (await rowOf(p.naturalKey))!;
+      assert.deepEqual(
+        [held.parked, held.parkedReason, held.lastError, held.parkedAt, held.refusedRefV2Key],
+        [true, 'ref-alias-refused', message, before.parkedAt, keyOf(p)],
+      );
+      assert.ok(held.changedAt > before.changedAt, 'the newer change is the one to send');
+      assert.equal(held.changedWhileParkedAt, held.changedAt);
+      assert.equal(held.requeuedAt, undefined, 'not queued');
+      pushes.length = 0;
+      await flush({ pepper: PEPPER });
+      assert.equal(pushes.length, 0, 'held: nothing sent');
+      // A review resolution does not release it either.
+      await repo.putPendingPlayerSync(T, p.naturalKey, later(5000), {
+        resolution: { action: 'link', playerId: 'mc-1' },
+      });
+      assert.equal((await rowOf(p.naturalKey))?.parked, true);
+      await cleanup();
+    });
+
+  test('Retry after the repoint releases a held conflict: the latest change goes out dual-write', async () => {
+    const p = await refused(CONFLICT);
+    await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+    const held = (await rowOf(p.naturalKey))!;
+    const retry = await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    assert.deepEqual(await retry.json(), { requeued: 1 });
+    const released = (await rowOf(p.naturalKey))!;
+    assert.deepEqual(
+      [released.parked, released.changedWhileParkedAt, released.changedAt],
+      [undefined, undefined, held.changedAt],
+    );
+    pushes.length = 0;
+    answer = () => ({ status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const e = pushes[0].players[0];
+    assert.deepEqual(
+      [e.ref, e.refV2, e.cell, e.changedAt],
+      [ref(p.naturalKey), v2Ref(p), '0827654321', held.changedAt],
+    );
+    assert.equal(await rowOf(p.naturalKey), null);
+    await cleanup();
+  });
+
+  test('a conflict erased while held keeps the erase; a re-registration keeps it first', async () => {
+    const p = await refused(CONFLICT);
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    assert.deepEqual(
+      [(await rowOf(p.naturalKey))?.op, (await rowOf(p.naturalKey))?.parked],
+      ['erase', true],
+    );
+    // The person registers again before medicoach fixed the alias: still held, erase owed first.
+    await repo.putPendingPlayerSync(T, p.naturalKey, later(10_000));
+    const again = (await rowOf(p.naturalKey))!;
+    assert.deepEqual(
+      [again.op, again.eraseFirst, again.parked, again.parkedReason],
+      [undefined, true, true, 'ref-alias-refused'],
+    );
+    pushes.length = 0;
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0);
+    // Retry (after the repoint): the erase goes first, dual-write.
+    await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    answer = (e) => ({ status: e.op === 'erase' ? 'erased' : 'created' });
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes[0].players[0].op, 'erase');
+    assert.equal(pushes[0].players[0].refV2, v2Ref(p));
+    await cleanup();
+  });
+
+  test('own-row: a change made while held goes out, v2-only, when the admin releases it', async () => {
+    const p = await refused(OWN_ROW);
+    await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+    pushes.length = 0;
+    answer = () => ({ status: 'updated' });
+    await sendV2Only(p.naturalKey);
+    const e = pushes.at(-1)!.players[0];
+    assert.deepEqual([e.ref, 'refV2' in e, e.cell], [v2Ref(p), false, '0827654321']);
+    assert.equal(await rowOf(p.naturalKey), null);
+    await cleanup();
+  });
+
+  test('other parks are unchanged: a new change still releases an unmapped-team row', async () => {
+    await repo.putTenantConfig(config(true));
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    answer = () => ({ status: 'unmapped-team', missingTeamRefs: [] });
+    await flush({ pepper: PEPPER });
+    assert.equal((await rowOf(p.naturalKey))?.parked, true);
+    await repo.putPendingPlayerSync(T, p.naturalKey, later());
+    assert.equal((await rowOf(p.naturalKey))?.parked, undefined);
     await cleanup();
   });
 

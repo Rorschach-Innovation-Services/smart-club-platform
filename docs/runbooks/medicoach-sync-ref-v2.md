@@ -107,7 +107,8 @@ Squads move to v2 together with the player push (chosen over blocking step 5):
     `medicoach-player-push-ref-v2-unaliased`). A second such answer is a normal failure.
   - Anything else, including `could not apply; retry later` (e.g. while Medicoach clears an
     expiring alias after a re-registration), is a normal failure: retried next run, dual-write.
-  - A new change to a parked person un-parks the row.
+  - A new change to a parked person un-parks the row, except a row parked `ref-alias-refused`
+    (below).
 
 ## A player on hold for their ID reference (`REF_ALIAS_REFUSED`, contract §11.2)
 
@@ -141,8 +142,18 @@ that text in the own-row case only.
   person, so the page has no send button and the route refuses with 409. Hand it to a Medicoach
   operator (`repoint-smartclub-ref-alias.ts`, above). Only after they confirm the fix, press
   **Retry once fixed**: the row is resent in dual-write form.
-- **`ref-not-v1`**: the entry's form was wrong. Never resent: **Retry once fixed** skips it, as it
-  skips own-row rows. A new change to the person un-parks it, as for any parked row.
+- **`ref-not-v1`**: the entry's form was wrong (`ref` was itself a v2 ref next to `refV2`). Smart
+  Club never sends that form, so treat it as a Smart Club bug. Never resent: **Retry once fixed**
+  skips it, as it skips own-row rows, and there is no button to release it. Once the fix is
+  deployed, a developer releases the row (`repo.retryPendingPlayerSync`); the next sync sends it.
+
+A new change to a person parked `ref-alias-refused`, of any reason, never releases the row (it
+would only be refused again, or, for a conflict, sent before Medicoach's fix). The row stays
+parked, takes the newer change's `changedAt` and records `changedWhileParkedAt`; the page shows
+"A newer change is waiting". An erase (POPIA) is recorded the same way: the tombstone keeps the
+park, and goes out when the admin releases the row (Send with v2 ref only for own-row; Retry once
+Medicoach has fixed a conflict). A re-registration over a held erase keeps the erase first. The
+admin's release sends the latest state, then clears `changedWhileParkedAt`.
 
 Nothing marks a person by itself: the mark is written only by the admin route.
 
