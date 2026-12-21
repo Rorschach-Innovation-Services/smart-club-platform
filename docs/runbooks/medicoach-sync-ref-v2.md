@@ -9,11 +9,12 @@ it under the shared pepper `SyncRefPepper`. This page is Smart Club's half of th
 **Smart Club sends a person v2-only only after Medicoach has acknowledged a dual-write for them.**
 
 - A dual-write entry carries both refs (`ref` = v1, `refV2`).
-- When Medicoach answers an entry that carried `refV2` with an applied result (`created`,
-  `linked`, `updated`, `unchanged`, `removed`, `erased`, `stale`), it has recorded the alias
-  `refV2 → ref`. The flush stores that fact per person (`PLAYERSYNCV2ACK#<naturalKey>` in the
-  tenant's SYNC partition, with the acknowledged key).
-- A `needs-review`, `unmapped-team` or `error` answer records nothing, on either side.
+- Medicoach records the alias `refV2 → ref` before the entry applies, whatever its outcome.
+  So ANY answer other than `error` to an entry that carried `refV2` acknowledges it
+  (`needs-review` and `unmapped-team` included; contract §11.2). The flush stores that fact per
+  person (`PLAYERSYNCV2ACK#<naturalKey>` in the tenant's SYNC partition, with the acknowledged
+  key).
+- An `error` answer acknowledges nothing.
 - On a v2-only tenant, a person with an acknowledgement under their current key gets the v2 ref
   alone. Everyone else still gets both refs. That includes a person registered after the switch,
   until their first push is acknowledged.
@@ -25,10 +26,14 @@ Medicoach by the v2 ref alone. Their canonical ref there is always the v1 one.
 
 `sst secret set SyncRefPepper '<kid>:<secret>' --stage <stage>`, the same value Medicoach holds.
 
-- The value is a ring, `kid:secret[,kid:secret]`, current first, parsed as Medicoach parses it.
-  Each secret must be at least 32 characters; a shorter one, a bad kid or a repeated kid is
-  dropped and reported.
-- Smart Club derives with the first valid entry. A row's stored key keeps the kid it was derived
+- The value is a ring, `kid:secret[,kid:secret]`, current first, with the contract §11.1
+  grammar: each entry trimmed and split on its first `:`, kid `[a-z0-9-]{1,32}`, secret at least
+  32 characters, no repeated kid.
+- **Any malformed entry rejects the whole value** (an empty entry, e.g. a trailing comma,
+  included). Smart Club then has no pepper: it reports the entry positions loudly (never a value),
+  sends no `refV2`, and holds the push on a v2-only tenant. Medicoach instead drops just the bad
+  entry, so fix the value for both sides.
+- Smart Club derives with the first entry. A row's stored key keeps the kid it was derived
   under.
 - After a rotation, a person whose key changed is sent both refs again until Medicoach
   acknowledges the new key. Both aliases point at the same canonical ref.
@@ -54,15 +59,20 @@ Medicoach by the v2 ref alone. Their canonical ref there is always the v1 one.
 4. **Gate**: once the flush has drained, run the backfill with `--verify`. It exits 1 until every
    row carries a key AND Medicoach has acknowledged every person (opted-out people aside) under
    that key. Resolve held players on the admin page (Medicoach sync → Players) and re-run.
-5. **Switch the tenant to v2-only** (`features.syncRefV2Only: true`, operator only), only after
-   `--verify` passes.
+5. **Switch the tenant to v2-only** (`features.syncRefV2Only: true`, operator only, absent =
+   off), only after this `--verify` passes AND Medicoach's
+   `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0 for the tenant (contract §11.4 step 4).
+   Smart Club cannot see Medicoach's count: setting the switch is the operator's statement that
+   both read clean. Even then, only acknowledged people go v2-only.
 
 ## Squads and `captainRef`
 
 Squads move to v2 together with the player push (chosen over blocking step 5):
 
-- A §8 squad carries a person's v2 ref on a v2-only tenant when Medicoach has acknowledged them.
-  Otherwise it carries the v1 ref, which Medicoach resolves directly.
+- §8 has no dual-write form: each squad player is a strict `{ ref, name }`, one ref. Sending a
+  second entry with the v2 ref would turn an unaliased person into a name-only guest beside
+  themselves. So a squad carries the v1 ref, and the v2 ref only on a v2-only tenant for a person
+  Medicoach has acknowledged (it resolves through the alias).
 - `captainRef` from Medicoach is the canonical ref, which is v1 under the rule above. A v2
   `captainRef` is still mapped back to the person through the acknowledgements, so the captain
   step is never skipped.
@@ -76,6 +86,23 @@ Squads move to v2 together with the player push (chosen over blocking step 5):
   sends everything.
 - **Pepper unset while v2-only is off**: entries carry `refV2` only for people Medicoach already
   acknowledged (from the stored key). Everyone else goes out v1.
+
+- **Per-player refusals** (the code leads medicoach's `error` message):
+  - `SYNC_KEY_SCOPE_FORBIDDEN:` (or a whole-request 403 `SYNC_KEY_SCOPE_FORBIDDEN` /
+    `SYNC_KEY_TENANT_FORBIDDEN`): the key lacks that op's scope. The row is **parked**
+    (`parkedReason: sync-key-forbidden`), no more of that op is sent this run, and Sentry gets
+    `medicoach-player-push-sync-key-forbidden`. Fix the key, then **Retry once fixed** on the
+    admin page. Any other 403 stops the run but leaves the rows queued.
+  - `REF_ALIAS_REFUSED:`: Medicoach refused the alias (a conflict, or the v2 ref has its own
+    mapping). Parked (`ref-alias-refused`), never acknowledged, Sentry
+    `medicoach-player-push-ref-alias-refused`. An operator decides; Smart Club does not resend
+    the person v2-as-ref by itself.
+  - `REF_V2_UNALIASED:` to a v2-only entry: the acknowledgement is deleted and the entry is resent
+    once, in the same run, in dual-write form (Sentry warning
+    `medicoach-player-push-ref-v2-unaliased`). A second such answer is a normal failure.
+  - Anything else, including `could not apply; retry later` (e.g. while Medicoach clears an
+    expiring alias after a re-registration), is a normal failure: retried next run, dual-write.
+  - A new change to a parked person un-parks the row.
 
 ## Rollback
 
