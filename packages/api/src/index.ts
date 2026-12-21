@@ -189,6 +189,7 @@ import { buildConnectionView, buildOverviewRow } from './medicoach-sync/connecti
 import {
   INTERACTIVE_PUSH_TIMEOUT_MS,
   flushPlayerOutbox,
+  isPlayerRowBlocked,
   playerSyncCoverageProbe,
 } from './medicoach-sync/players.js';
 import { enrichPlayerReview, rowLoader } from './medicoach-sync/player-review-detail.js';
@@ -6379,7 +6380,9 @@ app.get('/integrations/medicoach/status', async (c) => {
     attention: {
       conflicts: conflicts.length,
       playerReviews: playerReviews.length,
-      playersParked: playerRows.filter((r) => r.parked).length,
+      // Waiting for a team only; rows parked for an operator (§10 / §11.2) are counted apart.
+      playersParked: playerRows.filter((r) => r.parked && !isPlayerRowBlocked(r)).length,
+      playersBlocked: playerRows.filter(isPlayerRowBlocked).length,
       total: conflicts.length + playerReviews.length + playerRows.filter((r) => r.parked).length,
     },
     pendingReports: markers.length,
@@ -6645,9 +6648,7 @@ app.post('/integrations/medicoach/outbox/drop', async (c) => {
  */
 function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: number) {
   // Parked for an operator (contract §10 sync key, §11.2 ref alias): never resent by itself.
-  const isBlocked = (r: PendingPlayerSync) =>
-    r.parked === true &&
-    (r.parkedReason === 'sync-key-forbidden' || r.parkedReason === 'ref-alias-refused');
+  const isBlocked = isPlayerRowBlocked;
   const blocked = rows.filter(isBlocked);
   const parked = rows.filter((r) => r.parked && !isBlocked(r));
   const live = rows.filter((r) => !r.parked);

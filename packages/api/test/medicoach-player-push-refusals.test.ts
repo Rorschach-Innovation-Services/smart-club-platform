@@ -17,6 +17,7 @@ import {
   REF_V2_UNALIASED_EVENT,
   SYNC_KEY_FORBIDDEN_EVENT,
   flushPlayerOutbox,
+  isPlayerRowBlocked,
   isSyncKeyForbidden,
   setPlayerPushRefusalReporter,
 } from '../src/medicoach-sync/players.js';
@@ -25,6 +26,7 @@ import type {
   PendingPlayerSync,
   PlayerParkReason,
   PlayerSyncRefV2Ack,
+  SyncLogEntry,
   TenantConfig,
 } from '../src/types.js';
 
@@ -72,9 +74,13 @@ function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
   const ackStore = new Map(acks.map((a) => [a.naturalKey, a]));
   const parked = new Map<string, { reason: PlayerParkReason; error?: string }>();
   const failed = new Map<string, string>();
+  const logs: SyncLogEntry[] = [];
   const repo = new Proxy(
     {
       getTenantConfig: async () => null,
+      putSyncLog: async (_t: string, l: SyncLogEntry) => {
+        logs.push(l);
+      },
       listPendingPlayerSync: async () => [...outbox.values()].map((r) => ({ ...r })),
       listClubs: async () => [],
       listSeries: async () => [],
@@ -135,7 +141,7 @@ function world(rows: PendingPlayerSync[], acks: PlayerSyncRefV2Ack[] = []) {
       log: () => undefined,
     });
   };
-  return { outbox, ackStore, parked, failed, requests, flush };
+  return { outbox, ackStore, parked, failed, logs, requests, flush };
 }
 
 const all = (status: string, message?: string) => (players: Entry[]) =>
@@ -286,9 +292,47 @@ describe('REF_ALIAS_REFUSED needs an operator', () => {
         alerts.map((a) => [a.level, a.event]),
         [['error', REF_ALIAS_REFUSED_EVENT]],
       );
+      // A run whose only trouble is a row parked for an operator is a failed run, not `ok`.
+      assert.equal(w.logs.length, 1);
+      assert.equal(w.logs[0].kind, 'player-push');
+      assert.equal(w.logs[0].outcome, 'error');
+      assert.equal(w.logs[0].playerPush?.blocked, 1);
+      assert.equal(w.logs[0].playerPush?.errors, 0);
       await w.flush(all('removed'));
       assert.equal(w.requests.length, 1);
+      assert.equal(w.logs.length, 1, 'a run that sends nothing logs nothing');
     });
+});
+
+describe('sync log outcome', () => {
+  test('a per-entry key refusal (blocked only, no errors) logs outcome error', async () => {
+    const w = world([erase('a')]);
+    await w.flush(all('error', MC.scope('erase')));
+    assert.equal(w.logs.length, 1);
+    assert.equal(w.logs[0].outcome, 'error');
+    assert.equal(w.logs[0].playerPush?.blocked, 1);
+  });
+
+  test('a clean run logs outcome ok', async () => {
+    const w = world([erase('a')]);
+    await w.flush(all('erased'));
+    assert.equal(w.logs.length, 1);
+    assert.equal(w.logs[0].outcome, 'ok');
+    assert.equal(w.logs[0].playerPush?.blocked ?? 0, 0);
+  });
+});
+
+describe('isPlayerRowBlocked: parked for an operator, not for a team', () => {
+  test('only a parked row with a §10 / §11.2 reason', () => {
+    assert.equal(isPlayerRowBlocked({ parked: true, parkedReason: 'sync-key-forbidden' }), true);
+    assert.equal(isPlayerRowBlocked({ parked: true, parkedReason: 'ref-alias-refused' }), true);
+    assert.equal(isPlayerRowBlocked({ parked: true, parkedReason: 'unmapped-team' }), false);
+    // Rows parked before the reason field existed were waiting for a team.
+    assert.equal(isPlayerRowBlocked({ parked: true }), false);
+    // A reason left on a row that is no longer parked does not count.
+    assert.equal(isPlayerRowBlocked({ parked: false, parkedReason: 'ref-alias-refused' }), false);
+    assert.equal(isPlayerRowBlocked({ parkedReason: 'sync-key-forbidden' }), false);
+  });
 });
 
 describe('REF_V2_UNALIASED: resend that entry in dual-write form', () => {

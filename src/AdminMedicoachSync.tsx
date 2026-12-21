@@ -99,6 +99,7 @@ function logSummary(l: api.MedicoachSyncLog): string {
       p.needsReview ? `${p.needsReview} held for your review` : '',
       p.possibleDuplicates ? `${p.possibleDuplicates} possible duplicate(s) held` : '',
       p.parked ? `${p.parked} waiting for a team` : '',
+      p.blocked ? `${p.blocked} on hold until the setup is fixed` : '',
       p.errors ? `${p.errors} not accepted` : '',
     ].filter(Boolean);
     return withUnreached(
@@ -902,6 +903,7 @@ export function AdminMedicoachSyncView({
   const held = data?.outbox?.held ?? [];
   const playerReviews = data?.attention?.playerReviews ?? 0;
   const playersParked = data?.attention?.playersParked ?? 0;
+  const playersBlocked = data?.attention?.playersBlocked ?? 0;
   const lastFailed =
     !!health?.lastErrorAt &&
     (!health.lastSuccessAt || Date.parse(health.lastErrorAt) > Date.parse(health.lastSuccessAt));
@@ -1053,11 +1055,12 @@ export function AdminMedicoachSyncView({
               <div className="mcs-stat-label">For your review</div>
               <div className="mcs-stat-value">{conflicts.length + playerReviews}</div>
               <div className="ump-sub">
-                {playerReviews || playersParked
+                {playerReviews || playersParked || playersBlocked
                   ? [
                       `${conflicts.length} medicoach change(s)`,
                       playerReviews ? `${playerReviews} player(s)` : '',
                       playersParked ? `${playersParked} waiting for a team` : '',
+                      playersBlocked ? `${playersBlocked} on hold` : '',
                     ]
                       .filter(Boolean)
                       .join(' · ')

@@ -954,11 +954,21 @@ describe('sync key refusals (contract §10)', () => {
           assert.equal(pushes.length, 1);
           const status = (await (await call('GET', '/integrations/medicoach/status')).json()) as {
             players: { parked: number; blocked: number; blockedError?: string };
+            attention: { playersParked: number; playersBlocked: number; total: number };
           };
           assert.deepEqual(
             [status.players.parked, status.players.blocked, status.players.blockedError],
             [0, 3, expected],
           );
+          // Attention splits them the same way: on hold, not waiting for a team.
+          assert.equal(status.attention.playersParked, 0);
+          assert.equal(status.attention.playersBlocked, 3);
+          assert.ok(status.attention.total >= 3);
+          // Parked for an operator is a failed run (no errors, no unreached rows here).
+          const [log] = await repo.listSyncLogs(T, 1);
+          assert.equal(log.kind, 'player-push');
+          assert.equal(log.outcome, 'error');
+          assert.equal(log.playerPush?.blocked, 3);
           await repo.putPendingPlayerSync(T, people[0].naturalKey, later());
           const reset = await rowOf(people[0].naturalKey);
           assert.equal(reset?.parked, undefined);

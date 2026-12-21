@@ -1380,7 +1380,14 @@ export interface MedicoachSyncStatus {
   /** The player sync (ADR 0019) — counts only. */
   players?: MedicoachPlayerSyncStatus;
   /** What needs an admin: held schedule changes, player reviews, players waiting for a team. */
-  attention?: { conflicts: number; playerReviews: number; playersParked: number; total: number };
+  attention?: {
+    conflicts: number;
+    playerReviews: number;
+    playersParked: number;
+    /** Parked for an operator (sync key / ref alias refusal); absent from older APIs. */
+    playersBlocked?: number;
+    total: number;
+  };
 }
 export type MedicoachPlayerSyncStatus =
   | { enabled: false }

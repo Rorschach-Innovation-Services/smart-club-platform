@@ -331,6 +331,17 @@ export function setPlayerPushRefusalReporter(next: RefusalReporter): RefusalRepo
   return prev;
 }
 
+/**
+ * A row parked for an operator (contract §10 sync key, §11.2 ref alias), as opposed to one
+ * waiting for a team (`unmapped-team`, or no reason on rows parked before the field existed).
+ */
+export function isPlayerRowBlocked(r: Pick<PendingPlayerSync, 'parked' | 'parkedReason'>): boolean {
+  return (
+    r.parked === true &&
+    (r.parkedReason === 'sync-key-forbidden' || r.parkedReason === 'ref-alias-refused')
+  );
+}
+
 /** True for a whole-request 403 refusing this union's sync key (contract §10.3). */
 export function isSyncKeyForbidden(message: string): boolean {
   const http = parseMedicoachHttpError(message);
@@ -855,6 +866,7 @@ export async function flushPlayerOutbox(
     counts.sent ||
     counts.errors ||
     counts.unreached ||
+    counts.blocked ||
     counts.possibleDuplicates ||
     counts.optedOut
   )
@@ -863,7 +875,8 @@ export async function flushPlayerOutbox(
       at: at(),
       trigger: trigger === 'cli' ? 'cli' : trigger,
       kind: 'player-push',
-      outcome: counts.errors || counts.unreached ? 'error' : 'ok',
+      // A row parked for an operator (a §10 key / §11.2 alias refusal) is a failed run too.
+      outcome: counts.errors || counts.unreached || counts.blocked ? 'error' : 'ok',
       pages: 0,
       fixtures: 0,
       counts: {
