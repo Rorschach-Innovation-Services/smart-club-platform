@@ -6,7 +6,7 @@
 #   node scripts/check-xlsx-pin.mjs
 #   npm audit --omit=dev --audit-level=critical
 #   npm --prefix packages/api audit --omit=dev --audit-level=critical
-#   docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact
+#   docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact --verbose
 #
 # `npm audit` fails the job on CRITICAL advisories only; highs are printed for review (the
 # 2026-12 baseline has open highs with no non-breaking fix, see ADR 0029). gitleaks runs as the
@@ -54,4 +54,4 @@ jobs:
       - name: gitleaks
         run: >-
           docker run --rm -v "$GITHUB_WORKSPACE:/repo"
-          ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact --no-banner
+          ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact --verbose --no-banner
