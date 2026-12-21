@@ -94,7 +94,8 @@ link_expired` (`reason: 'retired'`), counted as `RegLinkRetired` / `SignupLinkRe
   bucket's top-level `staging/` prefix (`staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`); the
   submit accepts only that shape, HEADs it, then copies it to the final key
   (`<tenant>/<clubId>/reg-<uuid>-id.<ext>`, CopyObject pinned to the HEAD's ETag) and deletes the
-  staged object. A lifecycle rule expires `staging/` after 2 days (`infra/uploads.ts`), so an
+  staged object. The final uuid is fresh for every submit, so a refused double submit deletes only
+  its own copy. A lifecycle rule expires `staging/` after 2 days (`infra/uploads.ts`), so an
   upload never submitted does not outlive the attempt, and a browser grant can never write a key
   a row references. `staging` is a reserved tenant slug and tenant erasure clears
   `staging/<tenant>/`. The bucket's CORS is bucket-wide, so the existing POST rule covers the new
