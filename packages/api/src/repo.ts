@@ -4546,8 +4546,9 @@ export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: strin
 }
 
 /**
- * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`).
- * Unconditional: the newest choice wins. Only the admin route writes it, never the flush.
+ * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`), or the
+ * flush's own mark for a person first sent v2-only under `features.syncRefV1Off` (§11.6).
+ * Unconditional: the newest choice wins.
  */
 export async function putPlayerSyncV2OnlyMark(
   tenant: string,

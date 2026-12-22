@@ -2024,7 +2024,10 @@ export interface PlayerSyncRefV2Ack {
 export interface PlayerSyncV2OnlyMark {
   naturalKey: string;
   syncRefV2Key: string;
-  /** Who chose it (the admin's email) and when. */
+  /**
+   * Who chose it (the admin's email) and when. `system:sync-ref-v1-off` = written by the flush
+   * when a person was first sent v2-only under `features.syncRefV1Off` (contract §11.6).
+   */
   by: string;
   at: string;
 }

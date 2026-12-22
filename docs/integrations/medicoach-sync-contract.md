@@ -1259,7 +1259,10 @@ canonical ref, processes the entry under that ref, and echoes the SENT ref in th
 4. Smart Club emits v2 only, per tenant (`features.syncRefV2Only`), once Medicoach's `--verify`
    reads 0 for that tenant, and then ONLY for a person whose alias Medicoach has acknowledged
    (§11.2). Every other entry stays dual-write, a new registrant's first push included.
-5. Medicoach drops v1, in a later contract version.
+5. Phase B: v1 goes off the wire, per tenant, in two stored switches (§11.6, contract v1.12).
+   Smart Club first (`features.syncRefV1Off`), Medicoach second (`smartclub-sync-ref-v1`).
+6. Medicoach drops v1 from storage (re-key every stored v1 ref to its v2 ref, then the alias
+   rows go), in a later contract version.
 
 Rolling back step 4 (`syncRefV2Only` off) is UNSAFE once anyone is held under a v2 ref alone
 (Medicoach reports `smartclub-sync-ref-v2-unaliased`): their dual-write entries answer
@@ -1283,6 +1286,64 @@ Known gaps, recorded:
 This is contract v1.11. It is additive: `refV2` is optional, and v1 refs keep their meaning.
 An older Medicoach rejects `refV2` under the strict schema, so Medicoach must deploy before
 Smart Club sends it.
+
+### 11.6 Phase B: v1 off the wire (contract v1.12, 2026-12-22)
+Two stored switches, read at runtime (never a deploy-time flag). Both are absent on every
+stage, which is today's behaviour (dual). Neither is flipped by a deploy: the owner flips them,
+per tenant, only after the gates below read clean.
+
+**Smart Club: `features.syncRefV1Off`** (tenant config, operator only, absent = off).
+On, Smart Club sends no v1 player ref:
+- Every §4 entry, of every op, is v2-only: the v2 ref as `ref`, no `refV2`. The key is the
+  person's acknowledged key (§11.2, whatever its kid), else the key of a "v2 only" mark, else
+  the person's current key. A row whose stored state needs a dual-write (an admin's Retry of an
+  alias refusal) is held, unsent and loud, until the switch is off again.
+- With no usable pepper the whole push is held, as for `syncRefV2Only`. Never a fall back to v1.
+- A non-`error` answer to a v2-only entry of a person with no acknowledgement records a "v2 only"
+  mark for them: Medicoach may now hold them under the v2 ref alone, so they stay v2-only after
+  a rollback (§11.4's rollback rule).
+- `REF_V2_UNALIASED` is a normal failure (retried, loud), never resent dual-write.
+- §8 squads carry the acknowledged or marked v2 ref. A player with neither is sent as a
+  name-only guest, and is not the captain (loud, counts only).
+
+**Medicoach: SystemConfig `smartclub-sync-ref-v1`** = `{"refuseTenants": ["<tenant>", ...]}`
+(or `{"refuse": true}` for every tenant; absent, malformed or unreadable = v1 accepted, a
+malformed or unreadable row is reported). Refused, for that tenant:
+- A §4 entry whose `ref` is a v1 player ref (a dual-write entry included) answers `error` with
+  `message` starting `REF_V1_REFUSED`, and is not applied. The rest of the batch applies; the
+  answer is 200. Act: Smart Club's `features.syncRefV1Off` is off or not yet live for the
+  tenant; fix that, never resend the entry with a v1 ref.
+- A §8 squad player or `captainRef` given by a v1 ref is not resolved: the player is stored as a
+  name-only guest, and no captain is recorded from it.
+- A person first created or linked under a v2 ref alone is expected, so Medicoach no longer
+  warns `smartclub-sync-ref-v2-unaliased` for it.
+- Every refusal is loud: CloudWatch `SmartClubSyncRefV1Refused{tenant,surface}`, a log line and
+  a Sentry warning `smartclub-sync-ref-v1-refused`, counts only. While v1 is still accepted,
+  Medicoach counts each accepted v1 ref (`SmartClubSyncRefV1Seen{tenant}`) and stamps
+  `smartclub-sync-ref-v1-last-seen:<tenant>` (at most once per 10 minutes per container).
+
+**Gates, per tenant (each step only after the previous one is live):**
+1. Step 4 is on and stable for the tenant (`features.syncRefV2Only`).
+2. Smart Club: `backfill-sync-ref-v2.ts --verify --phase-b` exits 0 (every row keyed, every
+   person acknowledged, no row parked for an alias refusal or waiting for a dual-write resend).
+   Medicoach: `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0 for the tenant.
+3. Switch Smart Club's `features.syncRefV1Off` on.
+4. Wait at least 48 hours (a full sync cycle), then Medicoach:
+   `verify-smartclub-ref-v1-off.ts --tenant <t> --writers-live-since <ISO>` exits 0 (alias
+   coverage reads 0 AND no v1 ref accepted from the tenant for 48 hours).
+5. Add the tenant to Medicoach's `smartclub-sync-ref-v1` `refuseTenants`.
+The owner runs every script and flips every switch. Rollback is the switches, in reverse:
+Medicoach first (take the tenant out of `refuseTenants`), then Smart Club
+(`features.syncRefV1Off` off). Smart Club off while Medicoach still refuses would have every
+dual-write entry refused. Rolling Smart Club back is safe: marked people stay v2-only.
+
+Known gaps, recorded (unchanged by Phase B): the §6 `captainRef`, the §7 live refs, the bundle
+`externalRef`, the captains-report refs and `POST /import/check-refs` still carry the stored
+canonical ref, which is v1 for a person first known by v1, until step 6. Medicoach cannot derive a
+v2 ref from a v1 ref.
+
+Versioning: contract v1.12, additive. Both switches ship off. An older Medicoach answers a
+v2-only entry exactly as step 4 does, so the Smart Club switch may go first.
 
 ## WhatsApp status forwarding (medicoach → smart club)
 

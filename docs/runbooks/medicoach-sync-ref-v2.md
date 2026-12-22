@@ -172,3 +172,50 @@ to it (from the stored key, even without a pepper), so no alias is lost or repoi
 Erasure is unaffected. An acknowledged person's erase goes out v2-only and Medicoach resolves it
 through the alias. Once the erase is applied, the acknowledgement is deleted, so a re-registration
 starts again from a dual-write.
+
+## Phase B: v1 off the wire (contract §11.6, v1.12)
+
+**Do not switch anything here until the gates below read zero. The owner runs every step.**
+
+Two per-tenant stored switches, both off by default (off = today's behaviour, no deploy to flip):
+
+- Smart Club: `features.syncRefV1Off` (operator only, absent = off). With it on, no v1 player
+  ref leaves Smart Club for that tenant:
+  - every player entry goes out v2-only, never with `refV2`. The key is the one Medicoach
+    acknowledged, else a v2-only mark's key, else the person's current key (a new registrant:
+    Medicoach creates or links them under the v2 ref);
+  - the first non-error answer to such a push for a person with no acknowledgement or mark
+    writes a system mark (`by: system:sync-ref-v1-off`). That keeps them v2-only should the
+    switch go back off, so a rollback never sends a dual-write Medicoach would refuse;
+  - a row waiting for a dual-write resend (an alias Retry) or with no v2 key stays queued and
+    unsent, loud (`medicoach-player-push-v1-off-held`, counts only). No pepper holds the whole
+    push, as for v2-only;
+  - `REF_V2_UNALIASED` is a plain failure (retried), never a dual-write resend;
+  - squads carry the acknowledged or marked v2 ref; anyone else is sent as a name-only guest and
+    is never the `captainRef` (loud, counts only);
+  - the `enqueue-players` prediction sends v2-only entries and leaves out (and counts) anyone
+    with no v2 key.
+- Medicoach: SystemConfig `smartclub-sync-ref-v1` (`{"refuseTenants":["<t>"]}`). With the
+  tenant listed, Medicoach refuses any entry carrying a v1 ref with `REF_V1_REFUSED` (an entry
+  error, skipped as success, never a 500). Smart Club treats it as a retried failure with an
+  error alert (`medicoach-player-push-ref-v1-refused`): it means the two switches disagree.
+
+Order (each only after the previous one reads clean):
+
+1. Step 5 above is live and stable (the tenant is v2-only).
+2. Gate: `backfill-sync-ref-v2.ts --stage <stage> --tenant <t> --verify --phase-b` exits 0 here
+   (everyone acknowledged or marked; no outbox row parked for an alias refusal or waiting for a
+   dual-write resend), AND Medicoach's `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0.
+3. Switch `features.syncRefV1Off: true` for the tenant.
+4. Wait at least 48 hours, then Medicoach's `verify-smartclub-ref-v1-off.ts` must exit 0 (no v1
+   ref seen from the tenant in the window, alias coverage complete).
+5. Medicoach adds the tenant to `smartclub-sync-ref-v1` `refuseTenants`.
+
+Rollback: Medicoach FIRST (remove the tenant from `refuseTenants`; v1 is accepted again at
+once), then switch `features.syncRefV1Off` off here. Marked people stay v2-only; everyone else
+returns to the step 5 behaviour. Never switch Smart Club back alone while Medicoach refuses v1:
+every unacknowledged person would be refused (`REF_V1_REFUSED`, retried, loud) until it is
+switched back on.
+
+Known gaps (stay on the stored canonical ref, contract §11.6): Medicoach's §6 `captainRef`, the
+§7 live refs, the migration bundle `externalRef`, the captains report and `check-refs`.

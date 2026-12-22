@@ -25,6 +25,12 @@
  * carrying `refV2`, contract §11.2); `--verify` fails until every person (opted-out people aside) is acknowledged under
  * the key their rows carry. Only then switch the tenant to v2-only.
  *
+ * `--verify --phase-b` (contract §11.6, the gate before `features.syncRefV1Off`): a person counts
+ * as reached when medicoach acknowledged them OR they carry a v2-only mark (whatever key: that is
+ * the key Phase B sends), and the verify also fails while any outbox row is parked for an alias
+ * refusal or waits for a dual-write resend (neither can be sent once v1 is off). Reads: the
+ * tenant's SYNC-partition Queries (acks, marks, outbox), no scan.
+ *
  * Refusals: `--stage` must equal the sst shell's stage; the pepper (`SyncRefPepper`) must be set
  * and well-formed for a dry run or APPLY (`--verify` alone needs none). Logs counts and club ids
  * only: never a ref, a key, a natural key, an ID number or a name.
@@ -35,12 +41,15 @@ import { pathToFileURL } from 'node:url';
 import type { PlayerRegistration } from '../src/types.js';
 import type { SyncRefPepper } from '../src/sync-ref-v2.js';
 
-const USAGE = 'usage: [APPLY=1] backfill-sync-ref-v2 --stage <stage> --tenant <tenant> [--verify]';
+const USAGE =
+  'usage: [APPLY=1] backfill-sync-ref-v2 --stage <stage> --tenant <tenant> [--verify [--phase-b]]';
 
 export interface RefV2BackfillArgs {
   stage: string;
   tenant: string;
   verify: boolean;
+  /** With --verify: the §11.6 Phase B gate (see the header). */
+  phaseB?: boolean;
 }
 
 /** Parse argv (flags only; APPLY comes from the environment). Throws on anything unknown. */
@@ -52,6 +61,7 @@ export function parseRefV2BackfillArgs(argv: string[]): RefV2BackfillArgs {
       ? [a.slice(0, a.indexOf('=')), a.slice(a.indexOf('=') + 1)]
       : [a, undefined];
     if (flag === '--verify' && inline === undefined) out.verify = true;
+    else if (flag === '--phase-b' && inline === undefined) out.phaseB = true;
     else if (flag === '--stage' || flag === '--tenant') {
       const v = inline ?? argv[++i];
       if (!v || v.startsWith('--')) throw new Error(`${flag} needs a value`);
@@ -60,6 +70,7 @@ export function parseRefV2BackfillArgs(argv: string[]): RefV2BackfillArgs {
   }
   if (!out.stage) throw new Error('--stage is required');
   if (!out.tenant) throw new Error('--tenant is required');
+  if (out.phaseB && !out.verify) throw new Error('--phase-b needs --verify');
   return out as RefV2BackfillArgs;
 }
 
@@ -130,6 +141,8 @@ export type RefV2BackfillRepo = Pick<
   | 'setPlayerSyncRefV2KeyIfAbsent'
   | 'listPlayerSyncRefV2Acks'
   | 'listPlayerSyncOptOuts'
+  | 'listPlayerSyncV2OnlyMarks'
+  | 'listPendingPlayerSync'
 >;
 
 export interface RefV2BackfillDeps {
@@ -227,9 +240,10 @@ export async function runSyncRefV2Backfill(
     // Medicoach must have ACKNOWLEDGED each person's dual-write under the key their rows carry
     // (any non-error answer to a push with refV2, §11.2): only then does it hold the alias, and only then
     // will the flush send that person v2-only. Opted-out people are never pushed again.
-    const [acks, optedOut] = await Promise.all([
+    const [acks, optedOut, marks] = await Promise.all([
       deps.repo.listPlayerSyncRefV2Acks(args.tenant),
       deps.repo.listPlayerSyncOptOuts(args.tenant),
+      args.phaseB ? deps.repo.listPlayerSyncV2OnlyMarks(args.tenant) : Promise.resolve(new Map()),
     ]);
     const byNk = new Map<string, PlayerRegistration[]>();
     for (const r of rosters)
@@ -239,10 +253,38 @@ export async function runSyncRefV2Backfill(
     for (const [nk, personRows] of byNk) {
       if (optedOut.has(nk)) continue;
       persons++;
+      if (args.phaseB) {
+        // §11.6: Phase B sends the acknowledged (or marked) key, whatever the current one is.
+        if (!isKey(acks.get(nk)?.syncRefV2Key) && !isKey(marks?.get(nk)?.syncRefV2Key)) unacked++;
+        continue;
+      }
       const key = personSyncRefV2Key(personRows, null);
       if (!key || acks.get(nk)?.syncRefV2Key !== key) unacked++;
     }
-    log(`verify: medicoach acknowledged ${persons - unacked} of ${persons} person(s)`);
+    log(
+      `verify: medicoach ${args.phaseB ? 'acknowledged or holds a v2-only mark for' : 'acknowledged'} ` +
+        `${persons - unacked} of ${persons} person(s)`,
+    );
+    let needsDualWrite = 0;
+    if (args.phaseB) {
+      const outbox = await deps.repo.listPendingPlayerSync(args.tenant);
+      needsDualWrite = outbox.filter(
+        (r) =>
+          r.resendDualWrite === true ||
+          (r.parked === true && r.parkedReason === 'ref-alias-refused'),
+      ).length;
+      log(
+        `verify --phase-b: ${needsDualWrite} outbox row(s) need a dual-write (alias refusal / Retry)`,
+      );
+    }
+    if (needsDualWrite) {
+      log(
+        `VERIFY FAILED: ${needsDualWrite} outbox row(s) are held for a ref alias refusal or wait ` +
+          'for a dual-write resend: resolve them on the admin page (Medicoach sync → Players) ' +
+          'before switching features.syncRefV1Off on.',
+      );
+      return 1;
+    }
     if (lacking || unacked) {
       if (lacking) log(`VERIFY FAILED: ${lacking} player row(s) still lack a v2 key`);
       if (unacked)
