@@ -77,6 +77,107 @@ describe('checkWorkbookZip', () => {
     assert.deepEqual(check, { ok: true, entries: 1, uncompressedBytes: 4096 });
   });
 
+  describe('structures on which two zip readers could disagree are refused', () => {
+    const UNREADABLE = { ok: false, kind: 'unreadable' };
+    const base = () =>
+      makeZip([
+        { name: '[Content_Types].xml', data: Buffer.from('<Types/>') },
+        { name: 'xl/workbook.xml', data: Buffer.from('<workbook/>') },
+      ]);
+    const eocdAt = (zip: Buffer) => zip.length - 22;
+
+    test('the unmodified fixture passes (control)', () => {
+      assert.equal(checkWorkbookZip(base()).ok, true);
+    });
+
+    test('bytes prepended before the zip (JSZip would rebase every offset)', () => {
+      // A small honest-looking directory up front, a bomb the offsets resolve to only
+      // after rebasing: any prepended data at all is refused.
+      const zip = Buffer.concat([Buffer.alloc(64, 0x41), base()]);
+      assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+      // Prepended AND the directory offset shifted to match: still refused, because the
+      // local headers then sit where no entry says they are.
+      const shifted = Buffer.from(zip);
+      shifted.writeUInt32LE(shifted.readUInt32LE(eocdAt(shifted) + 16) + 64, eocdAt(shifted) + 16);
+      assert.deepEqual(checkWorkbookZip(shifted), UNREADABLE);
+    });
+
+    test('the EOCD entry count differs from the entries walked', () => {
+      const zip = base();
+      zip.writeUInt16LE(1, eocdAt(zip) + 8);
+      zip.writeUInt16LE(1, eocdAt(zip) + 10);
+      assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+    });
+
+    test('the directory is not followed directly by the EOCD record', () => {
+      const zip = base();
+      const at = eocdAt(zip);
+      const gapped = Buffer.concat([zip.subarray(0, at), Buffer.alloc(8), zip.subarray(at)]);
+      assert.deepEqual(checkWorkbookZip(gapped), UNREADABLE);
+      // ...nor may the declared directory size stop short of it.
+      const short = base();
+      short.writeUInt32LE(short.readUInt32LE(eocdAt(short) + 12) - 46, eocdAt(short) + 12);
+      assert.deepEqual(checkWorkbookZip(short), UNREADABLE);
+    });
+
+    test('bytes after the EOCD record, or a comment length that does not match', () => {
+      assert.deepEqual(checkWorkbookZip(Buffer.concat([base(), Buffer.alloc(4)])), UNREADABLE);
+      const zip = base();
+      zip.writeUInt16LE(10, eocdAt(zip) + 20);
+      assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+    });
+
+    test('duplicate entry names', () => {
+      const zip = makeZip([
+        { name: 'xl/workbook.xml', data: Buffer.from('<a/>') },
+        { name: 'xl/workbook.xml', data: Buffer.from('<b/>') },
+      ]);
+      assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+    });
+
+    const sentinels: Array<[string, number, 16 | 32]> = [
+      ['disk number', 4, 16],
+      ['disk with the directory start', 6, 16],
+      ['entries on this disk', 8, 16],
+      ['total entries', 10, 16],
+      ['directory size', 12, 32],
+      ['directory offset', 16, 32],
+    ];
+    for (const [field, offset, bits] of sentinels) {
+      test(`a Zip64 sentinel in the EOCD ${field}`, () => {
+        const zip = base();
+        if (bits === 16) zip.writeUInt16LE(0xffff, eocdAt(zip) + offset);
+        else zip.writeUInt32LE(0xffffffff, eocdAt(zip) + offset);
+        assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+      });
+    }
+
+    for (const [field, offset] of [
+      ['compressed size', 20],
+      ['uncompressed size', 24],
+      ['local header offset', 42],
+    ] as const) {
+      test(`a Zip64 sentinel in an entry's ${field}`, () => {
+        const zip = base();
+        const dirOffset = zip.readUInt32LE(eocdAt(zip) + 16);
+        zip.writeUInt32LE(0xffffffff, dirOffset + offset);
+        assert.deepEqual(checkWorkbookZip(zip), UNREADABLE);
+      });
+    }
+
+    test('a Zip64 EOCD locator in front of the EOCD record', () => {
+      const zip = base();
+      const at = eocdAt(zip);
+      const locator = Buffer.alloc(20);
+      locator.writeUInt32LE(0x07064b50, 0);
+      const withLocator = Buffer.concat([zip.subarray(0, at), locator, zip.subarray(at)]);
+      // Grow the declared directory size so the directory still "ends" at the EOCD.
+      const eocd = withLocator.length - 22;
+      withLocator.writeUInt32LE(withLocator.readUInt32LE(eocd + 12) + 20, eocd + 12);
+      assert.deepEqual(checkWorkbookZip(withLocator), UNREADABLE);
+    });
+  });
+
   test('non-zip and truncated input is unreadable, never a crash', () => {
     assert.deepEqual(checkWorkbookZip(Buffer.from('not a workbook')), {
       ok: false,
