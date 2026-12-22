@@ -1024,8 +1024,20 @@ export async function flushPlayerOutbox(
             else await failRow(row, message);
           } else if (code === 'REF_V2_UNALIASED' && v1Off && entry.op === 'erase') {
             // §11.6: an erase medicoach holds no alias for cannot be delivered without the v1
-            // ref. Parked under its own reason (never retried forever), loud.
+            // ref. Parked under its own reason (never retried forever), loud. The answer
+            // disproves the key it was sent under: that acknowledgement (or system mark) goes,
+            // as in the dual-write branch above, so nothing counts this person as reached.
             alert(REF_V2_UNALIASED_EVENT, 'error', entry.op);
+            const sentKey = refV2KeyOf(tenant, entry.ref);
+            if (sentKey && acks.get(row.naturalKey)?.syncRefV2Key === sentKey) {
+              await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
+              acks.delete(row.naturalKey);
+            }
+            const mark = marks.get(row.naturalKey);
+            if (mark && mark.syncRefV2Key === sentKey && isSystemV2OnlyMark(mark)) {
+              await repo.deletePlayerSyncV2OnlyMark(tenant, row.naturalKey);
+              marks.delete(row.naturalKey);
+            }
             await block(
               row,
               'erase-unaliased',

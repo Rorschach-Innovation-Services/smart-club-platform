@@ -1991,7 +1991,10 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     assert.equal(pushes.length, 0, 'nothing sent: it needs a v1 ref');
     const kept = await rowOf(p.naturalKey);
     assert.equal(kept?.resendDualWrite, true, 'kept, unchanged');
-    assert.match(kept?.lastError ?? '', /^V1_OFF_HELD: held, not sent: this change needs a dual-write/);
+    assert.match(
+      kept?.lastError ?? '',
+      /^V1_OFF_HELD: held, not sent: this change needs a dual-write/,
+    );
     assert.equal(kept?.attempts, 0, 'a hold is not an attempt');
     const held = alerts.find((a) => a.event === players.V1_OFF_HELD_EVENT);
     assert.equal(held?.tenant, T);
@@ -2042,7 +2045,8 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
       e.refV2
         ? {
             status: 'error',
-            message: 'REF_ALIAS_REFUSED: conflict: refV2 is already the alias of another ref; not applied',
+            message:
+              'REF_ALIAS_REFUSED: conflict: refV2 is already the alias of another ref; not applied',
           }
         : { status: 'updated' };
     await flush({ pepper: PEPPER });
@@ -2051,7 +2055,11 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     await v1OffConfig(true);
     await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
     const tomb = await rowOf(p.naturalKey);
-    assert.deepEqual([tomb?.op, tomb?.resendDualWrite], ['erase', true], 'the stamp survives the erase');
+    assert.deepEqual(
+      [tomb?.op, tomb?.resendDualWrite],
+      ['erase', true],
+      'the stamp survives the erase',
+    );
     pushes.length = 0;
     answer = () => ({ status: 'erased' });
     await flush({ pepper: PEPPER });
@@ -2100,9 +2108,30 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     const row = await rowOf(p.naturalKey);
     assert.deepEqual([row?.parked, row?.parkedReason], [true, 'erase-unaliased']);
     assert.match(row?.lastError ?? '', /REF_V2_UNALIASED/);
+    assert.equal(
+      (await repo.listPlayerSyncRefV2Acks(T)).has(p.naturalKey),
+      false,
+      'ack disproved: removed',
+    );
     pushes.length = 0;
     await flush({ pepper: PEPPER });
     assert.equal(pushes.length, 0, 'parked: not resent by itself');
+    // The Phase B gate fails on the stuck erase, even were the ack still there.
+    await ack(p);
+    const backfill = await import('../scripts/backfill-sync-ref-v2.js');
+    const lines: string[] = [];
+    const code = await backfill.runSyncRefV2Backfill(
+      { stage: 'dev', tenant: T, verify: true, phaseB: true },
+      {
+        repo,
+        pepper: { pepper: PEPPER, problem: null },
+        apply: false,
+        stage: 'dev',
+        log: (l) => lines.push(l),
+      },
+    );
+    assert.equal(code, 1);
+    assert.match(lines.join('\n'), /1 owed erase\(s\) with no acknowledged or marked v2 ref/);
     await cleanup();
   });
 

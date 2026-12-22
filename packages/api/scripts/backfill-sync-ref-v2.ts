@@ -280,9 +280,10 @@ export async function runSyncRefV2Backfill(
       // An owed erase goes out only under a key medicoach is known to hold (never the current
       // key, which may be unaliased or another person's alias): one without is undeliverable.
       const erasesUnaliased = outbox.filter(
+        // A row parked erase-unaliased counts whatever the ack says: medicoach disproved it.
         (r) =>
-          (r.op === 'erase' || r.eraseFirst === true || r.parkedReason === 'erase-unaliased') &&
-          !reached(r.naturalKey),
+          r.parkedReason === 'erase-unaliased' ||
+          ((r.op === 'erase' || r.eraseFirst === true) && !reached(r.naturalKey)),
       ).length;
       // Opted-out people are never pushed again but may still be erased: counted, never skipped.
       const optedOutUnreached = [...optedOut].filter((nk) => !reached(nk)).length;
