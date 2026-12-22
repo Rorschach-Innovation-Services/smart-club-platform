@@ -188,9 +188,14 @@ Two per-tenant stored switches, both off by default (off = today's behaviour, no
     writes a system mark (`by: system:sync-ref-v1-off`). That keeps them v2-only should the
     switch go back off, so a rollback never sends a dual-write Medicoach would refuse;
   - a row waiting for a dual-write resend (an alias Retry) or with no v2 key stays queued and
-    unsent, loud (`medicoach-player-push-v1-off-held`, counts only). No pepper holds the whole
-    push, as for v2-only;
-  - `REF_V2_UNALIASED` is a plain failure (retried), never a dual-write resend;
+    unsent, loud (`medicoach-player-push-v1-off-held`, counts only), with a `V1_OFF_HELD: …`
+    reason on the row (admin page). The resend stamp survives an erasure of the person. No
+    pepper holds the whole push, as for v2-only;
+  - an erase never uses the person's current key, only the acknowledged or marked one. Without
+    one (or answered `REF_V2_UNALIASED`) the erase is parked `erase-unaliased`: it could reach no
+    one, or the wrong person. To deliver it, accept v1 again for the tenant (Medicoach first,
+    then this switch off) and Retry;
+  - `REF_V2_UNALIASED` is otherwise a plain failure (retried), never a dual-write resend;
   - squads carry the acknowledged or marked v2 ref; anyone else is sent as a name-only guest and
     is never the `captainRef` (loud, counts only);
   - the `enqueue-players` prediction sends v2-only entries and leaves out (and counts) anyone
@@ -204,8 +209,9 @@ Order (each only after the previous one reads clean):
 
 1. Step 5 above is live and stable (the tenant is v2-only).
 2. Gate: `backfill-sync-ref-v2.ts --stage <stage> --tenant <t> --verify --phase-b` exits 0 here
-   (everyone acknowledged or marked; no outbox row parked for an alias refusal or waiting for a
-   dual-write resend), AND Medicoach's `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0.
+   (everyone acknowledged or marked, opted-out people included; no outbox row parked for an
+   alias refusal or waiting for a dual-write resend; no owed erase for a person neither
+   acknowledged nor marked), AND Medicoach's `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0.
 3. Switch `features.syncRefV1Off: true` for the tenant.
 4. Wait at least 48 hours, then Medicoach's `verify-smartclub-ref-v1-off.ts` must exit 0 (no v1
    ref seen from the tenant in the window, alias coverage complete).

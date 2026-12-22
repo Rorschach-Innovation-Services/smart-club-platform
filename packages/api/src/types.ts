@@ -2033,7 +2033,16 @@ export interface PlayerSyncV2OnlyMark {
 }
 
 /** Why a player-outbox row is parked (see `PendingPlayerSync.parkedReason`). */
-export type PlayerParkReason = 'unmapped-team' | 'sync-key-forbidden' | 'ref-alias-refused';
+/**
+ * `erase-unaliased` (contract §11.6): with `features.syncRefV1Off` on, an erase for a person
+ * medicoach holds no v2 alias for (never sent, or answered REF_V2_UNALIASED). Switching v1 back
+ * on for the tenant and Retry sends it with the v1 ref.
+ */
+export type PlayerParkReason =
+  | 'unmapped-team'
+  | 'sync-key-forbidden'
+  | 'ref-alias-refused'
+  | 'erase-unaliased';
 
 export interface PendingPlayerSync {
   naturalKey: string;

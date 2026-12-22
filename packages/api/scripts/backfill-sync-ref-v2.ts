@@ -27,8 +27,9 @@
  *
  * `--verify --phase-b` (contract §11.6, the gate before `features.syncRefV1Off`): a person counts
  * as reached when medicoach acknowledged them OR they carry a v2-only mark (whatever key: that is
- * the key Phase B sends), and the verify also fails while any outbox row is parked for an alias
- * refusal or waits for a dual-write resend (neither can be sent once v1 is off). Reads: the
+ * the key Phase B sends). The verify also fails while any outbox row is parked for an alias
+ * refusal or waits for a dual-write resend, while any owed erase is for a person not reached, and
+ * while any opted-out person is not reached (none of these can be delivered once v1 is off). Reads: the
  * tenant's SYNC-partition Queries (acks, marks, outbox), no scan.
  *
  * Refusals: `--stage` must equal the sst shell's stage; the pepper (`SyncRefPepper`) must be set
@@ -250,12 +251,15 @@ export async function runSyncRefV2Backfill(
       for (const p of r.players) byNk.set(p.naturalKey, [...(byNk.get(p.naturalKey) ?? []), p]);
     let persons = 0;
     let unacked = 0;
+    /** §11.6: medicoach acknowledged this person, or they carry a v2-only mark. */
+    const reached = (nk: string) =>
+      isKey(acks.get(nk)?.syncRefV2Key) || isKey(marks?.get(nk)?.syncRefV2Key);
     for (const [nk, personRows] of byNk) {
       if (optedOut.has(nk)) continue;
       persons++;
       if (args.phaseB) {
         // §11.6: Phase B sends the acknowledged (or marked) key, whatever the current one is.
-        if (!isKey(acks.get(nk)?.syncRefV2Key) && !isKey(marks?.get(nk)?.syncRefV2Key)) unacked++;
+        if (!reached(nk)) unacked++;
         continue;
       }
       const key = personSyncRefV2Key(personRows, null);
@@ -265,25 +269,53 @@ export async function runSyncRefV2Backfill(
       `verify: medicoach ${args.phaseB ? 'acknowledged or holds a v2-only mark for' : 'acknowledged'} ` +
         `${persons - unacked} of ${persons} person(s)`,
     );
-    let needsDualWrite = 0;
     if (args.phaseB) {
+      // §11.6: everything below can no longer be delivered once v1 is off, so each fails the gate.
       const outbox = await deps.repo.listPendingPlayerSync(args.tenant);
-      needsDualWrite = outbox.filter(
+      const needsDualWrite = outbox.filter(
         (r) =>
           r.resendDualWrite === true ||
           (r.parked === true && r.parkedReason === 'ref-alias-refused'),
       ).length;
+      // An owed erase goes out only under a key medicoach is known to hold (never the current
+      // key, which may be unaliased or another person's alias): one without is undeliverable.
+      const erasesUnaliased = outbox.filter(
+        (r) =>
+          (r.op === 'erase' || r.eraseFirst === true || r.parkedReason === 'erase-unaliased') &&
+          !reached(r.naturalKey),
+      ).length;
+      // Opted-out people are never pushed again but may still be erased: counted, never skipped.
+      const optedOutUnreached = [...optedOut].filter((nk) => !reached(nk)).length;
       log(
-        `verify --phase-b: ${needsDualWrite} outbox row(s) need a dual-write (alias refusal / Retry)`,
+        `verify --phase-b: ${needsDualWrite} outbox row(s) need a dual-write (alias refusal / Retry); ` +
+          `${erasesUnaliased} owed erase(s) with no acknowledged or marked v2 ref; ` +
+          `${optedOutUnreached} opted-out person(s) with no acknowledged or marked v2 ref`,
       );
-    }
-    if (needsDualWrite) {
-      log(
-        `VERIFY FAILED: ${needsDualWrite} outbox row(s) are held for a ref alias refusal or wait ` +
-          'for a dual-write resend: resolve them on the admin page (Medicoach sync → Players) ' +
-          'before switching features.syncRefV1Off on.',
-      );
-      return 1;
+      let failed = false;
+      if (needsDualWrite) {
+        failed = true;
+        log(
+          `VERIFY FAILED: ${needsDualWrite} outbox row(s) are held for a ref alias refusal or wait ` +
+            'for a dual-write resend: resolve them on the admin page (Medicoach sync → Players) ' +
+            'before switching features.syncRefV1Off on.',
+        );
+      }
+      if (erasesUnaliased) {
+        failed = true;
+        log(
+          `VERIFY FAILED: ${erasesUnaliased} erase(s) wait for a person medicoach holds no v2 ` +
+            'alias for: let them go out (dual-write) before switching features.syncRefV1Off on.',
+        );
+      }
+      if (optedOutUnreached) {
+        failed = true;
+        log(
+          `VERIFY FAILED: ${optedOutUnreached} opted-out person(s) have no acknowledged or marked ` +
+            'v2 ref, so a later erase of them could not be delivered with v1 off. The owner ' +
+            'decides: keep v1 on for this tenant, or record that these people may be left.',
+        );
+      }
+      if (failed) return 1;
     }
     if (lacking || unacked) {
       if (lacking) log(`VERIFY FAILED: ${lacking} player row(s) still lack a v2 key`);

@@ -1297,12 +1297,18 @@ On, Smart Club sends no v1 player ref:
 - Every §4 entry, of every op, is v2-only: the v2 ref as `ref`, no `refV2`. The key is the
   person's acknowledged key (§11.2, whatever its kid), else the key of a "v2 only" mark, else
   the person's current key. A row whose stored state needs a dual-write (an admin's Retry of an
-  alias refusal) is held, unsent and loud, until the switch is off again.
+  alias refusal) is held, unsent and loud, until the switch is off again; the hold survives an
+  erasure of the person.
+- An erase (or an erase owed before a re-registration) never uses the current key: only the
+  acknowledged or marked key, which Medicoach is known to hold. Without one, or answered
+  `REF_V2_UNALIASED`, the erase is parked (`erase-unaliased`, operator-visible) and never sent
+  under a key that may be unaliased or another person's alias.
 - With no usable pepper the whole push is held, as for `syncRefV2Only`. Never a fall back to v1.
 - A non-`error` answer to a v2-only entry of a person with no acknowledgement records a "v2 only"
   mark for them: Medicoach may now hold them under the v2 ref alone, so they stay v2-only after
   a rollback (§11.4's rollback rule).
-- `REF_V2_UNALIASED` is a normal failure (retried, loud), never resent dual-write.
+- `REF_V2_UNALIASED` is a normal failure (retried, loud), never resent dual-write (an erase
+  answered so is parked, above).
 - §8 squads carry the acknowledged or marked v2 ref. A player with neither is sent as a
   name-only guest, and is not the captain (loud, counts only).
 
@@ -1313,8 +1319,10 @@ malformed or unreadable row is reported). Refused, for that tenant:
   `message` starting `REF_V1_REFUSED`, and is not applied. The rest of the batch applies; the
   answer is 200. Act: Smart Club's `features.syncRefV1Off` is off or not yet live for the
   tenant; fix that, never resend the entry with a v1 ref.
-- A §8 squad player or `captainRef` given by a v1 ref is not resolved: the player is stored as a
-  name-only guest, and no captain is recorded from it.
+- A §8 squad player or `captainRef` given by a v1 ref is never mapped: the player is stored as a
+  name-only guest, and no captain is recorded from it. The ref is still looked up read-only for
+  erasure alone: an erased person (a tombstone, or a mapped player whose name is erased) is
+  stored under the reserved erased name, never the pushed one; the player id is discarded.
 - A person first created or linked under a v2 ref alone is expected, so Medicoach no longer
   warns `smartclub-sync-ref-v2-unaliased` for it.
 - Every refusal is loud: CloudWatch `SmartClubSyncRefV1Refused{tenant,surface}`, a log line and
@@ -1325,7 +1333,8 @@ malformed or unreadable row is reported). Refused, for that tenant:
 **Gates, per tenant (each step only after the previous one is live):**
 1. Step 4 is on and stable for the tenant (`features.syncRefV2Only`).
 2. Smart Club: `backfill-sync-ref-v2.ts --verify --phase-b` exits 0 (every row keyed, every
-   person acknowledged, no row parked for an alias refusal or waiting for a dual-write resend).
+   person acknowledged or marked, opted-out people included; no row parked for an alias refusal
+   or waiting for a dual-write resend; no owed erase for a person not acknowledged or marked).
    Medicoach: `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0 for the tenant.
 3. Switch Smart Club's `features.syncRefV1Off` on.
 4. Wait at least 48 hours (a full sync cycle), then Medicoach:

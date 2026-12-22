@@ -1855,6 +1855,12 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
       assert.equal('refV2' in e, false, 'no dual-write');
     }
   };
+  const OPT_OUT = (naturalKey: string) => ({
+    naturalKey,
+    reason: 'other' as const,
+    by: 'admin@test',
+    at: '2026-12-20T00:00:00.000Z',
+  });
   const ack = (p: PlayerRegistration) =>
     repo.putPlayerSyncRefV2Ack(T, {
       naturalKey: p.naturalKey,
@@ -1983,7 +1989,10 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     pushes.length = 0;
     await flush({ pepper: PEPPER });
     assert.equal(pushes.length, 0, 'nothing sent: it needs a v1 ref');
-    assert.equal((await rowOf(p.naturalKey))?.resendDualWrite, true, 'kept, unchanged');
+    const kept = await rowOf(p.naturalKey);
+    assert.equal(kept?.resendDualWrite, true, 'kept, unchanged');
+    assert.match(kept?.lastError ?? '', /^V1_OFF_HELD: held, not sent: this change needs a dual-write/);
+    assert.equal(kept?.attempts, 0, 'a hold is not an attempt');
     const held = alerts.find((a) => a.event === players.V1_OFF_HELD_EVENT);
     assert.equal(held?.tenant, T);
     assert.match(held?.line ?? '', /1 player change\(s\) held unsent/);
@@ -2021,6 +2030,79 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
       [[v2Ref(p), 'erase']],
     );
     assert.equal((await repo.listPlayerSyncV2OnlyMarks(T)).has(p.naturalKey), false);
+    await cleanup();
+  });
+
+  test('conflict → Retry → v1 off → erase: nothing sent, the erase is held with a visible reason', async () => {
+    await clearPlayerSync();
+    await v1OffConfig(false);
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    answer = (e) =>
+      e.refV2
+        ? {
+            status: 'error',
+            message: 'REF_ALIAS_REFUSED: conflict: refV2 is already the alias of another ref; not applied',
+          }
+        : { status: 'updated' };
+    await flush({ pepper: PEPPER });
+    await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
+    assert.equal((await rowOf(p.naturalKey))?.resendDualWrite, true);
+    await v1OffConfig(true);
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    const tomb = await rowOf(p.naturalKey);
+    assert.deepEqual([tomb?.op, tomb?.resendDualWrite], ['erase', true], 'the stamp survives the erase');
+    pushes.length = 0;
+    answer = () => ({ status: 'erased' });
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0, 'never sent under the current key (the conflicted alias)');
+    const held = await rowOf(p.naturalKey);
+    assert.equal(held?.op, 'erase');
+    assert.match(held?.lastError ?? '', /^V1_OFF_HELD:/);
+    assert.ok(alerts.some((a) => a.event === players.V1_OFF_HELD_EVENT));
+    await cleanup();
+  });
+
+  test('v1 off: an erase of a person medicoach never acknowledged is parked erase-unaliased, not sent', async () => {
+    await clearPlayerSync();
+    await v1OffConfig(false);
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    await repo.deletePendingPlayerSync(T, p.naturalKey); // never pushed: no ack, no mark
+    await v1OffConfig(true);
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0);
+    const row = await rowOf(p.naturalKey);
+    assert.deepEqual([row?.op, row?.parked, row?.parkedReason], ['erase', true, 'erase-unaliased']);
+    assert.match(row?.lastError ?? '', /^V1_OFF_HELD: erase held, not sent/);
+    // Parked: a later flush does not retry it by itself.
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0);
+    await cleanup();
+  });
+
+  test('v1 off: an erase answered REF_V2_UNALIASED is parked erase-unaliased (never retried forever)', async () => {
+    await clearPlayerSync();
+    await v1OffConfig(true);
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    await repo.deletePendingPlayerSync(T, p.naturalKey);
+    await ack(p);
+    await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+    answer = () => ({
+      status: 'error',
+      message: 'REF_V2_UNALIASED: no alias holds this v2 ref; not applied',
+    });
+    await flush({ pepper: PEPPER });
+    assertNoV1Sent();
+    assert.equal(pushes.length, 1, 'no resend');
+    const row = await rowOf(p.naturalKey);
+    assert.deepEqual([row?.parked, row?.parkedReason], [true, 'erase-unaliased']);
+    assert.match(row?.lastError ?? '', /REF_V2_UNALIASED/);
+    pushes.length = 0;
+    await flush({ pepper: PEPPER });
+    assert.equal(pushes.length, 0, 'parked: not resent by itself');
     await cleanup();
   });
 
@@ -2185,6 +2267,31 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     await flush({ pepper: PEPPER });
     lines.length = 0;
     assert.equal(await run(true), 0, lines.join('\n'));
+
+    // An owed erase for a person nobody acknowledged or marked is undeliverable: fails.
+    const unreached = mkReal();
+    await repo.createPlayer(T, unreached);
+    await repo.deletePendingPlayerSync(T, unreached.naturalKey);
+    await repo.erasePlayerData(T, unreached.naturalKey, { by: 'admin@test' });
+    lines.length = 0;
+    assert.equal(await run(true), 1);
+    assert.match(lines.join('\n'), /1 owed erase\(s\) with no acknowledged or marked v2 ref/);
+    await repo.deletePendingPlayerSync(T, unreached.naturalKey);
+    lines.length = 0;
+    assert.equal(await run(true), 0, lines.join('\n'));
+
+    // An opted-out person with no acknowledgement or mark is counted and fails, never skipped.
+    const optedOut = mkReal();
+    await repo.createPlayer(T, optedOut);
+    await repo.deletePendingPlayerSync(T, optedOut.naturalKey);
+    await repo.putPlayerSyncOptOut(T, OPT_OUT(optedOut.naturalKey));
+    lines.length = 0;
+    assert.equal(await run(true), 1);
+    assert.match(lines.join('\n'), /1 opted-out person\(s\) with no acknowledged or marked v2 ref/);
+    await ack(optedOut);
+    lines.length = 0;
+    assert.equal(await run(true), 0, lines.join('\n'));
+    await repo.deletePlayerSyncOptOut(T, optedOut.naturalKey);
     await cleanup();
   });
 });
