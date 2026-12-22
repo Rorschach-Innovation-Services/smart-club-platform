@@ -217,6 +217,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'medicoach.outbox.drop': 'Dropped Match Centre updates',
   'medicoach.players.retry': 'Retried Match Centre players',
   'medicoach.player-review.resolve': 'Resolved a Match Centre player',
+  'medicoach.player.send-new-ref-only': 'Sent a Match Centre player with the new ref only',
   'medicoach.reconcile': 'Reconciled with Match Centre',
   // Scouting (operator portal)
   'scouting.file-upload': 'Uploaded a scouting file',
@@ -715,6 +716,7 @@ export const AUDIT_FIELD_LABELS: Readonly<Record<string, string>> = {
   review: 'Player review',
   playerId: 'Match Centre player',
   candidatesAcknowledged: 'Candidates shown',
+  'medicoach.refMode': 'Match Centre ref',
   // Operator scouting (files and settings)
   'summary.matches': 'Matches',
   'summary.rows': 'Result rows',

@@ -286,6 +286,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /integrations/medicoach/outbox/retry': { action: 'medicoach.outbox.retry' },
   'POST /integrations/medicoach/outbox/drop': { action: 'medicoach.outbox.drop' },
   'POST /integrations/medicoach/players/retry': { action: 'medicoach.players.retry' },
+  'POST /integrations/medicoach/players/:nk/send-v2-only': {
+    action: 'medicoach.player.send-new-ref-only',
+    entity: player,
+  },
   'POST /integrations/medicoach/player-reviews/:nk/resolve': {
     action: 'medicoach.player-review.resolve',
     entity: player,
