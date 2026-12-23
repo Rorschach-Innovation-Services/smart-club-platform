@@ -11,7 +11,7 @@
  * A token is single-use and lasts five minutes: after a refused submit, remount the widget
  * (change its `key`) to get a fresh one.
  */
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const SITE_KEY: string = (import.meta.env.VITE_TURNSTILE_SITE_KEY as string | undefined) ?? '';
 const SCRIPT_URL = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
@@ -51,12 +51,15 @@ function loadTurnstile(): Promise<TurnstileApi> {
     script.src = SCRIPT_URL;
     script.async = true;
     script.defer = true;
-    script.onload = () =>
-      window.turnstile ? resolve(window.turnstile) : reject(new Error('turnstile missing'));
-    script.onerror = () => {
-      scriptLoad = null; // let a remount try again
-      reject(new Error('turnstile script failed to load'));
+    // On either failure forget this attempt and drop its tag, so Retry loads the script afresh.
+    const fail = (why: string) => {
+      scriptLoad = null;
+      script.remove();
+      reject(new Error(why));
     };
+    script.onload = () =>
+      window.turnstile ? resolve(window.turnstile) : fail('turnstile missing');
+    script.onerror = () => fail('turnstile script failed to load');
     document.head.appendChild(script);
   });
   return scriptLoad;
@@ -73,6 +76,10 @@ export function TurnstileWidget({
   const box = useRef<HTMLDivElement>(null);
   const report = useRef(onToken);
   report.current = onToken;
+  // A failed script load leaves no widget, so the form would wait for a token forever.
+  // Say so and offer Retry (which bumps `attempt` to rerun the effect).
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!turnstileEnabled()) return;
@@ -89,15 +96,35 @@ export function TurnstileWidget({
           'error-callback': () => report.current(null),
         });
       },
-      () => report.current(null),
+      () => {
+        if (gone) return;
+        setFailed(true);
+        report.current(null);
+      },
     );
     return () => {
       gone = true;
       if (widgetId && window.turnstile) window.turnstile.remove(widgetId);
     };
-  }, [action]);
+  }, [action, attempt]);
 
   if (!turnstileEnabled()) return null;
+  if (failed)
+    return (
+      <div role="alert" style={{ minHeight: 65 }}>
+        The security check could not load. Check your connection, then{' '}
+        <button
+          type="button"
+          className="btn btn-outline btn-sm"
+          onClick={() => {
+            setFailed(false);
+            setAttempt((n) => n + 1);
+          }}
+        >
+          Retry
+        </button>
+      </div>
+    );
   return <div ref={box} style={{ minHeight: 65 }} />;
 }
 
