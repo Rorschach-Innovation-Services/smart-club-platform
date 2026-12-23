@@ -152,6 +152,7 @@ describe('read audit', () => {
   });
 
   // Review of #40, item 4: a sweep of other clubs' rosters must leave a trace.
+  // A refused read keeps the club it was aimed at, never a natural key (stripRefusedRead).
   test('a refused roster read (another club) writes a failed read entry naming the club', async () => {
     assert.equal((await call('GET', '/clubs/club-b/players', REP_A)).status, 403);
     const e = (await newest())!;
@@ -160,11 +161,37 @@ describe('read audit', () => {
     assert.equal(e.status, 403);
     assert.equal(e.outcome, 'failed');
     assert.equal(e.actor.key, 'sub-rep-a');
+    assert.equal(e.tenant, T);
+    assert.equal(e.route?.pattern, '/clubs/:id/players');
     assert.deepEqual(
       e.targets.map((t) => [t.type, t.id]),
       [['club', 'club-b']],
     );
     assert.equal(e.counts, undefined, 'a refusal records no counts');
+  });
+
+  test('refused read audit rows hold no natural key (a 404 player detail read)', async () => {
+    // A player with no record (an erased one answers the same): the read 404s.
+    const nk = identity.playerNaturalKey({ idNumber: '9001015800085' });
+    const res = await call('POST', `/clubs/club-a/players/${nk}/id-doc/view-url`, ADMIN);
+    assert.equal(res.status, 404);
+    const e = (await newest())!;
+    assert.equal(e.action, 'player.id-doc.view');
+    assert.equal(e.kind, 'read');
+    assert.equal(e.outcome, 'failed');
+    assert.deepEqual(e.targets, []);
+    // Neither the headline/detail rows nor a per-entity pointer carry the key.
+    const full = await call('GET', `/admin/audit/entry/${encodeURIComponent(e.at)}/${e.id}`, ADMIN);
+    assert.equal(full.status, 200);
+    assert.ok(!JSON.stringify(await full.json()).includes(nk), 'the entry holds no natural key');
+    assert.deepEqual((await repo.listAuditForEntity(T, 'player', nk)).items, []);
+    assert.deepEqual(
+      (await repo.listAuditForClub(T, 'club-a', { kind: 'read' })).items.filter(
+        (x) => x.id === e.id,
+      ),
+      [],
+      'no club pointer either',
+    );
   });
 
   test('an unauthenticated roster read writes no entry (no member to attribute it to)', async () => {
@@ -208,6 +235,9 @@ describe('read audit', () => {
       ['/integrations/medicoach/player-opt-outs', 'medicoach.player-opt-outs.read'],
       // club-a is in no veterans series: a 403, which is recorded like any refused read.
       ['/clubs/club-a/veterans-candidates?q=sip', 'club.veterans-candidates.read'],
+      ['/clubs/club-a/veterans-requests', 'club.veterans-requests.read'],
+      ['/clubs/club-a/veterans-affiliates', 'club.veterans-affiliates.read'],
+      ['/admin/veterans-requests', 'veterans-requests.read'],
     ] as const) {
       const res = await call('GET', path, path.startsWith('/clubs/') ? REP_A : ADMIN);
       assert.ok(res.status < 500, `${path} answered ${res.status}`);
@@ -215,6 +245,21 @@ describe('read audit', () => {
       assert.equal(e.action, action, path);
       assert.equal(e.kind, 'read', path);
     }
+  });
+
+  test('the operator reps list writes an operator-only read entry with the rep count', async () => {
+    const OPERATOR = devAuth('sub-op', 'op@test', [
+      { tenantId: '*', role: 'operator', clubIds: [] },
+    ]);
+    const res = await app.request(`/platform/tenants/${T}/reps`, {
+      headers: { 'x-dev-auth': OPERATOR },
+    });
+    assert.equal(res.status, 200);
+    const e = (await newest())!;
+    assert.equal(e.action, 'reps.read');
+    assert.equal(e.kind, 'read');
+    assert.equal(e.visibility, 'operator');
+    assert.equal(typeof e.counts?.reps, 'number');
   });
 
   test('admin GET /clubs writes a clubs.read entry with the club count', async () => {
@@ -406,6 +451,71 @@ describe('request log', () => {
     ) as Record<string, unknown>;
     assert.deepEqual(line.params, { id: 'c1' });
     assert.equal(line.sub, null);
+  });
+
+  test('requestLogLine logs allowlisted params only', () => {
+    const line = JSON.parse(
+      rl.requestLogLine({
+        method: 'GET',
+        pattern: '/verify/:serial/:id/:mystery',
+        params: { serial: 'CERT-1', id: 'c1', mystery: 'leak-me' },
+        status: 200,
+        requestId: 'r1',
+      }),
+    ) as Record<string, unknown>;
+    assert.deepEqual(line.params, { id: 'c1' });
+  });
+
+  test('requestLogLine drops the entity id on the audit entity routes', () => {
+    for (const pattern of [
+      '/admin/audit/entity/:type/:id',
+      '/platform/tenants/:slug/audit/entity/:type/:id',
+    ]) {
+      const raw = rl.requestLogLine({
+        method: 'GET',
+        pattern,
+        params: { slug: 'dolphins', type: 'player', id: 'player-nk-value' },
+        status: 200,
+        requestId: 'r1',
+      });
+      const line = JSON.parse(raw) as { params: Record<string, string> };
+      assert.equal(line.params.id, undefined, pattern);
+      assert.equal(line.params.type, 'player');
+      assert.ok(!raw.includes('player-nk-value'), pattern);
+    }
+    // The entry route's id is an audit entry id, not an entity id: still logged.
+    const entry = JSON.parse(
+      rl.requestLogLine({
+        method: 'GET',
+        pattern: '/admin/audit/entry/:at/:id',
+        params: { at: '2026-12-01T00:00:00Z', id: 'e1' },
+        status: 200,
+        requestId: 'r1',
+      }),
+    ) as { params: Record<string, string> };
+    assert.equal(entry.params.id, 'e1');
+  });
+
+  test('requestLogLine drops any sha256-shaped value whatever the param name', () => {
+    const digest = 'a'.repeat(32) + '0123456789abcdef0123456789abcdef';
+    const raw = rl.requestLogLine({
+      method: 'GET',
+      pattern: '/clubs/:id/teams/:teamId',
+      params: { id: digest, teamId: digest.toUpperCase() },
+      status: 404,
+      requestId: 'r1',
+    });
+    const line = JSON.parse(raw) as Record<string, unknown>;
+    assert.equal(line.params, undefined);
+    assert.ok(!raw.toLowerCase().includes(digest));
+  });
+
+  test('a real audit entity request never logs the requested id', async () => {
+    const nk = 'f'.repeat(10) + 'not-hex-but-still-an-entity-id';
+    await call('GET', `/admin/audit/entity/player/${nk}`, ADMIN);
+    const line = only();
+    assert.equal(line.route, '/admin/audit/entity/:type/:id');
+    assert.ok(!logged[0].includes(nk));
   });
 
   test('an unmatched path logs no route and no path', async () => {

@@ -314,6 +314,25 @@ describe('self-registration links', () => {
     assert.equal(official.entry.targets.length, 1);
     assert.equal(official.entry.targets[0].type, 'umpire');
     assert.equal(official.entry.targets[0].op, 'create');
+
+    // Reading either live link back hands out its token: a copy, recorded without the token.
+    const clubCopy = await oneEntry(() => call('GET', '/admin/club-signup-link'));
+    assert.equal(clubCopy.entry.action, 'link.copy');
+    assert.deepEqual(
+      clubCopy.entry.targets.map((t) => [t.type, t.id]),
+      [['signup-link', 'club']],
+    );
+    const offCopy = await oneEntry(() => call('GET', '/admin/official-signup-link/umpire'));
+    assert.equal(offCopy.entry.action, 'link.copy');
+    assert.deepEqual(
+      offCopy.entry.targets.map((t) => [t.type, t.id]),
+      [['signup-link', 'umpire']],
+    );
+    for (const e of [clubCopy.entry, offCopy.entry]) {
+      const full = await call('GET', `/admin/audit/entry/${encodeURIComponent(e.at)}/${e.id}`);
+      const text = JSON.stringify(await full.json());
+      for (const tok of [ct, ot]) assert.ok(!text.includes(tok), 'the token is never recorded');
+    }
   });
 });
 
