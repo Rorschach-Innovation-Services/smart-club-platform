@@ -4,7 +4,7 @@
  * Rendered for real through the app's providers; only the API callbacks are stubs.
  */
 import { describe, it, expect, vi } from 'vitest';
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithProviders } from './test-utils';
 import {
@@ -636,7 +636,11 @@ describe('AdminUmpiresView — erase, pending and the registration link', () => 
         counts: { today: 1, upcoming: 4, played: 12 },
       }),
       signupLink: {
-        load: vi.fn().mockResolvedValue({ url: null }),
+        load: vi.fn().mockResolvedValue({ active: false }),
+        copy: vi.fn().mockResolvedValue({
+          url: 'https://app.example/officials/register?t=tok1',
+          createdAt: '2026-11-10T08:00:00Z',
+        }),
         create: vi.fn().mockResolvedValue({
           url: 'https://app.example/officials/register?t=tok1',
           createdAt: '2026-11-10T08:00:00Z',
@@ -836,13 +840,15 @@ describe('AdminUmpiresView — erase, pending and the registration link', () => 
     expect(screen.getByTestId('signup-link-state').textContent).toMatch(/No registration link yet/);
   });
 
-  it('shows an existing link with its created date', async () => {
+  it('shows an existing link with its created date, and fetches the URL only on Copy', async () => {
+    const copy = vi.fn().mockResolvedValue({
+      url: 'https://app.example/officials/register?t=old',
+      createdAt: '2026-10-01T08:00:00Z',
+    });
     const { user } = setupFull({
       signupLink: {
-        load: vi.fn().mockResolvedValue({
-          url: 'https://app.example/officials/register?t=old',
-          createdAt: '2026-10-01T08:00:00Z',
-        }),
+        load: vi.fn().mockResolvedValue({ active: true, createdAt: '2026-10-01T08:00:00Z' }),
+        copy,
         create: vi.fn(),
         revoke: vi.fn(),
       },
@@ -850,6 +856,16 @@ describe('AdminUmpiresView — erase, pending and the registration link', () => 
     await user.click(screen.getByRole('button', { name: 'Registration link' }));
     expect((await screen.findByTestId('signup-link-state')).textContent).toMatch(
       /Link active since 1 Oct 2026/,
+    );
+    // Presence only on open: no URL on screen and no copy fetched yet.
+    expect(screen.queryByLabelText('Link to share')).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Copy link' }));
+    expect(copy).toHaveBeenCalledTimes(1);
+    await waitFor(async () =>
+      expect(await navigator.clipboard.readText()).toBe(
+        'https://app.example/officials/register?t=old',
+      ),
     );
   });
 });

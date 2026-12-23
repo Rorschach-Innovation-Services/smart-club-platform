@@ -113,8 +113,12 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
 - **A `started` entry** reads "In progress" in the console for its first 60 seconds and "Did
   not finish" after that (the request never wrote its final entry).
 - **Link copies:** `GET /captains-reports/:id/link`, `GET /admin/squad-requests/:id/link`,
-  `POST /admin/doc-requests/link` (`link.copy`); signup links minted or revoked
-  (`link.mint` / `link.revoke`).
+  `POST /admin/doc-requests/link`, `POST /admin/club-signup-link/copy`,
+  `POST /admin/official-signup-link/:role/copy`, `POST /clubs/:id/reg-link/copy` (`link.copy`,
+  one per click, the player registration link's copy targeted at the club; the token is never
+  recorded); signup links minted or revoked (`link.mint` / `link.revoke`). The signup-link GETs
+  return only whether a link is active and since when, never the token, and are not audited;
+  every club read likewise carries `playerRegLink` as `{ createdAt }` only.
 - **Public links:** player registration, club signup, official signup, captain's-report save /
   submit / forward, squad save / forward, document-request completion. Opening a link (a GET)
   writes nothing.
@@ -132,7 +136,8 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
   can follow a write the handler had already made; the handlers that know they wrote before a
   refusal (stage generate, an official's or a player's erase) record it explicitly too.
 - **Reads** (`kind: 'read'`, see "Reads" below): club rosters, the admin club list, the bulk
-  personal-data lists, the chair roster parse, document views and sign-ins.
+  personal-data lists, the chair roster parse, document views, sign-ins, and reads of the audit
+  trail itself (`audit.read`, counts only).
 - **Not recorded:** presign / parse (other than the chair roster parse) / preview / clash-hint
   routes, other reads, the WhatsApp
   status webhook, `PATCH /me`, `POST /admin/export-log` (it has its own `EXPORT#` row). The
@@ -171,6 +176,24 @@ never the roster's names or ID numbers, never a document key or a signed URL.
 A sign-in entry's actor is the person (`via: 'sign-in'`, their role in that union); an operator's
 lands in the platform partition (`visibility: 'operator'`). The write waits at most 1.5 s and
 never refuses a sign-in.
+
+### Reads of the audit trail (`audit.read`)
+
+Every audit read route (the eight under "Routes" below) writes one `audit.read` entry:
+
+- **Counts only:** `counts: { entries }`, the number of entries the response returned (1 for
+  an entry read). The route pattern is in `route`. No target, no mention, nothing from the
+  entries returned: not their ids, actors, labels or values. The entity routes' `:id` is caller
+  input (a player's natural key, in real use), so it is not recorded, and the request log drops
+  it too.
+- **Recursion-safe:** the entry is written after the response is built, so a read never
+  returns its own entry; the next read may show it (reading `audit.read` entries is fine) and
+  writes one more. The console's default feed (`kind=change`) hides read entries, so viewing
+  the feed does not fill it.
+- **Refusals:** a 403 or 404 for a signed-in member of the union (a club rep, an entry that does
+  not exist) writes a `failed` entry with no counts, like any read.
+- **Visibility:** a union admin's read is `tenant`; an operator's (`/platform/*`) is
+  `operator`, in that union's partition, or the platform partition for `/platform/audit*`.
 
 ## Officials (live)
 
@@ -670,7 +693,8 @@ All operator-only (`visibility: 'operator'`), tenant from `:slug`.
 
 ## Routes (live)
 
-Reads are not themselves audited. All responses are JSON.
+Each read writes one count-only `audit.read` entry (see "Reads of the audit trail"). All
+responses are JSON.
 
 | Route                                                | Who                      | Returns                                       |
 | ---------------------------------------------------- | ------------------------ | --------------------------------------------- |

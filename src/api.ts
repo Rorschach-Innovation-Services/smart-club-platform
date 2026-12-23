@@ -99,6 +99,7 @@ import type {
   ClearanceCertTemplate,
   TenantUser,
   ClubSignupLink,
+  ClubSignupLinkState,
   ClubSignupInfo,
   ClubSignupResult,
   PendingClubSignup,
@@ -405,9 +406,16 @@ export const deleteClub = (id: string) =>
 export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
-  request<{ playerRegLink: NonNullable<Club['playerRegLink']> }>(`/clubs/${id}/reg-link`, {
-    method: 'POST',
-  });
+  request<{ playerRegLink: { token: string; createdAt: string; expiresAt?: string } }>(
+    `/clubs/${id}/reg-link`,
+    { method: 'POST' },
+  );
+/** The club's live registration link token, fetched when it is copied or shared (audited). */
+export const copyRegLink = (id: string) =>
+  request<{ playerRegLink: { token: string; createdAt: string; expiresAt?: string } }>(
+    `/clubs/${id}/reg-link/copy`,
+    { method: 'POST' },
+  );
 // `size` (the file's byte length) is signed as the PUT's Content-Length: S3 refuses any
 // other body, and the API refuses a size over the document cap before signing.
 export const getDocUploadUrl = (id: string, key: string, contentType: string, size: number) =>
@@ -1183,9 +1191,16 @@ export const mergePendingOfficial = <T = Umpire | Scorer>(
     officialPath(role, id, '/merge'),
     { method: 'POST', body: { targetId, submittedAt, ...(contact ? { contact } : {}) } },
   );
+/** Whether the role has a link, since when and until when. Never the URL: copy it at click time. */
 export const getOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string | null; createdAt?: string; expiresAt?: string }>(
+  request<{ active: boolean; createdAt?: string; expiresAt?: string }>(
     `/admin/official-signup-link/${role}`,
+  );
+/** The role's live link, fetched when the admin copies it (audited as a link copy). */
+export const copyOfficialSignupLink = (role: OfficialRole) =>
+  request<{ url: string; createdAt: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}/copy`,
+    { method: 'POST' },
   );
 export const createOfficialSignupLink = (role: OfficialRole) =>
   request<{ url: string; createdAt: string; expiresAt?: string }>(
@@ -2013,8 +2028,12 @@ export const getAuditEntry = (at: string, id: string) =>
 // ── Club self-registration link (admin) ──
 // One tenant-wide link clubs use to register themselves (/signup?t=<token>).
 // Generating replaces any prior token — the old link stops working immediately.
+// The GET says only whether a link is active (and since when); the token comes from the copy
+// route, called when the admin copies or shares the link (each call is audited as a copy).
 export const getClubSignupLink = () =>
-  request<{ clubSignupLink: ClubSignupLink | null }>('/admin/club-signup-link');
+  request<{ clubSignupLink: ClubSignupLinkState | null }>('/admin/club-signup-link');
+export const copyClubSignupLink = () =>
+  request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link/copy', { method: 'POST' });
 export const generateClubSignupLink = () =>
   request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link', { method: 'POST' });
 export const revokeClubSignupLink = () => request('/admin/club-signup-link', { method: 'DELETE' });

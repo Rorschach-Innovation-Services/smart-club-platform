@@ -906,8 +906,12 @@ export interface Club {
   commLog?: ClubCommEvent[];
   /** Chair's reminders choice. Absent counts as opted in; only `false` stops fixture reminders. */
   remindersOptIn?: boolean;
-  /** `expiresAt` (ISO) on links minted since the security plan's Task 4.3; an older link has none. */
-  playerRegLink?: { token: string; createdAt: string; expiresAt?: string };
+  /**
+   * Whether the club has a player registration link, since when, and (on links minted since
+   * the security plan's Task 4.3) when it stops working. Never the token: the share dialog
+   * fetches it from the audited copy route at click time.
+   */
+  playerRegLink?: { createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI. */
   demo?: boolean;
   onboardedAt?: string;
@@ -947,7 +951,8 @@ export interface ClubCommEvent {
   error?: string;
   at: string;
   by: string;
-  idempotencyKey: string;
+  /** Server bookkeeping: never returned on a club read. */
+  idempotencyKey?: string;
   kind?:
     | 'invite'
     // Bulk staff invite recorded by the contact-import CLI (chair/coach/officer) — kept
@@ -1360,7 +1365,7 @@ export interface TenantUser {
   status: 'active' | 'pending';
 }
 
-/** The tenant-wide club self-registration link token. */
+/** The tenant-wide club self-registration link token (the copy route only). */
 export interface ClubSignupLink {
   token: string;
   createdAt: string;
@@ -1380,6 +1385,13 @@ export interface PendingClubSignup {
   /** The rep has signed in once with the emailed code (Approve needs this). */
   emailConfirmed: boolean;
   status: 'pending' | 'approved';
+}
+
+/** Whether the club signup link is active, since when and until when (GET /admin/club-signup-link). */
+export interface ClubSignupLinkState {
+  createdAt: string;
+  /** When the link stops working (derived for a link made before link expiry). */
+  expiresAt?: string;
 }
 
 /** GET /club-signup — the tenant a signup token opens. */
