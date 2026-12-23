@@ -615,21 +615,111 @@ describe('PATCH /clubs/:id — chair onboarding on affiliation complete', () => 
       body: JSON.stringify({ affiliation: 'complete', version: 1 }),
     });
     assert.equal(res.status, 200);
-    const body = (await res.json()) as WithLink;
-    const token = body.playerRegLink?.token;
-    assert.ok(token, 'a player-registration link was minted');
-
+    const body = (await res.json()) as { playerRegLink?: { createdAt: string } };
     // Comm events are appended after the affiliation write returns, so read them back.
     const stored = await repo.getClub('dolphins', 'onboardme');
+    const token = (stored as WithLink | null)?.playerRegLink?.token;
+    assert.ok(token, 'a player-registration link was minted');
+    // The club read hands back the link's presence only, never its token.
+    assert.deepEqual(body.playerRegLink, { createdAt: stored!.playerRegLink!.createdAt });
+    assert.ok(!JSON.stringify(body).includes(token), 'the PATCH response carries no token');
+
     assert.equal(stored?.commLog?.length, 2, 'one event per channel');
     assert.ok(stored?.commLog?.every((e) => e.kind === 'reglink'));
     const email = stored?.commLog?.find((e) => e.channel === 'email');
     const wa = stored?.commLog?.find((e) => e.channel === 'whatsapp');
+    // The send's idempotency key is built from a digest of the token, never the token.
+    const { createHash } = await import('node:crypto');
+    const digest = createHash('sha256').update(token).digest('hex');
     assert.equal(email?.status, 'sent');
-    assert.equal(email?.idempotencyKey, `reglink-${token}-email`);
+    assert.equal(email?.idempotencyKey, `reglink-${digest}-email`);
     assert.equal(wa?.status, 'sent');
     assert.equal(wa?.to, '27831112222', 'cell normalized to E.164 for WhatsApp');
-    assert.equal(wa?.idempotencyKey, `reglink-${token}-whatsapp`);
+    assert.equal(wa?.idempotencyKey, `reglink-${digest}-whatsapp`);
+    assert.ok(!JSON.stringify(stored?.commLog).includes(token), 'no stored event holds the token');
+
+    // No club read carries the token anywhere (the link, the comm log, any field).
+    for (const p of ['/clubs/onboardme', '/clubs']) {
+      const read = await app.request(p, { headers: headers(ADMIN) });
+      assert.equal(read.status, 200);
+      const text = await read.text();
+      assert.ok(!text.includes(token), `${p} carries the token`);
+      assert.ok(!text.includes('idempotencyKey'), `${p} carries comm-log keys`);
+    }
+  });
+
+  test('a stored reg-link event keyed on the raw token never leaves the server', async () => {
+    // Rows written before the key was hashed embed the live token in it.
+    await repo.createClub(
+      'dolphins',
+      mkClub('legacykey', {
+        playerRegLink: { token: 'legacy-live-token', createdAt: '2026-06-01T00:00:00.000Z' },
+        commLog: [
+          {
+            id: 'ev1',
+            channel: 'email',
+            status: 'sent',
+            at: '2026-06-01T00:00:00.000Z',
+            by: 'system',
+            kind: 'reglink',
+            idempotencyKey: 'reglink-legacy-live-token-email',
+          },
+        ],
+      }),
+    );
+    for (const p of ['/clubs/legacykey', '/clubs']) {
+      const text = await (await app.request(p, { headers: headers(ADMIN) })).text();
+      assert.ok(!text.includes('legacy-live-token'), `${p} carries the token`);
+    }
+    const one = (await (
+      await app.request('/clubs/legacykey', { headers: headers(ADMIN) })
+    ).json()) as {
+      commLog: Array<Record<string, unknown>>;
+    };
+    assert.equal(one.commLog.length, 1, 'the event itself is still shown');
+    assert.equal(one.commLog[0].kind, 'reglink');
+  });
+
+  test('PATCHing a club with its own read cannot overwrite the link or defeat a regenerate', async () => {
+    await repo.createClub('dolphins', mkClub('roundtrip'));
+    const mint = async () =>
+      (
+        (await (
+          await app.request('/clubs/roundtrip/reg-link', {
+            method: 'POST',
+            headers: headers(ADMIN),
+          })
+        ).json()) as { playerRegLink: { token: string } }
+      ).playerRegLink.token;
+    const opens = async (token: string) =>
+      (await app.request(`/register/roundtrip?t=${encodeURIComponent(token)}`)).status;
+    const oldToken = await mint();
+    // A client sends back what it read: the link's presence object and keyless comm events…
+    const read = (await (
+      await app.request('/clubs/roundtrip', { headers: headers(ADMIN) })
+    ).json()) as Record<string, unknown>;
+    const patched = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify(read),
+    });
+    assert.equal(patched.status, 200, await patched.clone().text());
+    const stored = await repo.getClub('dolphins', 'roundtrip');
+    assert.equal(stored?.playerRegLink?.token, oldToken, 'the stored link survives the PATCH');
+    // …and an old cached full object tries to put the old token back after a regenerate.
+    const newToken = await mint();
+    const stale = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify({
+        playerRegLink: { token: oldToken, createdAt: '2026-01-01T00:00:00.000Z' },
+        version: (await repo.getClub('dolphins', 'roundtrip'))!.version,
+      }),
+    });
+    assert.equal(stale.status, 200, await stale.clone().text());
+    assert.equal((await repo.getClub('dolphins', 'roundtrip'))?.playerRegLink?.token, newToken);
+    assert.equal(await opens(oldToken), 404, 'the old token is dead');
+    assert.equal(await opens(newToken), 200, 'the new token works');
   });
 
   test('whatsapp is skipped (not failed) when the chair has no cell on file', async () => {
