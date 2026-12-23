@@ -403,7 +403,14 @@ export const deleteClub = (id: string) =>
 export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
-  request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
+  request<{ playerRegLink: { token: string; createdAt: string } }>(`/clubs/${id}/reg-link`, {
+    method: 'POST',
+  });
+/** The club's live registration link token, fetched when it is copied or shared (audited). */
+export const copyRegLink = (id: string) =>
+  request<{ playerRegLink: { token: string; createdAt: string } }>(`/clubs/${id}/reg-link/copy`, {
+    method: 'POST',
+  });
 export const getDocUploadUrl = (id: string, key: string, contentType?: string) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${id}/docs/${key}/upload-url`,

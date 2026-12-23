@@ -234,6 +234,9 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'DELETE /clubs/:id/docs/:key/file': { action: 'club.doc.delete-file', entity: club() },
   'POST /clubs/:id/docs/:key/view-url': { action: 'club.doc.view', entity: club(), ...read },
   'POST /clubs/:id/reg-link': { action: 'link.mint', entity: club() },
+  // The only read of the live token (club reads carry its presence alone): a copy, recorded
+  // once per click, never with the token.
+  'POST /clubs/:id/reg-link/copy': { action: 'link.copy', entity: club() },
   'POST /clubs/:id/notes': { action: 'club.note.add', entity: club() },
   'POST /clubs/:id/send-fixtures': { action: 'message.send-fixtures', entity: club() },
   'PUT /clubs/:id/teams/:teamId/captain': { action: 'club.team-captain.set', entity: club() },

@@ -418,6 +418,139 @@ describe('self-registration links', () => {
   });
 });
 
+describe('player registration link (club record)', () => {
+  const REP_UMZ = devAuth('sub-rep-umz', 'rep-umz@test', [
+    { tenantId: T, role: 'rep', clubIds: ['umzinto'] },
+  ]);
+  let rt = '';
+
+  test('no club read carries the token; the copy hands it out once, audited without it', async () => {
+    const minted = (await (await call('POST', '/clubs/umzinto/reg-link')).json()) as {
+      playerRegLink: { token: string; createdAt: string };
+    };
+    rt = minted.playerRegLink.token;
+    tokens.push(rt);
+    const createdAt = minted.playerRegLink.createdAt;
+
+    // Every club read: presence and since when, never the token, and no copy entry.
+    const reads: Array<[string, string, string]> = [
+      ['GET', '/clubs', ADMIN],
+      ['GET', '/clubs/umzinto', ADMIN],
+      ['GET', '/clubs/umzinto', REP_UMZ],
+      ['GET', '/clubs/directory', REP_UMZ],
+    ];
+    for (const [method, p, who] of reads) {
+      const added = await newHeadlines(async () => {
+        const res = await call(method, p, undefined, who);
+        assert.equal(res.status, 200, `${method} ${p}`);
+        assert.ok(!(await res.text()).includes(rt), `${method} ${p} returned the token`);
+      });
+      assert.deepEqual(
+        added.filter((a) => a.action === 'link.copy'),
+        [],
+        `${method} ${p} is not a copy`,
+      );
+    }
+    const one = (await (await call('GET', '/clubs/umzinto')).json()) as {
+      playerRegLink?: unknown;
+    };
+    assert.deepEqual(one.playerRegLink, { createdAt });
+    const list = (await (await call('GET', '/clubs')).json()) as Array<{
+      id: string;
+      playerRegLink?: unknown;
+    }>;
+    assert.deepEqual(list.find((cl) => cl.id === 'umzinto')?.playerRegLink, { createdAt });
+    // A club write's response is a club record too.
+    const noted = await call('POST', '/clubs/umzinto/notes', { text: 'reg link check' });
+    assert.equal(noted.status, 200);
+    assert.ok(!(await noted.text()).includes(rt), 'a club write response returned the token');
+
+    // The copy: admin and the club's own rep, one link.copy each, the token never recorded.
+    for (const who of [ADMIN, REP_UMZ]) {
+      const copy = await oneEntry(() => call('POST', '/clubs/umzinto/reg-link/copy', {}, who));
+      assert.deepEqual(await copy.res.json(), { playerRegLink: { token: rt, createdAt } });
+      assert.equal(copy.res.headers.get('cache-control'), 'no-store');
+      assert.equal(copy.entry.action, 'link.copy');
+      assert.deepEqual(
+        copy.entry.targets.map((t) => [t.type, t.id]),
+        [['club', 'umzinto']],
+      );
+      const rows = await repo.getAuditEntry(T, copy.entry.at, copy.entry.id);
+      assert.ok(!JSON.stringify(rows).includes(rt), 'the token is never recorded');
+    }
+
+    // The request log line names the route and the club, never the token.
+    const rl = await import('../src/request-log.js');
+    const logged: string[] = [];
+    rl.setRequestLogSinkForTests((l) => logged.push(l));
+    try {
+      assert.equal((await call('POST', '/clubs/umzinto/reg-link/copy', {})).status, 200);
+    } finally {
+      rl.setRequestLogSinkForTests(null);
+    }
+    assert.equal(logged.length, 1);
+    assert.equal(JSON.parse(logged[0]).route, '/clubs/:id/reg-link/copy');
+    assert.ok(!logged[0].includes(rt), 'the token is never logged');
+  });
+
+  test('a copy with no live link is a 404 and records no copy', async () => {
+    const added = await newHeadlines(async () => {
+      const res = await call('POST', '/clubs/african-warriors/reg-link/copy', {});
+      assert.equal(res.status, 404);
+    });
+    assert.deepEqual(
+      added.filter((a) => a.action === 'link.copy'),
+      [],
+    );
+  });
+
+  test('copy: other tenant, other club rep, signed out, a link token as bearer', async () => {
+    assert.ok(rt, 'the first test minted a link');
+    const signup = (await (await call('POST', '/admin/club-signup-link')).json()) as {
+      clubSignupLink: { token: string };
+    };
+    const st = signup.clubSignupLink.token;
+    tokens.push(st);
+    const OTHER_ADMIN = devAuth('sub-other', 'other@test', [
+      { tenantId: 'other-union', role: 'admin', clubIds: [] },
+    ]);
+    const REP_AW = devAuth('sub-rep-aw', 'rep-aw@test', [
+      { tenantId: T, role: 'rep', clubIds: ['african-warriors'] },
+    ]);
+    const p = '/clubs/umzinto/reg-link/copy';
+    const bearer = (tok: string) =>
+      app.request(p, {
+        method: 'POST',
+        headers: { 'x-tenant': T, authorization: `Bearer ${tok}` },
+      });
+    const added = await newHeadlines(async () => {
+      const cases: Array<[string, Response]> = [
+        ['other tenant admin', await call('POST', p, {}, OTHER_ADMIN)],
+        ['other club rep', await call('POST', p, {}, REP_AW)],
+        ['signed out', await call('POST', p, {}, null)],
+        // Link capabilities are never sign-ins: presented as a bearer, each fails.
+        ['signup token as bearer', await bearer(st)],
+        ['reg token as bearer', await bearer(rt)],
+      ];
+      for (const [who, res] of cases) {
+        assert.ok([401, 403].includes(res.status), `${who}: ${res.status}`);
+        assert.ok(!(await res.text()).includes(rt), `${who} got the token`);
+      }
+      // The same callers read no token off the club record either.
+      for (const who of [OTHER_ADMIN, REP_AW, null]) {
+        const res = await call('GET', '/clubs/umzinto', undefined, who);
+        assert.ok([401, 403, 404].includes(res.status), `GET as ${who}: ${res.status}`);
+        assert.ok(!(await res.text()).includes(rt));
+      }
+    });
+    assert.deepEqual(
+      added.filter((a) => a.action === 'link.copy'),
+      [],
+      'a refused copy is not a copy',
+    );
+  });
+});
+
 describe("captain's report links", () => {
   const reportId = `${S1}~f0~umzinto`;
 
