@@ -69,7 +69,7 @@ const config = (tenant: string) =>
     submissionDeadline: '2026-01-01',
   }) as unknown as TenantConfig;
 
-describe('createTenantConfig: cancellation mapping (CONFIG Put, PUBLICADDR check)', () => {
+describe('createTenantConfig: cancellation mapping (CONFIG Put, PUBLICADDR check, erasure fence)', () => {
   const run = async (codes: string[]) => {
     txFailure = { codes };
     return repo.createTenantConfig(config('newclub')).then(
@@ -84,10 +84,22 @@ describe('createTenantConfig: cancellation mapping (CONFIG Put, PUBLICADDR check
     assert.equal(err.name, 'ConditionalCheckFailedException');
   };
 
-  test('sends the two-item transaction', async () => {
-    await run(['ConditionalCheckFailed', 'None']);
+  test('sends the three-item transaction, the third checking the erasure fence', async () => {
+    await run(['ConditionalCheckFailed', 'None', 'None']);
     assert.equal(sentTx.length, 1);
-    assert.equal(sentTx[0].length, 2);
+    assert.equal(sentTx[0].length, 3);
+    const fence = (
+      sentTx[0][2] as { ConditionCheck?: { Key: { pk: string }; ConditionExpression: string } }
+    ).ConditionCheck;
+    assert.equal(fence?.Key.pk, 'TENANT#newclub#ERASING');
+    assert.equal(fence?.ConditionExpression, 'attribute_not_exists(pk)');
+  });
+
+  test('index 2 failed ⇒ the erasure of the slug has not finished (no create, no "exists")', async () => {
+    const err = await run(['None', 'None', 'ConditionalCheckFailed']);
+    assert.ok(err instanceof repo.TenantErasureUnfinishedError, String(err));
+    assert.notEqual((err as Error).name, 'ConditionalCheckFailedException');
+    assert.match((err as Error).message, /re-run erase-tenant/);
   });
 
   test('index 0 failed ⇒ exists', async () => {
