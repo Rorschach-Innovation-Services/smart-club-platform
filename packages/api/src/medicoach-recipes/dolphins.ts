@@ -1,7 +1,7 @@
 /**
  * Dolphins (KZNCU) medicoach recipes: the five flagship leagues, per the medicoach
- * League handover (§9.3). The handover's sixth, Promotion Women's, is excluded until the
- * union creates it. See ./types.ts for what a recipe is and when it applies.
+ * League handover (§9.3), plus the handover's sixth, Promotion Women's, whose format the
+ * union settled in its Dec 2026 three-round workbook. See ./types.ts for what a recipe is and when it applies.
  *
  * Every `confirm` note is an open question for the union. The exporter prints them in
  * its summary and copies them into the bundle's `meta.confirmations`. Don't resolve them
@@ -127,17 +127,30 @@ export const DOLPHINS_RECIPES: TenantRecipes = {
           format: { type: 'league', rounds: 2, extraPhases: [], teamsPerGroup: 4 },
           cricketMatchFormat: 'T30',
           expectedGroupSizes: [4, 4],
-          // The union is still defining the Promotion Women's League (per 1 Oct 2026), so
-          // there is no relegation target yet. Restore this once the league exists:
+          // The Promotion Women's League exists since Dec 2026, but the union has not confirmed
+          // relegation into it. Restore this once it does:
           // positionRelegations: [
           //   { group: 2, position: 4, targetLeagueKey: 'promotion-women-s-league' },
           // ],
         },
       },
     },
-    // 'promotion-women-s-league': the union is still defining this league (per 1 Oct 2026).
-    // When it exists, add its recipe here, restore the Premier Women relegation above and
-    // drop it from `excludeLeagues` below.
+    // The union's Dec 2026 workbook: three groups of five, everyone meets three times. The
+    // group-winner finals (March 2027) have no agreed format, date or venue yet, so no
+    // `laterFixtures`. Deploy this entry only AFTER medicoach has imported the league.
+    'promotion-women-s-league': {
+      category: 'womens',
+      competitions: {
+        t20: {
+          name: 'T20',
+          // Really three: medicoach's format caps rounds at 2 and only shows it as a hint;
+          // the fixtures carry the true schedule and standings count results.
+          format: { type: 'league', rounds: 2, extraPhases: [], teamsPerGroup: 5 },
+          cricketMatchFormat: 'T20',
+          expectedGroupSizes: [5, 5, 5],
+        },
+      },
+    },
     'veterans-premier': {
       label: 'Veterans Premier',
       group: 'Overarching Leagues',
@@ -208,8 +221,4 @@ export const DOLPHINS_RECIPES: TenantRecipes = {
     // has imported it (runbook: docs/runbooks/medicoach-client-onboarding.md).
   },
   placement: { fanOut: true },
-  // The smart-club catalogue still carries this key, but the league does not exist yet.
-  excludeLeagues: {
-    'promotion-women-s-league': 'not yet created by the union',
-  },
 };
