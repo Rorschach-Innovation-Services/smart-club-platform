@@ -509,16 +509,15 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
   const role = routingRole(membership);
   const operator = isOperator(memberships);
 
-  // Identify the caller on Sentry so frontend errors carry the same tenant/role
-  // context the API tags backend errors with. No-op without a DSN; email is
-  // acceptable here under sendDefaultPii. Effect (not render) to avoid side effects
-  // during render; runs before the early returns below so hook order is stable.
+  // Tag frontend errors with the same tenant/role context the API tags backend errors
+  // with. No user identity (no email, no id): POPIA data minimisation, and sentry.ts drops
+  // any `user` an event carries anyway. No-op without a DSN. Effect (not render) to avoid
+  // side effects during render; runs before the early returns below so hook order is stable.
   useEffect(() => {
     if (!membership) return;
-    Sentry.setUser({ email });
     if (tenantId) Sentry.setTag('tenant', tenantId);
     Sentry.setTag('role', role);
-  }, [email, role, membership, tenantId]);
+  }, [role, membership, tenantId]);
 
   // ── Data ──
   const clubsQuery = useQuery({
@@ -1765,6 +1764,7 @@ function Shell({
       loadErasePreview: (id: string) => api.getOfficialErasePreview(role, id),
       signupLink: {
         load: () => api.getOfficialSignupLink(role),
+        copy: () => api.copyOfficialSignupLink(role),
         create: () => api.createOfficialSignupLink(role),
         revoke: () => api.revokeOfficialSignupLink(role),
       },
@@ -2667,7 +2667,8 @@ function Shell({
     const res = await withToast(() => api.generateRegLink(targetClubId), 'Could not create link');
     invalidate(qk.club(targetClubId));
     invalidate(qk.clubs());
-    return res?.playerRegLink;
+    // The fresh token is not kept: the share dialog copies it from the audited copy route.
+    return res ? { createdAt: res.playerRegLink.createdAt } : undefined;
   }
   // Chair removes a player from their own roster (hard delete; the server purges the ID doc).
   // Invalidate the roster, the club, and the club list — the denormalized playerCount just

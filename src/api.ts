@@ -97,6 +97,7 @@ import type {
   ClearanceCertTemplate,
   TenantUser,
   ClubSignupLink,
+  ClubSignupLinkState,
   ClubSignupInfo,
   ClubSignupResult,
   PostponementRequest,
@@ -402,7 +403,14 @@ export const deleteClub = (id: string) =>
 export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
-  request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
+  request<{ playerRegLink: { token: string; createdAt: string } }>(`/clubs/${id}/reg-link`, {
+    method: 'POST',
+  });
+/** The club's live registration link token, fetched when it is copied or shared (audited). */
+export const copyRegLink = (id: string) =>
+  request<{ playerRegLink: { token: string; createdAt: string } }>(`/clubs/${id}/reg-link/copy`, {
+    method: 'POST',
+  });
 export const getDocUploadUrl = (id: string, key: string, contentType?: string) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${id}/docs/${key}/upload-url`,
@@ -1153,8 +1161,14 @@ export const mergePendingOfficial = <T = Umpire | Scorer>(
     officialPath(role, id, '/merge'),
     { method: 'POST', body: { targetId, submittedAt, ...(contact ? { contact } : {}) } },
   );
+/** Whether the role has a live link, and since when. Never the URL: copy it at click time. */
 export const getOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string | null; createdAt?: string }>(`/admin/official-signup-link/${role}`);
+  request<{ active: boolean; createdAt?: string }>(`/admin/official-signup-link/${role}`);
+/** The role's live link, fetched when the admin copies it (audited as a link copy). */
+export const copyOfficialSignupLink = (role: OfficialRole) =>
+  request<{ url: string; createdAt: string }>(`/admin/official-signup-link/${role}/copy`, {
+    method: 'POST',
+  });
 export const createOfficialSignupLink = (role: OfficialRole) =>
   request<{ url: string; createdAt: string }>(`/admin/official-signup-link/${role}`, {
     method: 'POST',
@@ -1943,11 +1957,14 @@ export const changeUserEmail = (sub: string, email: string) =>
 // Feed filters. `actor` is an actor key (a sub, or `link:…`) or an email; `type` a record
 // type; `from` / `to` ISO dates (inclusive). `limit` bounds the rows READ, so a page can come
 // back short or empty while a `cursor` remains — keep following it.
+// `kind`: `change` hides views of personal information (read entries), `read` shows only them;
+// omitted, both.
 export interface AuditFeedQuery {
   from?: string;
   to?: string;
   actor?: string;
   type?: string;
+  kind?: 'read' | 'change';
   cursor?: string;
   limit?: number;
 }
@@ -1955,7 +1972,7 @@ const auditPath = (type: string, id: string) =>
   `${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
 const auditEntryPath = (at: string, id: string) =>
   `${encodeURIComponent(at)}/${encodeURIComponent(id)}`;
-type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit'>;
+type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit' | 'kind'>;
 
 /** The union's activity feed (union admins; union-visible entries only). */
 export const getAuditFeed = (query: AuditFeedQuery = {}) =>
@@ -1970,8 +1987,12 @@ export const getAuditEntry = (at: string, id: string) =>
 // ── Club self-registration link (admin) ──
 // One tenant-wide link clubs use to register themselves (/signup?t=<token>).
 // Generating replaces any prior token — the old link stops working immediately.
+// The GET says only whether a link is active (and since when); the token comes from the copy
+// route, called when the admin copies or shares the link (each call is audited as a copy).
 export const getClubSignupLink = () =>
-  request<{ clubSignupLink: ClubSignupLink | null }>('/admin/club-signup-link');
+  request<{ clubSignupLink: ClubSignupLinkState | null }>('/admin/club-signup-link');
+export const copyClubSignupLink = () =>
+  request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link/copy', { method: 'POST' });
 export const generateClubSignupLink = () =>
   request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link', { method: 'POST' });
 export const revokeClubSignupLink = () => request('/admin/club-signup-link', { method: 'DELETE' });

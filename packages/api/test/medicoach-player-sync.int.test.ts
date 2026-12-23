@@ -729,6 +729,46 @@ describe('duplicate prevention (smart club side)', () => {
   });
 });
 
+describe('canaries in the sync (review of #40)', () => {
+  test('a canary twin (same name and dob) is never a duplicate candidate: the real player is sent', async () => {
+    const decoy = mkPlayer({ firstName: 'Sipho', lastName: 'Dlamini', dob: '2011-06-06' });
+    const real = mkPlayer({
+      firstName: 'Sipho',
+      lastName: 'Dlamini',
+      dob: '2011-06-06',
+      clubId: 'other',
+    });
+    await repo.createCanaryPlayer(T, decoy); // never queued, like the seeding CLI's rows
+    await repo.createPlayer(T, real);
+    const isCanary = (nk: string | undefined) => nk === decoy.naturalKey;
+    const sum = await flush({ canaryClassifier: async () => isCanary });
+    assert.equal(sum.counts.possibleDuplicates, 0);
+    assert.equal(sum.counts.created, 1);
+    assert.equal(await repo.getPlayerReview(T, real.naturalKey), null);
+    assert.deepEqual(
+      pushes.at(-1)!.players.map((e) => e.ref),
+      [ref(real.naturalKey)],
+    );
+    await clearPlayerSync();
+  });
+
+  test('an unreadable canary config fails the flush closed: nothing is sent, rows wait', async () => {
+    const p = mkPlayer();
+    await repo.createPlayer(T, p);
+    const before = pushes.length;
+    await assert.rejects(
+      flush({
+        canaryClassifier: async () => {
+          throw new Error('canary config unavailable');
+        },
+      }),
+    );
+    assert.equal(pushes.length, before);
+    assert.ok(await rowOf(p.naturalKey), 'the row is still queued');
+    await clearPlayerSync();
+  });
+});
+
 describe('review resolutions survive the guard', () => {
   test('a name+dob twin appearing after a link resolution never discards it', async () => {
     const a = mkPlayer({ firstName: 'Lindo', lastName: 'Zulu', dob: '2003-03-03' });

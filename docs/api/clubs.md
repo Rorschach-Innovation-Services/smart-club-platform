@@ -9,7 +9,8 @@ Clubs are created by their own reps via the public signup link — see
 
 ## `GET /clubs` — list (admin)
 
-Returns all clubs in the tenant, each with a derived `players` count.
+Returns all clubs in the tenant, each with a derived `players` count. `playerRegLink` is
+presence only (see the reg-link routes below).
 
 ```
 200 → Club[]
@@ -102,6 +103,32 @@ RECORD — that check is the security gate). Returns a 15-minute presigned GET.
 
 Generates a server-side `crypto.randomUUID()` token, stores `TOKEN#<token> → {tenant,
 clubId}`, and sets `club.playerRegLink`. `200 → { playerRegLink: { token, createdAt } }`.
+Regenerating revokes the previous token. Admins of the tenant and the club's own reps.
+
+**The token never rides a club read.** Every club record the API returns (`GET /clubs`,
+`GET /clubs/:id`, and the club returned by `PATCH /clubs/:id`, notes, exco and document
+writes) carries `playerRegLink` as presence only: `{ createdAt, expiresAt? }`, or absent when
+the club has no link, and comm-log events carry no `idempotencyKey` (server bookkeeping; the
+onboarding send's key is built from a SHA-256 of the token, and older rows held the token
+itself). The live token comes from the copy route below and from this mint's own response,
+nowhere else. `PATCH /clubs/:id` ignores `playerRegLink` and `commLog` in its body (both are
+server-owned), so sending back a read can never overwrite the link or undo a regenerate.
+
+## `POST /clubs/:id/reg-link/copy` — copy the registration link
+
+The only read of the live token: the SPA builds `/register/:id?t=<token>` from it when the
+link is copied, emailed or sent over WhatsApp (the share dialog shows a masked link until
+then). Same callers as the mint (the tenant's admins, the club's own reps; anyone else `403`,
+signed out `401`). `Cache-Control: no-store`. Audited once per call as `link.copy` targeted at
+the club; the token is never recorded in the entry or the request log.
+
+```
+200 → { playerRegLink: { token, createdAt } }
+404 → club not found, or no live registration link
+```
+
+The public registration page (`GET/POST /register/:clubId?t=`) still takes the token it is
+given; nothing about it changes.
 
 > The affiliation form locks on `affiliation === "complete"` — submission is the only
 > journey gate; the platform tracks no club payments.

@@ -2086,6 +2086,8 @@ export interface PlayerPushCounts {
   unreached?: number;
   /** Queued changes dropped unsent because the person opted out. Absent on older rows. */
   optedOut?: number;
+  /** Canary rows dropped from the outbox (security plan 0.2): never pushed to Medicoach. */
+  canary?: number;
 }
 
 /** Who changed a fixture's schedule. `medicoach` = the Slice 3 inbound apply (never echoed). */
@@ -2545,6 +2547,11 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /**
+   * `read` marks a read entry (ADR 0023, read audit): a person viewed personal information (a
+   * club's player list, the club list, a document) or signed in. Absent on change entries.
+   */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

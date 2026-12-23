@@ -232,10 +232,10 @@ export const requireTenantMembership: MiddlewareHandler<HonoEnv> = async (c, nex
     sub: auth.sub,
     email: auth.email,
   });
-  // Fingerprint every error from here on with who/where, for per-club triage.
-  // No-op when Sentry isn't initialised (no DSN). wrapHandler gives each Lambda
-  // invocation its own isolation scope, so this doesn't leak across requests.
-  Sentry.setUser({ id: auth.sub });
+  // Tag every error from here on with where it happened, for per-club triage. No user id: Sentry
+  // is a cross-border processor and the sub identifies a person (POPIA minimisation; the request
+  // log line carries the sub in-region). No-op when Sentry isn't initialised (no DSN).
+  // wrapHandler gives each Lambda invocation its own isolation scope, so this doesn't leak.
   Sentry.setTag('tenant', tenant);
   Sentry.setTag('role', membership.role);
   await next();
@@ -260,9 +260,8 @@ export const requirePlatformOperator: MiddlewareHandler<HonoEnv> = async (c, nex
     (m) => m.tenantId === PLATFORM_TENANT && m.role === 'operator',
   );
   if (!membership) throw new HttpError(403, 'platform operator only');
-  // Same triage fingerprinting requireTenantMembership applies (no tenant tag —
-  // platform routes are tenant-independent).
-  Sentry.setUser({ id: auth.sub });
+  // Same triage tag requireTenantMembership applies (no tenant tag — platform routes are
+  // tenant-independent; no user id, as there).
   Sentry.setTag('role', membership.role);
   await next();
 };

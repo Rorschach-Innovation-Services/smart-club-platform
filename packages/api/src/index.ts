@@ -361,6 +361,14 @@ import {
   PUBLIC_REG_UPLOAD_RE,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
+import {
+  canarySendDecision,
+  canarySendRefused,
+  detectCanaryLookup,
+  excludeCanaryPlayers,
+  rosterForCaller,
+} from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
@@ -978,9 +986,36 @@ function auditVeteransRequest(
  */
 const tenantToday = () => dayjs().utcOffset(TENANT_UTC_OFFSET_MINUTES).format('YYYY-MM-DD');
 
-/** Surface the club's denormalized player count as `players` (no N+1 COUNT). */
-function withPlayerCount(club: Club): Club {
-  return { ...club, players: (club as { playerCount?: number }).playerCount ?? 0 };
+/** The player registration link as a club read shows it: whether one is live, never the token. */
+type PlayerRegLinkState = { createdAt: string; expiresAt?: string };
+
+/** A club record as the API hands it out: the reg-link token replaced by its presence. */
+type ClientClub = Omit<Club, 'playerRegLink' | 'commLog'> & {
+  playerRegLink?: PlayerRegLinkState;
+  commLog?: Array<Omit<ClubCommEvent, 'idempotencyKey'>>;
+};
+
+/**
+ * Every club record the API returns goes through here. It surfaces the denormalized player
+ * count as `players` (no N+1 COUNT) and strips the player registration link's token: a club
+ * read says only whether a link is live and since when. The token itself leaves the server
+ * only from the mint and the audited copy route (POST /clubs/:id/reg-link[/copy]).
+ */
+function clientClub(club: Club): ClientClub {
+  const { playerRegLink: link, commLog, ...base } = club;
+  // A send's idempotency key is server bookkeeping, and stored reg-link events (written before
+  // the key was hashed) embed the live token in it: no comm-log event carries it out.
+  const rest = commLog
+    ? { ...base, commLog: commLog.map(({ idempotencyKey: _key, ...e }) => e) }
+    : base;
+  const players = (club as { playerCount?: number }).playerCount ?? 0;
+  if (!link) return { ...rest, players };
+  const expiresAt = (link as { expiresAt?: string }).expiresAt;
+  return {
+    ...rest,
+    players,
+    playerRegLink: { createdAt: link.createdAt, ...(expiresAt ? { expiresAt } : {}) },
+  };
 }
 
 /**
@@ -1151,6 +1186,8 @@ app.get('/verify/:serial', async (c) => {
   const serial = normaliseSerial(c.req.param('serial'));
   const record = serial ? await repo.getCertificateBySerial(serial) : null;
   if (!record) throw new HttpError(404, 'not found');
+  // The read entry lands in the certificate's tenant (an anonymous public check).
+  auditSet({ tenant: record.tenant });
   if (record.status === 'revoked') {
     return c.json({
       serial: record.serial,
@@ -2221,6 +2258,8 @@ async function notifyClearanceOpened(
   by: string,
   opts: ClearanceOpenedNotifyOpts = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   // Best-effort like the sends: a failed label read means link-less notices, never a failure.
   const linkOrigin = await tenantWebOrigin(tenant).catch((err: unknown) => {
     console.error(`clearance notice: web origin lookup failed for ${tenant}`, err);
@@ -2363,6 +2402,10 @@ async function notifyClearanceAdminSummary(
   opened: PlayerClearance[],
   adminEmails: AdminEmailsProvider,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  const kept: PlayerClearance[] = [];
+  for (const x of opened) if (!(await canarySendRefused(tenant, x.playerNaturalKey))) kept.push(x);
+  opened = kept;
   if (opened.length === 0) return;
   try {
     const admins = await adminEmails();
@@ -2427,6 +2470,8 @@ async function notifyClearanceResolved(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2498,6 +2543,8 @@ async function notifyClearanceReopened(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2848,7 +2895,9 @@ app.use('*', auditStartedMiddleware);
 app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
-  const withCounts = clubs.map((club) => withPlayerCount(club));
+  const withCounts = clubs.map((club) => clientClub(club));
+  // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
+  safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
 });
 
@@ -2871,7 +2920,7 @@ app.get('/clubs/:id', async (c) => {
   assertClubAccess(ra, id);
   const club = await repo.getClub(ra.tenant, id);
   if (!club) throw new HttpError(404, 'club not found');
-  return c.json(withPlayerCount(club));
+  return c.json(clientClub(club));
 });
 
 /**
@@ -2908,6 +2957,12 @@ app.patch('/clubs/:id', async (c) => {
   // updateClub that forwards a client body must repeat this strip.
   delete (patch as { playerCount?: unknown }).playerCount;
   delete (patch as { players?: unknown }).players;
+  // The registration link and the comm log are server-owned too: the link is written only by
+  // the mint paths (server-built patches) and the log only by list_append. A client PATCHing
+  // its own read (the link's presence object, comm events without their keys) or an old cached
+  // full object must never overwrite them: restoring an old token would defeat a regenerate.
+  delete (patch as { playerRegLink?: unknown }).playerRegLink;
+  delete (patch as { commLog?: unknown }).commLog;
   const current = await repo.getClub(ra.tenant, id);
   if (!current) throw new HttpError(404, 'club not found');
   const auditBefore = safeAudit(() => clubAuditView(current)) ?? {};
@@ -3103,7 +3158,7 @@ app.patch('/clubs/:id', async (c) => {
       changes: clubChanges(null, updated, { beforeView: auditBefore }),
     }),
   );
-  return c.json(withPlayerCount(updated));
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -3220,7 +3275,8 @@ async function mintAndDeliverOnboarding(
         ...(r.error ? { error: r.error } : {}),
         at: now(),
         by,
-        idempotencyKey: `reglink-${token}-${r.channel}`,
+        // Keyed on a digest of the token, never the token: the comm log rides club records.
+        idempotencyKey: `reglink-${createHash('sha256').update(token).digest('hex')}-${r.channel}`,
         kind: 'reglink' as const,
       })),
     );
@@ -3292,7 +3348,16 @@ app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  return c.json(await repo.listPlayers(ra.tenant, id));
+  // Canary detection on read (review of #40, item 1), then exclusion: canaries live in a decoy
+  // tenant, so any read of a roster that holds one is someone working inside the decoy; and a
+  // canary never reaches a roster screen (or an export built from it).
+  const players = await rosterForCaller('roster-read', await repo.listPlayers(ra.tenant, id), {
+    tenant: ra.tenant,
+    actor: c.get('auth')?.sub,
+  });
+  // Read audit (ADR 0023): who read which club's players, and how many. No player values.
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  return c.json(players);
 });
 
 /**
@@ -3912,6 +3977,18 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
   };
 
+  // Every parsed row is an identity looked up against every club (review of #40, item 2): meter
+  // the rows (RosterParseRows, alarmed in sst.config.ts), check them for canaries, and record a
+  // read entry with counts only. The response itself is unchanged.
+  const parsedPlayers = parsed.flatMap((p) => p.result?.rows.map((r) => r.player) ?? []);
+  emitMetric(METRICS.rosterParseRows, { Route: 'chair' }, parsedPlayers.length);
+  await detectCanaryLookup(
+    'roster-parse',
+    parsedPlayers.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
+  let conflicts = 0;
+
   const sheets = parsed.map(({ ws, result }) => {
     if (!result) {
       return {
@@ -3938,6 +4015,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       totalDataRows: result.totalDataRows,
       rows: result.rows.map((r) => {
         const conflict = conflictFor(r.player);
+        if (conflict && conflict.type !== 'in-club-duplicate') conflicts++;
         return {
           rowNumber: r.rowNumber,
           firstName: r.player.firstName,
@@ -3957,6 +4035,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     };
   });
 
+  safeAudit(() =>
+    auditSet({ counts: { rows: parsedPlayers.length, otherClubMatches: conflicts } }),
+  );
   return c.json(
     {
       parseable: true,
@@ -4248,6 +4329,7 @@ app.get('/clubs/:id/veterans-affiliates', async (c) => {
   const projected: VeteransAffiliatePublic[] = affiliates.map(
     ({ naturalKey: _naturalKey, ...rest }) => rest,
   );
+  safeAudit(() => auditSet({ counts: { affiliates: projected.length } }));
   return c.json(projected);
 });
 
@@ -4307,6 +4389,8 @@ async function notifyVeteransRequestOpened(
   request: VeteransRequest,
   by: string,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const primaryClub = await repo.getClub(tenant, request.primaryClubId);
     if (!primaryClub) return;
@@ -4342,6 +4426,8 @@ async function notifyVeteransRequestResolved(
   by: string,
   opts: { both?: boolean } = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const kind = outcome === 'accepted' ? 'veterans-request-accepted' : 'veterans-request-declined';
     const notifyClubChair = async (club: Club | null): Promise<void> => {
@@ -4405,7 +4491,11 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
   const leagues = config?.leagues ?? [];
   const clubNameById = new Map(clubs.map((cl) => [cl.id, cl.name]));
   const otherClubIds = clubs.map((cl) => cl.id).filter((cid) => cid !== id);
-  const rows = await repo.listPlayerFinderRows(ra.tenant, otherClubIds);
+  const rows = await rosterForCaller(
+    'veterans-candidates',
+    await repo.listPlayerFinderRows(ra.tenant, otherClubIds),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
 
   const candidates: VeteransCandidate[] = [];
   let truncated = false;
@@ -4474,7 +4564,11 @@ app.post('/clubs/:id/veterans-requests', async (c) => {
     throw new HttpError(400, 'leagueKey is not a veterans league your club is entered in');
 
   // Resolve the player by matching the HMAC handle over the primary club's projected rows.
-  const rows = await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]);
+  const rows = await rosterForCaller(
+    'veterans-request',
+    await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   const primaryClubId = body.primaryClubId;
   const row = rows.find(
     (r) => candidateHandle(ra.tenant, primaryClubId, r.naturalKey) === body.candidateId,
@@ -4522,6 +4616,7 @@ app.get('/clubs/:id/veterans-requests', async (c) => {
     repo.listVeteransRequestsForPrimary(ra.tenant, id),
     repo.listOutboundVeteransRequests(ra.tenant, id),
   ]);
+  safeAudit(() => auditSet({ counts: { inbound: inbound.length, outbound: outbound.length } }));
   return c.json({
     // Inbound (canonical) rows keep `playerNaturalKey`: they live in THIS (primary) club's own
     // partition and the club already receives the natural key on its roster GET — no new exposure.
@@ -4630,6 +4725,9 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 app.post('/clubs/:id/clearances', async (c) => {
   const ra = c.get('requestAuth')!;
   const toClubId = c.req.param('id');
+  // Volume signal (alarmed): every signed-in attempt, before validation, so a probe that
+  // walks ID numbers and gets 404s still counts.
+  emitMetric(METRICS.clearanceRequest);
   assertClubAccess(ra, toClubId);
   const body = await c.req.json<{
     fromClubId?: string;
@@ -4644,6 +4742,20 @@ app.post('/clubs/:id/clearances', async (c) => {
   }
   if (body.fromClubId === toClubId)
     throw new HttpError(400, 'source and destination are the same club');
+  // Canary detection (security plan 0.2): the lookup key as the caller gave it, before any
+  // refusal, so a probe of a canary ID is caught even when it ends in a 404 or a closed window.
+  // Fails open; the response is unchanged either way.
+  await detectCanaryLookup(
+    'clearance-request',
+    // Only string fields: this optional check must never turn a malformed body into a 500.
+    [
+      typeof body.playerNaturalKey === 'string' ? body.playerNaturalKey : undefined,
+      typeof body.idNumber === 'string' && normalizeId(body.idNumber)
+        ? playerNaturalKey({ idNumber: compactIdNumber(body.idNumber) })
+        : undefined,
+    ],
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   // Outside every transfer window no registration of any kind may start (ADR 0017, revised).
   assertRegistrationOpen(await getTenantConfigCached(c, ra.tenant));
   const [fromClub, toClub] = await Promise.all([
@@ -4712,6 +4824,8 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
+  // Read audit: clearance rows hold names and raw ID numbers. Counts only.
+  safeAudit(() => auditSet({ counts: { incoming: incoming.length, outbound: outbound.length } }));
   return c.json({ incoming, outbound });
 });
 
@@ -4941,7 +5055,7 @@ app.post('/clubs/:id/exco', async (c) => {
     ra.email,
   );
   auditClub(current, updated, 'update');
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned PUT for a compliance document (rep or admin). */
@@ -5057,7 +5171,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       ra.email,
     );
     auditClub(current, updated, 'update');
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const prev = docMeta[key] as { objectKey?: string } | undefined;
   const prevKey = prev?.objectKey;
@@ -5101,7 +5215,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       console.warn(`docs replace: failed to delete prior object ${prevKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -5174,7 +5288,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
         console.warn(`docs remove: failed to delete object ${objectKey}`, err);
       }
     }
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const norm = safeguardingMeta(docMeta[key]);
   if (!norm.files.some((f) => f.objectKey === objectKey)) {
@@ -5217,7 +5331,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
       console.warn(`docs remove: failed to delete object ${objectKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned GET so a rep or admin can preview a stored compliance doc inline. */
@@ -5288,6 +5402,25 @@ app.post('/clubs/:id/reg-link', async (c) => {
   return c.json({ playerRegLink: updated.playerRegLink });
 });
 
+/**
+ * Copy the club's player registration link: the only read that returns the live token (the
+ * SPA builds the /register/:id?t= URL). Club reads carry only its presence (clientClub). The
+ * same callers as the mint (the tenant's admins, the club's own reps). Audited as `link.copy`;
+ * the token is never recorded or logged. 404 when the club has no live link.
+ */
+app.post('/clubs/:id/reg-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  assertClubAccess(ra, id);
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const link = club.playerRegLink;
+  if (!link?.token) throw new HttpError(404, 'no active registration link');
+  return c.json({ playerRegLink: { token: link.token, createdAt: link.createdAt } }, 200, {
+    'Cache-Control': 'no-store',
+  });
+});
+
 /** Append a note to the club's communication log (admin only) — audited. */
 app.post('/clubs/:id/notes', requireAdmin, async (c) => {
   const ra = c.get('requestAuth')!;
@@ -5307,7 +5440,7 @@ app.post('/clubs/:id/notes', requireAdmin, async (c) => {
       op: 'add',
       changes: [{ field: 'note', masked: true }],
     });
-    return c.json(withPlayerCount(updated));
+    return c.json(clientClub(updated));
   } catch (err) {
     if ((err as { name?: string }).name === 'ConditionalCheckFailedException')
       throw new HttpError(404, 'club not found');
@@ -5386,7 +5519,8 @@ app.post('/clubs/:id/send-fixtures', async (c) => {
     cfg?.seasonLabel,
   );
 
-  const players = await repo.listPlayers(ra.tenant, id);
+  // Canary players are never messaged (security plan 0.2; fails closed).
+  const players = await excludeCanaryPlayers(ra.tenant, await repo.listPlayers(ra.tenant, id));
 
   const { results } = await sendClubFixtures({ club, players, channels, scheduleText, season });
   auditSendCounts(results);
@@ -6417,7 +6551,12 @@ app.get('/integrations/medicoach/live', async (c) => {
       {
         url: medicoachSyncUrl(),
         secret: medicoachSyncSecret(),
-        listPlayers: repo.listPlayers,
+        // Player names are served: through the one canary-safe roster read.
+        listPlayers: async (t: string, clubId: string) =>
+          rosterForCaller('match-monitor', await repo.listPlayers(t, clubId), {
+            tenant: t,
+            actor: c.get('auth')?.sub,
+          }),
         getResult: (seriesId, fixtureId) => repo.getFixtureResult(tenant, seriesId, fixtureId),
         recordHealth: (patch) => recordLiveHealth(repo, tenant, patch),
       },
@@ -16647,6 +16786,7 @@ app.get('/platform/tenants/:slug/reps', async (c) => {
     }),
   );
   const reps = enriched.filter((r): r is NonNullable<typeof r> => r !== null);
+  safeAudit(() => auditSet({ counts: { reps: reps.length } }));
   const repCounts = new Map<string, number>();
   for (const rep of reps) {
     for (const clubId of rep.clubIds) repCounts.set(clubId, (repCounts.get(clubId) ?? 0) + 1);
@@ -16963,7 +17103,7 @@ app.post('/platform/tenants/:slug/clubs', async (c) => {
     .catch(() => ({}) as { name?: string; district?: string });
   const club = await createOperatorClub(slug, cfg, body);
   auditClub(null, club, 'create');
-  return c.json(club, 201);
+  return c.json(clientClub(club), 201);
 });
 
 /**
@@ -17663,12 +17803,35 @@ app.patch('/admin/users/:sub/email', async (c) => {
 
 // ───────────────── Admin: club self-registration link ─────────────────
 
-/** The tenant's active club signup link, or null. SPA builds the /signup?t= URL. */
+/**
+ * Whether the tenant has an active club signup link, and since when. Never the token: the SPA
+ * reads this on every admin load, so the live credential is handed out only by the audited
+ * copy route below.
+ */
 app.get('/admin/club-signup-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  return c.json({ clubSignupLink: cfg.clubSignupLink ?? null });
+  const link = cfg.clubSignupLink;
+  return c.json({ clubSignupLink: link ? { createdAt: link.createdAt } : null }, 200, {
+    'Cache-Control': 'no-store',
+  });
+});
+
+/**
+ * Copy the club signup link: the only read that returns the live token (the SPA builds the
+ * /signup?t= URL). Audited as `link.copy`; the token is never recorded or logged. 404 when no
+ * link is active.
+ */
+app.post('/admin/club-signup-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.clubSignupLink;
+  if (!link?.token) throw new HttpError(404, 'no active signup link');
+  return c.json({ clubSignupLink: { token: link.token, createdAt: link.createdAt } }, 200, {
+    'Cache-Control': 'no-store',
+  });
 });
 
 /**
@@ -17717,17 +17880,34 @@ function signupRoleParam(c: Context<HonoEnv>): SignupRole {
   return role;
 }
 
-/** The role's live self-registration link, or `url: null`. A bearer credential: no-store. */
+/** Whether the role has a live self-registration link, and since when. Never the URL. */
 app.get('/admin/official-signup-link/:role', async (c) => {
   const ra = c.get('requestAuth')!;
   const role = signupRoleParam(c);
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
   const link = cfg.officialSignupLinks?.[role];
-  const body = link
-    ? { url: await officialSignupUrl(c, ra.tenant, link.token), createdAt: link.createdAt }
-    : { url: null };
+  const body = link ? { active: true, createdAt: link.createdAt } : { active: false };
   return c.json(body, 200, { 'Cache-Control': 'no-store' });
+});
+
+/**
+ * Copy the role's self-registration link: the only read that returns the live URL. A bearer
+ * credential (no-store), audited as `link.copy`; the token is never recorded or logged. 404 when
+ * the role has no live link.
+ */
+app.post('/admin/official-signup-link/:role/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const role = signupRoleParam(c);
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.officialSignupLinks?.[role];
+  if (!link?.token) throw new HttpError(404, 'no active registration link');
+  return c.json(
+    { url: await officialSignupUrl(c, ra.tenant, link.token), createdAt: link.createdAt },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
 
 /** Mint (or rotate) the role's link; the previous token dies. Pointer via a targeted update. */
@@ -17927,6 +18107,7 @@ app.get('/admin/clearances', async (c) => {
     if (x.origin === 'registration') row.sourceRostered = !!probe;
     return row;
   });
+  safeAudit(() => auditSet({ counts: { clearances: view.length } }));
   return c.json(view);
 });
 
@@ -18266,6 +18447,9 @@ app.post('/admin/clearances/:cid/remind', async (c) => {
     return null;
   });
   const portalLink = clearanceChairLink(linkOrigin, fromClub.id, cid);
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(ra.tenant, clearance.playerNaturalKey))
+    throw new HttpError(422, 'no reminder can be sent for this clearance');
   const today = tenantDate();
   const key = clearanceReminderClaimKey(cid, today);
   const replay = await repo.claimInviteSend(
@@ -18398,8 +18582,19 @@ app.post('/admin/doc-requests', async (c) => {
   const nowMs = Date.now();
   const at = new Date(nowMs).toISOString();
 
-  for (const t of targets) {
-    const player = await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
+  // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
+  // An unreadable canary config refuses the whole request before anything is claimed or sent
+  // (503, retry), never a silent "not found" for a real player.
+  const canaryDecisions = await Promise.all(
+    targets.map((t) => canarySendDecision(ra.tenant, t.naturalKey)),
+  );
+  if (canaryDecisions.includes('unavailable'))
+    throw new HttpError(503, 'could not check the selected players right now — try again');
+  for (const [i, t] of targets.entries()) {
+    const player =
+      canaryDecisions[i] === 'canary'
+        ? null
+        : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
     const club = player ? await clubOf(t.clubId) : null;
     if (!player || !club) {
       results.push({ ...t, displayName: 'Unknown player', status: 'skipped_not_found' });
@@ -18653,6 +18848,7 @@ app.post('/admin/registration-reviews/:rid/ack', async (c) => {
 app.get('/admin/veterans-requests', async (c) => {
   const ra = c.get('requestAuth')!;
   const list = await repo.listAllVeteransRequests(ra.tenant);
+  safeAudit(() => auditSet({ counts: { requests: list.length } }));
   return c.json(list.map(publicVeteransRequest));
 });
 
@@ -19116,8 +19312,8 @@ function hashCode(s: string): number {
 }
 
 // ───────────────────────── Audit trail: read API (ADR 0023) ─────────────────────────
-// Contract: docs/api/audit.md. Reads are not themselves audited (GETs outside the audit
-// registry). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
+// Contract: docs/api/audit.md. Each read writes one `audit.read` entry holding the number of
+// entries returned and nothing else (audit-routes.ts). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
 // `visibility: 'tenant'` entries; operators (/platform/*) see every visibility of any tenant,
 // plus the platform partition. The partition is always built from the caller's own tenant or
 // the operator's :slug — never from the query.
@@ -19139,7 +19335,13 @@ function auditQuery(c: Context<HonoEnv>) {
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1))
     throw new HttpError(400, 'limit must be a positive integer');
+  // `kind=change` hides read entries (the console's default), `kind=read` shows only them.
+  const kindRaw = q('kind');
+  if (kindRaw !== undefined && kindRaw !== 'read' && kindRaw !== 'change')
+    throw new HttpError(400, 'kind must be read or change');
+  const kind: repo.AuditKindFilter | undefined = kindRaw;
   return {
+    ...(kind ? { kind } : {}),
     ...(from ? { from } : {}),
     ...(to ? { to } : {}),
     ...(q('actor') ? { actor: q('actor') } : {}),
@@ -19167,10 +19369,14 @@ const tenantOnly = (items: AuditEntry[]) => items.filter((e) => e.visibility ===
  * take, so `C#` is a superset); other types read `E#` only.
  */
 async function auditEntityPage(c: Context<HonoEnv>, tenant: string, all: boolean) {
-  const { cursor, limit } = auditQuery(c);
+  const { cursor, limit, kind } = auditQuery(c);
   const type = c.req.param('type')!;
   const id = c.req.param('id')!;
-  const opts = { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) };
+  const opts = {
+    ...(cursor ? { cursor } : {}),
+    ...(limit ? { limit } : {}),
+    ...(kind ? { kind } : {}),
+  };
   const page = await auditRead(() =>
     type === 'club'
       ? repo.listAuditForClub(tenant, id, opts)
@@ -19215,47 +19421,70 @@ async function auditFeed(
   );
 }
 
+/**
+ * Record how many entries a read of the audit trail returned (its `audit.read` entry). Counts
+ * only: nothing from the entries themselves. Recorded once the page is built, so a refused or
+ * failed read records no count.
+ */
+function countedAuditPage<P extends { items: AuditEntry[] }>(page: P): P {
+  safeAudit(() => auditSet({ counts: { entries: page.items.length } }));
+  return page;
+}
+
+function countedAuditEntry<E>(found: E): E {
+  safeAudit(() => auditSet({ counts: { entries: 1 } }));
+  return found;
+}
+
 /** GET /admin/audit — the tenant's activity feed (union admins; tenant-visible entries). */
 app.get('/admin/audit', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditFeed(c, tenant, 'tenant'));
+  return c.json(countedAuditPage(await auditFeed(c, tenant, 'tenant')));
 });
 
 /** GET /admin/audit/entity/:type/:id — one record's history. */
 app.get('/admin/audit/entity/:type/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntityPage(c, tenant, false));
+  return c.json(countedAuditPage(await auditEntityPage(c, tenant, false)));
 });
 
 /** GET /admin/audit/entry/:at/:id — one entry's headline + detail. */
 app.get('/admin/audit/entry/:at/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false));
+  return c.json(
+    countedAuditEntry(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false)),
+  );
 });
 
 /** GET /platform/tenants/:slug/audit — any tenant's feed, every visibility (operators). */
 app.get('/platform/tenants/:slug/audit', async (c) => {
-  return c.json(await auditFeed(c, c.req.param('slug')));
+  return c.json(countedAuditPage(await auditFeed(c, c.req.param('slug'))));
 });
 
 app.get('/platform/tenants/:slug/audit/entity/:type/:id', async (c) => {
-  return c.json(await auditEntityPage(c, c.req.param('slug'), true));
+  return c.json(countedAuditPage(await auditEntityPage(c, c.req.param('slug'), true)));
 });
 
 app.get('/platform/tenants/:slug/audit/entry/:at/:id', async (c) => {
   return c.json(
-    await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    countedAuditEntry(
+      await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    ),
   );
 });
 
 /** GET /platform/audit — platform-level entries (no tenant: e.g. creating a client). */
 app.get('/platform/audit', async (c) => {
-  return c.json(await auditFeed(c, PLATFORM_TENANT));
+  return c.json(countedAuditPage(await auditFeed(c, PLATFORM_TENANT)));
 });
 
 /** GET /platform/audit/entry/:at/:id — one platform-level entry's headline + detail. */
 app.get('/platform/audit/entry/:at/:id', async (c) => {
-  return c.json(await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true));
+  return c.json(
+    countedAuditEntry(
+      await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true),
+    ),
+  );
 });
 
 // ───────────────────────── Error handling ─────────────────────────

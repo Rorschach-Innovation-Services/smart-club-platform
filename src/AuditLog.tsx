@@ -53,8 +53,17 @@ export type AuditSource =
 
 const ADMIN: AuditSource = { kind: 'admin' };
 
-/** `from` / `to` are the viewer's local days (YYYY-MM-DD), as the date inputs hold them. */
-type Filters = { actor?: string; type?: string; from?: string; to?: string };
+/**
+ * `from` / `to` are the viewer's local days (YYYY-MM-DD), as the date inputs hold them. `show`:
+ * unset lists changes only (views of personal information would bury them: one admin Players
+ * visit writes one view per club), `read` lists only views, `all` both.
+ */
+type Filters = { actor?: string; type?: string; from?: string; to?: string; show?: Show };
+type Show = 'read' | 'all';
+
+/** The API's `kind` filter for a `show` choice. */
+const kindFor = (show?: Show): api.AuditFeedQuery['kind'] =>
+  show === 'all' ? undefined : (show ?? 'change');
 
 /** A local day's first / last instant, as the API takes it ("when" renders local time too). */
 function localDayBound(day: string, end: boolean): string {
@@ -64,9 +73,11 @@ function localDayBound(day: string, end: boolean): string {
 
 /** The feed query for a set of filters: local days become instants. */
 function feedQuery(filters: Filters): api.AuditFeedQuery {
-  const { from, to, ...rest } = filters;
+  const { from, to, show, ...rest } = filters;
+  const kind = kindFor(show);
   return {
     ...rest,
+    ...(kind ? { kind } : {}),
     ...(from ? { from: localDayBound(from, false) } : {}),
     ...(to ? { to: localDayBound(to, true) } : {}),
   };
@@ -93,13 +104,22 @@ function fetchFeed(source: AuditSource, query: api.AuditFeedQuery): Promise<Audi
   if (source.kind === 'tenant') return api.platformGetAuditFeed(source.slug, query);
   return api.platformGetPlatformAuditFeed(query);
 }
-function entityKey(source: AuditSource, type: string, id: string) {
-  return source.kind === 'admin'
-    ? qk.auditEntity(type, id)
-    : qk.platformAuditEntity(slugOf(source), type, id);
+function entityKey(source: AuditSource, type: string, id: string, show?: Show) {
+  const base =
+    source.kind === 'admin'
+      ? qk.auditEntity(type, id)
+      : qk.platformAuditEntity(slugOf(source), type, id);
+  return [...base, show ?? 'changes'];
 }
-function fetchEntity(source: AuditSource, type: string, id: string, cursor?: string) {
-  const q = cursor ? { cursor } : {};
+function fetchEntity(
+  source: AuditSource,
+  type: string,
+  id: string,
+  show: Show | undefined,
+  cursor?: string,
+) {
+  const kind = kindFor(show);
+  const q = { ...(cursor ? { cursor } : {}), ...(kind ? { kind } : {}) };
   return source.kind === 'admin'
     ? api.getAuditEntity(type, id, q)
     : api.platformGetAuditEntity(slugOf(source), type, id, q);
@@ -592,7 +612,7 @@ export function AuditActivityView({
     return () => clearTimeout(timer);
   }, [dates, filters.from, filters.to]);
 
-  const filtered = !!(filters.actor || filters.type || filters.from || filters.to);
+  const filtered = !!(filters.actor || filters.type || filters.from || filters.to || filters.show);
   const clear = () => {
     setPersonText('');
     setAppliedPerson('');
@@ -659,6 +679,18 @@ export function AuditActivityView({
                 {auditTypeLabel(t)}
               </option>
             ))}
+          </select>
+        </label>
+        <label style={{ ...filterLabel, flex: '0 1 200px' }}>
+          Show
+          <select
+            style={fieldStyle}
+            value={filters.show ?? ''}
+            onChange={(e) => set({ show: (e.target.value || undefined) as Show | undefined })}
+          >
+            <option value="">Changes</option>
+            <option value="read">Views of personal information</option>
+            <option value="all">Changes and views</option>
           </select>
         </label>
         <label style={{ ...filterLabel, flex: '0 1 150px' }}>
@@ -786,9 +818,12 @@ export function HistoryModal({
 }: HistoryTarget & { onClose: () => void }) {
   // Closes only this dialog when it sits over another one (a player's details).
   useNestedEscapeClose(onClose);
+  // Changes by default; the switch adds the views of personal information.
+  const [withViews, setWithViews] = useState(false);
+  const show: Show | undefined = withViews ? 'all' : undefined;
   const q = useInfiniteQuery({
-    queryKey: entityKey(source, type, id),
-    queryFn: ({ pageParam }) => fetchEntity(source, type, id, pageParam),
+    queryKey: entityKey(source, type, id, show),
+    queryFn: ({ pageParam }) => fetchEntity(source, type, id, show, pageParam),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last: AuditPage) => last.cursor || undefined,
     staleTime: 0,
@@ -801,6 +836,14 @@ export function HistoryModal({
       onClose={onClose}
       maxWidth={820}
     >
+      <label style={{ ...muted, fontSize: 13, display: 'flex', gap: 6, marginBottom: 10 }}>
+        <input
+          type="checkbox"
+          checked={withViews}
+          onChange={(e) => setWithViews(e.target.checked)}
+        />
+        Include views of personal information
+      </label>
       {q.isLoading ? (
         <p style={muted}>Loading history…</p>
       ) : q.isError && entries.length === 0 ? (

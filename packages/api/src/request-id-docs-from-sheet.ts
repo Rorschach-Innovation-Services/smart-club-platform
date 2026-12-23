@@ -40,6 +40,7 @@ import type {
   TenantConfig,
 } from './types.js';
 import { normalizeId } from './player-identity.js';
+import { canarySendDecision } from './canary.js';
 import { captainsReportLinkSecret, sstStage } from './env.js';
 import {
   SHARED_API_CERT_ARN,
@@ -691,6 +692,20 @@ async function main(): Promise<void> {
     if (skip) {
       bump(skip);
       console.log(`  ${tag}: ${skip}`);
+      continue;
+    }
+    // Canary players are never messaged (security plan 0.2; fails closed). An unreadable canary
+    // config is NOT a missing player: it is counted as an error (the run exits 1) and nothing is
+    // claimed, so a rerun with the same key sends to them once the config reads again.
+    const decision = await canarySendDecision(tenant, t.naturalKey);
+    if (decision === 'unavailable') {
+      errored++;
+      console.log(`  ${tag}: ERROR canary config unavailable — not sent, rerun to retry`);
+      continue;
+    }
+    if (decision === 'canary') {
+      bump('skipped_not_found');
+      console.log(`  ${tag}: skipped_not_found`);
       continue;
     }
 

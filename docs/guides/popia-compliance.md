@@ -8,15 +8,16 @@ compliance. It is engineering guidance, not legal advice; confirm specifics with
 ## Data residency
 
 All persistent data lives in a single DynamoDB table in **af-south-1 (Cape Town)**, and all
-compute (Lambda) and storage (S3) run in the same region. Data does not leave South Africa.
-CloudFront (static assets) is the only global component and
-holds no personal information. Residency was the reason AWS af-south-1 was chosen — see
+compute (Lambda) and storage (S3) run in the same region. Stored data does not leave South
+Africa. CloudFront (static assets) is the only global component and holds no personal
+information. Two outbound flows are documented exceptions below: outbound messaging (SES
+eu-west-1 and WhatsApp) and error reports to Sentry (EU region). Residency was the reason AWS af-south-1 was chosen — see
 [ADR 0001](../architecture/0001-aws-native-dynamodb.md).
 
 ### Cross-border transfer (outbound messaging)
 
-One flow is a **deliberate, documented exception** to the residency rule: the **staff
-invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
+One flow is a **deliberate, documented exception** to the residency rule (error reports to
+Sentry are the other, see below): the **staff invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
 `/admin/users/:sub/resend` with `channels`, `packages/api/src/notify/`), the invitee's
 **email (and cell, for WhatsApp)** is transmitted to:
 
@@ -95,9 +96,37 @@ Basis and controls:
   deleted by tenant/cohort erasure (`repo.eraseTenantData` enumerates the markers
   explicitly — they're not in the club listing index).
 - **Sub-processors:** AWS (SES, Ireland) and Meta Platforms (WhatsApp). Add both to the
-  processor register / DPA set.
+  processor register / DPA set, with Sentry (EU region, error monitoring — see below).
 - **Gate:** the path runs in dry-run until SES production access is granted and the secrets are
   set (`FROM_EMAIL`, `WHATSAPP_*`), so nothing leaves the region until this is signed off.
+
+### Cross-border transfer (error monitoring: Sentry, EU region)
+
+The API Lambdas and the SPA report errors to **Sentry** (Functional Software Inc.), project
+`medicoach-ap`, stored in Sentry's **EU region (Germany, `de.sentry.io`)**. An error event is a
+cross-border transfer under **POPIA s72**: it can carry a request method and URL, the browser
+page URL, an error message and a stack trace, and an error message can quote a value the
+request carried.
+
+Controls:
+
+- **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
+  Sentry attaches no IP address, cookies or user identity to events. That setting does not
+  remove a user an app sets itself, so neither app sets one: the SPA and the API send only tags
+  (the union and the role), never a user id or email, and both `beforeSend` hooks drop any
+  `user` an event carries (`minimiseEvent` in `src/sentry.ts`, `minimiseApiEvent` in
+  `packages/api/src/instrument.ts`). A canary alarm's Sentry event names the place and the
+  tenant only; who touched it is in the CloudWatch log, in the region.
+- **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
+  in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
+  the dev identity header is dropped. Request bodies are never captured.
+- **Errors only:** no performance tracing and no Session Replay.
+- An empty DSN makes both SDKs a no-op, so a stage sends nothing until a DSN is set.
+
+Basis: the legitimate interest in keeping the service working and secure (operational
+monitoring), with data minimisation as above; confirm the s72 ground with counsel together
+with the messaging flows. **Sub-processor:** add Sentry (EU region) to the processor register
+/ DPA set beside AWS SES and Meta.
 
 **Residency-improving follow-up:** a Dolphins-owned SES identity + WhatsApp Business account
 do not change the regions involved by themselves (WhatsApp is inherently global), but SES
