@@ -626,7 +626,10 @@ describe('PATCH /clubs/:id — chair onboarding on affiliation complete', () => 
     const token = (stored as WithLink | null)?.playerRegLink?.token;
     assert.ok(token, 'a player-registration link was minted');
     // The club read hands back the link's presence only, never its token.
-    assert.deepEqual(body.playerRegLink, { createdAt: stored!.playerRegLink!.createdAt });
+    assert.deepEqual(body.playerRegLink, {
+      createdAt: stored!.playerRegLink!.createdAt,
+      expiresAt: stored!.playerRegLink!.expiresAt,
+    });
     assert.ok(!JSON.stringify(body).includes(token), 'the PATCH response carries no token');
 
     assert.equal(stored?.commLog?.length, 2, 'one event per channel');
@@ -5329,9 +5332,11 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   // Public endpoint: no auth headers at all (the token self-describes the tenant).
   const publicGet = (token: string) => app.request(`/club-signup?t=${token}`);
 
-  type LinkBody = { clubSignupLink: { token: string; createdAt: string } | null };
-  /** The GET: presence and creation time only. */
-  type LinkState = { clubSignupLink: { createdAt: string } | null };
+  type LinkBody = {
+    clubSignupLink: { token: string; createdAt: string; expiresAt?: string } | null;
+  };
+  /** The GET: presence, creation time and expiry only. */
+  type LinkState = { clubSignupLink: { createdAt: string; expiresAt?: string } | null };
 
   before(async () => {
     await repo.putTenantConfig({
@@ -5359,8 +5364,8 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     const got = (await (await adminGet()).json()) as LinkState;
     assert.deepEqual(
       got.clubSignupLink,
-      { createdAt: clubSignupLink!.createdAt },
-      'GET says only that a link is active, and since when',
+      { createdAt: clubSignupLink!.createdAt, expiresAt: clubSignupLink!.expiresAt },
+      'GET says only that a link is active, since when and until when',
     );
     const copied = (await (await adminCopy()).json()) as LinkBody;
     assert.deepEqual(copied.clubSignupLink, clubSignupLink, 'the copy round-trips the pointer');
