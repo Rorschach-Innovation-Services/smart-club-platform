@@ -59,7 +59,10 @@ and log line only) unless its stored config row says `enforce`. See
 [security-read-breadth.md](../guides/security-read-breadth.md).
 
 The access log records `$context.routeKey` (always `$default`), never the raw path, so link
-tokens in paths and `?t=` stay out of CloudWatch.
+tokens in paths and `?t=` stay out of CloudWatch. The API Lambda writes its own `request` line
+per request instead (`packages/api/src/request-log.ts`): the Hono route pattern, the path params
+that are plain record ids (never a token or a natural key), the status and the caller's Cognito
+sub, joined to the gateway line by `requestId`.
 
 ## Key properties
 

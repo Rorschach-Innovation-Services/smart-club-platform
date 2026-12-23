@@ -557,6 +557,12 @@ export async function getTenantConfig(tenant: string): Promise<TenantConfig | nu
 export interface CanaryConfig {
   /** Natural keys (sha256 identity hashes) of canary players. Never a raw ID number. */
   naturalKeys: string[];
+  /**
+   * The decoy tenants canaries may live in (owner decision, Dec 2026: canaries live in a DECOY
+   * tenant only, never in a real tenant's club). The seeding CLI refuses any other tenant.
+   * Absent on a row written before the decision ⇒ no tenant is a declared decoy yet.
+   */
+  decoyTenants?: string[];
   updatedAt: string;
 }
 
@@ -14813,6 +14819,12 @@ export interface AuditPage {
   cursor?: string;
 }
 
+export type AuditKindFilter = 'read' | 'change';
+
+/** Whether an entry passes a kind filter. */
+export const auditKindMatches = (e: AuditEntry, kind?: AuditKindFilter) =>
+  !kind || (kind === 'read') === (e.kind === 'read');
+
 export interface AuditListOptions {
   cursor?: string;
   /**
@@ -14820,6 +14832,12 @@ export interface AuditListOptions {
    * read budget runs out (listAuditFeed).
    */
   limit?: number;
+  /**
+   * `read` keeps only read entries (`kind: 'read'`), `change` only the rest. Omitted: both. On a
+   * record's history the filter runs after the page is read, so a page can come back short (or
+   * empty) while a cursor remains.
+   */
+  kind?: AuditKindFilter;
   /** Clock override (tests). */
   now?: Date;
 }
@@ -15082,8 +15100,9 @@ export async function listAuditFeed(
   const vis = opts.visibility && new Set([opts.visibility].flat());
   // The actor path reads pointers across whole months, so from/to filter after the read too.
   const actorBounds = !!opts.actor && !!(opts.from || opts.to);
-  const filtered = !!(email || vis || opts.type || actorBounds);
+  const filtered = !!(email || vis || opts.type || actorBounds || opts.kind);
   const matches = (e: AuditEntry) =>
+    auditKindMatches(e, opts.kind) &&
     (!actorBounds ||
       ((!opts.from || e.at >= opts.from) && (!opts.to || e.at <= `${opts.to}\uffff`))) &&
     (!email || e.actor.email?.toLowerCase() === email) &&
@@ -15142,7 +15161,9 @@ export async function listAuditForEntity(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditEntityPointerPrefix(type, id) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -15154,7 +15175,9 @@ export async function listAuditForClub(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditClubPointerPrefix(clubId) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -15166,7 +15189,9 @@ export async function listAuditForActor(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditActorPointerPrefix(actorKey) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 

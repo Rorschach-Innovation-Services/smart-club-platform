@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { scrubReportTokens } from './sentry';
+import { minimiseEvent, scrubReportTokens } from './sentry';
 
 describe('scrubReportTokens', () => {
   it('scrubs captain report and document-request link tokens', () => {
@@ -48,6 +48,24 @@ describe('scrubReportTokens', () => {
     expect(JSON.parse(scrubReportTokens(JSON.stringify(event)))).toEqual({
       request: { url: 'https://x.test/officials/register?t=[token]' },
       message: 'GET /official-signup?t=[token]',
+    });
+  });
+});
+
+describe('minimiseEvent', () => {
+  it('drops the user, whatever a caller set on it', () => {
+    const out = minimiseEvent({
+      message: 'boom',
+      user: { email: 'chair@example.test', id: 'abc' },
+      tags: { role: 'club' },
+    });
+    expect(out).toEqual({ message: 'boom', tags: { role: 'club' } });
+    expect(JSON.stringify(out)).not.toContain('chair@example.test');
+  });
+
+  it('still scrubs link tokens', () => {
+    expect(minimiseEvent({ request: { url: 'https://x.test/r/abc.def' } })).toEqual({
+      request: { url: 'https://x.test/r/[token]' },
     });
   });
 });
