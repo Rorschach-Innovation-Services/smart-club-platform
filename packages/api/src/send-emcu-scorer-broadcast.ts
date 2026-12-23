@@ -92,6 +92,7 @@ import {
   type WhatsAppTemplateDefinition,
 } from './notify/whatsapp-templates.js';
 import type { Channel, Club, SendResult } from './types.js';
+import { excludeCanaryPlayers } from './canary.js';
 
 type RepoModule = typeof import('./repo.js');
 type NotifyEmail = typeof import('./notify/email.js');
@@ -1099,7 +1100,9 @@ async function main(): Promise<void> {
   } else {
     const playersByClub = new Map<string, AudiencePlayer[]>();
     for (const c of sel.clubs) {
-      if (!excludeClubIds.has(c.id)) playersByClub.set(c.id, await repo.listPlayers(TENANT, c.id));
+      // Canary players are never messaged (security plan 0.2; fails closed).
+      if (!excludeClubIds.has(c.id))
+        playersByClub.set(c.id, await excludeCanaryPlayers(await repo.listPlayers(TENANT, c.id)));
     }
     const audience = buildPlayerAudience({
       clubs: sel.clubs,

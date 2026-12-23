@@ -21,8 +21,8 @@ flowchart TB
     end
 
     subgraph AWS["AWS · af-south-1"]
-        APIGW["API Gateway (HTTP API)<br/>Cognito JWT authorizer + throttling"]
-        L["Lambda · Hono router<br/>tenant-isolation middleware"]
+        APIGW["API Gateway (HTTP API)<br/>one $default route, no authorizer,<br/>no stage throttling (yet)"]
+        L["Lambda · Hono router<br/>JWT verify (aws-jwt-verify)<br/>tenant-isolation middleware"]
         DDB[("DynamoDB<br/>single table, tenant-scoped keys")]
         S3[("S3 · compliance PDFs + logos")]
         COG["Cognito User Pool<br/>passwordless email OTP<br/>PreTokenGeneration → memberships claim"]
@@ -34,8 +34,21 @@ flowchart TB
     L --> DDB
     L -->|"presigned PUT"| S3
     SPA -->|"OTP sign-in"| COG
-    APIGW -.->|"verify JWT"| COG
+    L -.->|"verify JWT (JWKS)"| COG
 ```
+
+API Gateway does **not** authenticate or throttle requests. It forwards every request on one
+`$default` route to the API Lambda, which verifies the Cognito ID token itself
+(`aws-jwt-verify` in `packages/api/src/auth.ts`) so public routes (`/tenant`, `/register`,
+the link pages) and signed-in routes share one catch-all route. There is no API Gateway JWT
+authorizer and no stage or route throttling: the only rate limits are the application-level
+counters on the public registration and upload routes (429). Gateway throttling is planned
+for Phase 2 of the security hardening plan. The access log records `$context.routeKey`
+(always `$default`), never the raw path, so link tokens in paths and `?t=` stay out of
+CloudWatch. The API Lambda writes its own `request` line per request instead
+(`packages/api/src/request-log.ts`): the Hono route pattern, the path params that are plain
+record ids (never a token or a natural key), the status and the caller's Cognito sub, joined to
+the gateway line by `requestId`.
 
 ## Key properties
 

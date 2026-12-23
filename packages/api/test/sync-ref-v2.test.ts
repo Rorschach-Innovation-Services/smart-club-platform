@@ -401,6 +401,7 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
       pepper,
       config,
       log: (l) => logs.push(l),
+      canaryKeys: async () => new Set(),
     });
     return { players: bodies.flatMap((b) => b.players), summary, logs, deletedAcks };
   };

@@ -67,6 +67,7 @@ import {
   tokenKey,
   certKey,
   tenantConfigKey,
+  canaryConfigKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -514,6 +515,40 @@ export async function queryAll(input: QueryCommandInput): Promise<Record<string,
 export async function getTenantConfig(tenant: string): Promise<TenantConfig | null> {
   const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: tenantConfigKey(tenant) }));
   return stripKeys<TenantConfig>(res.Item);
+}
+
+/** The canary config row (canary.ts): the natural keys of the canary players. */
+export interface CanaryConfig {
+  /** Natural keys (sha256 identity hashes) of canary players. Never a raw ID number. */
+  naturalKeys: string[];
+  /**
+   * The decoy tenants canaries may live in (owner decision, Dec 2026: canaries live in a DECOY
+   * tenant only, never in a real tenant's club). The seeding CLI refuses any other tenant.
+   * Absent on a row written before the decision ⇒ no tenant is a declared decoy yet.
+   */
+  decoyTenants?: string[];
+  updatedAt: string;
+}
+
+/**
+ * Read the canary config row. Strongly consistent: a just-seeded canary must not be missed by a
+ * lookup that reads a stale replica. Absent row → null (no canaries).
+ */
+export async function getCanaryConfig(): Promise<CanaryConfig | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: canaryConfigKey(), ConsistentRead: true }),
+  );
+  return stripKeys<CanaryConfig>(res.Item);
+}
+
+/** Write the canary config row (the seeding CLI only). */
+export async function putCanaryConfig(config: CanaryConfig): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
+    }),
+  );
 }
 
 /**
@@ -13159,6 +13194,17 @@ export async function erasePlayerData(
 // no-op unless the tenant has the player sync on, and never fails the write). The wrapped
 // implementations (`…Unsynced`) carry the full contracts in their own docs above.
 
+/**
+ * A canary player (canary.ts, seeding CLI only): {@link createPlayerUnsynced} WITHOUT the
+ * player-sync hook, so a canary is never queued for the Medicoach push.
+ */
+export async function createCanaryPlayer(
+  tenant: string,
+  player: PlayerRegistration,
+): Promise<void> {
+  await createPlayerUnsynced(tenant, player);
+}
+
 /** {@link createPlayerUnsynced} + the player-sync hook. */
 export async function createPlayer(tenant: string, player: PlayerRegistration): Promise<void> {
   await createPlayerUnsynced(tenant, player);
@@ -14483,6 +14529,12 @@ export interface AuditPage {
   cursor?: string;
 }
 
+export type AuditKindFilter = 'read' | 'change';
+
+/** Whether an entry passes a kind filter. */
+export const auditKindMatches = (e: AuditEntry, kind?: AuditKindFilter) =>
+  !kind || (kind === 'read') === (e.kind === 'read');
+
 export interface AuditListOptions {
   cursor?: string;
   /**
@@ -14490,6 +14542,12 @@ export interface AuditListOptions {
    * read budget runs out (listAuditFeed).
    */
   limit?: number;
+  /**
+   * `read` keeps only read entries (`kind: 'read'`), `change` only the rest. Omitted: both. On a
+   * record's history the filter runs after the page is read, so a page can come back short (or
+   * empty) while a cursor remains.
+   */
+  kind?: AuditKindFilter;
   /** Clock override (tests). */
   now?: Date;
 }
@@ -14752,8 +14810,9 @@ export async function listAuditFeed(
   const vis = opts.visibility && new Set([opts.visibility].flat());
   // The actor path reads pointers across whole months, so from/to filter after the read too.
   const actorBounds = !!opts.actor && !!(opts.from || opts.to);
-  const filtered = !!(email || vis || opts.type || actorBounds);
+  const filtered = !!(email || vis || opts.type || actorBounds || opts.kind);
   const matches = (e: AuditEntry) =>
+    auditKindMatches(e, opts.kind) &&
     (!actorBounds ||
       ((!opts.from || e.at >= opts.from) && (!opts.to || e.at <= `${opts.to}\uffff`))) &&
     (!email || e.actor.email?.toLowerCase() === email) &&
@@ -14812,7 +14871,9 @@ export async function listAuditForEntity(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditEntityPointerPrefix(type, id) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -14824,7 +14885,9 @@ export async function listAuditForClub(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditClubPointerPrefix(clubId) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -14836,7 +14899,9 @@ export async function listAuditForActor(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditActorPointerPrefix(actorKey) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 

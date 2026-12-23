@@ -273,6 +273,22 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'user.email-change': "Corrected a team member's email",
   'user.cell.update': 'Changed their own WhatsApp number',
   'user.name.update': 'Changed their display name',
+  // Reads of personal information (kind: 'read')
+  'clubs.read': 'Viewed the club list',
+  'club.players.read': 'Viewed the club roster',
+  'club.clearances.read': "Viewed the club's clearances",
+  'club.veterans-candidates.read': 'Searched for veterans players',
+  'club.roster.parse.read': 'Checked a roster spreadsheet',
+  'clearances.read': 'Viewed all clearances',
+  'registration-reviews.read': 'Viewed the registration reviews',
+  'users.read': 'Viewed the team list',
+  'doc-requests.read': 'Viewed the document requests',
+  'medicoach.player-reviews.read': 'Viewed the Match Centre player reviews',
+  'medicoach.player-opt-outs.read': 'Viewed the Match Centre sync opt-outs',
+  'player.id-doc.view': "Viewed a player's ID document",
+  'clearance.certificate.view': 'Viewed a clearance certificate',
+  'club.doc.view': 'Viewed a club document',
+  'user.sign-in': 'Signed in',
 };
 
 /** Verbs for the generic fallback, keyed on the last segment of the action. */
@@ -304,6 +320,8 @@ const VERBS: Record<string, string> = {
   upload: 'Uploaded',
   import: 'Imported',
   commit: 'Saved',
+  read: 'Viewed',
+  view: 'Viewed',
 };
 
 /** `link.copy` / `link.mint` / `link.revoke` read differently per link. */

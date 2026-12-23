@@ -363,6 +363,8 @@ import {
   PUBLIC_REG_UPLOAD_RE,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
+import { canarySendRefused, detectCanaryLookup, excludeCanaryPlayers } from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
@@ -2225,6 +2227,8 @@ async function notifyClearanceOpened(
   by: string,
   opts: ClearanceOpenedNotifyOpts = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   // Best-effort like the sends: a failed label read means link-less notices, never a failure.
   const linkOrigin = await tenantWebOrigin(tenant).catch((err: unknown) => {
     console.error(`clearance notice: web origin lookup failed for ${tenant}`, err);
@@ -2367,6 +2371,10 @@ async function notifyClearanceAdminSummary(
   opened: PlayerClearance[],
   adminEmails: AdminEmailsProvider,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  const kept: PlayerClearance[] = [];
+  for (const x of opened) if (!(await canarySendRefused(x.playerNaturalKey))) kept.push(x);
+  opened = kept;
   if (opened.length === 0) return;
   try {
     const admins = await adminEmails();
@@ -2431,6 +2439,8 @@ async function notifyClearanceResolved(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2502,6 +2512,8 @@ async function notifyClearanceReopened(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2853,6 +2865,8 @@ app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
   const withCounts = clubs.map((club) => withPlayerCount(club));
+  // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
+  safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
 });
 
@@ -3296,7 +3310,20 @@ app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  return c.json(await repo.listPlayers(ra.tenant, id));
+  const listed = await repo.listPlayers(ra.tenant, id);
+  // Canary detection on read (review of #40, item 1): canaries live in a decoy tenant, so any
+  // read of a roster that holds one is someone working inside the decoy. Checked BEFORE the
+  // filter below, which would otherwise hide the touch. Fails open.
+  await detectCanaryLookup(
+    'roster-read',
+    listed.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
+  // Canary players never reach a roster screen (or an export built from it): fails closed.
+  const players = await excludeCanaryPlayers(listed);
+  // Read audit (ADR 0023): who read which club's players, and how many. No player values.
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  return c.json(players);
 });
 
 /**
@@ -3916,6 +3943,18 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
   };
 
+  // Every parsed row is an identity looked up against every club (review of #40, item 2): meter
+  // the rows (RosterParseRows, alarmed in sst.config.ts), check them for canaries, and record a
+  // read entry with counts only. The response itself is unchanged.
+  const parsedPlayers = parsed.flatMap((p) => p.result?.rows.map((r) => r.player) ?? []);
+  emitMetric(METRICS.rosterParseRows, { Route: 'chair' }, parsedPlayers.length);
+  await detectCanaryLookup(
+    'roster-parse',
+    parsedPlayers.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
+  let conflicts = 0;
+
   const sheets = parsed.map(({ ws, result }) => {
     if (!result) {
       return {
@@ -3942,6 +3981,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       totalDataRows: result.totalDataRows,
       rows: result.rows.map((r) => {
         const conflict = conflictFor(r.player);
+        if (conflict && conflict.type !== 'in-club-duplicate') conflicts++;
         return {
           rowNumber: r.rowNumber,
           firstName: r.player.firstName,
@@ -3961,6 +4001,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     };
   });
 
+  safeAudit(() =>
+    auditSet({ counts: { rows: parsedPlayers.length, otherClubMatches: conflicts } }),
+  );
   return c.json(
     {
       parseable: true,
@@ -4311,6 +4354,8 @@ async function notifyVeteransRequestOpened(
   request: VeteransRequest,
   by: string,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(request.playerNaturalKey)) return;
   try {
     const primaryClub = await repo.getClub(tenant, request.primaryClubId);
     if (!primaryClub) return;
@@ -4346,6 +4391,8 @@ async function notifyVeteransRequestResolved(
   by: string,
   opts: { both?: boolean } = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(request.playerNaturalKey)) return;
   try {
     const kind = outcome === 'accepted' ? 'veterans-request-accepted' : 'veterans-request-declined';
     const notifyClubChair = async (club: Club | null): Promise<void> => {
@@ -4634,6 +4681,9 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 app.post('/clubs/:id/clearances', async (c) => {
   const ra = c.get('requestAuth')!;
   const toClubId = c.req.param('id');
+  // Volume signal (alarmed): every signed-in attempt, before validation, so a probe that
+  // walks ID numbers and gets 404s still counts.
+  emitMetric(METRICS.clearanceRequest);
   assertClubAccess(ra, toClubId);
   const body = await c.req.json<{
     fromClubId?: string;
@@ -4648,6 +4698,19 @@ app.post('/clubs/:id/clearances', async (c) => {
   }
   if (body.fromClubId === toClubId)
     throw new HttpError(400, 'source and destination are the same club');
+  // Canary detection (security plan 0.2): the lookup key as the caller gave it, before any
+  // refusal, so a probe of a canary ID is caught even when it ends in a 404 or a closed window.
+  // Fails open; the response is unchanged either way.
+  await detectCanaryLookup(
+    'clearance-request',
+    [
+      body.playerNaturalKey,
+      normalizeId(body.idNumber)
+        ? playerNaturalKey({ idNumber: compactIdNumber(body.idNumber) })
+        : undefined,
+    ],
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   // Outside every transfer window no registration of any kind may start (ADR 0017, revised).
   assertRegistrationOpen(await getTenantConfigCached(c, ra.tenant));
   const [fromClub, toClub] = await Promise.all([
@@ -4716,6 +4779,8 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
+  // Read audit: clearance rows hold names and raw ID numbers. Counts only.
+  safeAudit(() => auditSet({ counts: { incoming: incoming.length, outbound: outbound.length } }));
   return c.json({ incoming, outbound });
 });
 
@@ -5390,7 +5455,8 @@ app.post('/clubs/:id/send-fixtures', async (c) => {
     cfg?.seasonLabel,
   );
 
-  const players = await repo.listPlayers(ra.tenant, id);
+  // Canary players are never messaged (security plan 0.2; fails closed).
+  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
 
   const { results } = await sendClubFixtures({ club, players, channels, scheduleText, season });
   auditSendCounts(results);
@@ -18053,6 +18119,7 @@ app.get('/admin/clearances', async (c) => {
     if (x.origin === 'registration') row.sourceRostered = !!probe;
     return row;
   });
+  safeAudit(() => auditSet({ counts: { clearances: view.length } }));
   return c.json(view);
 });
 
@@ -18392,6 +18459,9 @@ app.post('/admin/clearances/:cid/remind', async (c) => {
     return null;
   });
   const portalLink = clearanceChairLink(linkOrigin, fromClub.id, cid);
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey))
+    throw new HttpError(422, 'no reminder can be sent for this clearance');
   const today = tenantDate();
   const key = clearanceReminderClaimKey(cid, today);
   const replay = await repo.claimInviteSend(
@@ -18525,7 +18595,10 @@ app.post('/admin/doc-requests', async (c) => {
   const at = new Date(nowMs).toISOString();
 
   for (const t of targets) {
-    const player = await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
+    // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
+    const player = (await canarySendRefused(t.naturalKey))
+      ? null
+      : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
     const club = player ? await clubOf(t.clubId) : null;
     if (!player || !club) {
       results.push({ ...t, displayName: 'Unknown player', status: 'skipped_not_found' });
@@ -19265,7 +19338,13 @@ function auditQuery(c: Context<HonoEnv>) {
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1))
     throw new HttpError(400, 'limit must be a positive integer');
+  // `kind=change` hides read entries (the console's default), `kind=read` shows only them.
+  const kindRaw = q('kind');
+  if (kindRaw !== undefined && kindRaw !== 'read' && kindRaw !== 'change')
+    throw new HttpError(400, 'kind must be read or change');
+  const kind: repo.AuditKindFilter | undefined = kindRaw;
   return {
+    ...(kind ? { kind } : {}),
     ...(from ? { from } : {}),
     ...(to ? { to } : {}),
     ...(q('actor') ? { actor: q('actor') } : {}),
@@ -19293,10 +19372,14 @@ const tenantOnly = (items: AuditEntry[]) => items.filter((e) => e.visibility ===
  * take, so `C#` is a superset); other types read `E#` only.
  */
 async function auditEntityPage(c: Context<HonoEnv>, tenant: string, all: boolean) {
-  const { cursor, limit } = auditQuery(c);
+  const { cursor, limit, kind } = auditQuery(c);
   const type = c.req.param('type')!;
   const id = c.req.param('id')!;
-  const opts = { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) };
+  const opts = {
+    ...(cursor ? { cursor } : {}),
+    ...(limit ? { limit } : {}),
+    ...(kind ? { kind } : {}),
+  };
   const page = await auditRead(() =>
     type === 'club'
       ? repo.listAuditForClub(tenant, id, opts)

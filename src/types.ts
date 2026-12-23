@@ -1903,6 +1903,8 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /** `read`: a person viewed personal information or signed in (absent on changes). */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

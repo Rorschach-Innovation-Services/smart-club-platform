@@ -379,6 +379,36 @@ export default $config({
       // the external DNS provider. With a domain set, `api.url` becomes the custom URL,
       // so VITE_API_URL + ALLOWED_ORIGINS below pick it up automatically.
       domain: isProd ? { name: primaryVanity.apiHost, dns: false, cert: API_CERT_ARN } : undefined,
+      // Access log (security plan Phase 0): SST's default format records `$context.path`, the
+      // raw request path, which carries link tokens (`/r/<token>`, `/sq/<token>`, `/d/<token>`,
+      // the id-doc `:nk` segments). This format is SST's minus the path: `routeKey` only (always
+      // `$default` here). The Lambda writes its own `request` line per request instead
+      // (packages/api/src/request-log.ts): the Hono route pattern, safe path params, status and
+      // the caller's sub, joined to this line by `requestId`.
+      // Query strings (`?t=`) are never in any `$context` field this format uses.
+      transform: {
+        stage: (args) => {
+          args.accessLogSettings = $output(args.accessLogSettings).apply((settings) => ({
+            destinationArn: settings!.destinationArn,
+            // Written as a literal (not JSON.stringify of quoted strings, as SST's default does)
+            // so each line is plain JSON: strings quoted once, status and latency as numbers.
+            format: [
+              '{"requestTime":"$context.requestTime"',
+              '"requestId":"$context.requestId"',
+              '"httpMethod":"$context.httpMethod"',
+              '"routeKey":"$context.routeKey"',
+              '"status":$context.status',
+              '"responseLatency":$context.responseLatency',
+              '"integrationRequestId":"$context.integration.requestId"',
+              '"integrationStatus":"$context.integration.status"',
+              '"integrationLatency":"$context.integration.latency"',
+              '"integrationServiceStatus":"$context.integration.integrationStatus"',
+              '"ip":"$context.identity.sourceIp"',
+              '"userAgent":"$context.identity.userAgent"}',
+            ].join(','),
+          }));
+        },
+      },
     });
     // Additional enabled vanity API hosts (beyond the primary that have their OWN
     // apiHost): SST's `domain:` takes one host, so the rest are raw API GW custom
@@ -588,7 +618,7 @@ export default $config({
 
     // Declared AFTER the web StaticSite: non-prod VERIFY_BASE_URL is `web.url`. No cycle — the
     // site depends only on the gateway's url, never on this route's function.
-    api.route('$default', {
+    const apiRoute = api.route('$default', {
       handler: 'packages/api/src/index.handler',
       // Linking grants IAM + Resource access. userPool link lets the API call
       // AdminCreateUser for the invite flow.
@@ -808,6 +838,157 @@ export default $config({
       },
     });
 
+    // ── Security monitoring (security plan Phase 0, Task 0.3) ──
+    // One SNS topic for every alarm below. The email subscription comes from ALARM_EMAIL in the
+    // deploy env (never committed); AWS then emails a confirmation link that must be clicked
+    // before alarms are delivered:
+    //   ALARM_EMAIL=<monitored address> npm run deploy
+    // A PROD deploy without it fails (infra/alarms.ts): dropping the variable would delete the
+    // subscription and every alarm would publish to nobody. Other stages only warn.
+    // Thresholds are starting points for a small union platform, not tuned values: expect to
+    // raise or lower them after the first weeks of real traffic.
+    const { alarmEmailFor, CUSTOM_METRIC_ALARMS, API_5XX_ALARM } = await import('./infra/alarms');
+    const alarmEmail = alarmEmailFor($app.stage, process.env);
+    const alarmTopic = new aws.sns.Topic('SecurityAlarms', {
+      name: `smart-club-${$app.stage}-security-alarms`,
+    });
+    if (alarmEmail) {
+      new aws.sns.TopicSubscription('SecurityAlarmsEmail', {
+        topic: alarmTopic.arn,
+        protocol: 'email',
+        endpoint: alarmEmail,
+      });
+    }
+    const alarmActions = [alarmTopic.arn];
+    // A metric with no data (a quiet night) is not an alarm.
+    const quiet = { treatMissingData: 'notBreaching', alarmActions, okActions: [] };
+    // Custom metrics (packages/api/src/metrics.ts): namespace SmartClub, dimension Stage.
+    const stageDims = { Stage: $app.stage };
+
+    // 4xx spike at the gateway (refused sign-ins, 403 sweeps, 404 walks, app 429s).
+    new aws.cloudwatch.MetricAlarm('Api4xxSpike', {
+      alarmDescription: 'API 4xx responses spiked (possible enumeration or scraping)',
+      namespace: 'AWS/ApiGateway',
+      metricName: '4xx',
+      dimensions: { ApiId: api.nodes.api.id },
+      statistic: 'Sum',
+      period: 300,
+      evaluationPeriods: 1,
+      threshold: 300,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+    // 429s specifically: HTTP APIs publish no per-status metric, so count them off the access
+    // log (status is a JSON number in the format above).
+    const api429Namespace = `SmartClub/AccessLog/${$app.stage}`;
+    new aws.cloudwatch.LogMetricFilter('Api429Filter', {
+      logGroupName: api.nodes.logGroup.name,
+      pattern: '{ $.status = 429 }',
+      metricTransformation: {
+        name: 'Api429',
+        namespace: api429Namespace,
+        value: '1',
+        defaultValue: '0',
+      },
+    });
+    new aws.cloudwatch.MetricAlarm('Api429Spike', {
+      alarmDescription: 'API 429 (rate-limited) responses spiked',
+      namespace: api429Namespace,
+      metricName: 'Api429',
+      statistic: 'Sum',
+      period: 300,
+      evaluationPeriods: 1,
+      threshold: 20,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // Handler 5xx at the gateway: onError turns a thrown error into a 500 RESPONSE, which the
+    // Lambda Errors metric below never counts.
+    new aws.cloudwatch.MetricAlarm(API_5XX_ALARM.name, {
+      alarmDescription: API_5XX_ALARM.description,
+      namespace: 'AWS/ApiGateway',
+      metricName: API_5XX_ALARM.metricName,
+      dimensions: { ApiId: api.nodes.api.id },
+      statistic: 'Sum',
+      period: API_5XX_ALARM.period,
+      evaluationPeriods: 1,
+      threshold: API_5XX_ALARM.threshold,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // API Lambda error rate (crashes, timeouts, out-of-memory): errors / invocations over 5
+    // minutes, ignoring near-idle periods.
+    const apiFunctionName = apiRoute.nodes.function.apply((fn) => fn.name);
+    new aws.cloudwatch.MetricAlarm('ApiLambdaErrorRate', {
+      alarmDescription: 'API Lambda error rate above 5% (min 20 invocations in 5 minutes)',
+      evaluationPeriods: 1,
+      threshold: 5,
+      comparisonOperator: 'GreaterThanThreshold',
+      metricQueries: [
+        {
+          id: 'errors',
+          metric: {
+            namespace: 'AWS/Lambda',
+            metricName: 'Errors',
+            dimensions: { FunctionName: apiFunctionName },
+            stat: 'Sum',
+            period: 300,
+          },
+        },
+        {
+          id: 'invocations',
+          metric: {
+            namespace: 'AWS/Lambda',
+            metricName: 'Invocations',
+            dimensions: { FunctionName: apiFunctionName },
+            stat: 'Sum',
+            period: 300,
+          },
+        },
+        {
+          id: 'rate',
+          expression: 'IF(invocations >= 20, 100 * errors / invocations, 0)',
+          label: 'Error rate (%)',
+          returnData: true,
+        },
+      ],
+      ...quiet,
+    });
+
+    // Sign-in (OTP) volume. Cognito publishes no "OTP sent" metric; SignInSuccesses'
+    // SampleCount counts every authentication request on the web client (each passwordless
+    // sign-in that sends a code is one), so it is the closest native signal for OTP-send abuse.
+    new aws.cloudwatch.MetricAlarm('CognitoSignInVolume', {
+      alarmDescription: 'Cognito sign-in (OTP) requests spiked (possible OTP-send abuse)',
+      namespace: 'AWS/Cognito',
+      metricName: 'SignInSuccesses',
+      dimensions: { UserPool: userPool.id, UserPoolClient: userPoolClient.id },
+      statistic: 'SampleCount',
+      period: 900,
+      evaluationPeriods: 1,
+      threshold: 100,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // Alarms on the API's own metrics (infra/alarms.ts lists them with their thresholds).
+    for (const a of CUSTOM_METRIC_ALARMS) {
+      new aws.cloudwatch.MetricAlarm(a.name, {
+        alarmDescription: a.description,
+        namespace: 'SmartClub',
+        metricName: a.metricName,
+        dimensions: { ...stageDims, ...(a.dimensions ?? {}) },
+        statistic: 'Sum',
+        period: a.period,
+        evaluationPeriods: 1,
+        threshold: a.threshold,
+        comparisonOperator: 'GreaterThanThreshold',
+        ...quiet,
+      });
+    }
+
     return {
       url: web.url,
       api: api.url,
@@ -819,6 +1000,8 @@ export default $config({
       // Wildcard rollout (docs/runbooks/wildcard-domain-rollout.md): the shared API
       // host's CNAME target for the `api.club` record ('' until the wildcard is armed).
       sharedApiTarget: sharedApiCnameTarget,
+      // Security alarms topic (subscribe with ALARM_EMAIL at deploy, see above).
+      securityAlarmsTopic: alarmTopic.arn,
     };
   },
 });

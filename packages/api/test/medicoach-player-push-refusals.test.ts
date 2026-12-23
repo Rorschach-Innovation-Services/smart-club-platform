@@ -159,6 +159,7 @@ function world(
       pepper: PEPPER,
       config: cfg,
       log: () => undefined,
+      canaryKeys: async () => new Set(),
     });
   };
   return { outbox, ackStore, markStore, refusedKeys, parked, failed, logs, requests, flush };
