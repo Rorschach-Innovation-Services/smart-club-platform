@@ -134,6 +134,18 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: club(),
     ...read,
   },
+  'GET /clubs/:id/veterans-requests': {
+    action: 'club.veterans-requests.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /clubs/:id/veterans-affiliates': {
+    action: 'club.veterans-affiliates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /admin/veterans-requests': { action: 'veterans-requests.read', ...read },
+  'GET /platform/tenants/:slug/reps': { action: 'reps.read', ...platform, ...read },
   'GET /admin/clearances': { action: 'clearances.read', ...read },
   'GET /admin/registration-reviews': { action: 'registration-reviews.read', ...read },
   'GET /admin/users': { action: 'users.read', ...read },
@@ -608,6 +620,158 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /admin/veterans-requests/:rid/decline': {
     action: 'veterans-request.decline',
     entity: { type: 'veterans-request', param: 'rid' },
+  },
+
+  // ── Every other GET: an explicit decision (audit-coverage.test.ts). A GET that returns
+  // anyone's personal information (names, contacts, ID-derived data) is an audited read; only a
+  // GET that returns none is skipped, with the reason. Never give a read an entity param that
+  // can hold a natural key (the audit entity routes take one).
+  'GET /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
+  'GET /tenant': { skip: 'public branding and catalogues; no personal data' },
+  'GET /verify-keys': { skip: 'public certificate signing keys; no personal data' },
+  'GET /register/:clubId': { skip: 'link check: club and league names only' },
+  'GET /official-signup': { skip: 'link check: the register and the organisation name only' },
+  'GET /club-signup': { skip: 'link check: the organisation name and districts only' },
+  'GET /me': { skip: "the caller's own profile and memberships; no one else's data" },
+  'GET /clubs/directory': { skip: 'club ids and names only' },
+  'GET /integrations/medicoach/status': { skip: 'sync health, counts and fixture refs only' },
+  'GET /integrations/medicoach/conflicts': { skip: 'schedule conflicts: fixture refs and dates' },
+  'GET /competitions/:id/standings': { skip: 'league tables: team names and points only' },
+  'GET /series/:id/officials/notify-status': { skip: 'notice status per official id; no names' },
+  'GET /captains-reports/contact-gaps': { skip: 'club ids and names only' },
+  'GET /season-runs': { skip: 'season-run structure; no personal data' },
+  'GET /season-runs/:id': { skip: 'season-run structure; no personal data' },
+  'GET /venues': { skip: 'venue names and grounds; no personal data' },
+  'GET /tenant/config': { skip: 'allowlisted tenant config; holds back the operator email' },
+  'GET /platform/tenants': { skip: 'tenant names and counts only' },
+  'GET /platform/tenants/:slug/medicoach/connection': {
+    skip: 'connection health, counts and fixture refs only',
+  },
+  'GET /platform/medicoach/overview': { skip: 'one connection row per tenant; counts only' },
+  'GET /platform/tenants/:slug/overview': {
+    skip: 'allowlisted club fields, clearance statuses and anonymised demographics',
+  },
+  'GET /platform/tenants/:slug/scouting/settings': { skip: 'scouting settings; no personal data' },
+  'GET /admin/club-signup-link': { skip: 'the signup link state; no personal data' },
+  'GET /admin/official-signup-link/:role': { skip: 'the signup link state; no personal data' },
+  'GET /admin/insights/demographics': { skip: 'histogram buckets only; no player rows' },
+
+  'GET /verify/:serial': { action: 'certificate.verify.read', tenant: 'handler', ...read },
+  'GET /clubs/:id': { action: 'club.read', entity: club(), ...read },
+  'GET /series': { action: 'series.read', ...read },
+  'GET /integrations/medicoach/live': { action: 'medicoach.live.read', ...read },
+  'GET /clubs/:id/postponements': { action: 'club.postponements.read', entity: club(), ...read },
+  'GET /admin/postponements': { action: 'postponements.read', ...read },
+  'GET /scorers': { action: 'scorers.read', ...read },
+  'GET /umpires': { action: 'umpires.read', ...read },
+  'GET /scorers/:id/erase-preview': {
+    action: 'scorer.erase-preview.read',
+    entity: { type: 'scorer', param: 'id' },
+    ...read,
+  },
+  'GET /umpires/:id/erase-preview': {
+    action: 'umpire.erase-preview.read',
+    entity: { type: 'umpire', param: 'id' },
+    ...read,
+  },
+  'GET /series/:id/fixtures/:fixtureId/result': {
+    action: 'fixture.result.read',
+    entity: { type: 'fixture', param: ['id', 'fixtureId'] },
+    ...read,
+  },
+  'GET /series/:id/fixtures/:fixtureId/result/correction': {
+    action: 'fixture.result-correction.read',
+    entity: { type: 'fixture', param: ['id', 'fixtureId'] },
+    ...read,
+  },
+  'GET /club/captains-reports': { action: 'club.captains-reports.read', ...read },
+  'GET /club/captains-reports/:id': {
+    action: 'captains-report.read',
+    entity: { type: 'captains-report', param: 'id' },
+    ...read,
+  },
+  'GET /club/captains-reports/:id/forward-candidates': {
+    action: 'captains-report.forward-candidates.read',
+    entity: { type: 'captains-report', param: 'id' },
+    ...read,
+  },
+  'GET /captains-reports': { action: 'captains-reports.read', ...read },
+  'GET /captains-report-link/:token': { action: 'captains-report.link.read', ...token, ...read },
+  'GET /captains-report-link/:token/forward-candidates': {
+    action: 'captains-report.link.forward-candidates.read',
+    ...token,
+    ...read,
+  },
+  'GET /squad-link/:token': { action: 'squad-request.link.read', ...token, ...read },
+  'GET /squad-link/:token/forward-candidates': {
+    action: 'squad-request.link.forward-candidates.read',
+    ...token,
+    ...read,
+  },
+  'GET /doc-request-link/:token': { action: 'doc-request.link.read', ...token, ...read },
+  'GET /clubs/:id/teams/:teamId/captain-candidates': {
+    action: 'club.captain-candidates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /clubs/:id/teams/:teamId/captain': {
+    action: 'club.team-captain.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /admin/result-posts': { action: 'result-posts.read', ...read },
+  'GET /admin/result-posts/alerts': { action: 'result-posts.alerts.read', ...read },
+  'GET /admin/squad-requests': { action: 'squad-requests.read', ...read },
+  'GET /platform/tenants/:slug': {
+    action: 'tenant.config.read',
+    entity: { type: 'tenant', param: 'slug' },
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/files': {
+    action: 'scouting.files.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/lists': {
+    action: 'scouting.lists.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/source': {
+    action: 'scouting.source.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/captains-report-scorecards': {
+    action: 'captains-report.scorecards.read',
+    visibility: 'operator',
+    ...read,
+  },
+  // The audit trail's own reads are deliberately NOT audited (recorded decision, pinned by
+  // audit-api.int.test.ts "reads write no audit entries"): a read entry per feed view would
+  // flood the very feed it records. They do name people (actor emails, labels): any change to
+  // this is an owner decision. The entity routes' :id is caller input (a player natural key),
+  // so the request log drops it (request-log.ts).
+  'GET /admin/audit': { skip: 'audit trail reads are not audited (recorded decision)' },
+  'GET /admin/audit/entity/:type/:id': {
+    skip: 'audit trail reads are not audited (recorded decision)',
+  },
+  'GET /admin/audit/entry/:at/:id': {
+    skip: 'audit trail reads are not audited (recorded decision)',
+  },
+  'GET /platform/tenants/:slug/audit': {
+    skip: 'audit trail reads are not audited (recorded decision)',
+  },
+  'GET /platform/tenants/:slug/audit/entity/:type/:id': {
+    skip: 'audit trail reads are not audited (recorded decision)',
+  },
+  'GET /platform/tenants/:slug/audit/entry/:at/:id': {
+    skip: 'audit trail reads are not audited (recorded decision)',
+  },
+  'GET /platform/audit': { skip: 'audit trail reads are not audited (recorded decision)' },
+  'GET /platform/audit/entry/:at/:id': {
+    skip: 'audit trail reads are not audited (recorded decision)',
   },
 };
 

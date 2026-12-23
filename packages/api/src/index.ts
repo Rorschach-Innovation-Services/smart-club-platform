@@ -363,7 +363,12 @@ import {
   PUBLIC_REG_UPLOAD_RE,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
-import { canarySendRefused, detectCanaryLookup, excludeCanaryPlayers } from './canary.js';
+import {
+  canarySendRefused,
+  detectCanaryLookup,
+  excludeCanaryPlayers,
+  rosterForCaller,
+} from './canary.js';
 import { METRICS, emitMetric } from './metrics.js';
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
@@ -1157,6 +1162,8 @@ app.get('/verify/:serial', async (c) => {
   const serial = normaliseSerial(c.req.param('serial'));
   const record = serial ? await repo.getCertificateBySerial(serial) : null;
   if (!record) throw new HttpError(404, 'not found');
+  // The read entry lands in the certificate's tenant (an anonymous public check).
+  auditSet({ tenant: record.tenant });
   if (record.status === 'revoked') {
     return c.json({
       serial: record.serial,
@@ -3310,17 +3317,13 @@ app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  const listed = await repo.listPlayers(ra.tenant, id);
-  // Canary detection on read (review of #40, item 1): canaries live in a decoy tenant, so any
-  // read of a roster that holds one is someone working inside the decoy. Checked BEFORE the
-  // filter below, which would otherwise hide the touch. Fails open.
-  await detectCanaryLookup(
-    'roster-read',
-    listed.map((p) => p.naturalKey),
-    { tenant: ra.tenant, actor: c.get('auth')?.sub },
-  );
-  // Canary players never reach a roster screen (or an export built from it): fails closed.
-  const players = await excludeCanaryPlayers(listed);
+  // Canary detection on read (review of #40, item 1), then exclusion: canaries live in a decoy
+  // tenant, so any read of a roster that holds one is someone working inside the decoy; and a
+  // canary never reaches a roster screen (or an export built from it).
+  const players = await rosterForCaller('roster-read', await repo.listPlayers(ra.tenant, id), {
+    tenant: ra.tenant,
+    actor: c.get('auth')?.sub,
+  });
   // Read audit (ADR 0023): who read which club's players, and how many. No player values.
   safeAudit(() => auditSet({ counts: { players: players.length } }));
   return c.json(players);
@@ -4295,6 +4298,7 @@ app.get('/clubs/:id/veterans-affiliates', async (c) => {
   const projected: VeteransAffiliatePublic[] = affiliates.map(
     ({ naturalKey: _naturalKey, ...rest }) => rest,
   );
+  safeAudit(() => auditSet({ counts: { affiliates: projected.length } }));
   return c.json(projected);
 });
 
@@ -4456,7 +4460,11 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
   const leagues = config?.leagues ?? [];
   const clubNameById = new Map(clubs.map((cl) => [cl.id, cl.name]));
   const otherClubIds = clubs.map((cl) => cl.id).filter((cid) => cid !== id);
-  const rows = await repo.listPlayerFinderRows(ra.tenant, otherClubIds);
+  const rows = await rosterForCaller(
+    'veterans-candidates',
+    await repo.listPlayerFinderRows(ra.tenant, otherClubIds),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
 
   const candidates: VeteransCandidate[] = [];
   let truncated = false;
@@ -4525,7 +4533,11 @@ app.post('/clubs/:id/veterans-requests', async (c) => {
     throw new HttpError(400, 'leagueKey is not a veterans league your club is entered in');
 
   // Resolve the player by matching the HMAC handle over the primary club's projected rows.
-  const rows = await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]);
+  const rows = await rosterForCaller(
+    'veterans-request',
+    await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   const primaryClubId = body.primaryClubId;
   const row = rows.find(
     (r) => candidateHandle(ra.tenant, primaryClubId, r.naturalKey) === body.candidateId,
@@ -4573,6 +4585,7 @@ app.get('/clubs/:id/veterans-requests', async (c) => {
     repo.listVeteransRequestsForPrimary(ra.tenant, id),
     repo.listOutboundVeteransRequests(ra.tenant, id),
   ]);
+  safeAudit(() => auditSet({ counts: { inbound: inbound.length, outbound: outbound.length } }));
   return c.json({
     // Inbound (canonical) rows keep `playerNaturalKey`: they live in THIS (primary) club's own
     // partition and the club already receives the natural key on its roster GET — no new exposure.
@@ -6489,7 +6502,12 @@ app.get('/integrations/medicoach/live', async (c) => {
       {
         url: medicoachSyncUrl(),
         secret: medicoachSyncSecret(),
-        listPlayers: repo.listPlayers,
+        // Player names are served: through the one canary-safe roster read.
+        listPlayers: async (t: string, clubId: string) =>
+          rosterForCaller('match-monitor', await repo.listPlayers(t, clubId), {
+            tenant: t,
+            actor: c.get('auth')?.sub,
+          }),
         getResult: (seriesId, fixtureId) => repo.getFixtureResult(tenant, seriesId, fixtureId),
         recordHealth: (patch) => recordLiveHealth(repo, tenant, patch),
       },
@@ -16839,6 +16857,7 @@ app.get('/platform/tenants/:slug/reps', async (c) => {
     }),
   );
   const reps = enriched.filter((r): r is NonNullable<typeof r> => r !== null);
+  safeAudit(() => auditSet({ counts: { reps: reps.length } }));
   const repCounts = new Map<string, number>();
   for (const rep of reps) {
     for (const clubId of rep.clubIds) repCounts.set(clubId, (repCounts.get(clubId) ?? 0) + 1);
@@ -18852,6 +18871,7 @@ app.post('/admin/registration-reviews/:rid/ack', async (c) => {
 app.get('/admin/veterans-requests', async (c) => {
   const ra = c.get('requestAuth')!;
   const list = await repo.listAllVeteransRequests(ra.tenant);
+  safeAudit(() => auditSet({ counts: { requests: list.length } }));
   return c.json(list.map(publicVeteransRequest));
 });
 
