@@ -6837,6 +6837,7 @@ app.get('/integrations/medicoach/players/alias-refused', async (c) => {
       };
     }),
   );
+  safeAudit(() => auditSet({ counts: { people: out.length } }));
   return c.json(out.sort((a, b) => String(b.parkedAt).localeCompare(String(a.parkedAt))));
 });
 

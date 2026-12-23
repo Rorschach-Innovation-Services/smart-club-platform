@@ -158,6 +158,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'medicoach.player-opt-outs.read',
     ...read,
   },
+  'GET /integrations/medicoach/players/alias-refused': {
+    action: 'medicoach.players.alias-refused.read',
+    ...read,
+  },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
