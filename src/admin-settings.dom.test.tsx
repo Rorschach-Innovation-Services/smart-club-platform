@@ -109,3 +109,45 @@ describe('AdminSettingsView — editing the submission deadline', () => {
     expect(screen.queryByRole('button', { name: /save deadline/i })).toBeNull();
   });
 });
+
+describe('AdminSettingsView — the club signup link card', () => {
+  const renderCard = (signupLink: { token: string; createdAt: string; expiresAt?: string }) =>
+    renderWithProviders(
+      <AdminSettingsView
+        orgName="Dolphins"
+        submissionDeadline="2026-10-31"
+        support="Cricket Services · office@example.org"
+        onSaveOrg={vi.fn()}
+        onUpdateDeadline={vi.fn()}
+        onUpdateSupport={vi.fn()}
+        onManageTeam={vi.fn()}
+        signupLink={signupLink}
+        onGenerateSignupLink={vi.fn()}
+        onRevokeSignupLink={vi.fn()}
+        toast={vi.fn()}
+      />,
+    );
+
+  it('calls an expired link expired and offers no copy', () => {
+    renderCard({
+      token: 't',
+      createdAt: '2020-10-01T08:00:00Z',
+      expiresAt: '2020-10-31T08:00:00Z',
+    });
+    expect(screen.getByText('Link expired')).toBeTruthy();
+    expect(screen.queryByText('Link active')).toBeNull();
+    expect(screen.getByTestId('club-signup-link-when').textContent).toMatch(/expired 31 Oct 2020/);
+    expect(screen.queryByRole('button', { name: 'Copy link' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Regenerate' })).toBeTruthy();
+  });
+
+  it('a link still in date is active and can be copied', () => {
+    renderCard({
+      token: 't',
+      createdAt: '2020-10-01T08:00:00Z',
+      expiresAt: '2999-10-31T08:00:00Z',
+    });
+    expect(screen.getByText('Link active')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Copy link' })).toBeTruthy();
+  });
+});

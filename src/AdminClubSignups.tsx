@@ -29,6 +29,9 @@ export function decisionErrorMessage(err: unknown): string {
     return 'Another club now has this name or id. Reject this signup, or rename the other club first.';
   if (code === 'signup_rejected') return 'This signup was already rejected.';
   if (code === 'signup_approved') return 'This signup was already approved.';
+  if (code === 'signup_changed')
+    return 'This signup changed since you opened it (it was filed again, or decided by someone else). Check it again before you decide.';
+  if (code === 'tenant_erasing') return 'This union is being erased, so no signup can be approved.';
   return err instanceof Error && err.message ? err.message : 'Could not save. Please try again.';
 }
 
@@ -47,23 +50,33 @@ export function AdminClubSignupsTable({ rows }: { rows: PendingClubSignup[] }) {
       qc.invalidateQueries({ queryKey: qk.clubSignups() });
       if (action === 'approve') qc.invalidateQueries({ queryKey: qk.clubs() });
     },
-    onError: (err) => {
+    onError: (err, { action }) => {
       setDeciding(null);
       setError(decisionErrorMessage(err));
       qc.invalidateQueries({ queryKey: qk.clubSignups() });
+      // An approve can fail after it wrote the club (e.g. while closing the signup).
+      if (action === 'approve') qc.invalidateQueries({ queryKey: qk.clubs() });
     },
   });
 
+  const alert = error ? (
+    <div className="rp-validation" role="alert" style={{ marginBottom: 12 }}>
+      {error}
+    </div>
+  ) : null;
+
+  // A failed decision stays visible even when it emptied the queue.
   if (!rows.length)
-    return <div className="ump-none">No {t.club} signups are waiting for approval.</div>;
+    return (
+      <>
+        {alert}
+        <div className="ump-none">No {t.club} signups are waiting for approval.</div>
+      </>
+    );
 
   return (
     <>
-      {error && (
-        <div className="rp-validation" role="alert" style={{ marginBottom: 12 }}>
-          {error}
-        </div>
-      )}
+      {alert}
       <div className="tbl-wrap">
         <table className="tbl">
           <thead>

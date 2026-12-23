@@ -2264,6 +2264,12 @@ app.post('/club-signup', async (c) => {
   try {
     await repo.createPendingSignup(rec);
   } catch (err) {
+    if (err instanceof repo.PendingSignupWriteFailedError) {
+      // Nothing was filed and the pointer is gone: drop the login this request provisioned if
+      // nothing else needs it, then fail as before.
+      await cleanupSignupLogin(rec, 'write-failed').catch(() => {});
+      throw err.cause;
+    }
     if (!(err instanceof repo.PendingSignupExistsError)) throw err;
     // A concurrent signup won the id between our pre-check and this put: answer against it,
     // and drop the login this request provisioned if nothing else needs it.
@@ -2399,7 +2405,7 @@ function auditPendingSignup(rec: PendingClubSignup): void {
  */
 async function cleanupSignupLogin(
   rec: Pick<PendingClubSignup, 'sub' | 'repEmail' | 'createdBySignup'>,
-  why: 'rejected' | 'expired' | 'lost-race' | 'link-revoked',
+  why: 'rejected' | 'expired' | 'lost-race' | 'link-revoked' | 'write-failed',
 ): Promise<void> {
   const keep = (reason: string) => emitMetric('SignupLoginKept', { Reason: reason, Why: why });
   if (!rec.repEmail) return;
@@ -2467,10 +2473,10 @@ type SignupMembershipWrite = 'unchanged' | 'added-club' | 'created-membership' |
  * membership stamped 'self-signup'. Filter-then-reattach so memberships in OTHER
  * tenants are preserved (same rule as the admin user-management routes).
  *
- * Read-modify-write with no version guard, like those admin routes: two
- * concurrent signups by one email (or a racing Team & Access edit) can drop a
- * clubIds append. Accepted — the loser's rep just resubmits and the replay path
- * re-ensures the membership.
+ * The write is conditional on the memberships it read (repo.putUserIfMembershipsUnchanged)
+ * and retried on a conflict, so two approvals for one rep (two clubs) both keep their club:
+ * nothing replays an approval later to repair a lost append. An unconditional Team & Access
+ * write racing it can still win; that path is the admin's own edit.
  */
 async function ensureSignupMembership(
   tenant: string,
@@ -2478,7 +2484,22 @@ async function ensureSignupMembership(
   email: string,
   clubId: string,
 ): Promise<SignupMembershipWrite> {
-  const existing = await repo.getUser(sub);
+  for (let attempt = 0; ; attempt++) {
+    const wrote = await tryEnsureSignupMembership(tenant, sub, email, clubId);
+    if (wrote) return wrote;
+    if (attempt >= 4) throw new HttpError(503, 'the rep account is busy: approve again');
+  }
+}
+
+/** One attempt of {@link ensureSignupMembership}; null when another write got there first. */
+async function tryEnsureSignupMembership(
+  tenant: string,
+  sub: string,
+  email: string,
+  clubId: string,
+): Promise<SignupMembershipWrite | null> {
+  // Strongly consistent: a retry after a conflict must see the write that beat it.
+  const existing = await repo.getUser(sub, { consistent: true });
   const current = existing?.memberships.find((m) => m.tenantId === tenant);
   if (current?.role === 'admin') return 'unchanged';
   if (current?.clubIds.includes(clubId)) return 'unchanged';
@@ -2500,7 +2521,8 @@ async function ensureSignupMembership(
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
   };
-  await writeUserGuarded(tenant, next, 0);
+  // adminDelta is always 0 here (a rep membership), so no CONFIG.adminCount write is needed.
+  if (!(await repo.putUserIfMembershipsUnchanged(next, existing))) return null;
   if (!existing) return 'created-user';
   return current ? 'added-club' : 'created-membership';
 }
@@ -18340,6 +18362,20 @@ async function writeSignupClub(
   }
 }
 
+/** A decision read against one submission, while another has replaced it under the same id. */
+const signupChanged = () =>
+  new HttpError(
+    409,
+    'this signup changed since you opened it (a new submission, or another decision): review it again',
+    { code: 'signup_changed' },
+  );
+
+/** Approvals stop once a tenant is being erased (or is gone): see repo.markTenantErasing. */
+const tenantErasing = () =>
+  new HttpError(409, 'this union is being erased: no signup can be approved', {
+    code: 'tenant_erasing',
+  });
+
 const signupNameTaken = () =>
   new HttpError(
     409,
@@ -18372,17 +18408,22 @@ app.post('/admin/club-signups/:clubId/approve', async (c) => {
         'the rep has not confirmed their email yet: they need to sign in once with the code we email them',
         { code: 'email_unconfirmed' },
       );
+    // The submission this approve checked: the claim lands only on it, never on a new one
+    // filed under the same id after a reject.
+    const checked = { sub: rec.sub, submittedAt: rec.submittedAt };
     // A club created since the signup (by an admin or the operator) may now own the name or id.
     const nameKey = (rec.clubName ?? '').trim().toLowerCase();
     const taken = (await repo.listClubs(tenant)).find(
       (cl) => cl.id === rec!.clubId || cl.name.trim().toLowerCase() === nameKey,
     );
     if (taken && !isClubOfSignup(taken, rec)) throw signupNameTaken();
-    await repo.claimPendingSignup(tenant, clubId, 'approved', ra.email, now());
+    if (!(await repo.tenantAcceptsApprovals(tenant))) throw tenantErasing();
+    await repo.claimPendingSignup(tenant, clubId, 'approved', ra.email, now(), checked);
     // Winner or not, re-read: a concurrent approve may have claimed it first (then both finish
     // the same idempotent steps below), or a concurrent reject.
     rec = await repo.getPendingSignup(tenant, clubId);
     if (!rec) throw new HttpError(404, 'no such club signup');
+    if (rec.submittedAt !== checked.submittedAt) throw signupChanged();
     if (rec.status === 'rejected')
       throw new HttpError(409, 'this signup was rejected', { code: 'signup_rejected' });
     if (!rec.sub) {
@@ -18390,6 +18431,11 @@ app.post('/admin/club-signups/:clubId/approve', async (c) => {
       return c.json({ clubId, status: 'approved', replayed: true });
     }
   }
+  // The erasure fence, read strongly just before anything is written: the erase-tenant CLI
+  // fences the tenant, then waits out every request already past this check before it lists
+  // anything, so an approval either lands before the listing (and is erased with the rest) or
+  // is refused here.
+  if (!(await repo.tenantAcceptsApprovals(tenant))) throw tenantErasing();
   const written = await writeSignupClub(await repo.getTenantConfig(tenant), rec);
   if (!written) {
     await repo.reopenPendingSignup(tenant, clubId);
@@ -18420,19 +18466,34 @@ app.post('/admin/club-signups/:clubId/reject', async (c) => {
   if (!rec) throw new HttpError(404, 'no such club signup');
   const won =
     rec.status === 'pending' &&
-    (await repo.claimPendingSignup(tenant, clubId, 'rejected', ra.email, now()));
+    (await repo.claimPendingSignup(tenant, clubId, 'rejected', ra.email, now(), {
+      sub: rec.sub,
+      submittedAt: rec.submittedAt,
+    }));
+  let finishing = rec;
   if (!won) {
     const after = (await repo.getPendingSignup(tenant, clubId)) ?? rec;
+    // A new submission filed under this id since the admin opened the old one.
+    if (after.status === 'pending' || after.submittedAt !== rec.submittedAt) throw signupChanged();
     if (after.status === 'approved')
       throw new HttpError(409, 'this signup was approved: delete the club instead', {
         code: 'signup_approved',
       });
-    auditNoChange();
-    return c.json({ clubId, status: 'rejected', replayed: true });
+    // Rejected and closed (no login left on the row): a true replay.
+    if (!after.sub) {
+      auditNoChange();
+      return c.json({ clubId, status: 'rejected', replayed: true });
+    }
+    // Rejected but not finished (an earlier reject was cut short): finish it below.
+    finishing = after;
   }
-  await repo.closePendingSignup(tenant, clubId, rec.sub);
-  await cleanupSignupLogin(rec, 'rejected');
-  auditTarget({ type: 'club', id: clubId, label: rec.clubName, op: 'signup-reject' });
+  // Pointer first (cleanupSignupLogin keeps a login any pointer still names), then the login,
+  // then the row: until the row is closed it keeps the login's sub, so a reject cut short at
+  // any step is finished by the next one.
+  await repo.deleteSignupPointer(tenant, clubId, finishing.sub);
+  await cleanupSignupLogin(finishing, 'rejected');
+  await repo.closePendingSignup(tenant, clubId, finishing.sub);
+  auditTarget({ type: 'club', id: clubId, label: finishing.clubName, op: 'signup-reject' });
   return c.json({ clubId, status: 'rejected' });
 });
 

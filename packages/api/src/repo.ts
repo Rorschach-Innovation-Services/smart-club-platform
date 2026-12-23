@@ -794,6 +794,42 @@ function cancellationCodes(err: unknown): Array<string | undefined> | null {
   return (reasons ?? []).map((r) => r?.Code);
 }
 
+/**
+ * Fence a tenant for erasure: stamp `erasingAt` on its CONFIG row (an update, so nothing else
+ * on the row moves). Signup approval refuses a fenced or missing tenant (see
+ * tenantAcceptsApprovals); the erase-tenant CLI then waits out every request already past that
+ * check before it lists anything. The row goes with eraseTenantData.
+ */
+export async function markTenantErasing(tenant: string, at: string): Promise<void> {
+  await swallowCcf(() =>
+    ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        UpdateExpression: 'SET erasingAt = :at',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':at': at },
+      }),
+    ),
+  );
+}
+
+/**
+ * Whether a tenant may still take a signup approval: its CONFIG row exists (strongly
+ * consistent read) and carries no erasure fence (markTenantErasing).
+ */
+export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantConfigKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk, erasingAt',
+    }),
+  );
+  return !!res.Item && !res.Item.erasingAt;
+}
+
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
   await ddb.send(
     new PutCommand({
@@ -10952,6 +10988,14 @@ export class PendingSignupExistsError extends Error {
   }
 }
 
+/** The signup row could not be written and did not land; its pointer was taken back. */
+export class PendingSignupWriteFailedError extends Error {
+  constructor(cause: unknown) {
+    super('the signup could not be saved', { cause });
+    this.name = 'PendingSignupWriteFailedError';
+  }
+}
+
 /** How long a decided signup's tombstone is kept (it answers repeated Approve / Reject). */
 const SIGNUP_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60;
 
@@ -11010,7 +11054,21 @@ export async function createPendingSignup(rec: PendingClubSignup): Promise<void>
       }),
     );
   } catch (err) {
-    if (!isCcf(err)) throw err;
+    if (!isCcf(err)) {
+      // The row write failed for another reason (throttled, a timeout). It may still have
+      // landed: then this is a success. Otherwise take the pointer back (best-effort) and
+      // throw: the caller removes the login, which needs the pointer gone first. A re-read
+      // that fails too leaves both; the pointer's TTL is the backstop.
+      let there: PendingClubSignup | null;
+      try {
+        there = await getPendingSignup(rec.tenant, rec.clubId);
+      } catch {
+        throw err;
+      }
+      if (there?.sub === rec.sub && there.submittedAt === rec.submittedAt) return;
+      await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer })).catch(() => {});
+      throw new PendingSignupWriteFailedError(err);
+    }
     const there = await getPendingSignup(rec.tenant, rec.clubId);
     if (there?.sub !== rec.sub)
       await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer }));
@@ -11047,8 +11105,11 @@ export async function listPendingSignups(tenant: string): Promise<PendingClubSig
 
 /**
  * Decide a pending signup: `pending` → `approved` | `rejected`, by a conditional update, so
- * exactly one of two racing requests wins. True for the winner; false when the row is missing
- * or already decided (the caller re-reads it to answer).
+ * exactly one of two racing requests wins. The update is bound to the submission the admin
+ * checked (`expected`: its login and submit time): a rejected id can be filed again, and a
+ * decision read against one submission must never land on the one that replaced it. True for
+ * the winner; false when the row is missing, already decided, or another submission (the
+ * caller re-reads it to answer).
  */
 export async function claimPendingSignup(
   tenant: string,
@@ -11056,6 +11117,7 @@ export async function claimPendingSignup(
   decision: 'approved' | 'rejected',
   by: string,
   at: string,
+  expected: Pick<PendingClubSignup, 'sub' | 'submittedAt'>,
 ): Promise<boolean> {
   try {
     await ddb.send(
@@ -11063,9 +11125,17 @@ export async function claimPendingSignup(
         TableName: TABLE,
         Key: pendingSignupKey(tenant, clubId),
         UpdateExpression: 'SET #s = :d, decidedAt = :at, decidedBy = :by',
-        ConditionExpression: 'attribute_exists(pk) AND #s = :pending',
-        ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: { ':d': decision, ':at': at, ':by': by, ':pending': 'pending' },
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND submittedAt = :submittedAt',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: {
+          ':d': decision,
+          ':at': at,
+          ':by': by,
+          ':pending': 'pending',
+          ':sub': expected.sub,
+          ':submittedAt': expected.submittedAt,
+        },
       }),
     );
     return true;
@@ -11091,10 +11161,21 @@ export async function reopenPendingSignup(tenant: string, clubId: string): Promi
   );
 }
 
+/** Remove one signup's per-login pointer. Idempotent. */
+export async function deleteSignupPointer(
+  tenant: string,
+  clubId: string,
+  sub: string,
+): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+}
+
 /**
- * Close a decided signup: the row becomes a tombstone (status, club id and name, decision and
- * the submit time kept; the rep's name, email, cell, district and login removed) that expires
- * after 30 days, and the per-login pointer goes. Idempotent.
+ * Close a decided signup: the per-login pointer goes, then the row becomes a tombstone (status,
+ * club id and name, decision and the submit time kept; the rep's name, email, cell, district
+ * and login removed) that expires after 30 days. Idempotent. The pointer goes FIRST: until the
+ * row is closed it still names the login, so a decision cut short here is finished by the next
+ * request (the routes resume a decided row that still has its `sub`).
  */
 export async function closePendingSignup(
   tenant: string,
@@ -11102,6 +11183,7 @@ export async function closePendingSignup(
   sub: string,
   nowMs = Date.now(),
 ): Promise<void> {
+  await deleteSignupPointer(tenant, clubId, sub);
   await swallowCcf(() =>
     ddb.send(
       new UpdateCommand({
@@ -11118,7 +11200,6 @@ export async function closePendingSignup(
       }),
     ),
   );
-  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
 }
 
 /**
@@ -11523,8 +11604,17 @@ export async function updateOfficialSignupLink(
 
 // ── Users ──
 
-export async function getUser(sub: string): Promise<UserProfile | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: userKey(sub) }));
+export async function getUser(
+  sub: string,
+  opts: { consistent?: boolean } = {},
+): Promise<UserProfile | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: userKey(sub),
+      ...(opts.consistent ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<UserProfile>(res.Item);
 }
 
@@ -11886,6 +11976,45 @@ export async function decrementAdminCount(tenant: string): Promise<void> {
     ConditionExpression: 'adminCount > :one',
     ExpressionAttributeValues: { ':neg': -1, ':one': 1 },
   });
+}
+
+/**
+ * Write a user's META item only if nobody has written its memberships since the caller read
+ * `prev` (null = there was no USER# record), then reconcile the markers. The guard is
+ * `membershipsRev`, bumped on every write made here. False when another write got there
+ * first: the caller re-reads (strongly) and tries again. Used by the signup approval, so two
+ * approvals for one rep never drop each other's club.
+ */
+export async function putUserIfMembershipsUnchanged(
+  user: UserProfile,
+  prev: UserProfile | null,
+): Promise<boolean> {
+  const rev = prev?.membershipsRev;
+  const next: UserProfile = { ...user, membershipsRev: (rev ?? 0) + 1 };
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...userKey(user.sub), ...next },
+        ...(prev === null
+          ? { ConditionExpression: 'attribute_not_exists(pk)' }
+          : rev === undefined
+            ? {
+                ConditionExpression:
+                  'attribute_exists(pk) AND attribute_not_exists(membershipsRev)',
+              }
+            : {
+                ConditionExpression: 'membershipsRev = :rev',
+                ExpressionAttributeValues: { ':rev': rev },
+              }),
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  await reconcileUserMarkers(next);
+  return true;
 }
 
 /**
