@@ -33,7 +33,6 @@ import {
   PlayerPushResponseSchema,
   parseTeamRef,
   medicoachHttpErrorMessage,
-  parseMedicoachHttpError,
   signRequest,
   type PlayerPushEntry,
   type PlayerPushResponse,
@@ -47,7 +46,9 @@ import type {
   PlayerReviewCandidate,
   TenantConfig,
 } from '../types.js';
-import { explainSyncError } from './explain.js';
+import { explainSyncError, flushStopFor } from './explain.js';
+
+export { flushStopFor };
 import {
   buildPlacementContext,
   civilDateAt,
@@ -390,21 +391,6 @@ function reviewSubject(snap: PlayerSyncSnapshot, nk: string, intent: SyncIntent 
 
 /** Batch order: an owed erasure first (POPIA), then removals, then upserts. */
 const PUSH_OP_ORDER: ReadonlyArray<PlayerPushEntry['op']> = ['erase', 'remove', 'upsert'];
-
-/**
- * Whether a failed player batch means later batches would fail the same way, so the flush must
- * not send them (each would carry personal data to a request medicoach will refuse):
- * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
- * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only this batch's operation;
- * - null: anything else (a timeout, a 5xx), where the next batch may well get through.
- */
-export function flushStopFor(message: string): 'all' | 'op' | null {
-  const http = parseMedicoachHttpError(message);
-  if (!http) return null;
-  if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
-  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
-  return null;
-}
 
 /**
  * Push the tenant's player outbox (ADR 0019). Never throws for a medicoach failure: failed
