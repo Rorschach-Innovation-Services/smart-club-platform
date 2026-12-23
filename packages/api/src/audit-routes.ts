@@ -3,8 +3,8 @@
  *
  * One key per route registered in `index.ts`, `'METHOD /pattern'` exactly as Hono stores it.
  * Every mutating route (POST / PUT / PATCH / DELETE) MUST appear, either audited or with an
- * explicit `skip` reason; GET routes appear only when they are audited (link copies, and the
- * `read` routes that return personal information).
+ * explicit `skip` reason. Every GET appears too: audited when it returns personal information
+ * (a `read`), or skipped with the reason it returns none.
  * `test/audit-coverage.test.ts` walks `app.routes` and fails on a missing or stale key, so a
  * new route cannot ship unaudited.
  *
@@ -108,6 +108,8 @@ const token = { tenant: 'handler', redactParams: ['token'] } as const;
 const platform = { tenant: 'param:slug', visibility: 'operator' } as const;
 /** A read of personal information (ADR 0023, read audit). */
 const read = { read: true } as const;
+/** A read of the audit trail itself: counts only, never a target (see the audit routes). */
+const auditRead = { action: 'audit.read', read: true } as const;
 
 /** `'METHOD /pattern'` → spec. Keep grouped as in index.ts. */
 export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
@@ -549,14 +551,15 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
 
   // ── Signup links ──
-  // The GETs hand back the live signup token (the URL the admin copies): a copy, like the
-  // captain's-report and squad link copies. The token itself is never recorded (no response
-  // value is). The SPA reads the club link on every admin load, so this is one entry per load.
-  'GET /admin/club-signup-link': {
+  // The GETs say only whether a link is active and since when (listed with the skipped GETs
+  // below). The live token comes from the `/copy` POSTs alone: a copy, like the captain's-report
+  // and squad link copies, recorded once per click. The token itself is never recorded (no
+  // response value is) and never logged (it is not a path param).
+  'POST /admin/club-signup-link/copy': {
     action: 'link.copy',
     entity: { type: 'signup-link', id: 'club' },
   },
-  'GET /admin/official-signup-link/:role': {
+  'POST /admin/official-signup-link/:role/copy': {
     action: 'link.copy',
     entity: { type: 'signup-link', param: 'role' },
   },
@@ -660,6 +663,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
   'GET /platform/tenants/:slug/scouting/settings': { skip: 'scouting settings; no personal data' },
   'GET /admin/insights/demographics': { skip: 'histogram buckets only; no player rows' },
+  'GET /admin/club-signup-link': { skip: 'link presence and creation time; never the token' },
+  'GET /admin/official-signup-link/:role': {
+    skip: 'link presence and creation time; never the token',
+  },
 
   'GET /verify/:serial': { action: 'certificate.verify.read', tenant: 'handler', ...read },
   'GET /clubs/:id': { action: 'club.read', entity: club(), ...read },
@@ -753,31 +760,21 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     visibility: 'operator',
     ...read,
   },
-  // The audit trail's own reads are deliberately NOT audited (recorded decision, pinned by
-  // audit-api.int.test.ts "reads write no audit entries"): a read entry per feed view would
-  // flood the very feed it records. They do name people (actor emails, labels): any change to
-  // this is an owner decision. The entity routes' :id is caller input (a player natural key),
-  // so the request log drops it (request-log.ts).
-  'GET /admin/audit': { skip: 'audit trail reads are not audited (recorded decision)' },
-  'GET /admin/audit/entity/:type/:id': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
-  'GET /admin/audit/entry/:at/:id': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
-  'GET /platform/tenants/:slug/audit': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
-  'GET /platform/tenants/:slug/audit/entity/:type/:id': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
-  'GET /platform/tenants/:slug/audit/entry/:at/:id': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
-  'GET /platform/audit': { skip: 'audit trail reads are not audited (recorded decision)' },
-  'GET /platform/audit/entry/:at/:id': {
-    skip: 'audit trail reads are not audited (recorded decision)',
-  },
+  // The audit trail's own reads (ADR 0023): `audit.read`, COUNTS ONLY. The entry carries the
+  // route pattern and how many entries were returned, never an entry's contents and never a
+  // target: the entity routes' :id is caller input (a player natural key), so no route here
+  // has an entity, and the request log drops that id too (request-log.ts). The entry is written
+  // after the response is built, so a read never shows its own entry; the console's default
+  // feed (kind=change) hides read entries, so viewing the feed does not fill it.
+  'GET /admin/audit': auditRead,
+  'GET /admin/audit/entity/:type/:id': auditRead,
+  'GET /admin/audit/entry/:at/:id': auditRead,
+  'GET /platform/tenants/:slug/audit': { ...auditRead, ...platform },
+  'GET /platform/tenants/:slug/audit/entity/:type/:id': { ...auditRead, ...platform },
+  'GET /platform/tenants/:slug/audit/entry/:at/:id': { ...auditRead, ...platform },
+  // The platform partition (no tenant): operator-only like every platform entry.
+  'GET /platform/audit': { ...auditRead, visibility: 'operator' },
+  'GET /platform/audit/entry/:at/:id': { ...auditRead, visibility: 'operator' },
 };
 
 export const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);

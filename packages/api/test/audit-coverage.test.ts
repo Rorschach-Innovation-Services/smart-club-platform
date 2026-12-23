@@ -99,8 +99,13 @@ const SKIPPED_GETS = [
   'GET /platform/tenants/:slug/overview',
   'GET /platform/tenants/:slug/scouting/settings',
   'GET /admin/insights/demographics',
-  // The audit trail's own reads: they name people, but auditing them is a recorded "no"
-  // (audit-api.int.test.ts, "reads write no audit entries"); revisiting it is an owner call.
+  // Presence and creation time only: the live token comes from the audited `/copy` POSTs.
+  'GET /admin/club-signup-link',
+  'GET /admin/official-signup-link/:role',
+] as const;
+
+/** The audit trail's own reads: each an `audit.read` entry with counts only, never a target. */
+const AUDIT_TRAIL_READS = [
   'GET /admin/audit',
   'GET /admin/audit/entity/:type/:id',
   'GET /admin/audit/entry/:at/:id',
@@ -110,6 +115,18 @@ const SKIPPED_GETS = [
   'GET /platform/audit',
   'GET /platform/audit/entry/:at/:id',
 ] as const;
+
+test('the audit trail reads are count-only audit.read entries with no target', () => {
+  for (const k of AUDIT_TRAIL_READS) {
+    const s = AUDIT_ROUTES[k];
+    assert.ok(s && !isSkipped(s), `${k}: audited`);
+    assert.equal(s.action, 'audit.read', k);
+    assert.equal(s.read, true, k);
+    assert.equal(s.entity, undefined, `${k}: no target (the entity :id is caller input)`);
+    assert.equal(s.club, undefined, k);
+    if (k.startsWith('GET /platform/')) assert.equal(s.visibility, 'operator', k);
+  }
+});
 
 test('every mutating route has a registry decision', () => {
   const missing = [...routeKeys].filter(
@@ -224,9 +241,9 @@ test('the decisions the plan names explicitly', () => {
   for (const k of [
     'GET /captains-reports/:id/link',
     'GET /admin/squad-requests/:id/link',
-    // Both return the live signup token.
-    'GET /admin/club-signup-link',
-    'GET /admin/official-signup-link/:role',
+    // The only routes that return the live signup token.
+    'POST /admin/club-signup-link/copy',
+    'POST /admin/official-signup-link/:role/copy',
   ]) {
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.action === 'link.copy', k);
@@ -259,7 +276,7 @@ test('reads of personal information are audited as reads (ADR 0023, read audit)'
       .map(([k]) => k)
       .filter((k) => k.startsWith('GET '))
       .sort(),
-    [...PII_GET_READS].sort(),
+    [...PII_GET_READS, ...AUDIT_TRAIL_READS].sort(),
   );
 });
 

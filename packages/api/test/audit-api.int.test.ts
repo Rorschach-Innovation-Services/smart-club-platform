@@ -2,7 +2,8 @@
  * Audit read API (docs/api/audit.md) through the REAL Hono app on an in-process dynalite:
  * club reps get 403, a union admin reads only their own tenant's tenant-visible entries,
  * operator-portal entries are visible through the platform routes only, cursor paging, the
- * actor and record-type filters, 400 on a bad cursor, and reads write nothing.
+ * actor and record-type filters, 400 on a bad cursor, and each read writes one count-only
+ * `audit.read` entry (never its own response's content, never a target).
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ dynaliteEnv(DDB_PORT, TABLE);
 process.env.NOTIFY_DRY_RUN = '1';
 
 const A = 'tenanta';
+const PLATFORM = '*'; // PLATFORM_TENANT: the partition of entries with no tenant
 const B = 'tenantb';
 const devAuth = (sub: string, email: string, memberships: unknown) =>
   Buffer.from(JSON.stringify({ sub, email, memberships })).toString('base64');
@@ -302,12 +304,107 @@ describe('paging and filters', () => {
     assert.ok(Date.now() - t0 < 5_000, 'refused without walking partitions');
   });
 
-  test('reads write no audit entries', async () => {
-    const before = (await repo.listAuditFeed(A, { limit: 200 })).items.length;
-    await call('GET', '/admin/audit', ADMIN_A);
-    await call('GET', '/admin/audit/entity/venue/page-1', ADMIN_A);
-    await call('GET', `/platform/tenants/${A}/audit`, OPERATOR);
-    assert.equal((await repo.listAuditFeed(A, { limit: 200 })).items.length, before);
+  test('each read writes one audit.read entry: route and count only', async () => {
+    const all = async () => (await repo.listAuditFeed(A, { limit: 500 })).items;
+    const before = new Set((await all()).map((e) => e.id));
+    const fresh = async () => (await all()).filter((e) => !before.has(e.id));
+
+    const feed = await json<Page>(call('GET', '/admin/audit?limit=3', ADMIN_A));
+    let added = await fresh();
+    assert.equal(added.length, 1);
+    const e = added[0];
+    assert.equal(e.action, 'audit.read');
+    assert.equal(e.kind, 'read');
+    assert.equal(e.outcome, 'ok');
+    assert.equal(e.visibility, 'tenant');
+    assert.equal(e.actor.key, 'sub-admin-a');
+    assert.deepEqual(e.route, { method: 'GET', pattern: '/admin/audit' });
+    assert.deepEqual(e.counts, { entries: feed.items.length });
+    assert.deepEqual(e.targets, [], 'no target: never an entry or record id');
+    // Count only: no id, label or action of the entries it returned, in any stored row.
+    const rows = JSON.stringify(await repo.getAuditEntry(A, e.at, e.id));
+    for (const item of feed.items) {
+      assert.ok(!rows.includes(item.id), 'an entry id was recorded');
+      assert.ok(!rows.includes(item.at), 'an entry instant was recorded');
+    }
+
+    // One record's history: the caller's :id (a natural key in real use) is not recorded.
+    const nk = 'nk-' + 'd'.repeat(40);
+    await call('GET', `/admin/audit/entity/player/${nk}`, ADMIN_A);
+    await call('GET', `/platform/tenants/${A}/audit/entity/player/${nk}`, OPERATOR);
+    added = await fresh();
+    assert.equal(added.length, 3);
+    for (const x of added) {
+      assert.equal(x.action, 'audit.read');
+      assert.deepEqual(x.targets, []);
+      assert.ok(!JSON.stringify(await repo.getAuditEntry(A, x.at, x.id)).includes(nk));
+    }
+    assert.deepEqual((await repo.listAuditForEntity(A, 'player', nk)).items, []);
+    const op = added.find((x) => x.route?.pattern.startsWith('/platform/'))!;
+    assert.equal(op.visibility, 'operator', "an operator's read is operator-only");
+    assert.equal(op.actor.key, 'sub-op');
+  });
+
+  test('reading an entry counts one; a refused or missing one counts none', async () => {
+    const target = (await repo.listAuditFeed(A, { limit: 50 })).items.find(
+      (x) => x.visibility === 'tenant',
+    )!;
+    await call('GET', `/admin/audit/entry/${encodeURIComponent(target.at)}/${target.id}`, ADMIN_A);
+    const ok = (await newest(A))!;
+    assert.equal(ok.action, 'audit.read');
+    assert.deepEqual(ok.counts, { entries: 1 });
+    assert.deepEqual(ok.targets, []);
+
+    const missing = await call('GET', '/admin/audit/entry/2026-01-01T00:00:00.000Z/nope', ADMIN_A);
+    assert.equal(missing.status, 404);
+    const refused = (await newest(A))!;
+    assert.equal(refused.action, 'audit.read');
+    assert.equal(refused.outcome, 'failed');
+    assert.equal(refused.counts, undefined);
+
+    // A club rep is refused (403): a failed read entry, no count, no target.
+    assert.equal((await call('GET', '/admin/audit', REP_A)).status, 403);
+    const rep = (await newest(A))!;
+    assert.equal(rep.actor.key, 'sub-rep-a');
+    assert.equal(rep.outcome, 'failed');
+    assert.equal(rep.counts, undefined);
+    assert.deepEqual(rep.targets, []);
+  });
+
+  test('recursion-safe: a read never returns its own entry, and reading read entries is fine', async () => {
+    // The newest entry a read returns is never that read's own entry (written after the
+    // response), so a page of read entries is stable: each view adds exactly one entry.
+    const first = await json<Page>(call('GET', '/admin/audit?kind=read&limit=50', ADMIN_A));
+    const own = (await newest(A))!;
+    assert.equal(own.action, 'audit.read');
+    assert.ok(!first.items.some((x) => x.id === own.id), 'the read returned its own entry');
+
+    const second = await json<Page>(call('GET', '/admin/audit?kind=read&limit=50', ADMIN_A));
+    // The second view shows the first view's entry (reading audit.read rows is fine) …
+    assert.ok(second.items.some((x) => x.id === own.id));
+    assert.deepEqual(
+      second.items.filter((x) => x.id !== own.id).map((x) => x.id),
+      first.items.slice(0, second.items.length - 1).map((x) => x.id),
+      'nothing else moved',
+    );
+    // … and wrote exactly one more, counting what it returned.
+    const own2 = (await newest(A))!;
+    assert.notEqual(own2.id, own.id);
+    assert.deepEqual(own2.counts, { entries: second.items.length });
+
+    // The console's default (change) feed hides read entries, so viewing it never fills it.
+    const changes = await json<Page>(call('GET', '/admin/audit?kind=change&limit=200', ADMIN_A));
+    assert.ok(!changes.items.some((x) => x.action === 'audit.read'));
+  });
+
+  test('platform-partition reads are recorded there, operator-only', async () => {
+    const before = (await repo.listAuditFeed(PLATFORM, { limit: 1 })).items[0];
+    const page = await json<Page>(call('GET', '/platform/audit', OPERATOR));
+    const e = (await repo.listAuditFeed(PLATFORM, { limit: 1 })).items[0];
+    assert.notEqual(e?.id, before?.id);
+    assert.equal(e.action, 'audit.read');
+    assert.equal(e.visibility, 'operator');
+    assert.deepEqual(e.counts, { entries: page.items.length });
   });
 });
 
