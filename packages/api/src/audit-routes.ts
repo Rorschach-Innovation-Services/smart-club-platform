@@ -82,8 +82,10 @@ export interface AuditedRouteSpec {
   visibility?: 'operator';
   /**
    * A READ of personal information (ADR 0023, read audit): the entry is marked `kind: 'read'`.
-   * Only PII-bearing routes are listed (a club's players, the club list, document views). The
-   * entry carries counts and the default target only, never a value from the response.
+   * Only PII-bearing routes are listed (a club's players, the club list, clearances, reviews,
+   * users, document views, the roster parse). The entry carries counts and the default target
+   * only, never a value from the response. A refused read (403 / 404 from a signed-in member) is
+   * recorded too, with its status, so a sweep of other clubs' rosters leaves a trace.
    */
   read?: true;
 }
@@ -132,11 +134,37 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     club: 'id',
     ...read,
   },
+  // Bulk reads that return raw ID numbers or other personal information (review of #40, item 3).
+  'GET /clubs/:id/clearances': { action: 'club.clearances.read', entity: club(), ...read },
+  'GET /clubs/:id/veterans-candidates': {
+    action: 'club.veterans-candidates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /admin/clearances': { action: 'clearances.read', ...read },
+  'GET /admin/registration-reviews': { action: 'registration-reviews.read', ...read },
+  'GET /admin/users': { action: 'users.read', ...read },
+  'GET /admin/doc-requests': { action: 'doc-requests.read', ...read },
+  'GET /integrations/medicoach/player-reviews': {
+    action: 'medicoach.player-reviews.read',
+    ...read,
+  },
+  'GET /integrations/medicoach/player-opt-outs': {
+    action: 'medicoach.player-opt-outs.read',
+    ...read,
+  },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
   'POST /clubs/:id/players/batch': { action: 'player.batch-create', entity: club(), bulk: true },
-  'POST /clubs/:id/roster/parse': { skip: PARSE },
+  // A parse writes nothing, but it is a bulk identity lookup: every row is checked against every
+  // club's roster and the response names the club an ID number is registered at. Audited as a read
+  // (counts only), metered (RosterParseRows) and canary-checked in the handler.
+  'POST /clubs/:id/roster/parse': {
+    action: 'club.roster.parse.read',
+    entity: club(),
+    ...read,
+  },
   'POST /clubs/:id/roster/commit': { action: 'roster.commit', entity: club(), bulk: true },
   'POST /clubs/:id/players/:nk/id-doc/upload-url': { skip: PRESIGN },
   'PATCH /clubs/:id/players/:nk/id-doc': {

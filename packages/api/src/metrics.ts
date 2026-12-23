@@ -19,7 +19,7 @@ export const METRICS = {
   registrationLookup: 'RegistrationLookup',
   /** `POST /clubs/:id/clearances` was called (after sign-in, before validation). */
   clearanceRequest: 'ClearanceRequest',
-  /** A registration or clearance lookup resolved a canary natural key. */
+  /** A registration or clearance lookup, a roster read or a roster parse touched a canary. */
   canaryTouched: 'CanaryTouched',
   /** The per-user limiter or a per-person daily cap refused a request (429). */
   userRateLimited: 'UserRateLimited',
@@ -29,6 +29,11 @@ export const METRICS = {
   readBreadthExceeded: 'ReadBreadthExceeded',
   /** The read-breadth meter could not read its config or write a counter (it failed open). */
   readBreadthError: 'ReadBreadthError',
+  /**
+   * Rows a chair roster parse checked against every club (`POST /clubs/:id/roster/parse`): the
+   * value is the row count, so the alarm sums identities looked up, not requests.
+   */
+  rosterParseRows: 'RosterParseRows',
 } as const;
 
 type Sink = (line: string) => void;
