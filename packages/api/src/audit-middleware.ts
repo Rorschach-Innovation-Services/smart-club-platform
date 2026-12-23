@@ -77,6 +77,8 @@ interface RequestState {
   requestId: string;
   /** The "started" rows, once written (or attempted): the final entry overwrites them. */
   started?: AuditRowSet;
+  /** The targets the registry seeded before the handler ran (applySpecDefaults). */
+  defaultTargets?: readonly AuditScope['targets'][number][];
 }
 
 const states = new WeakMap<AuditScope, RequestState>();
@@ -90,15 +92,26 @@ const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404]);
  */
 const RECORDED_READ_REFUSALS: ReadonlySet<number> = new Set([403, 404]);
 
+/** Record types whose id is (or embeds) a player's ID-derived natural key. */
+const NATURAL_KEY_TYPES: ReadonlySet<string> = new Set(['player', 'veterans-affiliation']);
+
 /**
- * A refused read keeps the route, status, actor and tenant only: no target, mention or count.
- * The requested id is the caller's input, not a record they reached, and for a player it is the
- * ID-derived natural key: a 404 for an erased player would otherwise write that key back into
- * the audit trail the erasure just scrubbed.
+ * A refused read never records a natural key. The requested id is the caller's input, not a
+ * record they reached, and for a player it is the ID-derived natural key: a 404 for an erased
+ * player would otherwise write that key back into the audit trail the erasure just scrubbed.
+ *
+ * Only targets and mentions of a natural-key type go: a club-scoped read keeps its club target.
+ * When the handler recorded something itself (`scope.recorded`), its own targets and mentions
+ * stay untouched and only the registry's default natural-key target is dropped.
  */
-function stripRefusedRead(scope: AuditScope): void {
-  scope.targets = [];
-  scope.mentions = [];
+function stripRefusedRead(scope: AuditScope, st: RequestState): void {
+  if (scope.recorded) {
+    const seeded = new Set(st.defaultTargets ?? []);
+    scope.targets = scope.targets.filter((t) => !(seeded.has(t) && NATURAL_KEY_TYPES.has(t.type)));
+    return;
+  }
+  scope.targets = scope.targets.filter((t) => !NATURAL_KEY_TYPES.has(t.type));
+  scope.mentions = scope.mentions.filter((m) => !NATURAL_KEY_TYPES.has(m.type));
   delete scope.counts;
 }
 
@@ -231,6 +244,7 @@ export const auditMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
     scope = newAuditScope();
     if (spec && !isSkipped(spec) && pattern)
       applySpecDefaults(scope, spec, auditPathParams(pattern, c.req.path));
+    st.defaultTargets = [...scope.targets];
     states.set(scope, st);
   } catch (err) {
     Sentry.captureException(err);
@@ -303,7 +317,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
   }
   if (audited?.erases)
     redactScopeFor(scope, audited.erases, { blankIds: audited.erases === 'player' });
-  if (audited?.read && RECORDED_READ_REFUSALS.has(status)) stripRefusedRead(scope);
+  if (audited?.read && RECORDED_READ_REFUSALS.has(status)) stripRefusedRead(scope, st);
   const set = buildEntry(scope, {
     status,
     requestId: st.requestId,

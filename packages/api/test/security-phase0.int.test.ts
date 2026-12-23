@@ -152,8 +152,8 @@ describe('read audit', () => {
   });
 
   // Review of #40, item 4: a sweep of other clubs' rosters must leave a trace.
-  // A refused read records the route, status, actor and tenant only: never the requested id.
-  test('a refused roster read (another club) writes a failed read entry with no target', async () => {
+  // A refused read keeps the club it was aimed at, never a natural key (stripRefusedRead).
+  test('a refused roster read (another club) writes a failed read entry naming the club', async () => {
     assert.equal((await call('GET', '/clubs/club-b/players', REP_A)).status, 403);
     const e = (await newest())!;
     assert.equal(e.action, 'club.players.read');
@@ -163,7 +163,10 @@ describe('read audit', () => {
     assert.equal(e.actor.key, 'sub-rep-a');
     assert.equal(e.tenant, T);
     assert.equal(e.route?.pattern, '/clubs/:id/players');
-    assert.deepEqual(e.targets, [], 'a refusal records no target');
+    assert.deepEqual(
+      e.targets.map((t) => [t.type, t.id]),
+      [['club', 'club-b']],
+    );
     assert.equal(e.counts, undefined, 'a refusal records no counts');
   });
 

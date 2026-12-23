@@ -98,8 +98,6 @@ const SKIPPED_GETS = [
   'GET /platform/medicoach/overview',
   'GET /platform/tenants/:slug/overview',
   'GET /platform/tenants/:slug/scouting/settings',
-  'GET /admin/club-signup-link',
-  'GET /admin/official-signup-link/:role',
   'GET /admin/insights/demographics',
   // The audit trail's own reads: they name people, but auditing them is a recorded "no"
   // (audit-api.int.test.ts, "reads write no audit entries"); revisiting it is an owner call.
@@ -223,7 +221,13 @@ test('the decisions the plan names explicitly', () => {
 
   const erase = AUDIT_ROUTES['DELETE /admin/players/:nk'];
   assert.ok(!isSkipped(erase) && erase.redactParams?.includes('nk'));
-  for (const k of ['GET /captains-reports/:id/link', 'GET /admin/squad-requests/:id/link']) {
+  for (const k of [
+    'GET /captains-reports/:id/link',
+    'GET /admin/squad-requests/:id/link',
+    // Both return the live signup token.
+    'GET /admin/club-signup-link',
+    'GET /admin/official-signup-link/:role',
+  ]) {
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.action === 'link.copy', k);
   }

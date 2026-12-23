@@ -549,6 +549,17 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
 
   // ── Signup links ──
+  // The GETs hand back the live signup token (the URL the admin copies): a copy, like the
+  // captain's-report and squad link copies. The token itself is never recorded (no response
+  // value is). The SPA reads the club link on every admin load, so this is one entry per load.
+  'GET /admin/club-signup-link': {
+    action: 'link.copy',
+    entity: { type: 'signup-link', id: 'club' },
+  },
+  'GET /admin/official-signup-link/:role': {
+    action: 'link.copy',
+    entity: { type: 'signup-link', param: 'role' },
+  },
   'POST /admin/club-signup-link': {
     action: 'link.mint',
     entity: { type: 'signup-link', id: 'club' },
@@ -648,8 +659,6 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     skip: 'allowlisted club fields, clearance statuses and anonymised demographics',
   },
   'GET /platform/tenants/:slug/scouting/settings': { skip: 'scouting settings; no personal data' },
-  'GET /admin/club-signup-link': { skip: 'the signup link state; no personal data' },
-  'GET /admin/official-signup-link/:role': { skip: 'the signup link state; no personal data' },
   'GET /admin/insights/demographics': { skip: 'histogram buckets only; no player rows' },
 
   'GET /verify/:serial': { action: 'certificate.verify.read', tenant: 'handler', ...read },
