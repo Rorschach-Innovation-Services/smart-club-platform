@@ -106,6 +106,12 @@ export interface UserProfile {
   memberships: Membership[];
   onboardingSeen: Record<string, boolean>;
   /**
+   * Bumped by every signup-approval membership write (repo.putUserIfMembershipsUnchanged), whose
+   * write is conditional on it, so two approvals for one rep cannot drop each other's club.
+   * Absent on older rows and after any other (unconditional) user write.
+   */
+  membershipsRev?: number;
+  /**
    * First-ever sign-in timestamp (ISO), stamped once per user lifetime by the
    * PreTokenGen trigger. Absent ⇒ the user has been invited but never signed in
    * (status 'pending'). Drives the Team & Access "Active / Not signed in" pill.
@@ -276,6 +282,11 @@ export interface DirectoryClub {
 
 export interface TenantConfig {
   tenant: string;
+  /**
+   * Set by the erase-tenant CLI before it lists anything (repo.markTenantErasing): signup
+   * approvals refuse a fenced tenant. Never set by a route.
+   */
+  erasingAt?: string;
   /**
    * Sport vertical (vertical.ts) — selects terminology, leadership labels, player profile
    * and module defaults. Absent ⇒ cricket, so legacy rows need no migration. Operator-only:
