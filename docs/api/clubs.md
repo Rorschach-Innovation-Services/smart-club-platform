@@ -108,8 +108,11 @@ Regenerating revokes the previous token. Admins of the tenant and the club's own
 **The token never rides a club read.** Every club record the API returns (`GET /clubs`,
 `GET /clubs/:id`, and the club returned by `PATCH /clubs/:id`, notes, exco and document
 writes) carries `playerRegLink` as presence only: `{ createdAt, expiresAt? }`, or absent when
-the club has no link. The live token comes from the copy route below and from this mint's own
-response, nowhere else.
+the club has no link, and comm-log events carry no `idempotencyKey` (server bookkeeping; the
+onboarding send's key is built from a SHA-256 of the token, and older rows held the token
+itself). The live token comes from the copy route below and from this mint's own response,
+nowhere else. `PATCH /clubs/:id` ignores `playerRegLink` and `commLog` in its body (both are
+server-owned), so sending back a read can never overwrite the link or undo a regenerate.
 
 ## `POST /clubs/:id/reg-link/copy` — copy the registration link
 

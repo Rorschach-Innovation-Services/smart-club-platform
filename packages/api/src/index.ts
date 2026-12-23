@@ -993,7 +993,10 @@ const tenantToday = () => dayjs().utcOffset(TENANT_UTC_OFFSET_MINUTES).format('Y
 type PlayerRegLinkState = { createdAt: string; expiresAt?: string };
 
 /** A club record as the API hands it out: the reg-link token replaced by its presence. */
-type ClientClub = Omit<Club, 'playerRegLink'> & { playerRegLink?: PlayerRegLinkState };
+type ClientClub = Omit<Club, 'playerRegLink' | 'commLog'> & {
+  playerRegLink?: PlayerRegLinkState;
+  commLog?: Array<Omit<ClubCommEvent, 'idempotencyKey'>>;
+};
 
 /**
  * Every club record the API returns goes through here. It surfaces the denormalized player
@@ -1002,7 +1005,12 @@ type ClientClub = Omit<Club, 'playerRegLink'> & { playerRegLink?: PlayerRegLinkS
  * only from the mint and the audited copy route (POST /clubs/:id/reg-link[/copy]).
  */
 function clientClub(club: Club): ClientClub {
-  const { playerRegLink: link, ...rest } = club;
+  const { playerRegLink: link, commLog, ...base } = club;
+  // A send's idempotency key is server bookkeeping, and stored reg-link events (written before
+  // the key was hashed) embed the live token in it: no comm-log event carries it out.
+  const rest = commLog
+    ? { ...base, commLog: commLog.map(({ idempotencyKey: _key, ...e }) => e) }
+    : base;
   const players = (club as { playerCount?: number }).playerCount ?? 0;
   if (!link) return { ...rest, players };
   const expiresAt = (link as { expiresAt?: string }).expiresAt;
@@ -2952,6 +2960,12 @@ app.patch('/clubs/:id', async (c) => {
   // updateClub that forwards a client body must repeat this strip.
   delete (patch as { playerCount?: unknown }).playerCount;
   delete (patch as { players?: unknown }).players;
+  // The registration link and the comm log are server-owned too: the link is written only by
+  // the mint paths (server-built patches) and the log only by list_append. A client PATCHing
+  // its own read (the link's presence object, comm events without their keys) or an old cached
+  // full object must never overwrite them: restoring an old token would defeat a regenerate.
+  delete (patch as { playerRegLink?: unknown }).playerRegLink;
+  delete (patch as { commLog?: unknown }).commLog;
   const current = await repo.getClub(ra.tenant, id);
   if (!current) throw new HttpError(404, 'club not found');
   const auditBefore = safeAudit(() => clubAuditView(current)) ?? {};
@@ -3264,7 +3278,8 @@ async function mintAndDeliverOnboarding(
         ...(r.error ? { error: r.error } : {}),
         at: now(),
         by,
-        idempotencyKey: `reglink-${token}-${r.channel}`,
+        // Keyed on a digest of the token, never the token: the comm log rides club records.
+        idempotencyKey: `reglink-${createHash('sha256').update(token).digest('hex')}-${r.channel}`,
         kind: 'reglink' as const,
       })),
     );

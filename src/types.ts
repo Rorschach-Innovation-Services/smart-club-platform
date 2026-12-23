@@ -950,7 +950,8 @@ export interface ClubCommEvent {
   error?: string;
   at: string;
   by: string;
-  idempotencyKey: string;
+  /** Server bookkeeping: never returned on a club read. */
+  idempotencyKey?: string;
   kind?:
     | 'invite'
     // Bulk staff invite recorded by the contact-import CLI (chair/coach/officer) — kept
