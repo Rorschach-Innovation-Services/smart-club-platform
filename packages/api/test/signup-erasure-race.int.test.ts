@@ -58,7 +58,7 @@ let armed: {
 let failGet: {
   pkPrefix: string;
   skip: number;
-  op?: 'GetItem' | 'PutItem' | 'UpdateItem';
+  op?: 'GetItem' | 'PutItem' | 'UpdateItem' | 'DeleteItem';
 } | null = null;
 
 function startProxy(): Promise<Server> {
@@ -750,12 +750,15 @@ describe('signup decisions under races', () => {
 });
 
 describe('the erasure fence and membership writes under stale saves', () => {
-  test('a whole-row config save from a stale read leaves the fence up', async () => {
+  test('a whole-row config save from a stale read is refused and leaves the fence up', async () => {
     const T = 'fence-stale-save';
     await makeTenant(T);
     const stale = await repo.getTenantConfig(T);
     await repo.markTenantErasing(T, new Date().toISOString());
-    await repo.putTenantConfig({ ...stale!, submissionDeadline: '2027-01-31' });
+    await assert.rejects(
+      repo.putTenantConfig({ ...stale!, submissionDeadline: '2027-01-31' }),
+      repo.TenantErasureUnfinishedError,
+    );
     assert.equal(await repo.tenantAcceptsApprovals(T), false);
   });
 
@@ -777,11 +780,15 @@ describe('the erasure fence and membership writes under stale saves', () => {
     assert.equal(await repo.tenantAcceptsApprovals(T), true, 'a PUT cannot fence');
     await repo.markTenantErasing(T, new Date().toISOString());
     const lifted = await put({ erasingAt: null, submissionDeadline: '2027-01-31' });
-    assert.equal(lifted.status, 200, await lifted.clone().text());
+    assert.equal(lifted.status, 409, await lifted.clone().text());
+    assert.equal(((await lifted.json()) as { code: string }).code, 'tenant_erasing');
     assert.equal(await repo.tenantAcceptsApprovals(T), false, 'a PUT cannot lift the fence');
   });
 
-  test('a failed erasure keeps the fence; a re-run finishes and lets the slug be created again', async () => {
+  const recreate = (T: string) =>
+    repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+
+  test('a failed erasure keeps the fence; a re-run finishes and the slug can be created again', async () => {
     const T = 'fence-rerun';
     await makeTenant(T);
     await repo.putUser({
@@ -802,16 +809,48 @@ describe('the erasure fence and membership writes under stale saves', () => {
     assert.equal(await repo.tenantAcceptsApprovals(T), false, 'half-erased: still fenced');
     await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
     assert.equal(await repo.getTenantConfig(T), null);
-    await repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+    await recreate(T);
     assert.equal(await repo.tenantAcceptsApprovals(T), true, 'the new tenant takes approvals');
   });
 
-  test('a fence left behind after the CONFIG row went is cleared by creating the slug again', async () => {
-    const T = 'fence-orphan';
-    await repo.markTenantErasing(T, new Date().toISOString());
-    assert.equal(await repo.tenantAcceptsApprovals(T), false);
-    await repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+  test('an erasure that dies after deleting CONFIG blocks a create until it is re-run', async () => {
+    const T = 'fence-died';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'old-cc', name: 'Old CC' } as never);
+    // The fence delete is the last step: fail it, so the run dies with CONFIG already gone.
+    failGet = { op: 'DeleteItem', pkPrefix: `TENANT#${T}#ERASING`, skip: 0 };
+    await assert.rejects(erasure.runTenantErasure(T, async () => {}, { drain: noDrain }));
+    assert.equal(failGet, null, 'the fence delete was failed');
+    assert.equal(await repo.getTenantConfig(T), null, 'CONFIG is gone');
+    await assert.rejects(recreate(T), repo.TenantErasureUnfinishedError);
+    assert.equal(await repo.getTenantConfig(T), null, 'the refused create wrote nothing');
+
+    // Re-running the erasure with no CONFIG row finishes it and frees the slug.
+    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
+    await recreate(T);
     assert.equal(await repo.tenantAcceptsApprovals(T), true);
+    assert.deepEqual(await repo.listClubs(T), [], 'the new tenant inherits no old rows');
+  });
+
+  test('a create or a config save during an erasure is refused; after it, the create works', async () => {
+    const T = 'fence-race-create';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'racing-cc', name: 'Racing CC' } as never);
+    const during: string[] = [];
+    await erasure.runTenantErasure(T, async () => {}, {
+      drain: async () => {
+        await recreate(T).catch((e: Error) => during.push(`create:${e.name}`));
+        const cfg = await repo.getTenantConfig(T);
+        await repo.putTenantConfig(cfg!).catch((e: Error) => during.push(`put:${e.name}`));
+      },
+    });
+    assert.deepEqual(during, [
+      'create:ConditionalCheckFailedException',
+      'put:TenantErasureUnfinishedError',
+    ]);
+    assert.equal(await repo.getTenantConfig(T), null, 'no save brought CONFIG back');
+    await recreate(T);
+    assert.deepEqual(await repo.listClubs(T), []);
   });
 
   test('a revoke between the approval read and write stays revoked', async () => {
