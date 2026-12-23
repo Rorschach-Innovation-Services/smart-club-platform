@@ -18355,6 +18355,7 @@ app.get('/admin/club-signups', async (c) => {
     a.submittedAt.localeCompare(b.submittedAt),
   );
   emitMetric(QUEUE_DEPTH_METRIC, {}, rows.filter((r) => !!r.emailProvenAt).length);
+  safeAudit(() => auditSet({ counts: { signups: rows.length } }));
   return c.json(rows.map(pendingSignupView), 200, { 'Cache-Control': 'no-store' });
 });
 

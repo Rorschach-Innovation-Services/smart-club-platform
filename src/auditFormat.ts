@@ -284,6 +284,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'club.veterans-requests.read': "Viewed the club's veterans requests",
   'club.veterans-affiliates.read': "Viewed the club's veterans affiliates",
   'veterans-requests.read': 'Viewed all veterans requests',
+  'club-signups.read': 'Viewed the pending club signups',
   'reps.read': 'Viewed the club reps',
   'certificate.verify.read': 'Checked a clearance certificate',
   'club.read': 'Viewed a club',

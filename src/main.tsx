@@ -23,7 +23,7 @@ import {
   useParams,
 } from 'react-router-dom';
 import { QueryClientProvider, useQuery, useQueries } from '@tanstack/react-query';
-import { queryClient, qk } from './query';
+import { forgetErasedPlayer, queryClient, qk } from './query';
 import { refreshSeasonSetup } from './season-setup-refresh';
 import { clubPlaysVeterans } from '../packages/engine/src/leagues';
 import { allocateVenues, buildLedger } from '../packages/engine/src/venues';
@@ -2695,9 +2695,12 @@ function Shell({
   // clearances, reviews and veterans requests may all have changed, so refetch every roster, the
   // club list (playerCount), demographics and every clearance/review/request list. Resolves on
   // success (the modal closes); rejects after withToast has toasted the failure (it stays open).
-  function erasePlayerEverywhere(naturalKey, playerName) {
+  // `closeDetail` closes the open player modal; it and the erased player's detail queries go
+  // BEFORE the roster refetch, so nothing asks for the erased record again.
+  function erasePlayerEverywhere(naturalKey, playerName, closeDetail = undefined) {
     return withToast(() => api.adminErasePlayer(naturalKey), 'Could not erase player').then(
       (res) => {
+        forgetErasedPlayer(queryClient, naturalKey, closeDetail);
         invalidate(qk.playersAll());
         invalidate(qk.clubs());
         invalidate(qk.demographics());

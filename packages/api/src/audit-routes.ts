@@ -152,6 +152,8 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     ...read,
   },
   'GET /admin/veterans-requests': { action: 'veterans-requests.read', ...read },
+  // Pending club signups carry the applicant's name, email and cell.
+  'GET /admin/club-signups': { action: 'club-signups.read', ...read },
   'GET /platform/tenants/:slug/reps': { action: 'reps.read', ...platform, ...read },
   'GET /admin/clearances': { action: 'clearances.read', ...read },
   'GET /admin/registration-reviews': { action: 'registration-reviews.read', ...read },

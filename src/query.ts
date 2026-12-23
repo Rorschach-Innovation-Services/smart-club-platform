@@ -164,3 +164,25 @@ export const qk = {
     tenant,
   ],
 };
+
+/**
+ * After a tenant-wide erasure: close the erased player's open detail (`closeDetail`), then cancel
+ * and REMOVE every detail query for them, at any club. Call it BEFORE invalidating
+ * qk.playersAll(): that prefix covers the detail keys too, so an invalidate first would refetch
+ * the erased player's detail (a 404 for a record that is gone).
+ */
+export function forgetErasedPlayer(
+  client: QueryClient,
+  naturalKey: string,
+  closeDetail?: () => void,
+): void {
+  closeDetail?.();
+  const [root, tenant] = qk.playersAll();
+  const predicate = (q: { queryKey: readonly unknown[] }) =>
+    q.queryKey[0] === root &&
+    q.queryKey[1] === tenant &&
+    q.queryKey[3] === 'detail' &&
+    q.queryKey[4] === naturalKey;
+  void client.cancelQueries({ predicate });
+  client.removeQueries({ predicate });
+}

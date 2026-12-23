@@ -41,6 +41,7 @@ const PII_GET_READS = [
   'GET /admin/users',
   'GET /admin/doc-requests',
   'GET /admin/veterans-requests',
+  'GET /admin/club-signups',
   'GET /admin/postponements',
   'GET /admin/result-posts',
   'GET /admin/result-posts/alerts',

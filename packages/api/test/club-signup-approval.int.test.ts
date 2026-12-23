@@ -91,8 +91,9 @@ const reject = (clubId: string, auth = ADMIN, tenant = T) =>
 type QueueRow = { clubId: string; emailConfirmed: boolean; repEmail: string; status: string };
 const queue = async () => (await (await call('GET', '/admin/club-signups')).json()) as QueueRow[];
 
+/** The club's change entries (its reads, e.g. the rep opening GET /clubs/:id, are audited too). */
 const auditActions = async (clubId: string) =>
-  (await repo.listAuditForClub(T, clubId)).items.map((e) => e.action);
+  (await repo.listAuditForClub(T, clubId, { kind: 'change' })).items.map((e) => e.action);
 
 before(async () => {
   ddb = await startDynalite(DDB_PORT, TABLE);
