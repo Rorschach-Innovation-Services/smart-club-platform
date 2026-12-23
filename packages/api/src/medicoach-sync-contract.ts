@@ -562,6 +562,14 @@ const PLAYER_DETAIL_FIELDS = [
 export const PlayerPushEntrySchema = z
   .object({
     ref,
+    /**
+     * Additive (contract §11, dual-write): the same person's v2 ref
+     * `smartclub:<t>:player:v2.<pepperKid>.<hex>`, sent next to a v1 `ref` on every op while
+     * smart club migrates. Absent when smart club has no key for the person, and on a v2-only
+     * tenant for a person whose dual-write medicoach already acknowledged (then `ref` itself is
+     * the v2 form). A hash of an ID number.
+     */
+    refV2: z.string().min(1).optional(),
     op: z.enum(['upsert', 'remove', 'erase']),
     changedAt: isoUtc,
     institutionRef: ref.optional(),

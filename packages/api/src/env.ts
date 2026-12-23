@@ -107,6 +107,15 @@ export function medicoachSyncKeysRaw(): string {
   return process.env.MEDICOACH_SYNC_KEYS ?? fromSstResource('MedicoachSyncKeys', 'value') ?? '';
 }
 
+/**
+ * The sync ref v2 pepper (contract §11), raw: `<pepperKid>:<secret>`. Lambda: SYNC_REF_PEPPER
+ * from the `SyncRefPepper` secret; CLI under `sst shell`: the linked secret. '' ⇒ no `refV2` is
+ * sent (refs stay v1). Parsed (and a malformed value reported) by `sync-ref-v2.ts`; never logged.
+ */
+export function syncRefPepperRaw(): string {
+  return process.env.SYNC_REF_PEPPER ?? fromSstResource('SyncRefPepper', 'value') ?? '';
+}
+
 /** True while the sync URL or secret is empty: every medicoach call is a logged no-op. */
 export function medicoachSyncDryRun(): boolean {
   return !medicoachSyncUrl() || !medicoachSyncSecret();

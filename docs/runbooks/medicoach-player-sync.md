@@ -30,6 +30,9 @@ operation goes out in its own batches, so a key without `erase` holds only the e
 `SYNC_KEY_SCOPE_FORBIDDEN`, shown on the queued rows). A 401 or `SYNC_KEY_TENANT_FORBIDDEN` stops
 the run after one request. See [medicoach-sync-keys.md](medicoach-sync-keys.md).
 
+Player ref v2 (contract §11: dual-write, the `--all` re-push, the `--verify` gate and v2-only) is
+in [medicoach-sync-ref-v2.md](medicoach-sync-ref-v2.md).
+
 ## 1. Precondition: the tenant's teams are in medicoach
 
 Teams reach medicoach **only** through the bundle (`export-medicoach --confirm` + the medicoach
