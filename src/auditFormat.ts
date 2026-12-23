@@ -274,6 +274,15 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'user.email-change': "Corrected a team member's email",
   'user.cell.update': 'Changed their own WhatsApp number',
   'user.name.update': 'Changed their display name',
+  // Reads of personal information (kind: 'read')
+  'clubs.read': 'Viewed the club list',
+  'club.players.read': 'Viewed the club roster',
+  'player.read': "Viewed a player's details",
+  'club.players.export.read': "Exported a club's players",
+  'player.id-doc.view': "Viewed a player's ID document",
+  'clearance.certificate.view': 'Viewed a clearance certificate',
+  'club.doc.view': 'Viewed a club document',
+  'user.sign-in': 'Signed in',
 };
 
 /** Verbs for the generic fallback, keyed on the last segment of the action. */
@@ -305,6 +314,8 @@ const VERBS: Record<string, string> = {
   upload: 'Uploaded',
   import: 'Imported',
   commit: 'Saved',
+  read: 'Viewed',
+  view: 'Viewed',
 };
 
 /** `link.copy` / `link.mint` / `link.revoke` read differently per link. */

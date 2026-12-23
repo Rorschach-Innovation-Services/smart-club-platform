@@ -53,6 +53,37 @@ export const tenantConfigGsi1 = (slug: string) => ({
   gsi1sk: slug,
 });
 
+/**
+ * The canary config row (security plan Task 0.2): the platform-wide set of canary natural keys.
+ * Outside every tenant partition, so no tenant query, listing or erasure ever reaches it.
+ */
+export const canaryConfigKey = () => ({ pk: 'PLATFORM#CANARY', sk: 'CONFIG' });
+
+/**
+ * Per-user request counters (security plan Task 2.2): one item per (signed-in person, bucket),
+ * e.g. `W#<minute>` for the request limiter or `CLEARANCE#<day>` for the clearance cap. Keyed on
+ * the Cognito `sub`, outside every tenant partition (a person may belong to several unions).
+ * Every item carries `expiresAt`, so TTL clears it within hours of its window closing.
+ */
+export const userRateKey = (sub: string, bucket: string) => ({
+  pk: `RATE#USER#${sub}`,
+  sk: bucket,
+});
+
+/**
+ * The read-breadth meter (security plan Task 2.2): per (tenant, signed-in person), a counter item
+ * per week (`C#w<week>`, attributes per hour, day and week) and one marker item per player read
+ * OUTSIDE the caller's clubs, per window (`M#<window><bucket>#<naturalKey>`). TTL-bound like
+ * {@link userRateKey}; no tenant erasure needs to reach them.
+ */
+export const readBreadthKey = (tenant: string, sub: string, sk: string) => ({
+  pk: `BREADTH#${tenant}#${sub}`,
+  sk,
+});
+
+/** The read-breadth meter's config row: mode (shadow | enforce) and thresholds. Platform-wide. */
+export const readBreadthConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'READ_BREADTH' });
+
 /** gsi1pk used to enumerate every tenant CONFIG row (platform registry). */
 export const tenantsListGsi1pk = () => 'PLATFORM#TENANTS';
 

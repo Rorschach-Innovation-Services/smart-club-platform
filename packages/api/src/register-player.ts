@@ -21,6 +21,8 @@
 import { randomUUID } from 'node:crypto';
 import { Sentry } from './instrument.js';
 import * as repo from './repo.js';
+import { detectCanaryLookup } from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { HttpError } from './auth.js';
 import { hasModule } from './features.js';
 import { assertRegistrationOpen } from './transfer-windows.js';
@@ -160,13 +162,19 @@ export function legacyKeyHit(
 /**
  * The chair/admin-facing reason for an `existing-registration-under-legacy-key` refusal. Written
  * for a chair: the fix (merging the records) is a union-office step, so it says who to ask.
+ * Pass the matched club's name ONLY for an admin caller: for a rep, naming the club that already
+ * holds an ID number would make the refusal an ID-number → club lookup (security plan Task 2.2).
  */
-export const legacyKeyMessage = (clubName: string) =>
-  `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`;
+export const legacyKeyMessage = (clubName?: string) =>
+  clubName
+    ? `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`
+    : 'This ID is already registered under an older record; ask the union office to resolve it.';
 
 /** The same refusal sized for a grid cell (quick-add Result); the full text rides as a tooltip. */
-export const legacyKeyShortMessage = (clubName: string) =>
-  `Already at ${clubName} under an older record — union office must resolve`;
+export const legacyKeyShortMessage = (clubName?: string) =>
+  clubName
+    ? `Already at ${clubName} under an older record — union office must resolve`
+    : 'Already registered under an older record — union office must resolve';
 
 /**
  * The notices for a newly opened clearance (index.ts's notifyClearanceOpened: source chair,
@@ -415,6 +423,12 @@ export async function registerPlayerForClub(
   const lastClubId = opts.lastClubId ?? '';
   const directory = opts.directory ?? [];
   const tenantConfig = opts.tenantConfig;
+
+  // Security plan Phase 0: every registration runs a cross-club identity lookup, so count it
+  // (alarmed volume) and raise CanaryTouched when the identity is a canary. Both fail open and
+  // change nothing about the outcome: a registration with a canary ID proceeds as any other.
+  emitMetric(METRICS.registrationLookup, { Via: opts.registeredVia });
+  await detectCanaryLookup(`registration:${opts.registeredVia}`, [player.naturalKey], { tenant });
 
   // ID-number dedup guard: the same ID under a DIFFERENT natural key (a legacy slug row) is
   // refused before anything is written. Same-key matches are untouched — they take the

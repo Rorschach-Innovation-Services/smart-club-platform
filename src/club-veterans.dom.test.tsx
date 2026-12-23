@@ -276,28 +276,32 @@ describe('ClubPlayersView — veterans request pill', () => {
   // Two roster rows share the display name; the inbound request carries the matching naturalKey,
   // so only that row is tagged — the homonym must NOT be cross-tagged.
   it('tags only the roster row whose naturalKey matches an inbound request', () => {
-    const { getAllByText } = renderPlayers({
+    // The roster list carries no ID number (security plan Task 2.2), so the rows are told apart
+    // by their position: nk-2 is the second row.
+    const { getAllByText, container } = renderPlayers({
       players: [
-        { naturalKey: 'nk-1', firstName: 'Sipho', lastName: 'Ndlovu', idNumber: 'ID-1' },
-        { naturalKey: 'nk-2', firstName: 'Sipho', lastName: 'Ndlovu', idNumber: 'ID-2' },
+        { naturalKey: 'nk-1', firstName: 'Sipho', lastName: 'Ndlovu' },
+        { naturalKey: 'nk-2', firstName: 'Sipho', lastName: 'Ndlovu' },
       ],
       inbound: [req({ playerName: 'Sipho Ndlovu', playerNaturalKey: 'nk-2' })],
     });
     const pills = getAllByText('Veterans request');
     expect(pills).toHaveLength(1);
-    const row = pills[0].closest('tr');
-    expect(row?.textContent).toContain('ID-2');
-    expect(row?.textContent).not.toContain('ID-1');
+    const rows = [...container.querySelectorAll('tbody tr')].filter((r) =>
+      r.textContent?.includes('Sipho Ndlovu'),
+    );
+    expect(rows).toHaveLength(2);
+    expect(pills[0].closest('tr')).toBe(rows[1]);
   });
 
   // Older API (no playerNaturalKey on the request) → fall back to the display-name match.
   it('falls back to a display-name match when the request has no naturalKey', () => {
     const { getAllByText } = renderPlayers({
-      players: [{ naturalKey: 'nk-1', firstName: 'Sipho', lastName: 'Ndlovu', idNumber: 'ID-1' }],
+      players: [{ naturalKey: 'nk-1', firstName: 'Sipho', lastName: 'Ndlovu' }],
       inbound: [req({ playerName: 'Sipho Ndlovu' })],
     });
     const pills = getAllByText('Veterans request');
     expect(pills).toHaveLength(1);
-    expect(pills[0].closest('tr')?.textContent).toContain('ID-1');
+    expect(pills[0].closest('tr')?.textContent).toContain('Sipho Ndlovu');
   });
 });

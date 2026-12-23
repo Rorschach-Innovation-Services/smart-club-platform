@@ -353,7 +353,12 @@ async function openPendingRequest(src: string, dst: string, nk: string): Promise
     body: JSON.stringify({ fromClubId: src, playerNaturalKey: nk }),
   });
   assert.equal(res.status, 201, await res.clone().text());
-  return (await res.json()) as PlayerClearance;
+  // The create response is `{status:'requested'}` only (security plan Task 2.2): read the row back.
+  const row = (await repo.listClearancesForSource(TENANT, src)).find(
+    (c) => c.playerNaturalKey === nk && c.toClubId === dst && c.status === 'pending',
+  );
+  assert.ok(row, 'the clearance was stored');
+  return row;
 }
 
 const chairAdd = (dst: string, id: ReturnType<typeof identity>, extra = {}) =>
@@ -614,10 +619,9 @@ describe('scope of the gate', () => {
     await rosterAt(src, id);
     const transfer = await register(dst, id, { lastClubId: src });
     assert.equal(transfer.status, 201);
-    assert.equal(
-      ((await transfer.json()) as { clearance?: { fromClubName: string } }).clearance?.fromClubName,
-      'nowin Source CC',
-    );
+    assert.deepEqual(await transfer.json(), { ok: true, clearanceRequired: true });
+    const opened = await repo.listClearancesForSource(TENANT, src);
+    assert.equal(opened[0]?.fromClubName, 'nowin Source CC');
   });
 });
 

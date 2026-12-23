@@ -1087,6 +1087,43 @@ export interface PlayerRegistration {
 }
 
 /**
+ * One row of `GET /clubs/:id/players` (security plan Task 2.2): the LIST projection. It never
+ * carries the ID number, date of birth, contacts, address, guardian, race, ID-document keys or the
+ * previous club; open the player (`getPlayer`) for those. `hasIdDoc` and `hasContact` stand in for
+ * what the list used to infer from them. Keep in step with packages/api/src/player-projection.ts.
+ */
+export type PlayerListRow = Pick<
+  PlayerRegistration,
+  | 'naturalKey'
+  | 'clubId'
+  | 'firstName'
+  | 'lastName'
+  | 'team'
+  | 'status'
+  | 'gender'
+  | 'district'
+  | 'nationality'
+  | 'isMinor'
+  | 'battingHand'
+  | 'bowlingHand'
+  | 'battingType'
+  | 'bowlerType'
+  | 'isAllRounder'
+  | 'isWk'
+  | 'position'
+  | 'veteransClub'
+  | 'veteransClubId'
+  | 'registeredVia'
+  | 'createdAt'
+  | 'version'
+> & {
+  hasIdDoc: boolean;
+  hasContact: boolean;
+  /** A minimal source-club stand-in row (see the API's PlayerRegistration.placeholder). */
+  placeholder?: true;
+};
+
+/**
  * A veterans second-club affiliation record (stored under the veterans club). Written only
  * while the primary player row is `active` (write-on-activation). `naturalKey` is the player's
  * ID number (PII) — the affiliates GET returns {@link VeteransAffiliatePublic} without it.
@@ -1278,6 +1315,28 @@ export interface PlayerClearance {
   certificateDeclined?: boolean;
   version: number;
 }
+
+/**
+ * A destination club's view of a clearance it is waiting on (`outbound` of
+ * `GET /clubs/:id/clearances`, rep callers). Until the source club or the union office accepts,
+ * it carries none of the source roster's details (security plan Task 2.2): no ID number or team;
+ * no name for a rep-initiated request (`idNumberTail` instead); no source club for a
+ * registration-origin one. `redacted` marks a row cut down this way. Accepted rows are whole.
+ */
+/**
+ * A clearance in a club's `outbound` list (it is the destination). Until the source club accepts,
+ * the API sends an allowlisted view (`redacted: true`): the request, the destination, dates,
+ * status, origin and reject outcome, plus the typed name (registration-origin) or the chosen source
+ * club and the ID's last four digits (rep-initiated). Notes and reasons arrive once accepted.
+ */
+export type OutboundClearance = Partial<PlayerClearance> &
+  Pick<
+    PlayerClearance,
+    'id' | 'playerNaturalKey' | 'toClubId' | 'toClubName' | 'requestedAt' | 'status'
+  > & {
+    redacted?: true;
+    idNumberTail?: string;
+  };
 
 export interface ClearanceCertificateMeta {
   serial: string;
@@ -1923,6 +1982,8 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /** `read`: a person viewed personal information or signed in (absent on changes). */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

@@ -40,6 +40,8 @@ import type {
   UserProfile,
   Club,
   PlayerRegistration,
+  PlayerListRow,
+  OutboundClearance,
   PlayerClearance,
   VeteransAffiliatePublic,
   VeteransRequestPublic,
@@ -404,12 +406,14 @@ export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
   request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
-export const getDocUploadUrl = (id: string, key: string, contentType?: string) =>
+// `size` (the file's byte length) is signed as the PUT's Content-Length: S3 refuses any
+// other body, and the API refuses a size over the document cap before signing.
+export const getDocUploadUrl = (id: string, key: string, contentType: string, size: number) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${id}/docs/${key}/upload-url`,
     {
       method: 'POST',
-      body: contentType ? { contentType } : undefined,
+      body: { contentType, size },
     },
   );
 export const markDocUploaded = (id: string, key: string, meta: Record<string, unknown>) =>
@@ -457,8 +461,16 @@ export const sendClubFixtures = (
 // in the portal (registerPlayer / the quick-add batch / the spreadsheet upload below). Every
 // chair path runs through the same clearance-aware core as the public link, so a player
 // already registered at another club opens a clearance rather than a silent duplicate.
-export const getPlayers = (clubId: string) =>
-  request<PlayerRegistration[]>(`/clubs/${clubId}/players`);
+// The LIST projection only (no ID number, date of birth, contacts, address or guardian).
+export const getPlayers = (clubId: string) => request<PlayerListRow[]>(`/clubs/${clubId}/players`);
+// One player's full record: tenant admins, or a rep of the player's own club. While a transfer
+// into the club is pending, a rep's copy leaves out `lastClub` (where the player is coming from).
+export const getPlayer = (clubId: string, naturalKey: string) =>
+  request<PlayerRegistration>(`/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}`);
+// Admin register export: one club's FULL player rows. Audited, and capped per admin per day
+// (429 `export-daily-limit`).
+export const exportClubPlayers = (clubId: string) =>
+  request<PlayerRegistration[]>(`/admin/clubs/${encodeURIComponent(clubId)}/players/export`);
 
 /**
  * What a chair registration did. `created` — on the roster, active. `clearance-opened` — on the
@@ -469,17 +481,25 @@ export const getPlayers = (clubId: string) =>
 export type ChairRegisterOutcome = 'created' | 'clearance-opened' | 'review-opened';
 export type RegisterPlayerResponse = PlayerRegistration & {
   outcome: ChairRegisterOutcome;
-  clearance?: { id: string; fromClubId: string; fromClubName: string };
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** `fromClubId` / `fromClubName` reach admins only: a rep learns the club once it accepts. */
+  clearance?: { id: string; fromClubId?: string; fromClubName?: string };
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
 };
 export const registerPlayer = (clubId: string, body: Record<string, unknown>) =>
   request<RegisterPlayerResponse>(`/clubs/${clubId}/players`, { method: 'POST', body });
 // Post-create ID document: presign a PUT, upload via uploadToPresigned, then record the meta.
-export const getPlayerIdDocUploadUrl = (clubId: string, naturalKey: string, contentType: string) =>
+export const getPlayerIdDocUploadUrl = (
+  clubId: string,
+  naturalKey: string,
+  contentType: string,
+  size: number,
+) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}/id-doc/upload-url`,
-    { method: 'POST', body: { contentType } },
+    { method: 'POST', body: { contentType, size } },
   );
 export const markPlayerIdDoc = (
   clubId: string,
@@ -505,9 +525,12 @@ export interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
+  /** Admin callers only: a rep learns the source club once it accepts the clearance. */
   fromClubName?: string;
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when the server has one (full text stays in `error`). */
   errorShort?: string;
@@ -542,16 +565,18 @@ export type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → commit opens a clearance; 'clearance-pending' → a transfer is in flight. */
       status: string;
     }
   | {
       /** The same ID is rostered under an older record (a different key): commit would refuse. */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** Full chair-facing reason (tooltip); `messageShort` fits the review column. */
       message: string;
       messageShort: string;
@@ -682,12 +707,14 @@ export const withdrawVeteransRequest = (vetsClubId: string, rid: string, body: u
 // Returns { incoming, outbound } for a club: incoming = it must action (source),
 // outbound = players moving to it (destination).
 export const getClearances = (clubId: string) =>
-  request<{ incoming: PlayerClearance[]; outbound: PlayerClearance[] }>(
+  request<{ incoming: PlayerClearance[]; outbound: OutboundClearance[] }>(
     `/clubs/${clubId}/clearances`,
   );
-// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }.
+// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }. The answer
+// is only `{ status: 'requested' }`: nothing about the matched player comes back. A rep may file
+// 20 a day (429 `clearance-daily-limit`).
 export const createClearance = (toClubId: string, body: unknown) =>
-  request<PlayerClearance>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
+  request<{ status: 'requested' }>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
 export const patchClearance = (fromClubId: string, clearanceId: string, body: unknown) =>
   request<PlayerClearance>(`/clubs/${fromClubId}/clearances/${clearanceId}`, {
     method: 'PATCH',
@@ -2051,7 +2078,8 @@ export const submitRegistration = (
 ) =>
   request<{
     ok: boolean;
-    clearance?: { fromClubName: string };
+    /** A clearance was opened. The server never names the club it comes from. */
+    clearanceRequired?: boolean;
   }>(`/register/${clubId}`, {
     method: 'POST',
     auth: false,

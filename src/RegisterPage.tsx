@@ -135,8 +135,10 @@ export function RegisterPage() {
   // `directory` entries are operator-entered clubs not yet on the system — previous-club
   // picks only (a pick opens a union-office clearance), never current-club options.
   const [clubs, setClubs] = useState<{ id: string; name: string; directory?: boolean }[]>([]);
-  // Set when the submit opened a transfer — drives the clearance success variant.
-  const [clearanceFrom, setClearanceFrom] = useState('');
+  // Set when the submit opened a transfer — drives the clearance success variant. The server
+  // never says which club the transfer comes from (an anonymous link must not learn where an ID
+  // number is registered), so the page says only that a clearance is needed.
+  const [clearanceRequired, setClearanceRequired] = useState(false);
   // Set when a submit raced a window closing (the server's structured 409): nothing was recorded.
   const [closedOnSubmit, setClosedOnSubmit] = useState<{ nextWindow?: TransferWindow } | null>(
     null,
@@ -381,7 +383,7 @@ export function RegisterPage() {
         },
         botToken ?? undefined,
       );
-      if (res?.clearance?.fromClubName) setClearanceFrom(res.clearance.fromClubName);
+      if (res?.clearanceRequired) setClearanceRequired(true);
       setState('done');
     } catch (err) {
       // A Turnstile token is single-use: any refused submit needs a fresh one.
@@ -420,35 +422,17 @@ export function RegisterPage() {
       currentClubId === clubId
         ? clubName
         : currentClubOptions.find((c) => c.id === currentClubId)?.name || clubName;
-    if (clearanceFrom) {
-      // The server names the clearance's REAL source: it may match the player's directory
-      // pick, or a real club it auto-routed to via the ID-number match — so classify by
-      // what came back, not by what was picked. A directory source has no club on the
-      // system to notify; only the Union office can act on that clearance.
-      const fromDirectory = clubs.some(
-        (cl) => cl.directory && cl.name.trim().toLowerCase() === clearanceFrom.trim().toLowerCase(),
-      );
+    if (clearanceRequired) {
       return (
         <CenterCard>
           <h1 className="ps-title" style={{ fontSize: 22 }}>
             Registration received — clearance pending
           </h1>
           <p className="ps-desc">
-            {fromDirectory ? (
-              <>
-                Because you were last registered at <strong>{clearanceFrom}</strong>, a clearance
-                request has been raised for the {t.office} to review. You&apos;ll appear on{' '}
-                {joiningClubName}&apos;s roster as <em>clearance pending</em> until the {t.office}{' '}
-                approves the transfer.
-              </>
-            ) : (
-              <>
-                Because you were last registered at <strong>{clearanceFrom}</strong>, a clearance
-                request has been sent to them. You&apos;ll appear on {joiningClubName}&apos;s roster
-                as <em>clearance pending</em> until {clearanceFrom} (or the {t.office}) approves the
-                transfer.
-              </>
-            )}
+            You were registered at another {t.club} before, so a clearance is needed before you can
+            play for {joiningClubName}. Your previous {t.club} and the {t.office} have been asked to
+            approve it. Until then you&apos;ll appear on {joiningClubName}&apos;s roster as{' '}
+            <em>clearance pending</em>.
           </p>
         </CenterCard>
       );

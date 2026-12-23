@@ -17,6 +17,8 @@ export interface DocRequestTarget {
   firstName?: string;
   lastName?: string;
   isMinor?: boolean;
+  /** The roster list's stand-in for email/cell (the list carries no contact details). */
+  hasContact?: boolean;
   email?: string;
   cell?: string;
 }
@@ -39,7 +41,7 @@ export function docRequestPreview(targets: DocRequestTarget[]) {
   let noContact = 0;
   for (const p of targets) {
     if (p.isMinor) minors++;
-    else if (!(p.email ?? '').trim() && !(p.cell ?? '').trim()) noContact++;
+    else if (!(p.hasContact ?? !!((p.email ?? '').trim() || (p.cell ?? '').trim()))) noContact++;
   }
   return { reachable: targets.length - minors - noContact, minors, noContact };
 }

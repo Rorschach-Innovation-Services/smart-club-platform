@@ -229,7 +229,9 @@ import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
 import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
 import { sourceIpOf, verifyTurnstile } from './turnstile.js';
-import { emitMetric } from './metrics.js';
+import { notePlayersRead } from './read-breadth.js';
+import { takeDailyAllowance } from './user-rate-limit.js';
+import { playerResponse, toOutboundClearance, toPlayerListRow } from './player-projection.js';
 import {
   playerNaturalKey,
   resolvePlayerDob,
@@ -345,7 +347,11 @@ import {
   DOC_FORMAT_MIME,
 } from './catalogue.js';
 import ExcelJS from 'exceljs';
-import { parseRosterSheet, findCrossClubDuplicates } from './roster-parse.js';
+import {
+  parseRosterSheet,
+  findCrossClubDuplicates,
+  rosterParseRowCapError,
+} from './roster-parse.js';
 import {
   registerPlayerForClub,
   resolveDeclaredPreviousClubId,
@@ -365,6 +371,8 @@ import {
   PUBLIC_REG_UPLOAD_RE,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
+import { canarySendRefused, detectCanaryLookup, excludeCanaryPlayers } from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
@@ -643,6 +651,32 @@ const UPLOADS_BUCKET = process.env.UPLOADS_BUCKET!;
 const TUTORIALS_BUCKET = process.env.TUTORIALS_BUCKET ?? '';
 const USER_POOL_ID = process.env.USER_POOL_ID!;
 const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
+
+/**
+ * Ceiling for EVERY signed-in presigned PUT (owner decision, Dec 2026): 15 MB. A presigned PUT
+ * has no policy, so the size is bounded by signing the declared byte length as the request's
+ * Content-Length (S3 refuses a body of any other size, the scouting presign's pattern): the
+ * client sends `size`, {@link signedPutSize} checks it against the route's own cap (never above
+ * this ceiling) and the presign pins it. The record routes (PATCH) keep their own size checks.
+ */
+export const SIGNED_IN_UPLOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+/** The declared upload size for a signed-in presigned PUT, or a typed 400. */
+function signedPutSize(raw: unknown, routeMaxBytes: number): number {
+  const max = Math.min(routeMaxBytes, SIGNED_IN_UPLOAD_MAX_BYTES);
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0)
+    throw new HttpError(
+      400,
+      'the file size is missing — reload the page and attach the file again',
+      { code: 'UPLOAD_SIZE_REQUIRED' },
+    );
+  if (raw > max)
+    throw new HttpError(400, `the file must be ${max / (1024 * 1024)} MB or smaller`, {
+      code: 'UPLOAD_TOO_LARGE',
+      maxBytes: max,
+    });
+  return raw;
+}
 
 /**
  * Dev-only local upload sink (self-serve onboarding): true only for `dev:local`
@@ -1624,7 +1658,10 @@ app.post('/register/:clubId', async (c) => {
         .bumpClubSourceCounter(resolved.tenant, lastClubId, now(), CLUB_SOURCE_PER_HOUR)
         .catch((err) => console.error('source-club counter bump failed', err));
     }
-    return c.json({ ok: true, clearance: { fromClubName: result.clearance.fromClubName } }, 201);
+    // "Clearance required", and nothing more (security plan Task 2.2): the club the lookup found
+    // this ID number at is never told to an anonymous link. The chair learns it once the source
+    // club accepts.
+    return c.json({ ok: true, clearanceRequired: true }, 201);
   }
   // Plain-active outcome (no clearance was opened): the player row is live on the joining
   // club's roster now, so materialize the veterans affiliation (write-on-activation).
@@ -2324,6 +2361,14 @@ interface ClearanceOpenedNotifyOpts {
   adminBatch?: PlayerClearance[];
 }
 
+/** What the destination chair's email may name, mirroring toOutboundClearance's redaction. */
+function destinationNoticeFields(clearance: PlayerClearance): {
+  fromClubName?: string;
+  playerName?: string;
+} {
+  if (clearance.origin === 'registration') return { playerName: clearance.playerName };
+  return { fromClubName: clearance.fromClubName };
+}
 /**
  * Best-effort notices for a newly opened clearance. Never throws — a notify fault must not fail
  * the clearance write that already committed. There is deliberately no claim/idempotency
@@ -2364,6 +2409,8 @@ async function notifyClearanceOpened(
   by: string,
   opts: ClearanceOpenedNotifyOpts = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   // Best-effort like the sends: a failed label read means link-less notices, never a failure.
   const linkOrigin = await tenantWebOrigin(tenant).catch((err: unknown) => {
     console.error(`clearance notice: web origin lookup failed for ${tenant}`, err);
@@ -2442,8 +2489,10 @@ async function notifyClearanceOpened(
           }
         : await sendClearanceDestNotice({
             chair: chairContactOf(toClub),
-            fromClubName: clearance.fromClubName,
-            playerName: clearance.playerName,
+            // The destination chair hears only what its redacted outbound view shows (security
+            // plan Task 2.2, player-projection.ts): the source club for a request it made, the
+            // typed name for a registration, never the source roster's name or a looked-up club.
+            ...destinationNoticeFields(clearance),
             toClubName: clearance.toClubName,
             ...(portalLink ? { portalLink } : {}),
           });
@@ -2506,6 +2555,10 @@ async function notifyClearanceAdminSummary(
   opened: PlayerClearance[],
   adminEmails: AdminEmailsProvider,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  const kept: PlayerClearance[] = [];
+  for (const x of opened) if (!(await canarySendRefused(x.playerNaturalKey))) kept.push(x);
+  opened = kept;
   if (opened.length === 0) return;
   try {
     const admins = await adminEmails();
@@ -2570,6 +2623,8 @@ async function notifyClearanceResolved(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2641,6 +2696,8 @@ async function notifyClearanceReopened(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2992,6 +3049,8 @@ app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
   const withCounts = clubs.map((club) => withPlayerCount(club));
+  // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
+  safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
 });
 
@@ -3430,13 +3489,63 @@ app.delete('/clubs/:id', requireAdmin, async (c) => {
   return c.json({ ok: true, removed: { ...removed, users } });
 });
 
-/** List a club's player registrations (rep: own only; admin: any in tenant). */
+/**
+ * List a club's players (rep: own only; admin: any in tenant). The LIST projection only
+ * (player-projection.ts, security plan Task 2.2): name, team, status and the roster table's
+ * non-identifying fields. ID number, date of birth, contacts, address and guardian are on the
+ * detail route below; a bulk download goes through the admin export route.
+ */
 app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  return c.json(await repo.listPlayers(ra.tenant, id));
+  // Canary players never reach a roster screen (or an export built from it): fails closed.
+  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  // Read audit (ADR 0023): who read which club's players, and how many. No player values.
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  await notePlayersRead(c, players);
+  return c.json(players.map(toPlayerListRow));
 });
+
+/**
+ * One player's full record (security plan Task 2.2): the only route that returns a player's ID
+ * number, date of birth, contacts, address and guardian. Tenant admins, or a rep of the player's
+ * own club (assertClubAccess on the path club, and the row is read under that club). A canary
+ * player answers 404, like the list never shows one. A rep does not see where a mid-transfer
+ * player is coming from until the source club accepts (toPlayerDetail).
+ */
+app.get('/clubs/:id/players/:nk', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  const nk = c.req.param('nk');
+  assertClubAccess(ra, id);
+  // A read of a canary by key is the alarm (security plan 0.2); it then answers 404 like any
+  // unknown player.
+  await detectCanaryLookup('player-detail', [nk], { tenant: ra.tenant, actor: ra.sub });
+  const row = await repo.getPlayer(ra.tenant, id, nk);
+  const [player] = row ? await excludeCanaryPlayers([row]) : [];
+  if (!player) throw new HttpError(404, 'player not found');
+  await notePlayersRead(c, [player]);
+  return c.json(playerResponse(player, ra.membership));
+});
+
+/**
+ * A club name an ID-number or name+dob lookup found, for the response: kept for an admin, dropped
+ * for anyone else (security plan Task 2.2). A rep who types an ID number or a name and date of
+ * birth must not learn which club already holds that person.
+ */
+function clubNameForAdmin(ra: RequestAuth, clubName: string): string | undefined {
+  return ra.membership.role === 'admin' ? clubName : undefined;
+}
+
+/** The soft duplicate warning (ADR 0019): the club names for an admin, a bare flag for a rep. */
+function softDuplicateFor(
+  ra: RequestAuth,
+  at: string[],
+): { possibleExistingAt: string[] } | { possibleExisting: true } | Record<string, never> {
+  if (!at.length) return {};
+  return ra.membership.role === 'admin' ? { possibleExistingAt: at } : { possibleExisting: true };
+}
 
 /**
  * Register a player directly from the club portal (chair-filled Union form). Unlike the
@@ -3552,7 +3661,7 @@ app.post('/clubs/:id/players', async (c) => {
     throw new HttpError(409, 'a clearance for this player is already in progress');
   }
   if (result.outcome === 'existing-registration-under-legacy-key') {
-    throw new HttpError(409, legacyKeyMessage(result.matchedClubName));
+    throw new HttpError(409, legacyKeyMessage(clubNameForAdmin(ra, result.matchedClubName)));
   }
   auditRegistration(id, result);
   const player = result.player;
@@ -3580,18 +3689,24 @@ app.post('/clubs/:id/players', async (c) => {
       console.warn('failed to write veterans affiliation', err);
     }
   }
+  // A rep is not told which club the cross-club lookup found this ID number at until that club
+  // accepts the clearance (security plan Task 2.2): the clearance carries only its id, and the
+  // row's `lastClub` is dropped while it is clearance-pending. Admins see both.
+  const isAdmin = ra.membership.role === 'admin';
   return c.json(
     {
-      ...player,
+      ...playerResponse(player, ra.membership),
       outcome: result.outcome,
-      ...(possibleExistingAt.length ? { possibleExistingAt } : {}),
+      ...softDuplicateFor(ra, possibleExistingAt),
       ...(result.outcome === 'clearance-opened'
         ? {
-            clearance: {
-              id: result.clearance.id,
-              fromClubId: result.clearance.fromClubId,
-              fromClubName: result.clearance.fromClubName,
-            },
+            clearance: isAdmin
+              ? {
+                  id: result.clearance.id,
+                  fromClubId: result.clearance.fromClubId,
+                  fromClubName: result.clearance.fromClubName,
+                }
+              : { id: result.clearance.id },
           }
         : {}),
     },
@@ -3637,10 +3752,12 @@ interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
-  /** The club the opened (or already-open) clearance comes from, when known. */
+  /** The club the opened clearance comes from. Admin callers only (security plan Task 2.2). */
   fromClubName?: string;
-  /** Clubs where the same name + dob is registered under another identity (soft warning). */
+  /** Clubs where the same name + dob is registered under another identity (soft warning).
+   *  Admin callers only; a rep gets `possibleExisting: true` instead (security plan Task 2.2). */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when one exists (the full text stays in `error`). */
   errorShort?: string;
@@ -3696,7 +3813,7 @@ async function registerChairRows(
     addToNameDobIndex(nameDob, club.name, await repo.listPlayerNameDobRows(ra.tenant, club.id));
   const warnAt = (p: PlayerRegistration) => {
     const at = nameDob ? possibleExistingRegistrations(nameDob, p) : [];
-    return at.length ? { possibleExistingAt: at } : {};
+    return softDuplicateFor(ra, at);
   };
   const adminEmails = adminEmailsProvider(repo, ra.tenant);
   const adminBatch: PlayerClearance[] = [];
@@ -3731,7 +3848,8 @@ async function registerChairRows(
           ...base,
           outcome: 'clearance-opened',
           naturalKey,
-          fromClubName: r.clearance.fromClubName,
+          // Admins only: a rep learns the source club when it accepts (security plan Task 2.2).
+          ...(ra.membership.role === 'admin' ? { fromClubName: r.clearance.fromClubName } : {}),
           ...warnAt(r.player),
         });
       } else if (r.outcome === 'clearance-already-open') {
@@ -3743,8 +3861,8 @@ async function registerChairRows(
           ...base,
           outcome: 'error',
           naturalKey,
-          error: legacyKeyMessage(r.matchedClubName),
-          errorShort: legacyKeyShortMessage(r.matchedClubName),
+          error: legacyKeyMessage(clubNameForAdmin(ra, r.matchedClubName)),
+          errorShort: legacyKeyShortMessage(clubNameForAdmin(ra, r.matchedClubName)),
         });
       } else {
         results.push({ ...base, outcome: 'created', naturalKey, ...warnAt(r.player) });
@@ -3948,8 +4066,9 @@ type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → committing opens a clearance from this club; 'clearance-pending' → a
        *  transfer is already in flight (commit reports clearance-already-open). */
       status: PlayerRegistration['status'];
@@ -3959,8 +4078,9 @@ type ChairRosterConflict =
        *  committing is refused (existing-registration-under-legacy-key), so the review shows it
        *  as a refusal up front instead of "new registration". */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       message: string;
       messageShort: string;
     };
@@ -4014,6 +4134,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       ageGroupMap,
     }),
   }));
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request, refused before any roster read.
+  const tooMany = rosterParseRowCapError(parsed.map((p) => p.result));
+  if (tooMany) throw new HttpError(400, tooMany.message, tooMany.details);
 
   // Conflict annotation: this club's own roster (one query) + every other club's roster
   // indexed once (buildCrossClubIndex) — never a per-row × per-club read.
@@ -4034,12 +4157,12 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     if (ownKeys.has(naturalKey)) return { type: 'in-club-duplicate' };
     const legacy = legacyKeyHit(idIndex, player);
     if (legacy) {
+      const named = clubNameForAdmin(ra, legacy.clubName);
       return {
         type: 'legacy-id',
-        clubId: legacy.clubId,
-        clubName: legacy.clubName,
-        message: legacyKeyMessage(legacy.clubName),
-        messageShort: legacyKeyShortMessage(legacy.clubName),
+        ...(named ? { clubId: legacy.clubId, clubName: named } : {}),
+        message: legacyKeyMessage(named),
+        messageShort: legacyKeyShortMessage(named),
       };
     }
     const hits = (crossClubIndex.get(naturalKey) ?? []) as Array<{
@@ -4052,7 +4175,11 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       hits.find((h) => h.status === 'clearance-pending') ??
       hits.find((h) => h.status === 'active') ??
       hits[0];
-    return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
+    // The club holding this ID is named to an admin only: for a rep the preview would otherwise be
+    // an ID-number → club lookup (security plan Task 2.2). Commit still opens the clearance.
+    return ra.membership.role === 'admin'
+      ? { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status }
+      : { type: 'cross-club', status: hit.status };
   };
 
   const sheets = parsed.map(({ ws, result }) => {
@@ -4190,9 +4317,10 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
+  const bytes = signedPutSize(size, MAX_ID_DOC_BYTES);
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA data-minimisation: the object key must not embed the natural key (now the
@@ -4200,7 +4328,12 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const objectKey = `${ra.tenant}/${id}/player-id-${randomUUID()}.${ext}`;
   const url = await getSignedUrl(
     s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
+    new PutObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: objectKey,
+      ContentType: ct,
+      ContentLength: bytes,
+    }),
     { expiresIn: 300 },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
@@ -4241,7 +4374,7 @@ app.patch('/clubs/:id/players/:nk/id-doc', async (c) => {
     auditPlayer(id, current, updated, 'update');
     // The document arrived by the console: any pending link request for it dies now.
     await repo.completeDocRequest(ra.tenant, nk, 'idDoc', { at: now(), via: 'console' });
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof VersionConflictError) throw new HttpError(409, 'player changed; refetch');
     throw err;
@@ -4344,7 +4477,7 @@ app.put('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, vet!, source);
     auditPlayer(id, before, updated, 'set');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -4367,7 +4500,7 @@ app.delete('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, null, source);
     auditPlayer(id, before, updated, 'remove');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -4450,6 +4583,8 @@ async function notifyVeteransRequestOpened(
   request: VeteransRequest,
   by: string,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(request.playerNaturalKey)) return;
   try {
     const primaryClub = await repo.getClub(tenant, request.primaryClubId);
     if (!primaryClub) return;
@@ -4485,6 +4620,8 @@ async function notifyVeteransRequestResolved(
   by: string,
   opts: { both?: boolean } = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(request.playerNaturalKey)) return;
   try {
     const kind = outcome === 'accepted' ? 'veterans-request-accepted' : 'veterans-request-declined';
     const notifyClubChair = async (club: Club | null): Promise<void> => {
@@ -4551,6 +4688,8 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
   const rows = await repo.listPlayerFinderRows(ra.tenant, otherClubIds);
 
   const candidates: VeteransCandidate[] = [];
+  // The finder shows players at OTHER clubs: the read-breadth meter's out-of-scope tier.
+  const shown: Array<{ clubId: string; naturalKey: string }> = [];
   let truncated = false;
   for (const row of rows) {
     if (!repo.isActiveRow(row)) continue; // non-active roster row
@@ -4569,10 +4708,12 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
       primaryClubId: row.clubId,
       primaryClubName: clubNameById.get(row.clubId) ?? '',
     });
+    shown.push({ clubId: row.clubId, naturalKey: row.naturalKey });
   }
   console.log(
     `[veterans-finder] tenant=${ra.tenant} club=${id} rep=${ra.email} qlen=${q.length} results=${candidates.length}`,
   );
+  await notePlayersRead(c, shown);
   return c.json({ candidates, truncated });
 });
 
@@ -4764,6 +4905,12 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 // ── Player clearances (inter-club transfers) ──
 
 /**
+ * Clearance requests one person may file per day (security plan Task 2.2). A club files a few a
+ * season; twenty a day is far above that and far below an ID-number sweep.
+ */
+const CLEARANCE_REQUESTS_PER_DAY = 20;
+
+/**
  * Initiate a clearance request. The DESTINATION club initiates (it wants a player who
  * currently sits at another club). Because this is a deliberate cross-club write,
  * assertClubAccess(:id) alone is insufficient — it only proves the rep owns the path club.
@@ -4773,7 +4920,18 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 app.post('/clubs/:id/clearances', async (c) => {
   const ra = c.get('requestAuth')!;
   const toClubId = c.req.param('id');
+  // Volume signal (alarmed): every signed-in attempt, before validation, so a probe that
+  // walks ID numbers and gets 404s still counts.
+  emitMetric(METRICS.clearanceRequest);
   assertClubAccess(ra, toClubId);
+  // Per-person daily cap (security plan Task 2.2), taken before any lookup so a probe that walks
+  // ID numbers and gets 404s uses it up too. Fails open (user-rate-limit.ts).
+  if (!(await takeDailyAllowance(ra.sub, 'CLEARANCE', CLEARANCE_REQUESTS_PER_DAY)))
+    throw new HttpError(
+      429,
+      `You can request at most ${CLEARANCE_REQUESTS_PER_DAY} clearances a day. Try again tomorrow, or ask the union office.`,
+      { code: 'clearance-daily-limit' },
+    );
   const body = await c.req.json<{
     fromClubId?: string;
     playerNaturalKey?: string;
@@ -4787,6 +4945,19 @@ app.post('/clubs/:id/clearances', async (c) => {
   }
   if (body.fromClubId === toClubId)
     throw new HttpError(400, 'source and destination are the same club');
+  // Canary detection (security plan 0.2): the lookup key as the caller gave it, before any
+  // refusal, so a probe of a canary ID is caught even when it ends in a 404 or a closed window.
+  // Fails open; the response is unchanged either way.
+  await detectCanaryLookup(
+    'clearance-request',
+    [
+      body.playerNaturalKey,
+      normalizeId(body.idNumber)
+        ? playerNaturalKey({ idNumber: compactIdNumber(body.idNumber) })
+        : undefined,
+    ],
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   // Outside every transfer window no registration of any kind may start (ADR 0017, revised).
   assertRegistrationOpen(await getTenantConfigCached(c, ra.tenant));
   const [fromClub, toClub] = await Promise.all([
@@ -4843,7 +5014,10 @@ app.post('/clubs/:id/clearances', async (c) => {
   // degrades to the flag's default inside notifyClearanceOpened.
   const tenantConfig = await getTenantConfigCached(c, ra.tenant).catch(() => null);
   await notifyClearanceOpened(ra.tenant, tenantConfig, fromClub, clearance, ra.email);
-  return c.json(clearance, 201);
+  // Nothing about the matched player comes back (security plan Task 2.2): echoing the name, ID,
+  // team or club of the source roster row would make this an ID-number lookup. The source club
+  // sees the request in its own queue; the destination sees it, redacted, in its outbound list.
+  return c.json({ status: 'requested' as const }, 201);
 });
 
 /** A club's clearances: ones it must action (source) + ones moving to it (destination). */
@@ -4855,7 +5029,12 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
-  return c.json({ incoming, outbound });
+  // The destination's view of a transfer it is waiting on carries none of the source roster's
+  // details until the source club accepts (player-projection.ts). Admins see the whole row.
+  return c.json({
+    incoming,
+    outbound: ra.membership.role === 'admin' ? outbound : outbound.map(toOutboundClearance),
+  });
 });
 
 /**
@@ -5103,14 +5282,15 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
   // in S3. The presign locks the upload to the echoed type, so the client must PUT
   // with exactly this Content-Type.
   const mimes = acceptedMimes(docDef);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
   if (contentType !== undefined && !mimes[contentType]) {
     throw new HttpError(400, 'file type not accepted for this document');
   }
   const ct = contentType ?? 'application/pdf';
   if (!mimes[ct]) throw new HttpError(400, 'file type not accepted for this document');
+  const bytes = signedPutSize(size, MAX_DOC_BYTES);
   const objectKey = `${ra.tenant}/${id}/${key}-${randomUUID()}.${mimes[ct]}`;
   const url = await getSignedUrl(
     s3,
@@ -5118,6 +5298,7 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
       Bucket: UPLOADS_BUCKET,
       Key: objectKey,
       ContentType: ct,
+      ContentLength: bytes,
     }),
     { expiresIn: 300 },
   );
@@ -5529,7 +5710,8 @@ app.post('/clubs/:id/send-fixtures', async (c) => {
     cfg?.seasonLabel,
   );
 
-  const players = await repo.listPlayers(ra.tenant, id);
+  // Canary players are never messaged (security plan 0.2; fails closed).
+  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
 
   const { results } = await sendClubFixtures({ club, players, channels, scheduleText, season });
   auditSendCounts(results);
@@ -14837,7 +15019,7 @@ app.post('/platform/tenants/:slug/tutorial-upload/abort', async (c) => {
 // ─────────────── Operator Scouting (ADR 0025): files, settings, derived source ───────────────
 
 /** Per-file cap for a scouting CSV — the dev:local sink's own limit, so both paths agree. */
-const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB
+const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB (under SIGNED_IN_UPLOAD_MAX_BYTES)
 const SCOUT_FILE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SCOUT_FILE_NAME_MAX = 200;
 
@@ -15538,12 +15720,15 @@ app.post('/platform/tenants/:slug/doc-intake/presign', async (c) => {
         return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
       }
       const objectKey = `${slug}/${item.clubId}/${item.docKey}-${randomUUID()}.${mimes[item.contentType]}`;
+      // The declared size (checked above, under the 15 MB ceiling) is signed as the
+      // Content-Length, so S3 refuses any other body (SIGNED_IN_UPLOAD_MAX_BYTES).
       const uploadUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: UPLOADS_BUCKET,
           Key: objectKey,
           ContentType: item.contentType,
+          ContentLength: Math.min(item.size, SIGNED_IN_UPLOAD_MAX_BYTES),
         }),
         { expiresIn: 300 },
       );
@@ -16029,6 +16214,10 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
     };
   });
 
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request (owner decision, Dec 2026).
+  const tooMany = rosterParseRowCapError(sheets);
+  if (tooMany) return noStore({ parseable: false, reason: tooMany.message, ...tooMany.details });
+
   return noStore({
     parseable: true,
     sheets,
@@ -16041,6 +16230,13 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
 /** Max rows accepted per roster-intake commit call — the review wizard batches per club
  *  well under this; it exists as a backstop against a runaway request. */
 const ROSTER_INTAKE_MAX_ITEMS = 500;
+/**
+ * Roster-intake rows ONE operator may commit per UTC day (owner decision, Dec 2026: the commit is
+ * metered like the clearance and export allowances, takeDailyAllowance). A whole union's
+ * onboarding is a few thousand rows; a stolen operator session cannot write tens of thousands of
+ * people. Over it: 429 `roster-intake-daily-cap`, counted as UserRateLimited{limiter=roster_intake}.
+ */
+export const ROSTER_INTAKE_ROWS_PER_DAY = 10_000;
 
 interface RosterIntakeCommitItem {
   clubId?: string;
@@ -16185,6 +16381,16 @@ app.post('/platform/tenants/:slug/roster-intake/commit', async (c) => {
     const err = validateRosterIntakeItem(items[i], clubIds, leagueKeys, i);
     if (err) throw new HttpError(400, err);
   }
+  // Metered per operator (every row, before any write; a refused batch takes nothing).
+  if (
+    items.length &&
+    !(await takeDailyAllowance(auth.sub, 'ROSTER_INTAKE', ROSTER_INTAKE_ROWS_PER_DAY, items.length))
+  )
+    throw new HttpError(
+      429,
+      `You can commit at most ${ROSTER_INTAKE_ROWS_PER_DAY} roster rows a day. Try again tomorrow.`,
+      { code: 'roster-intake-daily-cap' },
+    );
 
   const runNow = now();
   const yyyymmdd = runNow.slice(0, 10).replace(/-/g, '');
@@ -18170,6 +18376,37 @@ app.post('/admin/export-log', async (c) => {
 });
 
 /**
+ * Club-roster exports one admin may download per day (security plan Task 2.2). The register
+ * export asks for one club at a time, so a full export of a 50-club union is 50; this allows
+ * several full exports a day and stops a script draining the tenant on a loop.
+ */
+const PLAYER_EXPORT_CLUBS_PER_DAY = 300;
+
+/**
+ * The full player rows of one club, for the admin register's spreadsheet export (security plan
+ * Task 2.2). The roster LIST no longer carries ID numbers, dates of birth, contacts, addresses or
+ * guardians, so the export reads them here instead: admin-only (the /admin/* chain), canaries
+ * excluded (fail closed), audited as a read with counts only, metered by the read-breadth meter,
+ * and capped per admin per day (429 `export-daily-limit`).
+ */
+app.get('/admin/clubs/:id/players/export', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  if (!(await takeDailyAllowance(ra.sub, 'EXPORT', PLAYER_EXPORT_CLUBS_PER_DAY)))
+    throw new HttpError(
+      429,
+      'The daily export limit for your account has been reached. Try again tomorrow.',
+      { code: 'export-daily-limit' },
+    );
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  await notePlayersRead(c, players);
+  return c.json(players.map((p) => playerResponse(p, ra.membership)));
+});
+
+/**
  * Tenant-wide player erasure (POPIA "right to erasure"). Admin-only via the /admin/* chain.
  * Removes the person's rows at EVERY club in this organisation, every clearance naming them
  * (canonical + mirror, deleted outright, with snapshot ID docs + certificate PDFs + CERT#
@@ -18644,6 +18881,9 @@ app.post('/admin/clearances/:cid/remind', async (c) => {
     return null;
   });
   const portalLink = clearanceChairLink(linkOrigin, fromClub.id, cid);
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(clearance.playerNaturalKey))
+    throw new HttpError(422, 'no reminder can be sent for this clearance');
   const today = tenantDate();
   const key = clearanceReminderClaimKey(cid, today);
   const replay = await repo.claimInviteSend(
@@ -18777,7 +19017,10 @@ app.post('/admin/doc-requests', async (c) => {
   const at = new Date(nowMs).toISOString();
 
   for (const t of targets) {
-    const player = await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
+    // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
+    const player = (await canarySendRefused(t.naturalKey))
+      ? null
+      : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
     const club = player ? await clubOf(t.clubId) : null;
     if (!player || !club) {
       results.push({ ...t, displayName: 'Unknown player', status: 'skipped_not_found' });

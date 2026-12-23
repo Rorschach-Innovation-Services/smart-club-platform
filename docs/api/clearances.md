@@ -79,7 +79,12 @@ never read.
   `player registration is closed — no upcoming registration window is configured`, with
   `transferWindow: { closed: true, nextWindow? }` in the body). The window check runs **first**,
   before the clubs or the player are loaded, so it wins over every other 409 while closed.
-- `201` — the created clearance.
+- `429` — `{ code: 'clearance-daily-limit' }`: a rep may make at most **20** requests a day
+  (UTC). The allowance is taken before any lookup, so failed attempts (400 / 404) use it too.
+- `201` — `{ status: 'requested' }`, and nothing else. The response never echoes the matched
+  player's name, ID number, team or club (security plan Task 2.2): echoing them would turn the
+  route into an ID-number lookup. The source club sees the request in its own queue; the
+  destination sees it, redacted, in its outbound list.
 
 Best-effort: the source chairman, the destination chairman and the tenant admins are told
 (`notifyClearanceOpened` — see the [notification matrix](#notification-matrix)).
@@ -90,6 +95,25 @@ Returns `{ incoming, outbound }`: `incoming` is the clearances this club must ac
 the source), `outbound` is the ones moving to it (it is the destination, read from its own
 mirror items). The `rejectSnapshot` is **never** present — it is stripped at the repo read
 layer, so the source rep never sees the destination's self-asserted contact/ID data.
+
+For a rep, each `outbound` row is **redacted** until the source club (or the union office)
+accepts it (`status` `approved` or `admin-override`). A redacted row is built from an
+**allowlist** (`OUTBOUND_CLEARANCE_FIELDS` in `player-projection.ts`), so a field added to the
+clearance later stays out by default. It carries `redacted: true` and only:
+
+- `id`, `playerNaturalKey`, `toClubId`, `toClubName`, `requestedAt`, `status`, `origin`,
+  `rejectOutcome`, `rejectedAt`, `reopenedAt`;
+- for a **rep-initiated** request, also `fromClubId` and `fromClubName` (the rep chose the club)
+  and `idNumberTail` (the last four digits the rep typed, so they can tell requests apart);
+- for a **registration-origin** clearance, also `playerName` (the player typed it). The source
+  club is left out: the lookup chose it.
+
+Free text (`note`, `rejectReason`, `overrideReason`), the ID number, team, the requester and the
+fee/misconduct flags arrive only once the clearance is accepted. Admins see every row whole.
+`incoming` is never redacted: the source club owns the player.
+
+The destination chair's email when a clearance opens follows the same rule: it names the source
+club only for a request the club made, and the player only for a registration-origin clearance.
 
 ### `PATCH /clubs/:id/clearances/:cid` — act on a request (rep, source club)
 

@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { emptyPlayerFilters, hasActiveFilters, filterPlayers, NO_TEAM } from './playerFilters';
+import {
+  emptyPlayerFilters,
+  hasActiveFilters,
+  filterPlayers,
+  NO_TEAM,
+  saIdSearchKey,
+} from './playerFilters';
 
 // Minimal player shapes — filterPlayers only reads the fields each predicate needs.
 const wk = {
@@ -205,5 +211,26 @@ describe('filterPlayers — position (positions-profile verticals)', () => {
     expect(filterPlayers(squad, f())).toEqual(squad);
     expect(hasActiveFilters(f({ position: 'all' }))).toBe(false);
     expect(hasActiveFilters(f({ position: 'Striker' }))).toBe(true);
+  });
+});
+
+describe('filterPlayers — full ID number search (roster list carries no ID number)', () => {
+  it('saIdSearchKey is the same natural key the API derives for an SA ID', async () => {
+    const { createHash } = await import('node:crypto');
+    const id = '0805145800084';
+    const expected = createHash('sha256').update(`sa-id-${id}`).digest('hex');
+    expect(await saIdSearchKey(` ${id} `)).toBe(expected);
+    expect(await saIdSearchKey('080514')).toBeNull();
+    expect(await saIdSearchKey('PP100001')).toBeNull();
+  });
+
+  it('a full SA ID finds the row by natural key', async () => {
+    const key = await saIdSearchKey('0805145800084');
+    const rows = [
+      { naturalKey: key!, firstName: 'Thandi', lastName: 'Real' },
+      { naturalKey: 'other', firstName: 'Someone', lastName: 'Else' },
+    ];
+    const hits = filterPlayers(rows, { ...emptyPlayerFilters, q: '0805145800084' }, key);
+    expect(hits.map((p) => p.firstName)).toEqual(['Thandi']);
   });
 });

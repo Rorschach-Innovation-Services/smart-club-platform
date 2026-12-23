@@ -175,7 +175,7 @@ describe('doc routes under a custom catalogue (ADR 0009)', () => {
     const ok = await app.request('/clubs/customcc/docs/leagueEntry/upload-url', {
       method: 'POST',
       headers: headers(ADMIN, CUSTOM_TENANT),
-      body: JSON.stringify({ contentType: 'application/vnd.ms-excel' }),
+      body: JSON.stringify({ contentType: 'application/vnd.ms-excel', size: 4096 }),
     });
     assert.equal(ok.status, 200);
     const okBody = (await ok.json()) as { objectKey: string; contentType: string };

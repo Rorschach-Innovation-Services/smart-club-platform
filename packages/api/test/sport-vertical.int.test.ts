@@ -553,10 +553,8 @@ describe('registration with the clearances module on (cricket) is unchanged', ()
       position: 'Striker',
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), {
-      ok: true,
-      clearance: { fromClubName: 'Vertical B CC' },
-    });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const p = await findPlayer('dolphins', 'dv-a', 'DV001');
     assert.equal(p?.status, 'clearance-pending');
     assert.equal(p?.position, undefined);

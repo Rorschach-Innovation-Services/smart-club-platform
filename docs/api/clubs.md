@@ -18,8 +18,54 @@ Returns all clubs in the tenant, each with a derived `players` count.
 
 ## `GET /clubs/:id/players` — list registrations (rep: own only)
 
-Returns the club's player registrations. `200 → PlayerRegistration[]` · `403` for a rep's
-other club.
+Returns the club's roster as **list rows** (`PlayerListRow`, `player-projection.ts`), for admins
+and reps alike. `200 → PlayerListRow[]` · `403` for a rep's other club.
+
+A list row carries the name, team and status plus the non-identifying fields the roster table
+and its filters use: `naturalKey`, `clubId`, `firstName`, `lastName`, `team`, `status`,
+`gender`, `district`, `nationality`, `isMinor`, the cricket profile (`battingHand`,
+`bowlingHand`, `battingType`, `bowlerType`, `isAllRounder`, `isWk`), `position`,
+`veteransClub`, `veteransClubId`, `registeredVia`, `createdAt`, `placeholder`, `version`, and
+two derived booleans:
+
+- `hasIdDoc` — an ID document is on file (`idDocMeta` or the carried `previousIdDocMeta`);
+- `hasContact` — the player has an email or a cell on file.
+
+It **never** carries the ID number, date of birth, cell, email, postal address, guardian,
+race, ID-document storage keys or the previous club (security plan Task 2.2, OWASP API3).
+Those are on the detail route below. Searching the list by ID number works for a full 13-digit
+SA ID only: the client hashes it to the natural key and matches `naturalKey`.
+
+The read is audited (`club.players.read`) and metered by the read-breadth meter
+([security-read-breadth.md](../guides/security-read-breadth.md)).
+
+## `GET /clubs/:id/players/:nk` — one player's full record (rep: own only)
+
+The full `PlayerRegistration` for one player, for a tenant admin or a rep of the owning club.
+One exception for a rep: while the row is `clearance-pending`, `lastClub` (the club the transfer
+is coming from) is left out until the source club accepts.
+
+```
+200 → PlayerRegistration
+401 → not signed in
+403 → a rep of another club, or a caller from another tenant
+404 → no such player at this club (a canary record also answers 404)
+```
+
+Audited as `player.read`, metered by the read-breadth meter.
+
+## `GET /admin/clubs/:id/players/export` — full rows for a spreadsheet export (admin)
+
+The club's full `PlayerRegistration` rows, for the admin register's Excel export. The SPA calls
+it once per club in the export. Each call is audited (`club.players.export.read`, with the row
+count) and takes one unit of a per-admin daily allowance of **300 club exports**.
+
+```
+200 → PlayerRegistration[]
+403 → not an admin
+404 → club not found
+429 → { code: 'export-daily-limit' }   the day's allowance is used up (UTC day)
+```
 
 ## `GET /clubs/:id` — read (rep: own only)
 
@@ -63,11 +109,15 @@ stays viewable and removable — that is the cleanup path.
 
 ## `POST /clubs/:id/docs/:key/upload-url` — presigned upload
 
-Body: `{ contentType? }` — must be one of the doc's accepted types (absent ⇒ PDF).
-Returns a 5-minute S3 presigned PUT; the client must PUT with exactly this Content-Type.
+Body: `{ contentType?, size }`. `contentType` must be one of the doc's accepted types (absent ⇒
+PDF). `size` is the file's byte length, required, 1 byte to 10 MB (never above the 15 MB
+signed-in ceiling). It is signed as the PUT's Content-Length, so S3 refuses any other body.
+Returns a 5-minute S3 presigned PUT. The client must PUT with exactly this Content-Type and that
+many bytes.
 
 ```
 200 → { uploadUrl, objectKey, contentType }   400 unknown key / type not accepted
+400 { code: UPLOAD_SIZE_REQUIRED }   400 { code: UPLOAD_TOO_LARGE, maxBytes }
 ```
 
 Client uploads the file directly to `uploadUrl`, then calls the next route.

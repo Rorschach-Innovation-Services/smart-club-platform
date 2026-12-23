@@ -3,7 +3,8 @@
  *
  * `auditMiddleware` (registered right after CORS) opens the request's audit scope around the
  * whole chain and, after the handler, writes at most ONE entry:
- *   - mutating method (or an audited GET) and status < 400 → `ok`;
+ *   - mutating method (or an audited GET: a link copy, or a `read` of personal information)
+ *     and status < 400 → `ok`;
  *   - mutating method (or an audited GET) and 5xx → `failed`;
  *   - anything a handler recorded (auditSet action/counts, auditTarget, auditMention) → written
  *     whatever the method/status (4xx ⇒ `failed`), e.g. a 409 thrown after a committed write;
@@ -227,7 +228,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
   const { spec, pattern, method } = st;
   const audited = spec && !isSkipped(spec) ? spec : undefined;
   const mutating = MUTATING_METHODS.has(method);
-  // A GET is audited only when the registry lists it (a link copy).
+  // A GET is audited only when the registry lists it (a link copy, or a `read` route).
   const auditedRequest = (mutating && !(spec && isSkipped(spec))) || (!mutating && !!audited);
 
   // A bulk request refused before the handler recorded anything (bad input, not signed in,
@@ -259,6 +260,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
     requestId: st.requestId,
     ...(pattern ? { route: { method, pattern } } : {}),
     action: audited?.action ?? 'unknown',
+    ...(audited?.read ? { kind: 'read' as const } : {}),
   });
   await writeOrHeadline(set, scope, st);
 }

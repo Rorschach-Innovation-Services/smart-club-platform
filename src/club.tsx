@@ -16,6 +16,7 @@ import {
   filterPlayers,
   hasActiveFilters,
   emptyPlayerFilters,
+  useIdSearchKey,
 } from './playerFilters';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -5488,7 +5489,8 @@ export function ClubPlayersView({
   const teamLabel = labelByKey(leagues);
   const label = (key) => teamLabel[key] || key || '—';
   const mine = players ?? [];
-  const visible = useMemoC(() => filterPlayers(mine, filters), [mine, filters]);
+  const idKey = useIdSearchKey(filters.q);
+  const visible = useMemoC(() => filterPlayers(mine, filters, idKey), [mine, filters, idKey]);
   // Players leaving this club appear as `incoming` clearances (this club is the source).
   const leaving = (clearances?.incoming ?? []).filter((r) => r.status === 'pending');
   const leavingFor = (nk) => leaving.find((r) => r.playerNaturalKey === nk);
@@ -5730,7 +5732,6 @@ export function ClubPlayersView({
           <thead>
             <tr>
               <th>Player</th>
-              <th>ID number</th>
               <th>Team</th>
               <th>{positionsMode ? 'Position' : 'Role'}</th>
               {!positionsMode && <th>Bowler type</th>}
@@ -5776,9 +5777,6 @@ export function ClubPlayersView({
                     </div>
                   </td>
                   <td>
-                    <span className="rost-id">{p.idNumber || '—'}</span>
-                  </td>
-                  <td>
                     {p.team ? (
                       <Pill tone="navy">{label(p.team)}</Pill>
                     ) : (
@@ -5794,7 +5792,7 @@ export function ClubPlayersView({
                     </td>
                   )}
                   <td>
-                    {p.idDocMeta ? (
+                    {p.hasIdDoc ? (
                       <Pill tone="teal" dot>
                         Uploaded
                       </Pill>
@@ -5813,8 +5811,13 @@ export function ClubPlayersView({
                       <span className="rost-sub">→ {outbound.toClubName}</span>
                     ) : inbound ? (
                       // Registration-origin transfer INTO this club: pending until the
-                      // source club (or the union office) clears it.
-                      <span className="rost-sub">from {inbound.fromClubName}</span>
+                      // source club (or the union office) clears it. The server names that club
+                      // only once it accepts, so a pending row says "Awaiting clearance".
+                      <span className="rost-sub">
+                        {inbound.fromClubName
+                          ? `from ${inbound.fromClubName}`
+                          : 'Awaiting clearance'}
+                      </span>
                     ) : (
                       // Gate on BOTH mid-transfer signals: the status flag (qk.players cache)
                       // and the outbound-clearance arrow above (clearances cache). They come
@@ -5839,7 +5842,7 @@ export function ClubPlayersView({
             {mine.length === 0 && (
               <tr>
                 <td
-                  colSpan={positionsMode ? 7 : 8}
+                  colSpan={positionsMode ? 6 : 7}
                   style={{ padding: 28, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}
                 >
                   No players registered yet — <strong>Register</strong> them here, or share the{' '}
@@ -5850,7 +5853,7 @@ export function ClubPlayersView({
             {mine.length > 0 && visible.length === 0 && (
               <tr>
                 <td
-                  colSpan={positionsMode ? 7 : 8}
+                  colSpan={positionsMode ? 6 : 7}
                   style={{ padding: 28, textAlign: 'center', color: 'var(--muted)', fontSize: 13 }}
                 >
                   No players match — try adjusting your search or filters.
@@ -6047,6 +6050,16 @@ export function RequestPlayerForm({ club, directory, onSubmit, onCancel, busy })
 // in index.html, which hold the ring then fade it out before the class comes off.
 const CLEARANCE_LINK_HIGHLIGHT_MS = 4000;
 const clearanceCardDomId = (id: string) => `clearance-${id}`;
+
+/**
+ * The player line of a clearance this club is WAITING on. Until the source club accepts, the
+ * server leaves out what only the source roster knew (security plan Task 2.2): a rep-initiated
+ * request carries the last four digits of the ID number the rep typed instead of a name.
+ */
+function outboundPlayerLabel(req: { playerName?: string; idNumberTail?: string }): string {
+  if (req.playerName) return req.playerName;
+  return req.idNumberTail ? `Player with ID ending ${req.idNumberTail}` : 'Requested player';
+}
 
 export function ClubClearancesView({
   club,
@@ -6336,7 +6349,7 @@ export function ClubClearancesView({
                       )}
                     </div>
                     <div className="clr-name">
-                      {req.playerName}
+                      {outboundPlayerLabel(req)}
                       {req.origin === 'registration' && (
                         <span style={{ marginLeft: 8 }}>
                           <Pill tone="muted">Via registration</Pill>
@@ -6344,15 +6357,23 @@ export function ClubClearancesView({
                       )}
                     </div>
                     <div className="clr-meta">
-                      From <strong>{req.fromClubName}</strong> · Requested {fmtDay(req.requestedAt)}
+                      {req.fromClubName ? (
+                        <>
+                          From <strong>{req.fromClubName}</strong> ·{' '}
+                        </>
+                      ) : (
+                        // Registration-origin: the previous club is named once it accepts.
+                        'From their previous club · '
+                      )}
+                      Requested {fmtDay(req.requestedAt)}
                     </div>
                     {req.status === 'rejected' && (
                       <div className="clr-meta">
                         {req.rejectOutcome === 'stays-at-destination'
-                          ? `The move was cancelled — ${req.fromClubName} is not on the system, so the player stays registered with your club`
+                          ? `The move was cancelled — ${req.fromClubName || 'their previous club'} is not on the system, so the player stays registered with your club`
                           : req.rejectOutcome === 'not-registered'
                             ? 'Not registered — the registration arrived outside the transfer window'
-                            : `The move was cancelled — the player is registered at ${req.fromClubName}`}
+                            : `The move was cancelled — the player is registered at ${req.fromClubName || 'their previous club'}`}
                       </div>
                     )}
                     {req.status === 'rejected' && req.rejectReason && (
@@ -6370,7 +6391,7 @@ export function ClubClearancesView({
                   </div>
                   {req.status === 'pending' ? (
                     <Pill tone="gold" dot>
-                      Waiting on {req.fromClubName}
+                      Waiting on {req.fromClubName || 'previous club'}
                     </Pill>
                   ) : req.status === 'rejected' ? (
                     <Pill tone="coral" dot>

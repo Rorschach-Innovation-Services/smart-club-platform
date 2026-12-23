@@ -95,9 +95,32 @@ Basis and controls:
   deleted by tenant/cohort erasure (`repo.eraseTenantData` enumerates the markers
   explicitly — they're not in the club listing index).
 - **Sub-processors:** AWS (SES, Ireland) and Meta Platforms (WhatsApp). Add both to the
-  processor register / DPA set.
+  processor register / DPA set, with Sentry (EU region, error monitoring — see below).
 - **Gate:** the path runs in dry-run until SES production access is granted and the secrets are
   set (`FROM_EMAIL`, `WHATSAPP_*`), so nothing leaves the region until this is signed off.
+
+### Cross-border transfer (error monitoring: Sentry, EU region)
+
+The API Lambdas and the SPA report errors to **Sentry** (Functional Software Inc.), project
+`medicoach-ap`, stored in Sentry's **EU region (Germany, `de.sentry.io`)**. An error event is a
+cross-border transfer under **POPIA s72**: it can carry a request method and URL, the browser
+page URL, an error message and a stack trace, and an error message can quote a value the
+request carried.
+
+Controls:
+
+- **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
+  Sentry attaches no IP address, cookies or user identity to events.
+- **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
+  in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
+  the dev identity header is dropped. Request bodies are never captured.
+- **Errors only:** no performance tracing and no Session Replay.
+- An empty DSN makes both SDKs a no-op, so a stage sends nothing until a DSN is set.
+
+Basis: the legitimate interest in keeping the service working and secure (operational
+monitoring), with data minimisation as above; confirm the s72 ground with counsel together
+with the messaging flows. **Sub-processor:** add Sentry (EU region) to the processor register
+/ DPA set beside AWS SES and Meta.
 
 **Residency-improving follow-up:** a Dolphins-owned SES identity + WhatsApp Business account
 do not change the regions involved by themselves (WhatsApp is inherently global), but SES
@@ -140,6 +163,24 @@ redeemed against that club's rows. Access is gated on the requesting club being 
 released veterans series (not on the self-settable `club.leagues`), and every finder call is
 logged to CloudWatch (tenant, club, rep, query length, result count) as an enumeration-risk audit
 trail.
+
+## Roster list minimisation and read-breadth metering {#read-breadth}
+
+The roster list (`GET /clubs/:id/players`) carries name, team, status and the non-identifying
+fields the table needs; the ID number, date of birth, contact details, address, guardian and
+race are only on the single-player detail route, for a tenant admin or the owning club's rep
+(security plan Task 2.2; [clubs.md](../api/clubs.md)). The admin spreadsheet export has its own
+audited, daily-capped route. A clearance request answers only `{status:'requested'}`, and a
+registration that needs a clearance never names the previous club, so neither can be used to
+look up where an ID number is registered.
+
+The read-breadth meter ([security-read-breadth.md](security-read-breadth.md)) stores, per
+signed-in person and tenant, **counts** of players read per hour, day and week, and for reads of
+players at clubs the person does not represent, one marker per (window, player) holding the
+player's natural key (a hash, not the ID number). No names and no ID numbers are stored. Every
+counter and marker carries a DynamoDB TTL: it expires a week after its week ends (at most about
+two weeks). Markers are not removed by player or tenant erasure; the TTL bounds them instead,
+and a natural key of an erased player matches nothing once the player row is gone.
 
 ## Tenant isolation
 

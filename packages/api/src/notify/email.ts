@@ -669,8 +669,10 @@ async function sendSesEmail(
 export interface ClearanceOpenedDestEmailInput {
   to: string;
   chairName: string;
-  fromClubName: string;
-  playerName: string;
+  /** Absent when the destination may not be told the source club yet (security plan Task 2.2). */
+  fromClubName?: string;
+  /** Absent when the name came from the source club's roster (security plan Task 2.2). */
+  playerName?: string;
   toClubName: string;
   /** Deep link to the clearance in the destination club's portal; omitted when no origin resolves. */
   portalLink?: string;
@@ -686,11 +688,14 @@ export function clearanceOpenedDestEmailContent(input: Omit<ClearanceOpenedDestE
   html: string;
 } {
   const { chairName, fromClubName, playerName, toClubName, portalLink } = input;
-  const subject = `Incoming clearance — ${playerName.replace(/\s+/g, ' ').trim()}`;
+  const name = playerName?.replace(/\s+/g, ' ').trim();
+  const subject = name ? `Incoming clearance — ${name}` : 'Incoming clearance';
   const greetName = chairName || 'there';
+  const who = name || 'A player';
+  const from = fromClubName || 'their previous club';
   const body =
-    `${playerName} has applied to join ${toClubName} from ${fromClubName}. A clearance from ` +
-    `${fromClubName} is now pending; the player becomes active at ${toClubName} once it is issued.`;
+    `${who} has applied to join ${toClubName}${fromClubName ? ` from ${fromClubName}` : ''}. ` +
+    `A clearance from ${from} is now pending; the player becomes active at ${toClubName} once it is issued.`;
   const text =
     `Hello ${greetName},\n\n` +
     `${body}\n\n` +

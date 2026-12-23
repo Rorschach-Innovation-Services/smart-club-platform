@@ -132,7 +132,12 @@ async function openClearance(from: string, to: string, nk: string) {
     playerNaturalKey: nk,
   });
   assert.equal(res.status, 201);
-  return (await res.json()) as PlayerClearance;
+  // The create response is `{status:'requested'}` only (security plan Task 2.2): read the row back.
+  const row = (await repo.listClearancesForSource(TENANT, from)).find(
+    (c) => c.playerNaturalKey === nk && c.toClubId === to && c.status === 'pending',
+  );
+  assert.ok(row, 'the clearance was stored');
+  return row;
 }
 
 const playerCount = async (clubId: string): Promise<number> =>

@@ -80,7 +80,7 @@ test('the decisions the plan names explicitly', () => {
   skip('POST /admin/export-log');
   skip('PUT /local-uploads/local/*');
   for (const k of Object.keys(AUDIT_ROUTES))
-    if (/(upload-url|view-url|presign|\/parse|preview|clash-check|clash-hints)$/.test(k)) skip(k);
+    if (/(upload-url|presign|\/parse|preview|clash-check|clash-hints)$/.test(k)) skip(k);
 
   const bulk = (k: string) => {
     const s = AUDIT_ROUTES[k];
@@ -112,6 +112,44 @@ test('the decisions the plan names explicitly', () => {
     const s = AUDIT_ROUTES[k];
     assert.ok(s && !isSkipped(s) && s.action === 'link.copy', k);
   }
+});
+
+test('reads of personal information are audited as reads (ADR 0023, read audit)', () => {
+  const reads = Object.entries(AUDIT_ROUTES).filter(([, s]) => !isSkipped(s) && s.read);
+  // Every document view-URL route is a read: a new one cannot ship as a silent skip.
+  const viewUrls = [...routeKeys].filter((k) => k.endsWith('/view-url'));
+  assert.ok(viewUrls.length >= 5, 'the view-url routes are registered on the app');
+  for (const k of viewUrls) {
+    const s = AUDIT_ROUTES[k];
+    assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
+  }
+  for (const k of [
+    'GET /clubs/:id/players',
+    'GET /clubs',
+    'GET /clubs/:id/players/:nk',
+    'GET /admin/clubs/:id/players/export',
+  ]) {
+    const s = AUDIT_ROUTES[k];
+    assert.ok(s && !isSkipped(s) && s.read, `${k} must be an audited read`);
+  }
+  // A read is never bulk and never erases.
+  for (const [k, s] of reads) {
+    assert.ok(!isSkipped(s) && !s.bulk && !s.erases, `${k}: a read is neither bulk nor erasing`);
+    assert.match(s.action, /\.(read|view)$/, `${k}: a read action ends in .read or .view`);
+  }
+  // The other GETs that return players are still out of scope by design: only the listed ones.
+  assert.deepEqual(
+    reads
+      .map(([k]) => k)
+      .filter((k) => k.startsWith('GET '))
+      .sort(),
+    [
+      'GET /admin/clubs/:id/players/export',
+      'GET /clubs',
+      'GET /clubs/:id/players',
+      'GET /clubs/:id/players/:nk',
+    ],
+  );
 });
 
 test('auditPathParams reads params off the pattern', () => {

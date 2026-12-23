@@ -16,6 +16,7 @@ import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { Sentry } from './instrument.js';
 import { PLATFORM_TENANT } from './types.js';
 import { resolvePublicLabel } from './public-address.js';
+import { enforceUserRateLimit } from './user-rate-limit.js';
 import type { Membership, Role, TenantConfig } from './types.js';
 
 export interface AuthContext {
@@ -37,6 +38,8 @@ export type HonoEnv = {
     requestAuth?: RequestAuth;
     /** Per-request tenant-config memo — see getTenantConfigCached in index.ts. */
     tenantCfg?: { tenant: string; cfg: TenantConfig | null };
+    /** Set once the per-user limiter has counted this request (user-rate-limit.ts). */
+    rateCounted?: boolean;
   };
 };
 
@@ -185,6 +188,7 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     } catch {
       throw new HttpError(401, 'invalid x-dev-auth');
     }
+    await enforceUserRateLimit(c, c.get('auth')!.sub, { localAuth: true });
     await next();
     return;
   }
@@ -209,6 +213,8 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     email: (payload.email as string) ?? '',
     memberships,
   });
+  // Per-user limiter (security plan Task 2.2): every signed-in route passes through here.
+  await enforceUserRateLimit(c, payload.sub as string);
   await next();
 };
 
