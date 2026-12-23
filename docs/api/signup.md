@@ -42,15 +42,30 @@ could create clubs, and anyone could create an account in someone else's name.
 
 ## Admin link management (admin-only)
 
-### `GET /admin/club-signup-link`
+### `GET /admin/club-signup-link` — is a link active?
 
 ```
-200 → { clubSignupLink: { token, createdAt, expiresAt } | null }
+200 → { clubSignupLink: { createdAt, expiresAt } | null }
 ```
 
-The SPA builds the shareable URL client-side: `https://<tenant-host>/signup?t=<token>`.
-`expiresAt` is always present in the answer: a link minted before expiry existed shows
-`createdAt + 30 days`.
+Presence, creation time and expiry only, **never the token** (`Cache-Control: no-store`). The
+SPA reads this on every admin load, so it is not audited. `expiresAt` is always present in the
+answer: a link minted before expiry existed shows `createdAt + 30 days`. An expired link is
+still reported here (so the Settings card can say it has expired) but cannot be copied.
+
+### `POST /admin/club-signup-link/copy` — copy the link
+
+```
+200 → { clubSignupLink: { token, createdAt, expiresAt } }
+404 → no active link: none, or one the public signup page would refuse as expired (past its
+      expiresAt; a legacy link past the stored cutoff, or past createdAt + 30 days without one)
+```
+
+The only read that returns the live token. The SPA calls it when the admin clicks Copy link,
+Email or WhatsApp, and builds the shareable URL client-side:
+`https://<tenant-host>/signup?t=<token>`. Each call is audited once as `link.copy` (target
+`signup-link` / `club`); the token is never written to the audit entry or the request log.
+Admin-only like the rest of `/admin/*`; `Cache-Control: no-store`.
 
 ### `POST /admin/club-signup-link` — generate / rotate
 

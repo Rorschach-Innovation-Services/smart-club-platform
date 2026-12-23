@@ -1773,6 +1773,7 @@ function Shell({
       loadErasePreview: (id: string) => api.getOfficialErasePreview(role, id),
       signupLink: {
         load: () => api.getOfficialSignupLink(role),
+        copy: () => api.copyOfficialSignupLink(role),
         create: () => api.createOfficialSignupLink(role),
         revoke: () => api.revokeOfficialSignupLink(role),
       },
@@ -2675,7 +2676,8 @@ function Shell({
     const res = await withToast(() => api.generateRegLink(targetClubId), 'Could not create link');
     invalidate(qk.club(targetClubId));
     invalidate(qk.clubs());
-    return res?.playerRegLink;
+    // The fresh token is not kept: the share dialog copies it from the audited copy route.
+    return res ? { createdAt: res.playerRegLink.createdAt } : undefined;
   }
   // Chair removes a player from their own roster (hard delete; the server purges the ID doc).
   // Invalidate the roster, the club, and the club list — the denormalized playerCount just

@@ -1052,9 +1052,36 @@ function auditVeteransRequest(
  */
 const tenantToday = () => dayjs().utcOffset(TENANT_UTC_OFFSET_MINUTES).format('YYYY-MM-DD');
 
-/** Surface the club's denormalized player count as `players` (no N+1 COUNT). */
-function withPlayerCount(club: Club): Club {
-  return { ...club, players: (club as { playerCount?: number }).playerCount ?? 0 };
+/** The player registration link as a club read shows it: whether one is live, never the token. */
+type PlayerRegLinkState = { createdAt: string; expiresAt?: string };
+
+/** A club record as the API hands it out: the reg-link token replaced by its presence. */
+type ClientClub = Omit<Club, 'playerRegLink' | 'commLog'> & {
+  playerRegLink?: PlayerRegLinkState;
+  commLog?: Array<Omit<ClubCommEvent, 'idempotencyKey'>>;
+};
+
+/**
+ * Every club record the API returns goes through here. It surfaces the denormalized player
+ * count as `players` (no N+1 COUNT) and strips the player registration link's token: a club
+ * read says only whether a link is live and since when. The token itself leaves the server
+ * only from the mint and the audited copy route (POST /clubs/:id/reg-link[/copy]).
+ */
+function clientClub(club: Club): ClientClub {
+  const { playerRegLink: link, commLog, ...base } = club;
+  // A send's idempotency key is server bookkeeping, and stored reg-link events (written before
+  // the key was hashed) embed the live token in it: no comm-log event carries it out.
+  const rest = commLog
+    ? { ...base, commLog: commLog.map(({ idempotencyKey: _key, ...e }) => e) }
+    : base;
+  const players = (club as { playerCount?: number }).playerCount ?? 0;
+  if (!link) return { ...rest, players };
+  const expiresAt = (link as { expiresAt?: string }).expiresAt;
+  return {
+    ...rest,
+    players,
+    playerRegLink: { createdAt: link.createdAt, ...(expiresAt ? { expiresAt } : {}) },
+  };
 }
 
 /**
@@ -3254,7 +3281,7 @@ app.use('*', auditStartedMiddleware);
 app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
-  const withCounts = clubs.map((club) => withPlayerCount(club));
+  const withCounts = clubs.map((club) => clientClub(club));
   // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
   safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
@@ -3279,7 +3306,7 @@ app.get('/clubs/:id', async (c) => {
   assertClubAccess(ra, id);
   const club = await repo.getClub(ra.tenant, id);
   if (!club) throw new HttpError(404, 'club not found');
-  return c.json(withPlayerCount(club));
+  return c.json(clientClub(club));
 });
 
 /**
@@ -3316,6 +3343,12 @@ app.patch('/clubs/:id', async (c) => {
   // updateClub that forwards a client body must repeat this strip.
   delete (patch as { playerCount?: unknown }).playerCount;
   delete (patch as { players?: unknown }).players;
+  // The registration link and the comm log are server-owned too: the link is written only by
+  // the mint paths (server-built patches) and the log only by list_append. A client PATCHing
+  // its own read (the link's presence object, comm events without their keys) or an old cached
+  // full object must never overwrite them: restoring an old token would defeat a regenerate.
+  delete (patch as { playerRegLink?: unknown }).playerRegLink;
+  delete (patch as { commLog?: unknown }).commLog;
   const current = await repo.getClub(ra.tenant, id);
   if (!current) throw new HttpError(404, 'club not found');
   const auditBefore = safeAudit(() => clubAuditView(current)) ?? {};
@@ -3511,7 +3544,7 @@ app.patch('/clubs/:id', async (c) => {
       changes: clubChanges(null, updated, { beforeView: auditBefore }),
     }),
   );
-  return c.json(withPlayerCount(updated));
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -3639,7 +3672,8 @@ async function mintAndDeliverOnboarding(
         ...(r.error ? { error: r.error } : {}),
         at: now(),
         by,
-        idempotencyKey: `reglink-${token}-${r.channel}`,
+        // Keyed on a digest of the token, never the token: the comm log rides club records.
+        idempotencyKey: `reglink-${createHash('sha256').update(token).digest('hex')}-${r.channel}`,
         kind: 'reglink' as const,
       })),
     );
@@ -5513,7 +5547,7 @@ app.post('/clubs/:id/exco', async (c) => {
     ra.email,
   );
   auditClub(current, updated, 'update');
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned PUT for a compliance document (rep or admin). */
@@ -5631,7 +5665,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       ra.email,
     );
     auditClub(current, updated, 'update');
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const prev = docMeta[key] as { objectKey?: string } | undefined;
   const prevKey = prev?.objectKey;
@@ -5675,7 +5709,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       console.warn(`docs replace: failed to delete prior object ${prevKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -5748,7 +5782,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
         console.warn(`docs remove: failed to delete object ${objectKey}`, err);
       }
     }
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const norm = safeguardingMeta(docMeta[key]);
   if (!norm.files.some((f) => f.objectKey === objectKey)) {
@@ -5791,7 +5825,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
       console.warn(`docs remove: failed to delete object ${objectKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned GET so a rep or admin can preview a stored compliance doc inline. */
@@ -5867,6 +5901,43 @@ app.post('/clubs/:id/reg-link', async (c) => {
   return c.json({ playerRegLink: updated.playerRegLink });
 });
 
+/**
+ * Copy the club's player registration link: the only read that returns the live token (the
+ * SPA builds the /register/:id?t= URL). Club reads carry only its presence (clientClub). The
+ * same callers as the mint (the tenant's admins, the club's own reps). Audited as `link.copy`;
+ * the token is never recorded or logged. 404 when the club has no live link: none, one past its
+ * `expiresAt`, or a legacy one past the stored cutoff (reg-links.ts), which the public page
+ * would refuse anyway. The SPA renews an expired link with the mint above.
+ */
+app.post('/clubs/:id/reg-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  assertClubAccess(ra, id);
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const link = club.playerRegLink;
+  if (
+    !link?.token ||
+    regLinkNeedsMint(
+      link,
+      Date.now(),
+      await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+    )
+  )
+    throw new HttpError(404, 'no active registration link');
+  return c.json(
+    {
+      playerRegLink: {
+        token: link.token,
+        createdAt: link.createdAt,
+        ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}),
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
+});
+
 /** Append a note to the club's communication log (admin only) — audited. */
 app.post('/clubs/:id/notes', requireAdmin, async (c) => {
   const ra = c.get('requestAuth')!;
@@ -5886,7 +5957,7 @@ app.post('/clubs/:id/notes', requireAdmin, async (c) => {
       op: 'add',
       changes: [{ field: 'note', masked: true }],
     });
-    return c.json(withPlayerCount(updated));
+    return c.json(clientClub(updated));
   } catch (err) {
     if ((err as { name?: string }).name === 'ConditionalCheckFailedException')
       throw new HttpError(404, 'club not found');
@@ -17643,7 +17714,7 @@ app.post('/platform/tenants/:slug/clubs', async (c) => {
     .catch(() => ({}) as { name?: string; district?: string });
   const club = await createOperatorClub(slug, cfg, body);
   auditClub(null, club, 'create');
-  return c.json(club, 201);
+  return c.json(clientClub(club), 201);
 });
 
 /**
@@ -18344,16 +18415,73 @@ app.patch('/admin/users/:sub/email', async (c) => {
 // ───────────────── Admin: club self-registration link ─────────────────
 
 /**
- * The tenant's active club signup link, or null. SPA builds the /signup?t= URL. `expiresAt`
- * is always present: a pointer from before link expiry gets its derived date (created + 30
- * days, signup-links.ts), so the Settings card can say when it stops working.
+ * Whether the tenant has an active club signup link, since when, and when it stops working.
+ * Never the token: the SPA reads this on every admin load, so the live credential is handed out
+ * only by the audited copy route below. `expiresAt` is always present: a pointer from before
+ * link expiry gets its derived date (created + 30 days, signup-links.ts), so the Settings card
+ * can say when it stops working.
  */
 app.get('/admin/club-signup-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  return c.json({ clubSignupLink: withLinkExpiry(cfg.clubSignupLink) });
+  const link = withLinkExpiry(cfg.clubSignupLink);
+  return c.json(
+    {
+      clubSignupLink: link
+        ? { createdAt: link.createdAt, ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}) }
+        : null,
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
+
+/**
+ * Copy the club signup link: the only read that returns the live token (the SPA builds the
+ * /signup?t= URL). Audited as `link.copy`; the token is never recorded or logged. 404 when no
+ * link is live: none, or one the public signup page would refuse as expired (signup-links.ts).
+ */
+app.post('/admin/club-signup-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.clubSignupLink;
+  if (!link?.token || (await signupPointerExpired(link, 'club-signup')))
+    throw new HttpError(404, 'no active signup link');
+  const shown = withLinkExpiry(link)!;
+  return c.json(
+    {
+      clubSignupLink: {
+        token: link.token,
+        createdAt: link.createdAt,
+        ...(shown.expiresAt ? { expiresAt: shown.expiresAt } : {}),
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
+});
+
+/**
+ * Whether a signup-link pointer is past the time the public signup routes stop accepting it, so
+ * a copy would hand out a dead link. The same rule as `signupLinkExpired` on the TOKEN# item,
+ * read off the pointer and without its use metrics: its own `expiresAt`; for a legacy pointer
+ * (none), the kind's stored cutoff when one is set (link-legacy.ts), else created + 30 days.
+ */
+async function signupPointerExpired(
+  link: { createdAt: string; expiresAt?: string },
+  kind: 'club-signup' | 'official-signup',
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!link.expiresAt) {
+    const cutoff = await unexpiringRefusedAfterMs(kind, repo.getLinkLegacyConfig);
+    if (cutoff !== undefined) return cutoff <= nowMs;
+  }
+  const at = withLinkExpiry(link)?.expiresAt;
+  const atMs = at ? Date.parse(at) : NaN;
+  return Number.isFinite(atMs) && atMs <= nowMs;
+}
 
 /** A link pointer with its expiry filled in when it predates `expiresAt` (or null). */
 function withLinkExpiry<T extends { createdAt: string; expiresAt?: string }>(
@@ -18585,7 +18713,10 @@ function signupRoleParam(c: Context<HonoEnv>): SignupRole {
   return role;
 }
 
-/** The role's live self-registration link, or `url: null`. A bearer credential: no-store. */
+/**
+ * Whether the role has a self-registration link, since when, and when it stops working. Never
+ * the URL. `expiresAt` is derived for a pointer from before link expiry (withLinkExpiry).
+ */
 app.get('/admin/official-signup-link/:role', async (c) => {
   const ra = c.get('requestAuth')!;
   const role = signupRoleParam(c);
@@ -18594,12 +18725,37 @@ app.get('/admin/official-signup-link/:role', async (c) => {
   const link = withLinkExpiry(cfg.officialSignupLinks?.[role]);
   const body = link
     ? {
-        url: await officialSignupUrl(c, ra.tenant, link.token),
+        active: true,
         createdAt: link.createdAt,
         ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}),
       }
-    : { url: null };
+    : { active: false };
   return c.json(body, 200, { 'Cache-Control': 'no-store' });
+});
+
+/**
+ * Copy the role's self-registration link: the only read that returns the live URL. A bearer
+ * credential (no-store), audited as `link.copy`; the token is never recorded or logged. 404 when
+ * the role has no live link (none, or expired: signupPointerExpired).
+ */
+app.post('/admin/official-signup-link/:role/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const role = signupRoleParam(c);
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.officialSignupLinks?.[role];
+  if (!link?.token || (await signupPointerExpired(link, 'official-signup')))
+    throw new HttpError(404, 'no active registration link');
+  const shown = withLinkExpiry(link)!;
+  return c.json(
+    {
+      url: await officialSignupUrl(c, ra.tenant, link.token),
+      createdAt: link.createdAt,
+      ...(shown.expiresAt ? { expiresAt: shown.expiresAt } : {}),
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
 
 /** Mint (or rotate) the role's link; the previous token dies. Pointer via a targeted update. */
@@ -20037,8 +20193,8 @@ function hashCode(s: string): number {
 }
 
 // ───────────────────────── Audit trail: read API (ADR 0023) ─────────────────────────
-// Contract: docs/api/audit.md. Reads are not themselves audited (GETs outside the audit
-// registry). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
+// Contract: docs/api/audit.md. Each read writes one `audit.read` entry holding the number of
+// entries returned and nothing else (audit-routes.ts). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
 // `visibility: 'tenant'` entries; operators (/platform/*) see every visibility of any tenant,
 // plus the platform partition. The partition is always built from the caller's own tenant or
 // the operator's :slug — never from the query.
@@ -20146,47 +20302,70 @@ async function auditFeed(
   );
 }
 
+/**
+ * Record how many entries a read of the audit trail returned (its `audit.read` entry). Counts
+ * only: nothing from the entries themselves. Recorded once the page is built, so a refused or
+ * failed read records no count.
+ */
+function countedAuditPage<P extends { items: AuditEntry[] }>(page: P): P {
+  safeAudit(() => auditSet({ counts: { entries: page.items.length } }));
+  return page;
+}
+
+function countedAuditEntry<E>(found: E): E {
+  safeAudit(() => auditSet({ counts: { entries: 1 } }));
+  return found;
+}
+
 /** GET /admin/audit — the tenant's activity feed (union admins; tenant-visible entries). */
 app.get('/admin/audit', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditFeed(c, tenant, 'tenant'));
+  return c.json(countedAuditPage(await auditFeed(c, tenant, 'tenant')));
 });
 
 /** GET /admin/audit/entity/:type/:id — one record's history. */
 app.get('/admin/audit/entity/:type/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntityPage(c, tenant, false));
+  return c.json(countedAuditPage(await auditEntityPage(c, tenant, false)));
 });
 
 /** GET /admin/audit/entry/:at/:id — one entry's headline + detail. */
 app.get('/admin/audit/entry/:at/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false));
+  return c.json(
+    countedAuditEntry(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false)),
+  );
 });
 
 /** GET /platform/tenants/:slug/audit — any tenant's feed, every visibility (operators). */
 app.get('/platform/tenants/:slug/audit', async (c) => {
-  return c.json(await auditFeed(c, c.req.param('slug')));
+  return c.json(countedAuditPage(await auditFeed(c, c.req.param('slug'))));
 });
 
 app.get('/platform/tenants/:slug/audit/entity/:type/:id', async (c) => {
-  return c.json(await auditEntityPage(c, c.req.param('slug'), true));
+  return c.json(countedAuditPage(await auditEntityPage(c, c.req.param('slug'), true)));
 });
 
 app.get('/platform/tenants/:slug/audit/entry/:at/:id', async (c) => {
   return c.json(
-    await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    countedAuditEntry(
+      await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    ),
   );
 });
 
 /** GET /platform/audit — platform-level entries (no tenant: e.g. creating a client). */
 app.get('/platform/audit', async (c) => {
-  return c.json(await auditFeed(c, PLATFORM_TENANT));
+  return c.json(countedAuditPage(await auditFeed(c, PLATFORM_TENANT)));
 });
 
 /** GET /platform/audit/entry/:at/:id — one platform-level entry's headline + detail. */
 app.get('/platform/audit/entry/:at/:id', async (c) => {
-  return c.json(await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true));
+  return c.json(
+    countedAuditEntry(
+      await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true),
+    ),
+  );
 });
 
 // ───────────────────────── Error handling ─────────────────────────

@@ -144,10 +144,16 @@ after(() => new Promise<void>((resolve) => ddbServer.close(() => resolve())));
 describe('admin links', () => {
   test('mint, read, rotate (old token dies), revoke; non-admin 403', async () => {
     const empty = await call('GET', '/admin/official-signup-link/umpire');
-    assert.deepEqual(await json(empty), { url: null });
+    assert.deepEqual(await json(empty), { active: false });
     const t1 = await mint('umpire');
-    const got = await json<{ url: string }>(
+    const state = await json<{ active: boolean; createdAt?: string; url?: string }>(
       await call('GET', '/admin/official-signup-link/umpire'),
+    );
+    assert.equal(state.active, true);
+    assert.equal(typeof state.createdAt, 'string');
+    assert.equal(state.url, undefined, 'the GET never returns the URL');
+    const got = await json<{ url: string }>(
+      await call('POST', '/admin/official-signup-link/umpire/copy'),
     );
     assert.equal(tokenOf(got.url), t1);
     const pub = await call('GET', `/official-signup?t=${t1}`, undefined, null);
@@ -170,8 +176,9 @@ describe('admin links', () => {
     assert.equal((await call('GET', `/official-signup?t=${t2}`, undefined, null)).status, 404);
     assert.equal((await call('POST', `/official-signup?t=${t2}`, person(), null)).status, 404);
     assert.deepEqual(await json(await call('GET', '/admin/official-signup-link/umpire')), {
-      url: null,
+      active: false,
     });
+    assert.equal((await call('POST', '/admin/official-signup-link/umpire/copy')).status, 404);
     assert.equal(
       (await call('DELETE', '/admin/official-signup-link/umpire')).status,
       200,
@@ -179,6 +186,10 @@ describe('admin links', () => {
     );
     assert.equal(
       (await call('POST', '/admin/official-signup-link/umpire', undefined, REP)).status,
+      403,
+    );
+    assert.equal(
+      (await call('POST', '/admin/official-signup-link/umpire/copy', undefined, REP)).status,
       403,
     );
     assert.equal((await call('GET', '/admin/official-signup-link/referee')).status, 404);

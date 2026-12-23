@@ -141,13 +141,22 @@ keeps the first `erasedAt`, so a half-done erase completes. `404` for an unknown
 ### Admin link — `/admin/official-signup-link/:role` (`role` = `umpire` | `scorer`)
 
 One live link per role; the URL is `<app>/officials/register?t=<token>`. Responses are
-`Cache-Control: no-store`; the audit log never records the token. Unknown role: `404`.
+`Cache-Control: no-store`; the audit log and the request log never record the token. Unknown
+role: `404`.
 
-| Call     | Response                                                                               |
-| -------- | -------------------------------------------------------------------------------------- |
-| `GET`    | `{ "url": "..." , "createdAt": "..." }` or `{ "url": null }`                           |
-| `POST`   | `{ "url": "...", "createdAt": "..." }`: mints, or rotates (the old token dies at once) |
-| `DELETE` | `{ "ok": true }`: revokes; idempotent                                                  |
+| Call         | Response                                                                                                                                         |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`        | `{ "active": true, "createdAt": "...", "expiresAt": "..." }` or `{ "active": false }`: presence and expiry only, never the URL; not audited      |
+| `POST /copy` | `{ "url": "...", "createdAt": "...", "expiresAt": "..." }`, or `404` with no live link (none, or expired): the only read of the URL, `link.copy` |
+| `POST`       | `{ "url": "...", "createdAt": "...", "expiresAt": "..." }`: mints, or rotates (the old token dies at once)                                       |
+| `DELETE`     | `{ "ok": true }`: revokes; idempotent                                                                                                            |
+
+`expiresAt` is derived (`createdAt` + 30 days) for a link minted before expiry existed. An
+expired link still shows on `GET` but copies `404`, the same rule the public page applies
+(including the stored cutoff for legacy links).
+
+The SPA's Copy link calls `POST /admin/official-signup-link/:role/copy` at click time, so each
+copy is one `link.copy` entry (target `signup-link` / the role).
 
 The pointer (`officialSignupLinks` on the tenant config) is server-owned: Settings saves strip
 it, it never rides `GET /tenant` or `GET /tenant/config`, and tenant erasure deletes the

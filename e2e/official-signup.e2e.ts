@@ -9,6 +9,8 @@ import { createSeries, fixture, ground, openAdminSeries } from './fixtures-helpe
  * appointable) until Approve, Merge or Reject. Replace and Turn off kill the old URL.
  */
 test.describe.configure({ mode: 'serial' });
+// Copy link writes the URL to the clipboard; the spec reads it back (Chromium grants).
+test.use({ permissions: ['clipboard-read', 'clipboard-write'] });
 
 const admin = () => apiHeaders(adminAuthHeader());
 type Role = 'umpire' | 'scorer';
@@ -33,14 +35,28 @@ async function createLink(page: Page, replace = false): Promise<string> {
   if (!(await modal.isVisible())) await page.getByTestId('officials-signup-link').click();
   await expect(modal.getByTestId('signup-link-state')).toBeVisible();
   const create = modal.getByTestId('signup-link-create');
+  const shown = modal.getByTestId('signup-link-url');
+  let minted = true;
   if (await create.isVisible()) await create.click();
   else if (replace) {
     await modal.getByTestId('signup-link-replace').click();
     await expect(modal).toContainText('The current link stops working straight away');
     await modal.getByTestId('signup-link-confirm').click();
     await expect(modal).toContainText('The previous link no longer works');
+  } else minted = false;
+  let url: string;
+  if (minted) {
+    // A mint returns the URL, so the modal shows it.
+    await expect(shown).toBeVisible();
+    url = await shown.inputValue();
+  } else {
+    // A link loaded on open is presence only (no URL on screen): Copy link fetches it from the
+    // audited copy route at click time.
+    await expect(shown).toHaveCount(0);
+    await modal.getByTestId('signup-link-copy').click();
+    await expect(page.getByText(/^Link copied\./)).toBeVisible();
+    url = await page.evaluate(() => navigator.clipboard.readText());
   }
-  const url = await modal.getByTestId('signup-link-url').inputValue();
   expect(url).toMatch(/\/officials\/register\?t=/);
   const u = new URL(url);
   return `${u.pathname}${u.search}`;
