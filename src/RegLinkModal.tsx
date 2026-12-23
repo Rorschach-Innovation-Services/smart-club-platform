@@ -4,50 +4,47 @@ import { Icon, Btn } from './atoms';
 import { currentSeasonLabel } from './data';
 import { useCopy, useFeature } from './branding';
 import { formatStamp } from './dates';
+import { useCopyLink } from './copyLink';
+import * as api from './api';
+
+const REG_LINK_COPY_NOTE = 'Anyone with it can register as a player until you regenerate it.';
 
 /* ─── RegLinkModal — shared player-registration link modal ───
    Used on BOTH the admin club-detail page and the club portal. A per-club link
    is generated once (by admin or chair); the same token-based public link is
-   what players open to self-register. Shows the link plus copy / email / WhatsApp
-   sharing and a summary of what the player will be asked for. */
+   what players open to self-register. Shows the link (masked) plus copy / email /
+   WhatsApp sharing and a summary of what the player will be asked for.
+
+   The token never reaches this dialog until the link is copied or shared: the club
+   record carries only whether a link is live, and each copy / email / WhatsApp click
+   fetches it from the audited copy route (a link copy in the audit trail). */
 export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
   const baseUrl = (typeof window !== 'undefined' && window.location.origin) || '';
   const linkRecord = club.playerRegLink;
-  const url = linkRecord ? `${baseUrl}/register/${club.id}?t=${linkRecord.token}` : '';
+  const maskedUrl = `${baseUrl}/register/${club.id}?t=••••••••`;
   const season = currentSeasonLabel();
   const copy = useCopy();
   // Tenants without their own WhatsApp templates launch email-only: hide every
   // WhatsApp share affordance so the chair is never nudged down a dead channel.
   const whatsappEnabled = useFeature('whatsappInvites', true);
-  const [copied, setCopied] = useState(false);
+  const [sharing, setSharing] = useState(false);
 
-  function doCopy() {
-    if (!url) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(() => {
-        setCopied(true);
-        toast && toast('Registration link copied to clipboard');
-      });
-    } else {
-      // Fallback for non-secure contexts
-      const ta = document.createElement('textarea');
-      ta.value = url;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        setCopied(true);
-        toast && toast('Registration link copied');
-      } catch {}
-      ta.remove();
-    }
-    setTimeout(() => setCopied(false), 2200);
+  /** The live registration URL, from the audited copy route (the only read of the token). */
+  function fetchRegUrl(): Promise<{ url: string }> {
+    return api
+      .copyRegLink(club.id)
+      .then((r) => ({ url: `${baseUrl}/register/${club.id}?t=${r.playerRegLink.token}` }));
   }
+  const {
+    copy: copyLink,
+    busyId: copyBusy,
+    node: copyNode,
+  } = useCopyLink(fetchRegUrl, REG_LINK_COPY_NOTE);
 
-  function emailBody() {
+  function emailBody(url) {
     return `Hi ${club.chair || 'team'},\n\nPlease share this player-registration link with your members so they can register directly into ${club.name} for the ${season} season:\n\n${url}\n\nThe link is unique to your club — each registration flows straight into the ${copy.cohortName}.\n\nThe ${copy.office}`;
   }
-  function whatsappText() {
+  function whatsappText(url) {
     return `${club.name} player registration · ${season} season: ${url}`;
   }
 
@@ -64,27 +61,50 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
   const chairEmailValue = club.exco?.chair?.email || '';
   const chairCellValue = club.exco?.chair?.cell || '';
   const wa = waNumber(chairCellValue);
-  const mailtoUrl = `mailto:${chairEmailValue}?subject=${encodeURIComponent(`${club.name} · Player Registration Link`)}&body=${encodeURIComponent(emailBody())}`;
-  const waUrl = wa
-    ? `https://wa.me/${wa}?text=${encodeURIComponent(whatsappText())}`
-    : `https://wa.me/?text=${encodeURIComponent(whatsappText())}`;
-  function sendBoth() {
-    if (whatsappEnabled) {
-      try {
-        window.open(waUrl, '_blank', 'noopener,noreferrer');
-      } catch {}
-    }
+  const mailtoUrl = (url) =>
+    `mailto:${chairEmailValue}?subject=${encodeURIComponent(`${club.name} · Player Registration Link`)}&body=${encodeURIComponent(emailBody(url))}`;
+  const waUrl = (url) =>
+    wa
+      ? `https://wa.me/${wa}?text=${encodeURIComponent(whatsappText(url))}`
+      : `https://wa.me/?text=${encodeURIComponent(whatsappText(url))}`;
+
+  /**
+   * Fetch the link at click time, then send it. WhatsApp opens its tab inside the click (a
+   * popup blocker allows that) and is pointed at wa.me once the link is back; `opener` is cut
+   * first, as `noopener` did on the old anchor.
+   */
+  async function share(channels: { email: boolean; whatsapp: boolean }) {
+    if (sharing) return;
+    const tab = channels.whatsapp ? window.open('', '_blank') : null;
+    if (tab) tab.opener = null;
+    setSharing(true);
     try {
-      window.location.href = mailtoUrl;
-    } catch {}
-    toast &&
-      toast(
+      const { url } = await fetchRegUrl();
+      if (channels.whatsapp) {
+        if (tab) tab.location.href = waUrl(url);
+        else if (!channels.email) window.location.href = waUrl(url);
+      }
+      if (channels.email) window.location.href = mailtoUrl(url);
+      return true;
+    } catch (err) {
+      tab?.close();
+      toast?.(err instanceof api.ApiError ? err.message : 'Could not get the link', 'warn');
+      return false;
+    } finally {
+      setSharing(false);
+    }
+  }
+  async function sendBoth() {
+    const ok = await share({ email: true, whatsapp: whatsappEnabled });
+    if (ok)
+      toast?.(
         whatsappEnabled ? 'Player link sent via email & WhatsApp' : 'Player link sent via email',
       );
   }
 
   return createPortal(
     <div className="task-modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      {copyNode}
       <div className="task-modal narrow" style={{ maxWidth: 620 }}>
         <div className="task-modal-head">
           <div className="task-modal-head-text">
@@ -179,10 +199,10 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
                     border: '1px solid var(--line)',
                   }}
                 >
-                  {url}
+                  {maskedUrl}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Created {createdLabel} · token <code>{linkRecord.token}</code>
+                  Created {createdLabel} · the full link is fetched when you copy or share it
                 </div>
               </div>
 
@@ -190,6 +210,7 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
               <Btn
                 tone="teal"
                 icon={Icon.Mail}
+                disabled={sharing}
                 onClick={sendBoth}
                 style={{ width: '100%', justifyContent: 'center', marginBottom: 8 }}
               >
@@ -205,41 +226,30 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
                 }}
               >
                 <Btn
-                  tone={copied ? 'teal' : 'outline'}
-                  icon={copied ? Icon.Check : Icon.Form}
-                  onClick={doCopy}
+                  tone="outline"
+                  icon={Icon.Form}
+                  disabled={copyBusy !== null}
+                  onClick={() => copyLink(club.id)}
                 >
-                  {copied ? 'Copied' : 'Copy link'}
+                  {copyBusy ? 'Copying…' : 'Copy link'}
                 </Btn>
-                <a
-                  href={mailtoUrl}
-                  className="btn btn-outline"
-                  style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
+                <Btn
+                  tone="outline"
+                  icon={Icon.Mail}
+                  disabled={sharing}
+                  onClick={() => share({ email: true, whatsapp: false })}
                 >
-                  <Icon.Mail /> Email only
-                </a>
+                  Email only
+                </Btn>
                 {whatsappEnabled && (
-                  <a
-                    href={waUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn btn-outline"
-                    style={{
-                      textDecoration: 'none',
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      gap: 6,
-                    }}
+                  <Btn
+                    tone="outline"
+                    icon={Icon.Arrow}
+                    disabled={sharing}
+                    onClick={() => share({ email: false, whatsapp: true })}
                   >
-                    <Icon.Arrow /> WhatsApp only
-                  </a>
+                    WhatsApp only
+                  </Btn>
                 )}
               </div>
 

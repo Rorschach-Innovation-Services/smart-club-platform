@@ -114,9 +114,11 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
   not finish" after that (the request never wrote its final entry).
 - **Link copies:** `GET /captains-reports/:id/link`, `GET /admin/squad-requests/:id/link`,
   `POST /admin/doc-requests/link`, `POST /admin/club-signup-link/copy`,
-  `POST /admin/official-signup-link/:role/copy` (`link.copy`, one per click; the token is never
+  `POST /admin/official-signup-link/:role/copy`, `POST /clubs/:id/reg-link/copy` (`link.copy`,
+  one per click, the player registration link's copy targeted at the club; the token is never
   recorded); signup links minted or revoked (`link.mint` / `link.revoke`). The signup-link GETs
-  return only whether a link is active and since when, never the token, and are not audited.
+  return only whether a link is active and since when, never the token, and are not audited;
+  every club read likewise carries `playerRegLink` as `{ createdAt }` only.
 - **Public links:** player registration, club signup, official signup, captain's-report save /
   submit / forward, squad save / forward, document-request completion. Opening a link (a GET)
   writes nothing.

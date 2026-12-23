@@ -985,9 +985,28 @@ function auditVeteransRequest(
  */
 const tenantToday = () => dayjs().utcOffset(TENANT_UTC_OFFSET_MINUTES).format('YYYY-MM-DD');
 
-/** Surface the club's denormalized player count as `players` (no N+1 COUNT). */
-function withPlayerCount(club: Club): Club {
-  return { ...club, players: (club as { playerCount?: number }).playerCount ?? 0 };
+/** The player registration link as a club read shows it: whether one is live, never the token. */
+type PlayerRegLinkState = { createdAt: string; expiresAt?: string };
+
+/** A club record as the API hands it out: the reg-link token replaced by its presence. */
+type ClientClub = Omit<Club, 'playerRegLink'> & { playerRegLink?: PlayerRegLinkState };
+
+/**
+ * Every club record the API returns goes through here. It surfaces the denormalized player
+ * count as `players` (no N+1 COUNT) and strips the player registration link's token: a club
+ * read says only whether a link is live and since when. The token itself leaves the server
+ * only from the mint and the audited copy route (POST /clubs/:id/reg-link[/copy]).
+ */
+function clientClub(club: Club): ClientClub {
+  const { playerRegLink: link, ...rest } = club;
+  const players = (club as { playerCount?: number }).playerCount ?? 0;
+  if (!link) return { ...rest, players };
+  const expiresAt = (link as { expiresAt?: string }).expiresAt;
+  return {
+    ...rest,
+    players,
+    playerRegLink: { createdAt: link.createdAt, ...(expiresAt ? { expiresAt } : {}) },
+  };
 }
 
 /**
@@ -2867,7 +2886,7 @@ app.use('*', auditStartedMiddleware);
 app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
-  const withCounts = clubs.map((club) => withPlayerCount(club));
+  const withCounts = clubs.map((club) => clientClub(club));
   // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
   safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
@@ -2892,7 +2911,7 @@ app.get('/clubs/:id', async (c) => {
   assertClubAccess(ra, id);
   const club = await repo.getClub(ra.tenant, id);
   if (!club) throw new HttpError(404, 'club not found');
-  return c.json(withPlayerCount(club));
+  return c.json(clientClub(club));
 });
 
 /**
@@ -3124,7 +3143,7 @@ app.patch('/clubs/:id', async (c) => {
       changes: clubChanges(null, updated, { beforeView: auditBefore }),
     }),
   );
-  return c.json(withPlayerCount(updated));
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -5019,7 +5038,7 @@ app.post('/clubs/:id/exco', async (c) => {
     ra.email,
   );
   auditClub(current, updated, 'update');
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned PUT for a compliance document (rep or admin). */
@@ -5135,7 +5154,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       ra.email,
     );
     auditClub(current, updated, 'update');
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const prev = docMeta[key] as { objectKey?: string } | undefined;
   const prevKey = prev?.objectKey;
@@ -5179,7 +5198,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       console.warn(`docs replace: failed to delete prior object ${prevKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -5252,7 +5271,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
         console.warn(`docs remove: failed to delete object ${objectKey}`, err);
       }
     }
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const norm = safeguardingMeta(docMeta[key]);
   if (!norm.files.some((f) => f.objectKey === objectKey)) {
@@ -5295,7 +5314,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
       console.warn(`docs remove: failed to delete object ${objectKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned GET so a rep or admin can preview a stored compliance doc inline. */
@@ -5366,6 +5385,25 @@ app.post('/clubs/:id/reg-link', async (c) => {
   return c.json({ playerRegLink: updated.playerRegLink });
 });
 
+/**
+ * Copy the club's player registration link: the only read that returns the live token (the
+ * SPA builds the /register/:id?t= URL). Club reads carry only its presence (clientClub). The
+ * same callers as the mint (the tenant's admins, the club's own reps). Audited as `link.copy`;
+ * the token is never recorded or logged. 404 when the club has no live link.
+ */
+app.post('/clubs/:id/reg-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  assertClubAccess(ra, id);
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const link = club.playerRegLink;
+  if (!link?.token) throw new HttpError(404, 'no active registration link');
+  return c.json({ playerRegLink: { token: link.token, createdAt: link.createdAt } }, 200, {
+    'Cache-Control': 'no-store',
+  });
+});
+
 /** Append a note to the club's communication log (admin only) — audited. */
 app.post('/clubs/:id/notes', requireAdmin, async (c) => {
   const ra = c.get('requestAuth')!;
@@ -5385,7 +5423,7 @@ app.post('/clubs/:id/notes', requireAdmin, async (c) => {
       op: 'add',
       changes: [{ field: 'note', masked: true }],
     });
-    return c.json(withPlayerCount(updated));
+    return c.json(clientClub(updated));
   } catch (err) {
     if ((err as { name?: string }).name === 'ConditionalCheckFailedException')
       throw new HttpError(404, 'club not found');
@@ -17048,7 +17086,7 @@ app.post('/platform/tenants/:slug/clubs', async (c) => {
     .catch(() => ({}) as { name?: string; district?: string });
   const club = await createOperatorClub(slug, cfg, body);
   auditClub(null, club, 'create');
-  return c.json(club, 201);
+  return c.json(clientClub(club), 201);
 });
 
 /**

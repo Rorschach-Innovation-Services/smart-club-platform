@@ -615,12 +615,15 @@ describe('PATCH /clubs/:id — chair onboarding on affiliation complete', () => 
       body: JSON.stringify({ affiliation: 'complete', version: 1 }),
     });
     assert.equal(res.status, 200);
-    const body = (await res.json()) as WithLink;
-    const token = body.playerRegLink?.token;
-    assert.ok(token, 'a player-registration link was minted');
-
+    const body = (await res.json()) as { playerRegLink?: { createdAt: string } };
     // Comm events are appended after the affiliation write returns, so read them back.
     const stored = await repo.getClub('dolphins', 'onboardme');
+    const token = (stored as WithLink | null)?.playerRegLink?.token;
+    assert.ok(token, 'a player-registration link was minted');
+    // The club read hands back the link's presence only, never its token.
+    assert.deepEqual(body.playerRegLink, { createdAt: stored!.playerRegLink!.createdAt });
+    assert.ok(!JSON.stringify(body).includes(token), 'the PATCH response carries no token');
+
     assert.equal(stored?.commLog?.length, 2, 'one event per channel');
     assert.ok(stored?.commLog?.every((e) => e.kind === 'reglink'));
     const email = stored?.commLog?.find((e) => e.channel === 'email');
