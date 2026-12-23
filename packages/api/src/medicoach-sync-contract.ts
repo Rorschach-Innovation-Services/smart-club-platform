@@ -799,11 +799,14 @@ export type SyncKeyRefusalCode = (typeof SYNC_KEY_REFUSAL_CODES)[number];
  *   `REF_ALIAS_REFUSED: <reason>: <text>` with `<reason>` one of `own-row` / `conflict` /
  *   `ref-not-v1`; the bare `REF_ALIAS_REFUSED: <text>` still matches. Not applied; an operator
  *   decides, never retried by itself.
+ * - `REF_V1_REFUSED` (§11.6): medicoach refuses v1 player refs for this tenant (its stored
+ *   switch `smartclub-sync-ref-v1`). Not applied; our `features.syncRefV1Off` must be on.
  */
 export const PLAYER_ENTRY_REFUSAL_CODES = [
   'SYNC_KEY_SCOPE_FORBIDDEN',
   'REF_V2_UNALIASED',
   'REF_ALIAS_REFUSED',
+  'REF_V1_REFUSED',
 ] as const;
 export type PlayerEntryRefusalCode = (typeof PLAYER_ENTRY_REFUSAL_CODES)[number];
 

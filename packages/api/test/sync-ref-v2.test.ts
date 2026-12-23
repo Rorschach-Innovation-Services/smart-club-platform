@@ -17,7 +17,9 @@ import {
   setSyncRefProblemReporter,
   syncRefPepper,
   syncRefV2Key,
+  syncRefV1OffRequested,
   syncRefV2Held,
+  syncRefV2HeldMessageFor,
   syncRefV2Only,
   withSyncRefV2Key,
   MIN_SYNC_REF_PEPPER_LENGTH,
@@ -330,6 +332,27 @@ describe('player push entries (dual-write)', () => {
       setSyncRefProblemReporter(prev);
     }
   });
+
+  test('the v1-off switch (§11.6): off by default, per tenant; on without a pepper holds the push', () => {
+    const cfg = (features: Record<string, boolean>, tenant = T) =>
+      ({ tenant, features }) as TenantConfig;
+    assert.equal(syncRefV1OffRequested(cfg({})), false);
+    assert.equal(syncRefV1OffRequested(null), false);
+    assert.equal(syncRefV1OffRequested(cfg({ syncRefV1Off: false })), false);
+    assert.equal(syncRefV1OffRequested(cfg({ syncRefV1Off: true })), true);
+    // Independent of v2-only: v1 off alone does not make syncRefV2Only true.
+    assert.equal(syncRefV2Only(cfg({ syncRefV1Off: true }), PEPPER), false);
+    assert.equal(syncRefV2Held(cfg({ syncRefV1Off: true }), null), true);
+    assert.equal(syncRefV2Held(cfg({ syncRefV1Off: true }), PEPPER), false);
+    assert.match(
+      syncRefV2HeldMessageFor(cfg({ syncRefV1Off: true })),
+      /features\.syncRefV1Off is on for t1 but SyncRefPepper is unset/,
+    );
+    assert.match(
+      syncRefV2HeldMessageFor(cfg({ syncRefV1Off: true, syncRefV2Only: true })),
+      /features\.syncRefV2Only is on for t1/,
+    );
+  });
 });
 
 describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
@@ -498,6 +521,9 @@ describe('backfill-sync-ref-v2 (planning with fakes, no AWS)', () => {
       listPlayers: (async (_t: string, clubId: string) => rows[clubId] ?? []) as never,
       listPlayerSyncRefV2Acks: async () => acks,
       listPlayerSyncOptOuts: async () => optedOut,
+      // Read by --verify --phase-b only (covered end to end in medicoach-player-sync.int).
+      listPlayerSyncV2OnlyMarks: async () => new Map(),
+      listPendingPlayerSync: async () => [],
       setPlayerSyncRefV2KeyIfAbsent: async (_t, clubId, nk, key) => {
         const r = rows[clubId]?.find((p) => p.naturalKey === nk);
         if (!r || r.syncRefV2Key) return false;

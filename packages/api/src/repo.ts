@@ -4241,23 +4241,32 @@ export async function putPlayerSyncTombstone(
       await ddb.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }))
     ).Item as (PendingPlayerSync & Record<string, unknown>) | undefined;
     const held = isAliasHeld(prev);
-    const keep: Partial<PendingPlayerSync> = held
-      ? {
-          parked: true,
-          parkedReason: 'ref-alias-refused',
-          changedWhileParkedAt: c,
-          ...(prev?.parkedAt ? { parkedAt: prev.parkedAt } : {}),
-          ...(prev?.refusedRefV2Key ? { refusedRefV2Key: prev.refusedRefV2Key } : {}),
-          ...(prev?.lastError ? { lastError: prev.lastError } : {}),
-          ...(prev?.lastAttemptAt ? { lastAttemptAt: prev.lastAttemptAt } : {}),
-        }
-      : {};
+    // A row released for a dual-write resend (an alias Retry, §11.2) keeps that stamp through
+    // the erase: under features.syncRefV1Off it is what stops the erase going out under a key
+    // medicoach holds no alias for (or the alias of someone else). The condition below pins it.
+    const resend = !held && prev?.resendDualWrite === true;
+    const keep: Partial<PendingPlayerSync> = resend
+      ? { resendDualWrite: true }
+      : held
+        ? {
+            parked: true,
+            parkedReason: 'ref-alias-refused',
+            changedWhileParkedAt: c,
+            ...(prev?.parkedAt ? { parkedAt: prev.parkedAt } : {}),
+            ...(prev?.refusedRefV2Key ? { refusedRefV2Key: prev.refusedRefV2Key } : {}),
+            ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+            ...(prev?.lastAttemptAt ? { lastAttemptAt: prev.lastAttemptAt } : {}),
+          }
+        : {};
     try {
       await ddb.send(
         new PutCommand({
           TableName: TABLE,
           Item: { ...row, ...keep, ...key },
-          ConditionExpression: held ? ALIAS_HELD : `attribute_not_exists(pk) OR NOT ${ALIAS_HELD}`,
+          ConditionExpression: held
+            ? ALIAS_HELD
+            : `(attribute_not_exists(pk) OR NOT ${ALIAS_HELD}) AND ` +
+              (resend ? 'resendDualWrite = :held' : 'attribute_not_exists(resendDualWrite)'),
           ExpressionAttributeValues: ALIAS_HELD_VALUES,
         }),
       );
@@ -4398,6 +4407,30 @@ export async function parkPendingPlayerSync(
       ':m': missingTeamRefs.slice(0, 20),
       ...(opts.error ? { ':e': opts.error.slice(0, 300) } : {}),
       ...(key ? { ':k': key } : {}),
+    },
+  );
+}
+
+/**
+ * Contract §11.6: a row the flush held unsent (features.syncRefV1Off) records why, for the admin
+ * page, without counting an attempt or touching its dual-write stamp. Only while the row is
+ * unchanged.
+ */
+export async function notePendingPlayerSyncHeld(
+  tenant: string,
+  naturalKey: string,
+  changedAt: string,
+  error: string,
+  at: string,
+): Promise<boolean> {
+  return updatePlayerRowIf(
+    tenant,
+    naturalKey,
+    changedAt,
+    'SET lastError = :e, lastAttemptAt = :at',
+    {
+      ':e': error.slice(0, 300),
+      ':at': at,
     },
   );
 }
@@ -4581,8 +4614,9 @@ export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: strin
 }
 
 /**
- * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`).
- * Unconditional: the newest choice wins. Only the admin route writes it, never the flush.
+ * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`), or the
+ * flush's own mark for a person first sent v2-only under `features.syncRefV1Off` (§11.6).
+ * Unconditional: the newest choice wins.
  */
 export async function putPlayerSyncV2OnlyMark(
   tenant: string,
