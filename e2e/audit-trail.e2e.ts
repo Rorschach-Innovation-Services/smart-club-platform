@@ -209,7 +209,8 @@ test('an umpire rename is in its History, in Activity, in the operator portal, a
   );
   expect(res.ok(), `GET /admin/audit → ${res.status()}`).toBeTruthy();
   const body = await res.text();
-  // Non-vacuous: this run's three entries are in the page …
+  // Non-vacuous: this run's three changes, plus the delete dialog's erase preview (an audited
+  // read: it names the umpire), are in the page …
   const page1 = JSON.parse(body) as {
     items: Array<{ action: string; actor: { email?: string }; targets: Array<{ id: string }> }>;
   };
@@ -219,6 +220,7 @@ test('an umpire rename is in its History, in Activity, in the operator portal, a
   expect(ours.map((e) => e.action).sort()).toEqual([
     'umpire.create',
     'umpire.delete',
+    'umpire.erase-preview.read',
     'umpire.update',
   ]);
   // … and none of them (nor anything else in the page) carries either name.

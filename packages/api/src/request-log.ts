@@ -5,15 +5,55 @@
  * bearer tokens in it (`/r/<token>`, `/sq/<token>`, `/d/<token>`). That also lost which paths a
  * refused caller probed. This line puts the route back in a safe form: the Hono route PATTERN
  * (`/clubs/:id/players`), never the raw path, plus the path params that are plain record ids.
- * Token params, natural keys and any param the audit registry redacts are left out. Query strings
- * are never read. Joined to the gateway line on `requestId`.
+ * Query strings are never read. Joined to the gateway line on `requestId`.
+ *
+ * Params are ALLOWLISTED, never denylisted: only a name in LOGGED_PARAMS is written, so a new
+ * route's token or natural key stays out without anyone remembering to list it. On top of that:
+ *  - a route in UNLOGGED_PARAMS_BY_ROUTE drops the named params (`/audit/entity/:type/:id`, whose
+ *    `id` is the audited entity's id: a player natural key, which is derived from an ID number);
+ *  - any value that looks like a sha256 hex digest (64 hex chars) is dropped whatever its name,
+ *    because natural keys and content hashes take that shape;
+ *  - any param the audit registry redacts (`redactParams`) is dropped.
  *
  * Fire-and-forget: never throws. Outside Lambda (tests, dev:local, CLIs) nothing is printed unless
  * a test installed a sink.
  */
 
-/** Params never logged, whatever the route: bearer tokens and ID-derived natural keys. */
-export const UNLOGGED_PARAMS: ReadonlySet<string> = new Set(['token', 'nk']);
+/**
+ * The only path params ever logged: plain record ids and route selectors. Never `token`, `nk`,
+ * `serial` or anything else not listed here.
+ */
+export const LOGGED_PARAMS: ReadonlySet<string> = new Set([
+  'id',
+  'slug',
+  'clubId',
+  'teamId',
+  'fixtureId',
+  'specId',
+  'fileId',
+  'reqId',
+  'rid',
+  'cid',
+  'key',
+  'index',
+  'list',
+  'role',
+  'type',
+  'at',
+  'sub',
+]);
+
+/**
+ * Allowlisted params a route still leaves out, keyed by a pattern suffix. The audit entity
+ * routes take the audited record's own id, which for a player is its ID-derived natural key.
+ */
+export const UNLOGGED_PARAMS_BY_ROUTE: ReadonlyArray<{
+  suffix: string;
+  params: readonly string[];
+}> = [{ suffix: '/audit/entity/:type/:id', params: ['id'] }];
+
+/** A sha256 hex digest: the shape of a natural key or content hash. Never logged. */
+const HEX_DIGEST = /^[0-9a-f]{64}$/i;
 
 export interface RequestLogInput {
   method: string;
@@ -32,10 +72,15 @@ export interface RequestLogInput {
 
 /** The JSON line for one request. Pure. */
 export function requestLogLine(input: RequestLogInput): string {
-  const skip = new Set([...UNLOGGED_PARAMS, ...(input.redact ?? [])]);
+  const skip = new Set(input.redact ?? []);
+  if (input.pattern) {
+    for (const r of UNLOGGED_PARAMS_BY_ROUTE) {
+      if (input.pattern.endsWith(r.suffix)) r.params.forEach((p) => skip.add(p));
+    }
+  }
   const params: Record<string, string> = {};
   for (const [k, v] of Object.entries(input.params)) {
-    if (skip.has(k) || /token/i.test(k)) continue;
+    if (!LOGGED_PARAMS.has(k) || skip.has(k) || HEX_DIGEST.test(v)) continue;
     params[k] = v.slice(0, 120);
   }
   return JSON.stringify({
