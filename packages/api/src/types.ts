@@ -106,11 +106,14 @@ export interface UserProfile {
   memberships: Membership[];
   onboardingSeen: Record<string, boolean>;
   /**
-   * Bumped by every signup-approval membership write (repo.putUserIfMembershipsUnchanged), whose
-   * write is conditional on it, so two approvals for one rep cannot drop each other's club.
-   * Absent on older rows and after any other (unconditional) user write.
+   * A fresh random token stamped by EVERY whole-item write of the USER# META record (putUser,
+   * writeUserWithAdminDelta, pruneAdminMembership, putUserIfMembershipsUnchanged). The signup
+   * approval's write is conditional on the token it read, so any membership change landing in
+   * between (a revoke, another approval) makes it re-read instead of restoring stale access.
+   * A token, not a counter: two stale writers could otherwise land the same number (ABA).
+   * Absent on rows not written since this field existed.
    */
-  membershipsRev?: number;
+  membershipsRev?: string;
   /**
    * First-ever sign-in timestamp (ISO), stamped once per user lifetime by the
    * PreTokenGen trigger. Absent ⇒ the user has been invited but never signed in
@@ -282,11 +285,6 @@ export interface DirectoryClub {
 
 export interface TenantConfig {
   tenant: string;
-  /**
-   * Set by the erase-tenant CLI before it lists anything (repo.markTenantErasing): signup
-   * approvals refuse a fenced tenant. Never set by a route.
-   */
-  erasingAt?: string;
   /**
    * Sport vertical (vertical.ts) — selects terminology, leadership labels, player profile
    * and module defaults. Absent ⇒ cricket, so legacy rows need no migration. Operator-only:
