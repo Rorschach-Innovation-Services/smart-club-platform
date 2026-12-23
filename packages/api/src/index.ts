@@ -18622,7 +18622,12 @@ app.get('/admin/clubs/:id/players/export', async (c) => {
     );
   const club = await repo.getClub(ra.tenant, id);
   if (!club) throw new HttpError(404, 'club not found');
-  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  // Detection on the raw rows, then exclusion (rosterForCaller): an export of a club holding a
+  // canary is the alarm, and the canary is never in the file.
+  const players = await rosterForCaller('player-export', await repo.listPlayers(ra.tenant, id), {
+    tenant: ra.tenant,
+    actor: ra.sub,
+  });
   safeAudit(() => auditSet({ counts: { players: players.length } }));
   await notePlayersRead(c, players);
   return c.json(players.map((p) => playerResponse(p, ra.membership)));
