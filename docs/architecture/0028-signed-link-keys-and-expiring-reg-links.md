@@ -110,8 +110,25 @@ link_expired` (`reason: 'retired'`), counted as `RegLinkRetired` / `SignupLinkRe
 - **Old SPAs:** a register page loaded before the release still works for the page and the
   submit (both accept `?t=`), but its ID upload fails, because it PUTs to an `uploadUrl` the API no
   longer returns. Reloading the page loads the new bundle. The SPA and the API deploy together.
-- The document-request link's own upload (`/doc-request-link/:token/upload-url`) still uses a
-  presigned PUT; its completion already HEAD-verifies. Moving it to a POST is a follow-up.
+- The document-request link's own upload (`/doc-request-link/:token/upload-url`) now mints the
+  same presigned POST (`content-length-range` 1 byte to 5 MB plus the Content-Type), answering
+  `{ objectKey, contentType, post: { url, fields } }`; the old `uploadUrl` PUT is gone and its
+  completion still HEAD-verifies the stored object. As with the register page, a `/d/<token>` page
+  loaded before that release fails its upload until it is reloaded; the SPA and API deploy together.
+- **Doc-request uploads are staged, and the first one wins (owner decisions, Dec 2026).** The
+  presign key is `staging/<tenant>/<clubId>/player-id-<uuid>.<ext>`. `complete` accepts only that
+  shape. It HEADs the object and claims the request row for that key with a conditional write.
+  It then copies the object to the final key (`<tenant>/<clubId>/…`, pinned to the HEAD's ETag),
+  deletes the staged copy and records the final key. The final uuid is fresh for every complete,
+  so two completes of one upload never share an object. A second complete is refused with
+  `409 { code: 'DOC_REQUEST_ALREADY_COMPLETED', kind: 'completed' }` and its upload is deleted:
+  a double tap, a second device or a replay. The first document is kept. A retry of the same key
+  keeps the claim. A claim older than 2 minutes (a complete that died) can be taken over. Any
+  failure after the claim releases it. The `staging/` lifecycle rule (2 days, from the phase 4
+  branch) expires what nobody completes. **Deploy order:** this branch must carry the phase 4
+  `staging/` lifecycle rule before it deploys, so merge phase 4 → phase 6 → this branch first. A
+  `/d/` page loaded before the release posts to the old key shape. Its complete then answers 400
+  ("does not belong to this request") until the page is reloaded.
 - Three more secrets join the API and puller Lambda environments (about 250 bytes).
 
 ## Owner steps

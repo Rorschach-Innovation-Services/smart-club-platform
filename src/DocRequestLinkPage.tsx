@@ -18,7 +18,7 @@ import {
   completeLinkedDocRequest,
   getDocRequestUploadUrl,
   getLinkedDocRequest,
-  uploadToPresigned,
+  uploadPresignedPost,
 } from './api';
 import { applyTheme } from './config';
 import { resolveDocMime, docMimeAllowed } from './data';
@@ -68,7 +68,7 @@ function Uploader({
     setBusy(true);
     try {
       const signed = await getDocRequestUploadUrl(token, mime);
-      await uploadToPresigned(signed.uploadUrl, file, signed.contentType);
+      await uploadPresignedPost(signed.post, file);
       await completeLinkedDocRequest(token, signed.objectKey);
       onDone();
     } catch (err) {

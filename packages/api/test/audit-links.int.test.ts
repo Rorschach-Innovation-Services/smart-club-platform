@@ -871,13 +871,14 @@ describe('document request links', () => {
 
     // A real (local-sink) upload, then completion through the public link.
     const name = `player-id-${randomUUID()}.pdf`;
-    await mkdir(path.join(UPLOADS, T, 'umzinto'), { recursive: true });
-    await writeFile(path.join(UPLOADS, T, 'umzinto', name), '%PDF-1.4 test');
+    // Public link uploads are staged; complete copies them to the final key.
+    await mkdir(path.join(UPLOADS, 'staging', T, 'umzinto'), { recursive: true });
+    await writeFile(path.join(UPLOADS, 'staging', T, 'umzinto', name), '%PDF-1.4 test');
     const done = await oneEntry(() =>
       app.request(`/doc-request-link/${token}/complete`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ objectKey: `local/${T}/umzinto/${name}` }),
+        body: JSON.stringify({ objectKey: `local/staging/${T}/umzinto/${name}` }),
       }),
     );
     assert.equal(done.entry.action, 'doc-request.complete');

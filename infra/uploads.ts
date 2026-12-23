@@ -8,12 +8,13 @@
  *  - GET: the SPA `fetch(presignedUrl)`s the bytes for inline Word/Excel rendering
  *    (SheetJS / docx-preview parse in-browser). iframe/img embeds (PDFs, ID photos) are not
  *    cross-origin XHR, so they need no CORS.
- *  - PUT: the presigned-PUT uploads (uploadToPresigned in src/api.ts): club-portal
- *    compliance docs, the console ID document, operator doc/roster intake and the
- *    document-request link. Each sets an explicit content-type, so the browser always sends a
- *    CORS preflight.
- *  - POST: the size-bound presigned POST on the public registration link's ID document
- *    (POST /register/:clubId/id-doc/upload-url, sent by uploadPresignedPost in src/api.ts).
+ *  - PUT: the signed-in presigned-PUT uploads (uploadToPresigned in src/api.ts): club-portal
+ *    compliance docs, the console ID document and operator doc/roster intake. Each sets an
+ *    explicit content-type, so the browser always sends a CORS preflight.
+ *  - POST: the size-bound presigned POSTs on the two public links, both sent by
+ *    uploadPresignedPost in src/api.ts: the registration ID document
+ *    (POST /register/:clubId/id-doc/upload-url) and the document-request upload
+ *    (POST /doc-request-link/:token/upload-url, src/DocRequestLinkPage.tsx).
  *    A multipart form POST is a "simple" request with no preflight, so without POST here S3
  *    stores the object and only the missing Allow-Origin makes `fetch` reject.
  *
