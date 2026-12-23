@@ -18,3 +18,5 @@ be0122eefcea9588ba9a2326efe70ac02c81067b:packages/api/src/lions-fixture-map.ts:g
 8dd3249c56d14caa1b9a1464b793935b586e1bc3:packages/api/test/medicoach-player-sync.int.test.ts:generic-api-key:959
 3e3c671ff34a1e48c50d34463eabe8b745849177:packages/api/test/medicoach-player-sync.int.test.ts:generic-api-key:1236
 f2935213413b197495a4fa04fc617d2df11251a7:packages/api/test/sync-ref-v2.test.ts:generic-api-key:46
+# Reviewed 2026-12-23: the same test-only sync-ref pepper ('pepper-secret…') in the #53 Phase B suite, not a secret.
+8e6ae767967861b357753a1fd142ecef21f7a45e:packages/api/test/medicoach-player-sync.int.test.ts:generic-api-key:1796
