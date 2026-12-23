@@ -71,6 +71,7 @@ import {
   signupSubPk,
   certKey,
   tenantConfigKey,
+  tenantErasingKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -607,6 +608,10 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
       throw err;
     }
   }
+  // A fence left by an erasure that died after deleting the old CONFIG row would otherwise
+  // refuse this new tenant's approvals for good. The create won, so the old CONFIG row is
+  // gone: any erasure of this slug is already past its fence and drain.
+  await clearTenantErasing(config.tenant);
   invalidatePlayerSyncFlag(config.tenant);
   clearPublicAddressCache();
 }
@@ -622,39 +627,48 @@ function cancellationCodes(err: unknown): Array<string | undefined> | null {
 }
 
 /**
- * Fence a tenant for erasure: stamp `erasingAt` on its CONFIG row (an update, so nothing else
- * on the row moves). Signup approval refuses a fenced or missing tenant (see
+ * Fence a tenant for erasure: put its fence item (keys.tenantErasingKey, a separate item, so
+ * no config save can overwrite it). Signup approval refuses a fenced or missing tenant (see
  * tenantAcceptsApprovals); the erase-tenant CLI then waits out every request already past that
- * check before it lists anything. The row goes with eraseTenantData.
+ * check before it lists anything. Idempotent, so a re-run after a failed erasure fences again.
+ * eraseTenantData deletes it as its LAST step; a failed run leaves it up (the tenant is half
+ * erased, so approvals stay refused until a re-run finishes).
  */
 export async function markTenantErasing(tenant: string, at: string): Promise<void> {
-  await swallowCcf(() =>
-    ddb.send(
-      new UpdateCommand({
-        TableName: TABLE,
-        Key: tenantConfigKey(tenant),
-        UpdateExpression: 'SET erasingAt = :at',
-        ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: { ':at': at },
-      }),
-    ),
+  await ddb.send(
+    new PutCommand({ TableName: TABLE, Item: { ...tenantErasingKey(tenant), tenant, at } }),
   );
 }
 
+/** Lift the erasure fence (eraseTenantData's last step; createTenantConfig clears a stale one). */
+export async function clearTenantErasing(tenant: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: tenantErasingKey(tenant) }));
+}
+
 /**
- * Whether a tenant may still take a signup approval: its CONFIG row exists (strongly
- * consistent read) and carries no erasure fence (markTenantErasing).
+ * Whether a tenant may still take a signup approval: its CONFIG row exists and it has no
+ * erasure fence (markTenantErasing). Both reads are strongly consistent.
  */
 export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
-  const res = await ddb.send(
-    new GetCommand({
-      TableName: TABLE,
-      Key: tenantConfigKey(tenant),
-      ConsistentRead: true,
-      ProjectionExpression: 'pk, erasingAt',
-    }),
-  );
-  return !!res.Item && !res.Item.erasingAt;
+  const [config, fence] = await Promise.all([
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantErasingKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+  ]);
+  return !!config.Item && !fence.Item;
 }
 
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
@@ -11576,14 +11590,23 @@ export async function listOperators(): Promise<Array<{ sub: string; email: strin
  * `memberships`, adds markers for new ones.
  */
 export async function putUser(user: UserProfile): Promise<void> {
+  const next = withFreshMembershipsRev(user);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
       // META item carries memberships; no gsi1 (markers do the indexing).
-      Item: { ...userKey(user.sub), ...user },
+      Item: { ...userKey(user.sub), ...next },
     }),
   );
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
+}
+
+/**
+ * The profile with a NEW membershipsRev. Every whole-item META write goes through this, so
+ * putUserIfMembershipsUnchanged notices any write since its read (types.UserProfile).
+ */
+function withFreshMembershipsRev(user: UserProfile): UserProfile {
+  return { ...user, membershipsRev: randomUUID() };
 }
 
 /**
@@ -11796,16 +11819,17 @@ export async function decrementAdminCount(tenant: string): Promise<void> {
 /**
  * Write a user's META item only if nobody has written its memberships since the caller read
  * `prev` (null = there was no USER# record), then reconcile the markers. The guard is
- * `membershipsRev`, bumped on every write made here. False when another write got there
- * first: the caller re-reads (strongly) and tries again. Used by the signup approval, so two
- * approvals for one rep never drop each other's club.
+ * `membershipsRev`, which every whole-item META write replaces with a fresh token
+ * (withFreshMembershipsRev). False when another write got there first, or the profile was
+ * deleted: the caller re-reads (strongly) and tries again. Used by the signup approval, so a
+ * revoke or another approval landing in between is never overwritten.
  */
 export async function putUserIfMembershipsUnchanged(
   user: UserProfile,
   prev: UserProfile | null,
 ): Promise<boolean> {
   const rev = prev?.membershipsRev;
-  const next: UserProfile = { ...user, membershipsRev: (rev ?? 0) + 1 };
+  const next = withFreshMembershipsRev(user);
   try {
     await ddb.send(
       new PutCommand({
@@ -11880,6 +11904,7 @@ export async function writeUserWithAdminDelta(
     return;
   }
 
+  const next = withFreshMembershipsRev(user);
   try {
     await ddb.send(
       new TransactWriteCommand({
@@ -11887,7 +11912,7 @@ export async function writeUserWithAdminDelta(
           {
             Put: {
               TableName: TABLE,
-              Item: { ...userKey(user.sub), ...user },
+              Item: { ...userKey(user.sub), ...next },
             },
           },
           {
@@ -11909,7 +11934,7 @@ export async function writeUserWithAdminDelta(
     }
     throw err;
   }
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -11964,15 +11989,16 @@ export async function pruneAdminMembership(user: UserProfile, tenant: string): P
     await putUser(user);
     return;
   }
+  const next = withFreshMembershipsRev(user);
   await ddb.send(
     new TransactWriteCommand({
       TransactItems: [
-        { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...user } } },
+        { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...next } } },
         { Update: { TableName: TABLE, Key: tenantConfigKey(tenant), ...decrement } },
       ],
     }),
   );
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -12333,6 +12359,8 @@ export async function eraseTenantData(tenant: string): Promise<number> {
   await deleteUploadObjects(e.objectKeys);
   await deleteUploadPrefixes(e.prefixes);
   clearPublicAddressCache();
+  // Last: only a finished erasure lifts the fence, so a slug can be created again.
+  await clearTenantErasing(tenant);
   return e.keys.length;
 }
 

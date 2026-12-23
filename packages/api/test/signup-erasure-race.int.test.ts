@@ -546,9 +546,10 @@ const decide = (tenant: string, clubId: string, action: 'approve' | 'reject') =>
     headers: { 'x-tenant': tenant, 'x-dev-auth': devAuth(`admin@${tenant}.test`, tenant) },
   });
 
-/** The approve route's strongly consistent erasure-fence read of the tenant CONFIG row. */
+/** The approve route's strongly consistent read of the tenant's erasure fence item. */
 const isFenceRead = (req: Record<string, unknown>) =>
-  req.ConsistentRead === true && String(req.ProjectionExpression ?? '').includes('erasingAt');
+  req.ConsistentRead === true &&
+  String((req.Key as { pk?: { S?: string } } | undefined)?.pk?.S ?? '').endsWith('#ERASING');
 
 describe('signup decisions under races', () => {
   test('a stale approve never lands on a submission filed after a reject', async () => {
@@ -745,5 +746,112 @@ describe('signup decisions under races', () => {
       [B],
     );
     assert.equal((await repo.getPendingSignup(B, 'b-cc'))?.status, 'pending');
+  });
+});
+
+describe('the erasure fence and membership writes under stale saves', () => {
+  test('a whole-row config save from a stale read leaves the fence up', async () => {
+    const T = 'fence-stale-save';
+    await makeTenant(T);
+    const stale = await repo.getTenantConfig(T);
+    await repo.markTenantErasing(T, new Date().toISOString());
+    await repo.putTenantConfig({ ...stale!, submissionDeadline: '2027-01-31' });
+    assert.equal(await repo.tenantAcceptsApprovals(T), false);
+  });
+
+  test('a tenant-admin config PUT can neither lift nor raise the fence', async () => {
+    const T = 'fence-config-put';
+    await makeTenant(T);
+    const put = (body: unknown) =>
+      app.request('/tenant/config', {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          'x-tenant': T,
+          'x-dev-auth': devAuth(`admin@${T}.test`, T),
+        },
+        body: JSON.stringify(body),
+      });
+    const raised = await put({ erasingAt: new Date().toISOString() });
+    assert.equal(raised.status, 200, await raised.clone().text());
+    assert.equal(await repo.tenantAcceptsApprovals(T), true, 'a PUT cannot fence');
+    await repo.markTenantErasing(T, new Date().toISOString());
+    const lifted = await put({ erasingAt: null, submissionDeadline: '2027-01-31' });
+    assert.equal(lifted.status, 200, await lifted.clone().text());
+    assert.equal(await repo.tenantAcceptsApprovals(T), false, 'a PUT cannot lift the fence');
+  });
+
+  test('a failed erasure keeps the fence; a re-run finishes and lets the slug be created again', async () => {
+    const T = 'fence-rerun';
+    await makeTenant(T);
+    await repo.putUser({
+      sub: 'rerun-admin',
+      email: 'admin@rerun.test',
+      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    });
+    await assert.rejects(
+      erasure.runTenantErasure(
+        T,
+        async () => {
+          throw new Error('cognito down');
+        },
+        { drain: noDrain },
+      ),
+    );
+    assert.equal(await repo.tenantAcceptsApprovals(T), false, 'half-erased: still fenced');
+    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
+    assert.equal(await repo.getTenantConfig(T), null);
+    await repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+    assert.equal(await repo.tenantAcceptsApprovals(T), true, 'the new tenant takes approvals');
+  });
+
+  test('a fence left behind after the CONFIG row went is cleared by creating the slug again', async () => {
+    const T = 'fence-orphan';
+    await repo.markTenantErasing(T, new Date().toISOString());
+    assert.equal(await repo.tenantAcceptsApprovals(T), false);
+    await repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+    assert.equal(await repo.tenantAcceptsApprovals(T), true);
+  });
+
+  test('a revoke between the approval read and write stays revoked', async () => {
+    const T = 'revoke-race';
+    const O = 'revoke-race-other';
+    await makeTenant(T);
+    const email = 'revoked@race.test';
+    const sub = subFor(email);
+    await repo.putUser({
+      sub,
+      email,
+      memberships: [{ tenantId: O, role: 'rep', clubIds: ['old-cc'] }],
+      onboardingSeen: {},
+    });
+    await pendingSignup(T, 'new-cc', email);
+    // The approval read the profile with tenant O; tenant O removes the rep before it writes.
+    armed = {
+      pkPrefix: `USER#${sub}`,
+      step: async () => {
+        const now = await repo.getUser(sub, { consistent: true });
+        await repo.putUser({ ...now!, memberships: [] });
+      },
+    };
+    const res = await decide(T, 'new-cc', 'approve');
+    assert.equal(armed, null, 'the interleaving ran');
+    assert.equal(res.status, 200, await res.clone().text());
+    const after = await repo.getUser(sub, { consistent: true });
+    assert.deepEqual(
+      after?.memberships.map((m) => m.tenantId),
+      [T],
+      'the revoked tenant O membership is not restored',
+    );
+  });
+
+  test('every whole-item user write stamps a new membershipsRev', async () => {
+    const sub = 'rev-stamp';
+    await repo.putUser({ sub, email: 'rev@stamp.test', memberships: [], onboardingSeen: {} });
+    const a = (await repo.getUser(sub, { consistent: true }))?.membershipsRev;
+    await repo.putUser({ sub, email: 'rev@stamp.test', memberships: [], onboardingSeen: {} });
+    const b = (await repo.getUser(sub, { consistent: true }))?.membershipsRev;
+    assert.ok(a && b && a !== b);
   });
 });
