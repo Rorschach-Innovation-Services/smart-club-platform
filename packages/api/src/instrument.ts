@@ -41,25 +41,38 @@ export function scrubEvent<T extends Record<string, unknown>>(event: T): T {
   return scrubbed === json ? event : (JSON.parse(scrubbed) as T);
 }
 
+/**
+ * What leaves for Sentry (EU region, a cross-border processor: POPIA s72). `sendDefaultPii: false`
+ * does not strip a user set with `Sentry.setUser`, so the API sets none (auth.ts tags only the
+ * tenant and role) and this drops any `user` an event still carries, the dev identity header, and
+ * every link token. Exported for tests.
+ */
+export function minimiseApiEvent<T extends { user?: unknown; request?: { headers?: unknown } }>(
+  event: T,
+): T {
+  const headers = event.request?.headers as Record<string, unknown> | undefined;
+  if (headers) {
+    delete headers['x-dev-auth'];
+    delete headers['X-Dev-Auth'];
+  }
+  delete event.user;
+  return scrubEvent(event as unknown as Record<string, unknown>) as unknown as T;
+}
+
 if (process.env.SENTRY_DSN && process.env.STAGE !== 'local') {
   Sentry.init({
     dsn: process.env.SENTRY_DSN,
     environment: process.env.STAGE ?? 'unknown',
     release: process.env.SENTRY_RELEASE,
-    // POPIA data minimisation: no IP addresses, cookies or user identity on events. Errors
-    // still carry the stack, request method/URL (token-scrubbed below) and tags.
+    // POPIA data minimisation: no IP addresses, cookies or user identity on events (no user id
+    // either: see minimiseApiEvent). Errors still carry the stack, request method/URL
+    // (token-scrubbed) and the tenant and role tags.
     sendDefaultPii: false,
     tracesSampleRate: 0, // errors only — no transactions
-    // Belt and braces: Sentry redacts the Authorization header but NOT custom ones. Drop the
-    // dev identity header so base64-encoded identity never lands in the EU store. Request
-    // bodies are not captured by default — keep it that way (don't add body capture).
+    // Sentry redacts the Authorization header but NOT custom ones: minimiseApiEvent drops the
+    // dev identity header too. Request bodies are not captured by default — keep it that way.
     beforeSend(event) {
-      const headers = event.request?.headers;
-      if (headers) {
-        delete headers['x-dev-auth'];
-        delete headers['X-Dev-Auth'];
-      }
-      return scrubEvent(event as unknown as Record<string, unknown>) as unknown as typeof event;
+      return minimiseApiEvent(event);
     },
     // Breadcrumbs (outgoing/incoming HTTP) carry URLs — scrub the report token there too.
     beforeBreadcrumb(crumb) {

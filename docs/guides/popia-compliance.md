@@ -8,15 +8,16 @@ compliance. It is engineering guidance, not legal advice; confirm specifics with
 ## Data residency
 
 All persistent data lives in a single DynamoDB table in **af-south-1 (Cape Town)**, and all
-compute (Lambda) and storage (S3) run in the same region. Data does not leave South Africa.
-CloudFront (static assets) is the only global component and
-holds no personal information. Residency was the reason AWS af-south-1 was chosen — see
+compute (Lambda) and storage (S3) run in the same region. Stored data does not leave South
+Africa. CloudFront (static assets) is the only global component and holds no personal
+information. Two outbound flows are documented exceptions below: outbound messaging (SES
+eu-west-1 and WhatsApp) and error reports to Sentry (EU region). Residency was the reason AWS af-south-1 was chosen — see
 [ADR 0001](../architecture/0001-aws-native-dynamodb.md).
 
 ### Cross-border transfer (outbound messaging)
 
-One flow is a **deliberate, documented exception** to the residency rule: the **staff
-invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
+One flow is a **deliberate, documented exception** to the residency rule (error reports to
+Sentry are the other, see below): the **staff invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
 `/admin/users/:sub/resend` with `channels`, `packages/api/src/notify/`), the invitee's
 **email (and cell, for WhatsApp)** is transmitted to:
 
@@ -111,8 +112,11 @@ Controls:
 
 - **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
   Sentry attaches no IP address, cookies or user identity to events. That setting does not
-  remove a user an app sets itself, so the SPA sets none (only the union and role tags) and its
-  `beforeSend` drops any `user` an event carries (`minimiseEvent` in `src/sentry.ts`).
+  remove a user an app sets itself, so neither app sets one: the SPA and the API send only tags
+  (the union and the role), never a user id or email, and both `beforeSend` hooks drop any
+  `user` an event carries (`minimiseEvent` in `src/sentry.ts`, `minimiseApiEvent` in
+  `packages/api/src/instrument.ts`). A canary alarm's Sentry event names the place and the
+  tenant only; who touched it is in the CloudWatch log, in the region.
 - **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
   in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
   the dev identity header is dropped. Request bodies are never captured.
