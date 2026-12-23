@@ -436,6 +436,15 @@ Medicoach rules:
   `erased` (the tombstone), and Medicoach finishes the rename itself from a pending marker on the
   player (an Administrator resume). An erase whose ref is already gone is `erased` (idempotent
   no-op), never a matcher run.
+- An upsert never places, re-adds, links or binds a person Medicoach holds as ERASED (Smart Club
+  erased, soft-deleted with no merge survivor, or an owed name-erasure scrub; added 2026-12-22):
+  a ref mapped to such a player, or whose merge survivor is one, answers `erased` with a message
+  and writes nothing (no details, teams, rosters or stamp); a `resolution.link` to one answers
+  `needs-review` (choose create instead), but only once the player is confirmed in this tenant's
+  clubs: another tenant's player gets the usual not-in-tenant answer, erased or not; the matcher
+  never offers or links one. No shape change:
+  `erased` is already a success outcome. A genuine re-registration after an erase still clears the
+  tombstone and creates a NEW player.
 - `stale`, `unchanged`, `removed`, `erased` are success outcomes for the caller (drop from outbox);
   `needs-review` drops to the caller's review queue; `unmapped-team` parks; `error` = retry later.
 - A `changedAt` more than 5 minutes ahead of medicoach's clock is refused with `error`.
