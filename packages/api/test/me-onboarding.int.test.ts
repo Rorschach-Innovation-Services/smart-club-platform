@@ -134,7 +134,9 @@ describe('PATCH /me', () => {
       { onboardingSeen: null },
       { onboardingSeen: { a: 'true' } },
       { onboardingSeen: { ['k'.repeat(201)]: true } },
-      { onboardingSeen: Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`k${i}`, true])) },
+      {
+        onboardingSeen: Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`k${i}`, true])),
+      },
     ];
     for (const body of bad) {
       const res = await json<{ code: string }>(call('PATCH', '/me', auth, body), 400);

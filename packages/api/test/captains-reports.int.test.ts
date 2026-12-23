@@ -18,7 +18,13 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CaptainsReport, Series, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import {
+  dynaliteEnv,
+  freePort,
+  startDynalite,
+  stopDynalite,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubCaptainsReports';
@@ -1240,7 +1246,7 @@ describe('erasure', () => {
     page = liveResultPage('live');
     await runPull();
     await repo.nextCaptainsReportRef('dolphins', '2026');
-    await repo.eraseTenantData('dolphins');
+    await withLocalUploads(() => repo.eraseTenantData('dolphins'));
     const { DynamoDBClient, ScanCommand } = await import('@aws-sdk/client-dynamodb');
     const c = new DynamoDBClient({
       endpoint: process.env.DYNAMO_ENDPOINT,

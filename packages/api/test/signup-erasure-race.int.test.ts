@@ -12,6 +12,9 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { Server } from 'node:http';
 import type { TenantConfig } from '../src/types.js';
 
@@ -26,6 +29,9 @@ process.env.STAGE = 'local';
 process.env.USER_POOL_ID = 'test-pool';
 process.env.AWS_REGION ??= 'localhost';
 process.env.UPLOADS_BUCKET = 'test-uploads';
+// Erasure deletes uploads strictly (a failure stops it), so give it a real store: the
+// dev:local on-disk twin, in a throwaway dir.
+process.env.LOCAL_UPLOADS_DIR = mkdtempSync(path.join(os.tmpdir(), 'sc-erasure-race-'));
 process.env.AWS_ACCESS_KEY_ID ??= 'test';
 process.env.AWS_SECRET_ACCESS_KEY ??= 'test';
 process.env.AWS_MAX_ATTEMPTS = '1';
@@ -58,7 +64,7 @@ let armed: {
 let failGet: {
   pkPrefix: string;
   skip: number;
-  op?: 'GetItem' | 'PutItem' | 'UpdateItem' | 'DeleteItem';
+  op?: 'GetItem' | 'PutItem' | 'UpdateItem' | 'DeleteItem' | 'BatchWriteItem';
 } | null = null;
 
 function startProxy(): Promise<Server> {
@@ -74,8 +80,14 @@ function startProxy(): Promise<Server> {
           const parsed = JSON.parse(body.toString()) as {
             Item?: { pk?: { S?: string } };
             Key?: { pk?: { S?: string } };
+            RequestItems?: Record<
+              string,
+              Array<{ DeleteRequest?: { Key?: { pk?: { S?: string } } } }>
+            >;
           };
-          return (parsed.Item ?? parsed.Key)?.pk?.S;
+          // A BatchWriteItem: the first delete's pk (the erasure's tiers are one batch each here).
+          const batch = parsed.RequestItems && Object.values(parsed.RequestItems)[0]?.[0];
+          return (parsed.Item ?? parsed.Key ?? batch?.DeleteRequest?.Key)?.pk?.S;
         };
         if (failGet && op === (failGet.op ?? 'GetItem') && pk()?.startsWith(failGet.pkPrefix)) {
           if (failGet.skip > 0) failGet.skip -= 1;
@@ -892,5 +904,210 @@ describe('the erasure fence and membership writes under stale saves', () => {
     await repo.putUser({ sub, email: 'rev@stamp.test', memberships: [], onboardingSeen: {} });
     const b = (await repo.getUser(sub, { consistent: true }))?.membershipsRev;
     assert.ok(a && b && a !== b);
+  });
+});
+
+describe('a resumable erasure, and grants while it runs', () => {
+  const recreate = (T: string) =>
+    repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+  const uploadsDir = () => process.env.LOCAL_UPLOADS_DIR!;
+
+  /** A tenant with a row in every delete tier and an ID document on disk. */
+  async function seedErasable(T: string) {
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'kill-cc', name: 'Kill CC' } as never);
+    const objectKey = `local/${T}/kill-cc/id.pdf`;
+    mkdirSync(path.join(uploadsDir(), T, 'kill-cc'), { recursive: true });
+    writeFileSync(path.join(uploadsDir(), objectKey.slice('local/'.length)), 'id');
+    await repo.createPlayer(T, {
+      naturalKey: 'nk-kill',
+      clubId: 'kill-cc',
+      firstName: 'Kill',
+      lastName: 'Player',
+      dob: '1994-02-02',
+      isMinor: false,
+      status: 'active',
+      consentAt: '2026-05-01T00:00:00.000Z',
+      createdAt: '2026-05-01T00:00:00.000Z',
+      idDocMeta: { objectKey, size: 2, uploadedAt: '2026-05-01T00:00:00.000Z' },
+    } as never);
+    // A pending signup: its per-login pointer is the leaf tier, the row a child.
+    await pendingSignup(T, 'signup-cc', `rep@${T}.test`);
+    return path.join(uploadsDir(), objectKey.slice('local/'.length));
+  }
+
+  async function assertGone(T: string, file: string) {
+    const left = await repo.tenantErasureLeftovers(T);
+    assert.deepEqual(left, { items: 0, userMarkers: 0, objects: 0, root: false });
+    assert.equal(existsSync(file), false, 'the ID document is gone');
+    assert.deepEqual(await repo.listSignupPointers(subFor(`rep@${T}.test`)), []);
+  }
+
+  const stages: Array<{ name: string; kill: (T: string, file: string) => () => void }> = [
+    {
+      name: 'the upload deletes',
+      kill: (_T, file) => {
+        chmodSync(path.dirname(file), 0o500); // the delete of the file now fails
+        return () => chmodSync(path.dirname(file), 0o700);
+      },
+    },
+    ...[1, 2, 3, 4].map((tier) => ({
+      name: `delete tier ${tier} (${['pointers', 'child rows', 'clubs', 'CONFIG'][tier - 1]})`,
+      kill: () => {
+        failGet = { op: 'BatchWriteItem' as const, pkPrefix: '', skip: tier - 1 };
+        return () => {
+          assert.equal(failGet, null, 'the tier delete was failed');
+        };
+      },
+    })),
+    {
+      name: 'the fence lift',
+      kill: (T: string) => {
+        failGet = { op: 'DeleteItem' as const, pkPrefix: `TENANT#${T}#ERASING`, skip: 0 };
+        return () => assert.equal(failGet, null, 'the fence delete was failed');
+      },
+    },
+  ];
+
+  for (const [i, stage] of stages.entries()) {
+    test(`killed at ${stage.name}: a re-run finishes, and only then is the fence lifted`, async () => {
+      const T = `kill-stage-${i}`;
+      const file = await seedErasable(T);
+      const undo = stage.kill(T, file);
+      await assert.rejects(
+        erasure.runTenantErasure(T, async () => {}, { drain: noDrain, pause: noDrain }),
+      );
+      undo();
+      assert.equal(await repo.tenantAcceptsApprovals(T), false, 'still fenced');
+      // "exists" while CONFIG is still stored, TenantErasureUnfinishedError once it is gone.
+      await assert.rejects(recreate(T), /already exists|has not finished/, 'the slug is not free');
+
+      await erasure.runTenantErasure(T, async () => {}, { drain: noDrain, pause: noDrain });
+      await assertGone(T, file);
+      await recreate(T);
+      assert.equal(await repo.tenantAcceptsApprovals(T), true, 'fence lifted, slug free');
+      assert.deepEqual(await repo.listClubs(T), [], 'the new tenant inherits no rows');
+    });
+  }
+
+  test('a grant after the fence is refused; a removal still lands', async () => {
+    const T = 'grant-refused';
+    await makeTenant(T);
+    const sub = 'grant-refused-user';
+    await repo.putUser({
+      sub,
+      email: 'g@refused.test',
+      memberships: [{ tenantId: T, role: 'rep', clubIds: ['a-cc', 'b-cc'] }],
+      onboardingSeen: {},
+    });
+    await repo.markTenantErasing(T, new Date().toISOString());
+    const now = (await repo.getUser(sub, { consistent: true }))!;
+    for (const grant of [
+      { ...now, memberships: [{ tenantId: T, role: 'admin' as const, clubIds: [] }] },
+      { ...now, memberships: [{ tenantId: T, role: 'rep' as const, clubIds: ['a-cc', 'c-cc'] }] },
+    ])
+      await assert.rejects(repo.putUser(grant), repo.TenantErasureUnfinishedError);
+    await assert.rejects(
+      repo.writeUserWithAdminDelta(
+        { ...now, memberships: [{ tenantId: T, role: 'admin', clubIds: [] }] },
+        T,
+        1,
+      ),
+      repo.TenantErasureUnfinishedError,
+    );
+    // Narrowing and removing are not grants.
+    await repo.putUser({ ...now, memberships: [{ tenantId: T, role: 'rep', clubIds: ['a-cc'] }] });
+    await repo.putUser({ ...now, memberships: [] });
+    assert.deepEqual((await repo.getUser(sub, { consistent: true }))?.memberships, []);
+  });
+
+  test('a grant that passed its fence check before the fence, and landed after, is stripped', async () => {
+    const T = 'grant-stripped';
+    await makeTenant(T);
+    await repo.putUser({
+      sub: 'stripped-admin',
+      email: 'admin@stripped.test',
+      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    });
+    const sub = 'late-grantee';
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let held!: () => void;
+    const isHeld = new Promise<void>((r) => (held = r));
+    // The grant's META write waits at the proxy, after its fence check passed.
+    armed = {
+      pkPrefix: `USER#${sub}`,
+      step: async () => {
+        held();
+        await gate;
+      },
+    };
+    const grant = repo.putUser({
+      sub,
+      email: 'late@stripped.test',
+      memberships: [
+        { tenantId: T, role: 'rep', clubIds: ['x-cc'] },
+        { tenantId: 'elsewhere', role: 'rep', clubIds: ['y-cc'] },
+      ],
+      onboardingSeen: {},
+    });
+    await isHeld;
+    // The erasure fences, runs its member step (the admin is erased; then the grant lands),
+    // and its re-listing must strip the late membership before it lifts the fence.
+    await erasure.runTenantErasure(
+      T,
+      async () => {
+        release();
+        await grant;
+      },
+      { drain: noDrain, pause: noDrain },
+    );
+    const after = await repo.getUser(sub, { consistent: true });
+    assert.deepEqual(
+      after?.memberships.map((m) => m.tenantId),
+      ['elsewhere'],
+      'the late membership in the erased tenant is stripped, the other kept',
+    );
+    assert.equal(await repo.userTenantMarkerStored(sub, T), false);
+    assert.equal(await repo.tenantAcceptsApprovals(T), false, 'no CONFIG: gone');
+    await recreate(T);
+    assert.equal(await repo.tenantAcceptsApprovals(T), true, 'and the fence was lifted');
+  });
+
+  test('adminCount writes never re-create a CONFIG row; removals still land', async () => {
+    const T = 'admin-count-gone';
+    const sub = 'admin-count-user';
+    await repo.putUser({
+      sub,
+      email: 'ac@gone.test',
+      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
+      onboardingSeen: {},
+    });
+    const profile = (await repo.getUser(sub, { consistent: true }))!;
+    // No CONFIG row and no fence: a promotion is refused, nothing is created.
+    await assert.rejects(
+      repo.writeUserWithAdminDelta(
+        {
+          ...profile,
+          memberships: [{ tenantId: 'other-t', role: 'rep', clubIds: [] }, ...profile.memberships],
+        },
+        'other-t',
+        1,
+      ),
+    );
+    assert.equal(await repo.getTenantConfig('other-t'), null);
+    // A demotion, a prune, a recount and an offboard decrement all land without a CONFIG row.
+    await repo.writeUserWithAdminDelta(
+      { ...profile, memberships: [{ tenantId: T, role: 'rep', clubIds: [] }] },
+      T,
+      -1,
+    );
+    assert.equal((await repo.getUser(sub, { consistent: true }))?.memberships[0].role, 'rep');
+    await repo.pruneAdminMembership({ ...profile, memberships: [] }, T);
+    assert.deepEqual((await repo.getUser(sub, { consistent: true }))?.memberships, []);
+    await repo.recountAdmins(T);
+    await repo.decrementAdminCount(T);
+    assert.equal(await repo.getTenantConfig(T), null, 'no CONFIG row was created');
   });
 });

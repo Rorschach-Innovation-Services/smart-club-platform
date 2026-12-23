@@ -75,7 +75,7 @@ export async function planMemberErasure(
   const loginProven = opts.loginProven ?? assumeProven;
   const out: MemberErasure[] = [];
   for (const u of await repo.listTenantUsers(tenant)) {
-    const profile = await repo.getUser(u.sub);
+    const profile = await repo.getUser(u.sub, { consistent: true });
     const remaining = (profile?.memberships ?? []).filter((m) => m.tenantId !== tenant);
     // A last membership normally takes the login with it, unless the person has a club signup
     // waiting in another tenant (the same rule cleanupSignupLogin applies to signup reps).
@@ -153,31 +153,89 @@ export async function eraseMembers(
 export const ERASURE_FENCE_DRAIN_MS = 35_000;
 
 /**
- * The real run (`--confirm`), in order: revoke the club / official signup links, fence the
- * tenant (repo.markTenantErasing: approvals now refuse it) and wait
- * {@link ERASURE_FENCE_DRAIN_MS} for approvals already in flight, then the member step (planMemberErasure, then eraseMembers with `deleteLogin` removing each departing
- * member's Cognito account), then repo.eraseTenantData. Revoking first matters: the member step
- * makes one Cognito call per member, and a club signup landing in that window would create a
- * USER# record and Cognito account that eraseTenantData (which only drops this tenant's
- * markers) leaves behind. Returns what the CLI prints. `--dry-run` never calls this.
+ * The re-check after the deletes: how many times the run re-lists the tenant (with a pause
+ * between, so the gsi1 listings catch up) before it gives up and leaves the fence up.
+ */
+export const ERASURE_VERIFY_ATTEMPTS = 5;
+export const ERASURE_VERIFY_PAUSE_MS = 2_000;
+
+/**
+ * Thrown when the re-listing still finds rows, objects or members after every attempt. The
+ * fence stays up (approvals, grants and creates stay refused), so re-running erase-tenant is
+ * safe and is the fix. PII-free: counts only.
+ */
+export class TenantErasureIncompleteError extends Error {
+  constructor(
+    public tenant: string,
+    public left: repo.TenantErasureLeftovers,
+  ) {
+    super(
+      `erasure of "${tenant}" is not complete (${left.items} item(s), ${left.userMarkers} member(s), ${left.objects} object(s)${left.root ? ', config' : ''} still found): the fence stays up; re-run erase-tenant`,
+    );
+    this.name = 'TenantErasureIncompleteError';
+  }
+}
+
+/**
+ * The real run (`--confirm`), in order:
+ *  1. fence the tenant (repo.markTenantErasing): from now on no approval, membership grant,
+ *     signup link or CONFIG write lands in it (removals still do);
+ *  2. wait {@link ERASURE_FENCE_DRAIN_MS} for requests that passed a fence check just before;
+ *  3. revoke the club / official signup links;
+ *  4. the member step (planMemberErasure, then eraseMembers, `deleteLogin` removing each
+ *     departing member's Cognito account);
+ *  5. repo.eraseTenantData, in its resumable order;
+ *  6. re-list until nothing is left: each pass re-runs the member step (stripping any
+ *     membership granted in the race) and, if rows or objects remain, eraseTenantData again;
+ *  7. only then lift the fence. Anything left after every pass throws
+ *     {@link TenantErasureIncompleteError} with the fence still up.
+ * Every step is idempotent and a re-run starts again at 1, so a run killed anywhere is
+ * finished by running it again. Returns what the CLI prints. `--dry-run` never calls this.
  */
 export async function runTenantErasure(
   tenant: string,
   deleteLogin: (m: MemberErasure) => Promise<void>,
   opts: {
     loginProven?: LoginProvenCheck;
-    /** Waits out in-flight approvals after the fence; tests pass a no-op. */
+    /** Waits out in-flight requests after the fence; tests pass a no-op. */
     drain?: () => Promise<void>;
+    /** The pause between re-listings; tests pass a no-op. */
+    pause?: () => Promise<void>;
   } = {},
 ): Promise<{ deleted: number; members: MemberErasure[] }> {
-  await repo.revokeSignupLinks(tenant);
+  const wait = (ms: number) => () => new Promise<void>((r) => setTimeout(r, ms));
   await repo.markTenantErasing(tenant, new Date().toISOString());
-  await (opts.drain ?? (() => new Promise<void>((r) => setTimeout(r, ERASURE_FENCE_DRAIN_MS))))();
+  await (opts.drain ?? wait(ERASURE_FENCE_DRAIN_MS))();
+  await repo.revokeSignupLinks(tenant);
   // Reconcile users first (before their markers are deleted by eraseTenantData).
   const members = await planMemberErasure(tenant, opts);
   await eraseMembers(members, deleteLogin);
   const deleted = await repo.eraseTenantData(tenant);
-  return { deleted, members };
+
+  let left: repo.TenantErasureLeftovers | null = null;
+  for (let attempt = 0; attempt < ERASURE_VERIFY_ATTEMPTS; attempt++) {
+    if (attempt > 0) await (opts.pause ?? wait(ERASURE_VERIFY_PAUSE_MS))();
+    // Only a member who really still holds something here: a gsi1 listing can lag behind
+    // the member step's own deletes.
+    const late: MemberErasure[] = [];
+    for (const m of await planMemberErasure(tenant, opts)) {
+      const holds =
+        !!m.profile?.memberships.some((x) => x.tenantId === tenant) ||
+        (await repo.userTenantMarkerStored(m.sub, tenant));
+      if (holds) late.push(m);
+    }
+    if (late.length) {
+      await eraseMembers(late, deleteLogin);
+      members.push(...late.filter((m) => !members.some((x) => x.sub === m.sub)));
+    }
+    left = await repo.tenantErasureLeftovers(tenant);
+    if (!late.length && !left.items && !left.userMarkers && !left.objects && !left.root) {
+      await repo.clearTenantErasing(tenant);
+      return { deleted, members };
+    }
+    if (left.items || left.objects || left.root) await repo.eraseTenantData(tenant);
+  }
+  throw new TenantErasureIncompleteError(tenant, left!);
 }
 
 /** The `--dry-run` report: counts, and members by masked email. Nothing in it is changed. */

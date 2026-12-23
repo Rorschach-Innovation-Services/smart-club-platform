@@ -14,6 +14,12 @@
  * (repo.revokeSignupLinks), so no public signup can add a rep while members are removed;
  * `--dry-run` revokes nothing. tenant-erasure.ts runTenantErasure holds the order.
  *
+ * The real run is resumable: it fences the tenant first (no grant, signup or CONFIG write
+ * lands while the fence stands), deletes upload objects and child rows before the parents and
+ * CONFIG that list them, and lifts the fence only once a consistent re-listing finds nothing
+ * left. If it stops part-way (crash, a refused S3 delete, "erasure ... is not complete"), the
+ * fence stays up and creating the tenant again is refused: run `--confirm` again.
+ *
  * Removes the tenant's config, clubs, series, player registrations, and user
  * markers (no table Scan — see repo.eraseTenantData). For each member: if the
  * tenant was their ONLY membership, their USER# record and Cognito account are
