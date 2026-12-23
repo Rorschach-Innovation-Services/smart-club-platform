@@ -320,6 +320,7 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   'doc-requests.read': 'Viewed the document requests',
   'medicoach.player-reviews.read': 'Viewed the Match Centre player reviews',
   'medicoach.player-opt-outs.read': 'Viewed the Match Centre sync opt-outs',
+  'medicoach.players.alias-refused.read': 'Viewed the Match Centre refused player refs',
   'player.id-doc.view': "Viewed a player's ID document",
   'clearance.certificate.view': 'Viewed a clearance certificate',
   'club.doc.view': 'Viewed a club document',
