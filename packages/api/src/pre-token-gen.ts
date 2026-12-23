@@ -31,6 +31,19 @@ const SIGN_IN_SOURCES: ReadonlySet<string> = new Set([
 const SIGN_IN_TENANT_CAP = 10;
 /** The sign-in entries must never hold up token issuance for longer than this. */
 const SIGN_IN_AUDIT_BUDGET_MS = 1500;
+/**
+ * Cognito drops a trigger that has not answered in 5 s (a failed sign-in). The audit wait is also
+ * capped so the whole invocation ends by this point, leaving room to return the claims.
+ */
+const SIGN_IN_TOTAL_BUDGET_MS = 4000;
+
+/**
+ * How long the sign-in audit may wait, `elapsedMs` into the invocation: at most
+ * {@link SIGN_IN_AUDIT_BUDGET_MS}, and never past {@link SIGN_IN_TOTAL_BUDGET_MS}. 0 ⇒ skip it
+ * (reported like any audit failure). Pure (exported for tests).
+ */
+export const signInAuditWaitMs = (elapsedMs: number): number =>
+  Math.max(0, Math.min(SIGN_IN_AUDIT_BUDGET_MS, SIGN_IN_TOTAL_BUDGET_MS - elapsedMs));
 
 /**
  * The `user.sign-in` entries for one sign-in: one per distinct tenant the person belongs to (an
@@ -72,17 +85,16 @@ export function signInAuditSets(
 }
 
 /** Write the sign-in entries, bounded in time. Never throws (fail-open, like every entry). */
-async function auditSignIn(sets: AuditRowSet[]): Promise<void> {
+async function auditSignIn(sets: AuditRowSet[], waitMs: number): Promise<void> {
   if (!sets.length) return;
   let timer: NodeJS.Timeout | undefined;
   try {
+    if (waitMs <= 0)
+      throw new Error('sign-in audit skipped: no time left before the Cognito deadline');
     await Promise.race([
       Promise.all(sets.map((set) => putAuditEntry(set))),
       new Promise<void>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error('sign-in audit timed out')),
-          SIGN_IN_AUDIT_BUDGET_MS,
-        );
+        timer = setTimeout(() => reject(new Error('sign-in audit timed out')), waitMs);
       }),
     ]);
   } catch (err) {
@@ -109,6 +121,7 @@ async function auditSignIn(sets: AuditRowSet[]): Promise<void> {
 // (getUser), capturing + flushing the error before re-throwing so the FAIL behaviour
 // is byte-for-byte unchanged. The happy path makes zero Sentry calls.
 export const handler: PreTokenGenerationTriggerHandler = async (event) => {
+  const startedAt = Date.now();
   const sub = event.request.userAttributes.sub;
   let user;
   try {
@@ -140,6 +153,7 @@ export const handler: PreTokenGenerationTriggerHandler = async (event) => {
     try {
       await auditSignIn(
         signInAuditSets(sub, event.request.userAttributes.email, memberships, event.triggerSource),
+        signInAuditWaitMs(Date.now() - startedAt),
       );
     } catch {
       // never let the sign-in audit break sign-in

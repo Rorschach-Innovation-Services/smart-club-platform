@@ -354,7 +354,11 @@ describe('self-registration links', () => {
     );
     for (const e of [clubCopy.entry, offCopy.entry]) {
       // The stored rows themselves (headline, detail, pointers), not the API's view of them.
+      // Assert they were found first: a missing entry would pass the token check vacuously.
       const rows = await repo.getAuditEntry(T, e.at, e.id);
+      assert.ok(rows, 'the copy entry is stored');
+      assert.equal(rows.entry.id, e.id);
+      assert.equal(rows.entry.action, 'link.copy');
       const text = JSON.stringify(rows);
       for (const tok of [ct, ot]) assert.ok(!text.includes(tok), 'the token is never recorded');
     }
@@ -476,6 +480,9 @@ describe('player registration link (club record)', () => {
         [['club', 'umzinto']],
       );
       const rows = await repo.getAuditEntry(T, copy.entry.at, copy.entry.id);
+      assert.ok(rows, 'the copy entry is stored');
+      assert.equal(rows.entry.id, copy.entry.id);
+      assert.equal(rows.entry.action, 'link.copy');
       assert.ok(!JSON.stringify(rows).includes(rt), 'the token is never recorded');
     }
 

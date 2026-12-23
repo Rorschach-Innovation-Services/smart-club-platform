@@ -650,10 +650,7 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'GET /integrations/medicoach/status': { skip: 'sync health, counts and fixture refs only' },
   'GET /integrations/medicoach/conflicts': { skip: 'schedule conflicts: fixture refs and dates' },
   'GET /competitions/:id/standings': { skip: 'league tables: team names and points only' },
-  'GET /series/:id/officials/notify-status': { skip: 'notice status per official id; no names' },
   'GET /captains-reports/contact-gaps': { skip: 'club ids and names only' },
-  'GET /season-runs': { skip: 'season-run structure; no personal data' },
-  'GET /season-runs/:id': { skip: 'season-run structure; no personal data' },
   'GET /venues': { skip: 'venue names and grounds; no personal data' },
   'GET /tenant/config': { skip: 'allowlisted tenant config; holds back the operator email' },
   'GET /platform/tenants': { skip: 'tenant names and counts only' },
@@ -661,9 +658,6 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     skip: 'connection health, counts and fixture refs only',
   },
   'GET /platform/medicoach/overview': { skip: 'one connection row per tenant; counts only' },
-  'GET /platform/tenants/:slug/overview': {
-    skip: 'allowlisted club fields, clearance statuses and anonymised demographics',
-  },
   'GET /platform/tenants/:slug/scouting/settings': { skip: 'scouting settings; no personal data' },
   'GET /admin/insights/demographics': { skip: 'histogram buckets only; no player rows' },
   'GET /admin/club-signup-link': { skip: 'link presence and creation time; never the token' },
@@ -672,6 +666,19 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
 
   'GET /verify/:serial': { action: 'certificate.verify.read', tenant: 'handler', ...read },
+  // Review of #40: an official's id is a slug of their name (`u-jane-smith`).
+  'GET /series/:id/officials/notify-status': {
+    action: 'series.officials-notify.read',
+    entity: { type: 'series', param: 'id' },
+    ...read,
+  },
+  // A stored run keeps `createdBy`, the creating admin's email.
+  'GET /season-runs': { action: 'season-runs.read', ...read },
+  'GET /season-runs/:id': {
+    action: 'season-run.read',
+    entity: { type: 'season-run', param: 'id' },
+    ...read,
+  },
   'GET /clubs/:id': { action: 'club.read', entity: club(), ...read },
   'GET /series': { action: 'series.read', ...read },
   'GET /integrations/medicoach/live': { action: 'medicoach.live.read', ...read },
@@ -737,6 +744,13 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'GET /admin/result-posts': { action: 'result-posts.read', ...read },
   'GET /admin/result-posts/alerts': { action: 'result-posts.alerts.read', ...read },
   'GET /admin/squad-requests': { action: 'squad-requests.read', ...read },
+  // Each club's chair name, email and cell, and its team roster names (toInsightsClub).
+  'GET /platform/tenants/:slug/overview': {
+    action: 'tenant.overview.read',
+    entity: { type: 'tenant', param: 'slug' },
+    ...platform,
+    ...read,
+  },
   'GET /platform/tenants/:slug': {
     action: 'tenant.config.read',
     entity: { type: 'tenant', param: 'slug' },

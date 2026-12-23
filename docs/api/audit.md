@@ -150,30 +150,41 @@ AuditChange { field, from?, to?, masked?: true, ref?: {type, id}, fromRef?: {typ
 ## Reads (live)
 
 Reads of personal data leave an entry with `kind: 'read'` and `op: 'read'` / `'view'` targets.
-They are written on 2xx, and on a 403 or 404 for a signed-in member of the union (`outcome:
-'failed'`, no counts: a probe of another club's roster leaves a trace). They carry no values:
+They are written on 2xx, on a 5xx (`outcome: 'failed'`, like a change), and on a 403 or 404 for
+a signed-in member of the union (`outcome: 'failed'`, no counts: a probe of another club's
+roster leaves a trace). Opening a public link (a captain's report, a squad, a document request)
+is an audited read; checking a signup link (`GET /official-signup`, `GET /club-signup`) is not,
+since it returns only the register and organisation names. They carry no values:
 never the roster's names or ID numbers, never a document key or a signed URL.
 
-| Action                                                            | Route                                                                                                      | Target / counts                                       |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `clubs.read`                                                      | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
-| `club.players.read`                                               | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
-| `club.clearances.read`                                            | `GET /clubs/:id/clearances`                                                                                | the club; `counts: { incoming, outbound }`            |
-| `club.veterans-candidates.read`                                   | `GET /clubs/:id/veterans-candidates`                                                                       | the club                                              |
-| `club.roster.parse.read`                                          | `POST /clubs/:id/roster/parse` (the chair spreadsheet check)                                               | the club; `counts: { rows, otherClubMatches }`        |
-| `clearances.read`                                                 | `GET /admin/clearances`                                                                                    | no targets; `counts: { clearances }`                  |
-| `registration-reviews.read`                                       | `GET /admin/registration-reviews`                                                                          | no targets                                            |
-| `users.read`                                                      | `GET /admin/users`                                                                                         | no targets                                            |
-| `doc-requests.read`                                               | `GET /admin/doc-requests`                                                                                  | no targets                                            |
-| `medicoach.player-reviews.read`, `medicoach.player-opt-outs.read` | `GET /integrations/medicoach/player-reviews`, `/player-opt-outs`                                           | no targets                                            |
-| `player.id-doc.view`                                              | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
-| `clearance.certificate.view`                                      | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
-| `club.doc.view`                                                   | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |
-| `user.sign-in`                                                    | Cognito pre-token generation (password, emailed code, new-password challenge, device; not refresh)         | no targets; one entry per union the person belongs to |
+| Action                                                                      | Route                                                                                                      | Target / counts                                       |
+| --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `clubs.read`                                                                | `GET /clubs` (the admin club list)                                                                         | no targets; `counts: { clubs }`                       |
+| `club.players.read`                                                         | `GET /clubs/:id/players`                                                                                   | the club; `counts: { players }`                       |
+| `club.clearances.read`                                                      | `GET /clubs/:id/clearances`                                                                                | the club; `counts: { incoming, outbound }`            |
+| `club.veterans-candidates.read`                                             | `GET /clubs/:id/veterans-candidates`                                                                       | the club                                              |
+| `club.roster.parse.read`                                                    | `POST /clubs/:id/roster/parse` (the chair spreadsheet check)                                               | the club; `counts: { rows, otherClubMatches }`        |
+| `clearances.read`                                                           | `GET /admin/clearances`                                                                                    | no targets; `counts: { clearances }`                  |
+| `registration-reviews.read`                                                 | `GET /admin/registration-reviews`                                                                          | no targets                                            |
+| `users.read`                                                                | `GET /admin/users`                                                                                         | no targets                                            |
+| `doc-requests.read`                                                         | `GET /admin/doc-requests`                                                                                  | no targets                                            |
+| `medicoach.player-reviews.read`, `medicoach.player-opt-outs.read`           | `GET /integrations/medicoach/player-reviews`, `/player-opt-outs`                                           | no targets                                            |
+| `player.id-doc.view`                                                        | `POST /clubs/:id/players/:nk/id-doc/view-url`                                                              | the player                                            |
+| `clearance.certificate.view`                                                | `POST /clubs/:id/clearances/:cid/certificate/view-url`, `POST /admin/clearances/:cid/certificate/view-url` | the clearance                                         |
+| `club.doc.view`                                                             | `POST /clubs/:id/docs/:key/view-url`, `POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url`      | the club (operator-only from the operator portal)     |
+| `captains-report.link.read`, `captains-report.link.forward-candidates.read` | `GET /captains-report-link/:token`, `…/forward-candidates` (public link)                                   | actor `link:…`; the link's tenant                     |
+| `squad-request.link.read`, `squad-request.link.forward-candidates.read`     | `GET /squad-link/:token`, `…/forward-candidates` (public link)                                             | actor `link:…`; the link's tenant                     |
+| `doc-request.link.read`                                                     | `GET /doc-request-link/:token` (public link)                                                               | actor `link:…`; the link's tenant                     |
+| `series.officials-notify.read`                                              | `GET /series/:id/officials/notify-status`                                                                  | the series                                            |
+| `season-runs.read`, `season-run.read`                                       | `GET /season-runs`, `GET /season-runs/:id`                                                                 | none; the season run                                  |
+| `tenant.overview.read`                                                      | `GET /platform/tenants/:slug/overview` (operator)                                                          | the tenant (operator-only)                            |
+| `user.sign-in`                                                              | Cognito pre-token generation (password, emailed code, new-password challenge, device; not refresh)         | no targets; one entry per union the person belongs to |
 
 A sign-in entry's actor is the person (`via: 'sign-in'`, their role in that union); an operator's
-lands in the platform partition (`visibility: 'operator'`). The write waits at most 1.5 s and
-never refuses a sign-in.
+lands in the platform partition (`visibility: 'operator'`). Only the first 10 unions get an
+entry; a person with more memberships leaves none in the rest. The write waits at most 1.5 s,
+less when the trigger has already used part of its 4 s budget (none at all when it is used up,
+reported like any failed write), and never refuses a sign-in.
 
 ### Reads of the audit trail (`audit.read`)
 

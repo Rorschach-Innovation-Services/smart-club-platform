@@ -9,8 +9,10 @@
  *
  * Params are ALLOWLISTED, never denylisted: only a name in LOGGED_PARAMS is written, so a new
  * route's token or natural key stays out without anyone remembering to list it. On top of that:
- *  - a route in UNLOGGED_PARAMS_BY_ROUTE drops the named params (`/audit/entity/:type/:id`, whose
- *    `id` is the audited entity's id: a player natural key, which is derived from an ID number);
+ *  - a route in UNLOGGED_PARAMS_BY_ROUTE drops the named params: `/audit/entity/:type/:id`, whose
+ *    `id` is the audited entity's id (a player natural key, which is derived from an ID number),
+ *    and every `/umpires/:id…` and `/scorers/:id…` route, whose `id` is built from the official's
+ *    name (`u-jane-smith`);
  *  - any value that looks like a sha256 hex digest (64 hex chars) is dropped whatever its name,
  *    because natural keys and content hashes take that shape;
  *  - any param the audit registry redacts (`redactParams`) is dropped.
@@ -44,13 +46,27 @@ export const LOGGED_PARAMS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Allowlisted params a route still leaves out, keyed by a pattern suffix. The audit entity
- * routes take the audited record's own id, which for a player is its ID-derived natural key.
+ * Allowlisted params a route still leaves out, keyed by a pattern segment that the route pattern
+ * CONTAINS (so `/umpires/:id/approve` matches `/umpires/:id` too). The audit entity routes take
+ * the audited record's own id, which for a player is its ID-derived natural key; an umpire's or
+ * scorer's id is a slug of their name.
  */
 export const UNLOGGED_PARAMS_BY_ROUTE: ReadonlyArray<{
-  suffix: string;
+  segment: string;
   params: readonly string[];
-}> = [{ suffix: '/audit/entity/:type/:id', params: ['id'] }];
+}> = [
+  { segment: '/audit/entity/:type/:id', params: ['id'] },
+  { segment: '/umpires/:id', params: ['id'] },
+  { segment: '/scorers/:id', params: ['id'] },
+];
+
+/** Whether `pattern` holds `segment` as whole path segments (`/umpires/:id` not `/umpires/:idx`). */
+const holdsSegment = (pattern: string, segment: string): boolean => {
+  const at = pattern.indexOf(segment);
+  if (at < 0) return false;
+  const next = pattern[at + segment.length];
+  return next === undefined || next === '/';
+};
 
 /** A sha256 hex digest: the shape of a natural key or content hash. Never logged. */
 const HEX_DIGEST = /^[0-9a-f]{64}$/i;
@@ -75,7 +91,7 @@ export function requestLogLine(input: RequestLogInput): string {
   const skip = new Set(input.redact ?? []);
   if (input.pattern) {
     for (const r of UNLOGGED_PARAMS_BY_ROUTE) {
-      if (input.pattern.endsWith(r.suffix)) r.params.forEach((p) => skip.add(p));
+      if (holdsSegment(input.pattern, r.segment)) r.params.forEach((p) => skip.add(p));
     }
   }
   const params: Record<string, string> = {};

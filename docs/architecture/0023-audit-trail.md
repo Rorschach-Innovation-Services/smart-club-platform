@@ -183,15 +183,26 @@ rows, TTL (2 years), masking and pointers as change entries; the registry decide
   `counts: { rows, otherClubMatches }`). It writes nothing, but it looks every uploaded ID
   number up against every club and names the club each is at, so it is recorded like a read.
 - Every document view-URL issue: a player's ID document, a clearance certificate, a club
-  document (console and operator portal), the admin certificate view.
+  document (console and operator portal), the admin certificate view. One exception: a
+  certificate view that has to issue the certificate first records `clearance.certificate.issue`
+  (a change entry, since it writes the certificate), not a read.
+- The public link opens: a captain's report link, a squad link (each with its forward
+  candidates) and a document-request link. The token is the capability, so the entry names the
+  link's tenant and recipient. The signup-link checks (`GET /official-signup`,
+  `GET /club-signup`) are not audited: they return only the register and organisation names.
+- Smaller reads that still name people: the officials notification status of a series, the
+  season-run list and a season run, and the operator's tenant overview.
 - Sign-ins: the Cognito pre-token-generation trigger writes `user.sign-in` (no targets) to
   each union the person holds a membership in (operator: the platform partition). Token
-  refreshes are not sign-ins. The write is bounded (1.5 s) and never blocks a sign-in: a
-  failure goes to Sentry and the log without the person's email.
+  refreshes are not sign-ins. The write goes to the first 10 unions only, so a person with
+  more memberships leaves no sign-in entry in the rest. It is bounded (at most 1.5 s, less when
+  the trigger has already used part of its 4 s budget, and skipped when nothing is left) and
+  never blocks a sign-in: a failure goes to Sentry and the log without the person's email.
 
 A read refused with 403 or 404 for a signed-in member of the union IS recorded (`outcome:
 'failed'`, the status, the target the path named), so a sweep of other clubs' rosters leaves a
-trace. Other refusals (400, 401) write nothing. A read entry is one extra write on each audited
+trace. Other refusals (400, 401) write nothing. A read that fails with a 5xx is recorded as
+`failed` too, like a change. A read entry is one extra write on each audited
 request; the roster GET is the only frequent one.
 
 Read entries are kept out of the change feed: the feed and history routes take
@@ -224,7 +235,7 @@ falls back to the headlines, kept when the entry's actor email snapshot matches
   name with `via: 'reconcile'`. It is a person's change found late, not the job's own.
   The actor model leaves room for a `system:` / `cli:` actor later.
 - Exports (they keep their own `EXPORT#` row) and every read not listed under "Read
-  entries" above (fixtures, squads, the public Match Centre, link opens).
+  entries" above (fixtures, squads, the public Match Centre, the signup-link checks).
 - Anything before deploy: the 2 November change cannot be attributed.
 - It is an application-level record, not tamper-proof: someone with AWS access to the table
   can alter it.
