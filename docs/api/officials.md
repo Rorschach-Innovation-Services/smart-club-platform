@@ -141,13 +141,18 @@ keeps the first `erasedAt`, so a half-done erase completes. `404` for an unknown
 ### Admin link — `/admin/official-signup-link/:role` (`role` = `umpire` | `scorer`)
 
 One live link per role; the URL is `<app>/officials/register?t=<token>`. Responses are
-`Cache-Control: no-store`; the audit log never records the token. Unknown role: `404`.
+`Cache-Control: no-store`; the audit log and the request log never record the token. Unknown
+role: `404`.
 
-| Call     | Response                                                                               |
-| -------- | -------------------------------------------------------------------------------------- |
-| `GET`    | `{ "url": "..." , "createdAt": "..." }` or `{ "url": null }`                           |
-| `POST`   | `{ "url": "...", "createdAt": "..." }`: mints, or rotates (the old token dies at once) |
-| `DELETE` | `{ "ok": true }`: revokes; idempotent                                                  |
+| Call         | Response                                                                                                          |
+| ------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `GET`        | `{ "active": true, "createdAt": "..." }` or `{ "active": false }`: presence only, never the URL; not audited      |
+| `POST /copy` | `{ "url": "...", "createdAt": "..." }`, or `404` with no live link: the only read of the URL, audited `link.copy` |
+| `POST`       | `{ "url": "...", "createdAt": "..." }`: mints, or rotates (the old token dies at once)                            |
+| `DELETE`     | `{ "ok": true }`: revokes; idempotent                                                                             |
+
+The SPA's Copy link calls `POST /admin/official-signup-link/:role/copy` at click time, so each
+copy is one `link.copy` entry (target `signup-link` / the role).
 
 The pointer (`officialSignupLinks` on the tenant config) is server-owned: Settings saves strip
 it, it never rides `GET /tenant` or `GET /tenant/config`, and tenant erasure deletes the

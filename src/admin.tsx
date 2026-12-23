@@ -130,6 +130,7 @@ import {
 import { exportRowsToXlsx, exportSheetsToXlsx, clubExportRow, playerExportRow } from './exportXlsx';
 import { Sentry } from './sentry';
 import { openBccReminder } from './mailto';
+import { useCopyLink } from './copyLink';
 import {
   EMAIL_RE,
   ApiError,
@@ -3567,10 +3568,13 @@ export function AdminSettingsView({
     }
   }
 
-  // Same generate/revoke handlers the share modal uses (threaded from main.jsx).
-  const signupUrl = signupLink
-    ? `${(typeof window !== 'undefined' && window.location.origin) || ''}/signup?t=${signupLink.token}`
-    : '';
+  // Same generate/revoke handlers the share modal uses (threaded from main.jsx). The token is
+  // never held here: Copy fetches it from the audited copy route at click time.
+  const {
+    copy: copySignupLink,
+    busyId: copyBusy,
+    node: copyNode,
+  } = useCopyLink(fetchClubSignupUrl, CLUB_SIGNUP_COPY_NOTE);
   async function runLink(kind, fn, doneMsg) {
     if (linkBusy || !fn) return;
     setLinkBusy(kind);
@@ -3581,25 +3585,6 @@ export function AdminSettingsView({
       /* the handler's withToast already surfaced the error */
     } finally {
       setLinkBusy(null);
-    }
-  }
-  function copySignupUrl() {
-    if (!signupUrl) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(signupUrl).then(() => toast?.('Signup link copied'));
-    } else {
-      // Fallback for non-secure contexts (e.g. LAN-IP dev) — same as the share modal.
-      const ta = document.createElement('textarea');
-      ta.value = signupUrl;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        toast?.('Signup link copied');
-      } catch {
-        toast?.(`Could not copy — copy it from the Invite ${vt.clubs} dialog`, 'warn');
-      }
-      ta.remove();
     }
   }
 
@@ -3625,6 +3610,7 @@ export function AdminSettingsView({
 
   return (
     <div>
+      {copyNode}
       <div className="page-head">
         <div className="ph-left">
           <div className="ph-crumb">{orgName} · Admin Console / Settings</div>
@@ -3738,8 +3724,14 @@ export function AdminSettingsView({
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {signupLink && (
-              <Btn tone="outline" size="sm" icon={Icon.Form} onClick={copySignupUrl}>
-                Copy link
+              <Btn
+                tone="outline"
+                size="sm"
+                icon={Icon.Form}
+                disabled={copyBusy !== null}
+                onClick={() => copySignupLink('club')}
+              >
+                {copyBusy ? 'Copying…' : 'Copy link'}
               </Btn>
             )}
             <Btn
@@ -4207,6 +4199,16 @@ export function AdminClubsList({
   );
 }
 
+/** The club signup URL, from the audited copy route (the only read that returns the token). */
+function fetchClubSignupUrl(): Promise<{ url: string }> {
+  const base = (typeof window !== 'undefined' && window.location.origin) || '';
+  return api
+    .copyClubSignupLink()
+    .then((r) => ({ url: `${base}/signup?t=${r.clubSignupLink.token}` }));
+}
+const CLUB_SIGNUP_COPY_NOTE =
+  'Anyone with it can register a club until you regenerate or revoke it.';
+
 /* ─── ShareSignupLinkModal — the tenant-wide club self-registration link ───
    One link for the whole union: clubs open /signup?t=<token>, register
    themselves and appear in the cohort immediately. Generating a new link (or
@@ -4216,40 +4218,56 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
   const seasonLabel = useSeasonLabel();
   useEscapeClose(onClose);
   const baseUrl = (typeof window !== 'undefined' && window.location.origin) || '';
-  const url = signupLink ? `${baseUrl}/signup?t=${signupLink.token}` : '';
-  const [copied, setCopied] = useStateA(false);
+  // The token never reaches this modal until the admin copies or shares the link: each of those
+  // fetches it from the audited copy route at click time (a link copy in the audit trail).
+  const maskedUrl = `${baseUrl}/signup?t=••••••••`;
   const [busy, setBusy] = useStateA<'generate' | 'revoke' | null>(null); // null | 'generate' | 'revoke'
+  const [sharing, setSharing] = useStateA(false);
+  const {
+    copy: copyLink,
+    busyId: copyBusy,
+    node: copyNode,
+  } = useCopyLink(fetchClubSignupUrl, CLUB_SIGNUP_COPY_NOTE);
 
   const activeSince = signupLink ? formatStamp(signupLink.createdAt) : null;
 
-  function doCopy() {
-    if (!url) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(() => {
-        setCopied(true);
-        toast && toast('Signup link copied');
-      });
-    } else {
-      // Fallback for non-secure contexts
-      const ta = document.createElement('textarea');
-      ta.value = url;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        setCopied(true);
-        toast && toast('Signup link copied');
-      } catch {}
-      ta.remove();
-    }
-    setTimeout(() => setCopied(false), 2200);
-  }
-
   // No recipient on either share — the link is union-wide, so the admin picks
   // who to send it to in their own client.
-  const shareText = `Register your ${vt.club} for the season here: ${url}`;
-  const mailtoUrl = `mailto:?subject=${encodeURIComponent(`Register your ${vt.club} · ${seasonLabel} season`)}&body=${encodeURIComponent(shareText)}`;
-  const waUrl = `https://wa.me/?text=${encodeURIComponent(shareText)}`;
+  const shareText = (url) => `Register your ${vt.club} for the season here: ${url}`;
+  const mailtoUrl = (url) =>
+    `mailto:?subject=${encodeURIComponent(`Register your ${vt.club} · ${seasonLabel} season`)}&body=${encodeURIComponent(shareText(url))}`;
+  const waUrl = (url) => `https://wa.me/?text=${encodeURIComponent(shareText(url))}`;
+
+  async function shareByEmail() {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const { url } = await fetchClubSignupUrl();
+      window.location.href = mailtoUrl(url);
+    } catch (err) {
+      toast?.(err instanceof api.ApiError ? err.message : 'Could not get the link', 'warn');
+    } finally {
+      setSharing(false);
+    }
+  }
+  async function shareByWhatsApp() {
+    if (sharing) return;
+    // Open the tab inside the click (a popup blocker allows that), then point it at WhatsApp
+    // once the link is back. `opener` is cut first, as `noopener` did on the old anchor.
+    const tab = window.open('', '_blank');
+    if (tab) tab.opener = null;
+    setSharing(true);
+    try {
+      const { url } = await fetchClubSignupUrl();
+      if (tab) tab.location.href = waUrl(url);
+      else window.location.href = waUrl(url);
+    } catch (err) {
+      tab?.close();
+      toast?.(err instanceof api.ApiError ? err.message : 'Could not get the link', 'warn');
+    } finally {
+      setSharing(false);
+    }
+  }
 
   async function run(kind, fn, doneMsg) {
     if (busy || !fn) return;
@@ -4275,6 +4293,7 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
 
   return createPortal(
     <div className="task-modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      {copyNode}
       <div className="task-modal narrow" style={{ maxWidth: 620 }}>
         <div className="task-modal-head">
           <div className="task-modal-head-text">
@@ -4368,10 +4387,10 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                     border: '1px solid var(--line)',
                   }}
                 >
-                  {url}
+                  {maskedUrl}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Active since {activeSince}
+                  Active since {activeSince} · the full link is fetched when you copy or share it
                 </div>
               </div>
 
@@ -4384,40 +4403,19 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                 }}
               >
                 <Btn
-                  tone={copied ? 'teal' : 'outline'}
-                  icon={copied ? Icon.Check : Icon.Form}
-                  onClick={doCopy}
+                  tone="outline"
+                  icon={Icon.Form}
+                  disabled={copyBusy !== null}
+                  onClick={() => copyLink('club')}
                 >
-                  {copied ? 'Copied' : 'Copy link'}
+                  {copyBusy ? 'Copying…' : 'Copy link'}
                 </Btn>
-                <a
-                  href={mailtoUrl}
-                  className="btn btn-outline"
-                  style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Icon.Mail /> Email
-                </a>
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-outline"
-                  style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Icon.Arrow /> WhatsApp
-                </a>
+                <Btn tone="outline" icon={Icon.Mail} disabled={sharing} onClick={shareByEmail}>
+                  Email
+                </Btn>
+                <Btn tone="outline" icon={Icon.Arrow} disabled={sharing} onClick={shareByWhatsApp}>
+                  WhatsApp
+                </Btn>
               </div>
 
               <div

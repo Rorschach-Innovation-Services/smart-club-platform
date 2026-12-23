@@ -1764,6 +1764,7 @@ function Shell({
       loadErasePreview: (id: string) => api.getOfficialErasePreview(role, id),
       signupLink: {
         load: () => api.getOfficialSignupLink(role),
+        copy: () => api.copyOfficialSignupLink(role),
         create: () => api.createOfficialSignupLink(role),
         revoke: () => api.revokeOfficialSignupLink(role),
       },
