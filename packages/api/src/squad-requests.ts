@@ -76,6 +76,7 @@ import { WHATSAPP_TEMPLATES } from './notify/whatsapp-templates.js';
 import { compareRunsNewestFirst } from './medicoach-export-build.js';
 import { isWithheld, projectSeriesForClub } from './series-projection.js';
 import { TENANT_UTC_OFFSET_MINUTES, tenantDate } from './tenant-time.js';
+import { rosterForCaller } from './canary.js';
 import type { CaptainLadderRung } from './types.js';
 import type {
   CaptainsReportDelivery,
@@ -300,7 +301,9 @@ export async function squadRoster(
     const p = await repo.getPlayer(tenant, aff.primaryClubId, aff.naturalKey);
     if (p && (p.status ?? 'active') === 'active') rows.set(p.naturalKey, p);
   }
-  return [...rows.values()]
+  // Served to a link holder or a picker: through the one canary-safe roster read.
+  const served = await rosterForCaller('squad-roster', [...rows.values()], { tenant });
+  return served
     .map((row) => ({
       id: squadRosterId(secret, tenant, req.id, row.naturalKey),
       name: fullName(row),

@@ -168,6 +168,25 @@ export async function detectCanaryLookup(
   }
 }
 
+/**
+ * THE roster read that reaches a caller (a screen, a link page, a picker): detection runs on the
+ * RAW rows first (fails open, so a touch is never hidden by the filter), then the canaries are
+ * dropped (fails closed). Every listPlayers / listPlayerFinderRows consumer that returns rows to
+ * a caller goes through here, so no sibling path can serve a canary or miss the alarm.
+ */
+export async function rosterForCaller<T extends { naturalKey?: string }>(
+  where: string,
+  rows: readonly T[],
+  ctx: CanaryTouchContext = {},
+): Promise<T[]> {
+  await detectCanaryLookup(
+    where,
+    rows.map((r) => r.naturalKey),
+    ctx,
+  );
+  return excludeCanaryPlayers(rows);
+}
+
 function report(err: unknown, msg: string): void {
   try {
     Sentry.captureException(err);
