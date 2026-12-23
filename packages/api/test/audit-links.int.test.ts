@@ -311,23 +311,109 @@ describe('self-registration links', () => {
     assert.equal(official.entry.targets[0].type, 'umpire');
     assert.equal(official.entry.targets[0].op, 'create');
 
-    // Reading either live link back hands out its token: a copy, recorded without the token.
-    const clubCopy = await oneEntry(() => call('GET', '/admin/club-signup-link'));
+    // Reading either link's state hands out no token and writes nothing.
+    for (const p of ['/admin/club-signup-link', '/admin/official-signup-link/umpire']) {
+      const added = await newHeadlines(async () => {
+        const res = await call('GET', p);
+        assert.equal(res.status, 200);
+        const text = await res.text();
+        for (const tok of [ct, ot]) assert.ok(!text.includes(tok), `${p} returned a token`);
+        assert.ok(!text.includes('/officials/register'), `${p} returned the URL`);
+      });
+      assert.deepEqual(added, [], `${p} is presence only: no entry`);
+    }
+    assert.deepEqual(await (await call('GET', '/admin/club-signup-link')).json(), {
+      clubSignupLink: { createdAt: (await repo.getTenantConfig(T))!.clubSignupLink!.createdAt },
+    });
+    const offState = (await (await call('GET', '/admin/official-signup-link/umpire')).json()) as {
+      active: boolean;
+      createdAt?: string;
+    };
+    assert.equal(offState.active, true);
+    assert.equal(typeof offState.createdAt, 'string');
+
+    // Copying either live link hands out its token: one copy entry, recorded without it.
+    const clubCopy = await oneEntry(() => call('POST', '/admin/club-signup-link/copy'));
+    assert.equal(
+      ((await clubCopy.res.json()) as { clubSignupLink: { token: string } }).clubSignupLink.token,
+      ct,
+    );
+    assert.equal(clubCopy.res.headers.get('cache-control'), 'no-store');
     assert.equal(clubCopy.entry.action, 'link.copy');
     assert.deepEqual(
       clubCopy.entry.targets.map((t) => [t.type, t.id]),
       [['signup-link', 'club']],
     );
-    const offCopy = await oneEntry(() => call('GET', '/admin/official-signup-link/umpire'));
+    const offCopy = await oneEntry(() => call('POST', '/admin/official-signup-link/umpire/copy'));
+    assert.equal(((await offCopy.res.json()) as { url: string }).url, off.url);
+    assert.equal(offCopy.res.headers.get('cache-control'), 'no-store');
     assert.equal(offCopy.entry.action, 'link.copy');
     assert.deepEqual(
       offCopy.entry.targets.map((t) => [t.type, t.id]),
       [['signup-link', 'umpire']],
     );
     for (const e of [clubCopy.entry, offCopy.entry]) {
-      const full = await call('GET', `/admin/audit/entry/${encodeURIComponent(e.at)}/${e.id}`);
-      const text = JSON.stringify(await full.json());
+      // The stored rows themselves (headline, detail, pointers), not the API's view of them.
+      const rows = await repo.getAuditEntry(T, e.at, e.id);
+      const text = JSON.stringify(rows);
       for (const tok of [ct, ot]) assert.ok(!text.includes(tok), 'the token is never recorded');
+    }
+  });
+
+  test('a copy with no live link is a 404 and records no copy', async () => {
+    await call('DELETE', '/admin/official-signup-link/scorer');
+    const added = await newHeadlines(async () => {
+      const res = await call('POST', '/admin/official-signup-link/scorer/copy');
+      assert.equal(res.status, 404);
+    });
+    assert.deepEqual(
+      added.filter((a) => a.action === 'link.copy'),
+      [],
+    );
+  });
+
+  test('signup link reads and copies: other tenant, wrong role, wrong token type, signed out', async () => {
+    const minted = (await (await call('POST', '/admin/club-signup-link')).json()) as {
+      clubSignupLink: { token: string };
+    };
+    const ct = minted.clubSignupLink.token;
+    tokens.push(ct);
+    const off = (await (await call('POST', '/admin/official-signup-link/umpire')).json()) as {
+      url: string;
+    };
+    const ot = new URL(off.url).searchParams.get('t')!;
+    tokens.push(ot);
+    const OTHER_ADMIN = devAuth('sub-other', 'other@test', [
+      { tenantId: 'other-union', role: 'admin', clubIds: [] },
+    ]);
+    const REP = devAuth('sub-rep', 'rep@test', [
+      { tenantId: T, role: 'rep', clubIds: ['umzinto'] },
+    ]);
+    const routes = [
+      ['GET', '/admin/club-signup-link'],
+      ['POST', '/admin/club-signup-link/copy'],
+      ['GET', '/admin/official-signup-link/umpire'],
+      ['POST', '/admin/official-signup-link/umpire/copy'],
+    ] as const;
+    for (const [method, p] of routes) {
+      const cases: Array<[string, Response]> = [
+        ['other tenant', await call(method, p, undefined, OTHER_ADMIN)],
+        ['rep', await call(method, p, undefined, REP)],
+        ['signed out', await call(method, p, undefined, null)],
+        [
+          // A signup token is a link capability, never a sign-in: presented as a bearer it fails.
+          'signup token as bearer',
+          await app.request(p, {
+            method,
+            headers: { 'x-tenant': T, authorization: `Bearer ${ct}` },
+          }),
+        ],
+      ];
+      for (const [who, res] of cases) {
+        assert.ok([401, 403].includes(res.status), `${method} ${p} as ${who}: ${res.status}`);
+        const text = await res.text();
+        for (const tok of [ct, ot]) assert.ok(!text.includes(tok), `${who} got a token`);
+      }
     }
   });
 });

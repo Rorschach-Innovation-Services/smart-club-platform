@@ -1300,9 +1300,14 @@ export interface TenantUser {
   status: 'active' | 'pending';
 }
 
-/** The tenant-wide club self-registration link token. */
+/** The tenant-wide club self-registration link token (the copy route only). */
 export interface ClubSignupLink {
   token: string;
+  createdAt: string;
+}
+
+/** Whether the club signup link is active, and since when (GET /admin/club-signup-link). */
+export interface ClubSignupLinkState {
   createdAt: string;
 }
 

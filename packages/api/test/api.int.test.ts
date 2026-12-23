@@ -5175,10 +5175,15 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     app.request('/admin/club-signup-link', { method: 'POST', headers: lHeaders(auth) });
   const adminDelete = (auth = LADMIN) =>
     app.request('/admin/club-signup-link', { method: 'DELETE', headers: lHeaders(auth) });
+  // The only read that returns the token (the GET says presence + createdAt only).
+  const adminCopy = (auth = LADMIN) =>
+    app.request('/admin/club-signup-link/copy', { method: 'POST', headers: lHeaders(auth) });
   // Public endpoint: no auth headers at all (the token self-describes the tenant).
   const publicGet = (token: string) => app.request(`/club-signup?t=${token}`);
 
   type LinkBody = { clubSignupLink: { token: string; createdAt: string } | null };
+  /** The GET: presence and creation time only. */
+  type LinkState = { clubSignupLink: { createdAt: string } | null };
 
   before(async () => {
     await repo.putTenantConfig({
@@ -5196,22 +5201,28 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.deepEqual(await res.json(), { clubSignupLink: null });
   });
 
-  test('POST mints a link; GET returns it and the TOKEN# resolves on the public endpoint', async () => {
+  test('POST mints a link; GET says it is active, the copy returns it, the TOKEN# resolves', async () => {
     const res = await adminPost();
     assert.equal(res.status, 200);
     const { clubSignupLink } = (await res.json()) as LinkBody;
     assert.ok(clubSignupLink?.token, 'a token was minted');
     assert.ok(clubSignupLink?.createdAt, 'createdAt is stamped');
 
-    const got = (await (await adminGet()).json()) as LinkBody;
-    assert.deepEqual(got.clubSignupLink, clubSignupLink, 'GET round-trips the stored pointer');
+    const got = (await (await adminGet()).json()) as LinkState;
+    assert.deepEqual(
+      got.clubSignupLink,
+      { createdAt: clubSignupLink!.createdAt },
+      'GET says only that a link is active, and since when',
+    );
+    const copied = (await (await adminCopy()).json()) as LinkBody;
+    assert.deepEqual(copied.clubSignupLink, clubSignupLink, 'the copy round-trips the pointer');
 
     const pub = await publicGet(clubSignupLink!.token);
     assert.equal(pub.status, 200, 'the public signup endpoint resolves the token');
   });
 
   test('rotation: a second POST issues a new token and the old one stops working', async () => {
-    const oldToken = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const oldToken = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminPost();
     assert.equal(res.status, 200);
     const next = ((await res.json()) as LinkBody).clubSignupLink!;
@@ -5223,7 +5234,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('PUT /tenant/config cannot clobber the server-owned pointer', async () => {
-    const stored = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!;
+    const stored = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!;
     const res = await app.request('/tenant/config', {
       method: 'PUT',
       headers: lHeaders(LADMIN),
@@ -5235,7 +5246,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     });
     assert.equal(res.status, 200);
     // The whole-config save landed, but the signup-link pointer was stripped from it.
-    const after = ((await (await adminGet()).json()) as LinkBody).clubSignupLink;
+    const after = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink;
     assert.deepEqual(after, stored, 'stored pointer survives a whole-config save');
     assert.equal((await publicGet('forged-token')).status, 404);
     const cfg = await repo.getTenantConfig(T);
@@ -5248,7 +5259,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('DELETE revokes the link (public 404, pointer cleared) and is idempotent', async () => {
-    const token = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const token = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminDelete();
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true });
@@ -5256,6 +5267,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.equal((await publicGet(token)).status, 404, 'revoked token no longer opens signup');
     assert.equal(await repo.getToken(token), null, 'TOKEN# item deleted');
     assert.deepEqual(await (await adminGet()).json(), { clubSignupLink: null });
+    assert.equal((await adminCopy()).status, 404, 'nothing to copy once revoked');
     assert.equal((await repo.getTenantConfig(T))?.clubSignupLink, undefined, 'pointer cleared');
 
     const again = await adminDelete();
