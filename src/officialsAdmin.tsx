@@ -748,11 +748,11 @@ export function DeleteOfficialDialog({
 /* ─── Self-registration link ─── */
 
 export interface SignupLinkHandlers {
-  /** Whether a link is live, and since when. Never the URL. */
-  load: () => Promise<{ active: boolean; createdAt?: string }>;
+  /** Whether a link is live, since when and until when. Never the URL. */
+  load: () => Promise<{ active: boolean; createdAt?: string; expiresAt?: string }>;
   /** The live URL, fetched at click time (each call is audited as a link copy). */
-  copy: () => Promise<{ url: string; createdAt: string }>;
-  create: () => Promise<{ url: string; createdAt: string }>;
+  copy: () => Promise<{ url: string; createdAt: string; expiresAt?: string }>;
+  create: () => Promise<{ url: string; createdAt: string; expiresAt?: string }>;
   revoke: () => Promise<unknown>;
 }
 
@@ -768,9 +768,12 @@ export function SignupLinkModal({
 }) {
   // `url` is known only straight after a create / replace (the mint returns it); a link loaded
   // on open is presence only, and Copy fetches the URL from the audited copy route.
-  const [link, setLink] = useState<{ active: boolean; createdAt?: string; url?: string } | null>(
-    null,
-  );
+  const [link, setLink] = useState<{
+    active: boolean;
+    createdAt?: string;
+    expiresAt?: string;
+    url?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'create' | 'replace' | 'revoke' | null>(null);
   const [confirm, setConfirm] = useState<'replace' | 'revoke' | null>(null);
@@ -801,7 +804,7 @@ export function SignupLinkModal({
         setNote('Link turned off. Nobody can register with it any more.');
       } else {
         const r = await handlers.create();
-        setLink({ active: true, createdAt: r.createdAt, url: r.url });
+        setLink({ active: true, createdAt: r.createdAt, expiresAt: r.expiresAt, url: r.url });
         setNote(
           kind === 'replace'
             ? 'New link created. The previous link no longer works.'
@@ -841,8 +844,9 @@ export function SignupLinkModal({
     body = (
       <>
         <p className="ph-desc" data-testid="signup-link-state">
-          Link active since {formatStampDay(link.createdAt)}. Registrations wait on the Pending tab
-          until you approve them.
+          Link active since {formatStampDay(link.createdAt)}
+          {link.expiresAt ? `, expires ${formatStampDay(link.expiresAt)}` : ''}. Registrations wait
+          on the Pending tab until you approve them.
         </p>
         {link.url && (
           <input

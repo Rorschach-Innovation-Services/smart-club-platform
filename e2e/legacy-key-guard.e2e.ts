@@ -12,6 +12,8 @@ import {
   mintRegLink,
   signInAsRep,
   DDB_ENDPOINT,
+  E2E_ID_PNG,
+  stageRegIdDoc,
 } from './helpers';
 
 /**
@@ -110,8 +112,16 @@ async function openPlayers(page: Page): Promise<void> {
   await dismissOnboarding(page);
 }
 
-/** A public sa-id registration body (local/ ID-doc key: the route skips the S3 ownership check). */
-const publicBody = (p: { first: string; last: string; id: string }) => ({
+/**
+ * A public sa-id registration body. Its ID document is staged through the real upload first
+ * (stageRegIdDoc) — the submit refuses any other key — so the request reaches the identity checks.
+ * One staged upload per body: the submit consumes it.
+ */
+const publicBody = async (
+  request: APIRequestContext,
+  token: string,
+  p: { first: string; last: string; id: string },
+) => ({
   firstName: p.first,
   lastName: p.last,
   idType: 'sa-id',
@@ -124,8 +134,8 @@ const publicBody = (p: { first: string; last: string; id: string }) => ({
   district: 'Durban Central',
   lastClub: '—',
   idDocMeta: {
-    objectKey: `local/${TENANT}/legacy-guard-${RUN}-${p.last}.png`,
-    size: 100,
+    objectKey: await stageRegIdDoc(request, PUBLIC_LINK, token),
+    size: E2E_ID_PNG.length,
     contentType: 'image/png',
   },
 });
@@ -148,7 +158,7 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
     {
       headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
-      data: publicBody(PUBLIC),
+      data: await publicBody(request, token, PUBLIC),
     },
   );
   expect(legacyRes.status()).toBe(409);
@@ -156,12 +166,18 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   const dup = { first: 'Dup', last: `Plain${tag}`, id: rsaId() };
   const first = await request.post(
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
-    { headers: { 'content-type': 'application/json', 'x-tenant': TENANT }, data: publicBody(dup) },
+    {
+      headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
+      data: await publicBody(request, token, dup),
+    },
   );
   expect(first.status(), await first.text()).toBe(201);
   const again = await request.post(
     `${API_BASE}/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`,
-    { headers: { 'content-type': 'application/json', 'x-tenant': TENANT }, data: publicBody(dup) },
+    {
+      headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
+      data: await publicBody(request, token, dup),
+    },
   );
   expect(again.status()).toBe(409);
   expect(legacyBody, 'legacy-key 409 is byte-identical to the generic duplicate 409').toBe(
@@ -170,13 +186,13 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   expect(legacyBody).not.toContain(await getClubName(request, LEGACY_AT));
 
   // Browser: the person fills the real form. Nothing is stubbed: the ID document goes through
-  // the real local-mode presign and is PUT to the stack's /local-uploads sink, then the
-  // registration POST runs for real.
+  // the real local-mode presign and is POSTed (multipart, like an S3 presigned POST) to the
+  // stack's /local-uploads sink, then the registration POST runs for real.
   const presigned = page.waitForResponse(
     (r) => /\/register\/[^/]+\/id-doc\/upload-url/.test(r.url()) && r.request().method() === 'POST',
   );
   const uploaded = page.waitForResponse(
-    (r) => r.url().includes('/local-uploads/local/') && r.request().method() === 'PUT',
+    (r) => r.url().includes('/local-uploads/local/') && r.request().method() === 'POST',
   );
 
   await page.goto(`/register/${PUBLIC_LINK}?t=${encodeURIComponent(token)}`);
@@ -201,14 +217,14 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
 
   const presign = await presigned;
   expect(presign.status(), await presign.text()).toBe(200);
-  const { uploadUrl, objectKey } = (await presign.json()) as {
-    uploadUrl: string;
+  const { post, objectKey } = (await presign.json()) as {
+    post: { url: string; fields: Record<string, string> };
     objectKey: string;
   };
-  expect(objectKey).toMatch(new RegExp(`^local/${TENANT}/[^/]+/reg-[0-9a-f-]+-id\\.pdf$`));
-  expect(uploadUrl).toContain(`/local-uploads/${objectKey}`);
-  const put = await uploaded;
-  expect(put.ok(), `local upload PUT answered ${put.status()}`).toBe(true);
+  expect(objectKey).toMatch(new RegExp(`^local/staging/${TENANT}/[^/]+/reg-[0-9a-f-]+-id\\.pdf$`));
+  expect(post.url).toContain(`/local-uploads/${objectKey}`);
+  const upload = await uploaded;
+  expect(upload.ok(), `local upload POST answered ${upload.status()}`).toBe(true);
 
   await expect(
     page.getByText('This person is already registered, or a transfer is already in progress.'),
@@ -227,7 +243,7 @@ test('public /register: a legacy-key ID gets the generic 409 — same copy, same
   expect(await rowsNamed(request, LEGACY_AT, PUBLIC.last)).toHaveLength(1);
 });
 
-test('chair single register: the dialog names the club holding the legacy-key row', async ({
+test('chair single register: the refusal never names the club holding the legacy-key row', async ({
   page,
   request,
 }) => {
@@ -246,12 +262,12 @@ test('chair single register: the dialog names the club holding the legacy-key ro
   await dialog.getByRole('button', { name: /register player/i }).click();
 
   const alert = dialog.getByRole('alert');
+  // A chair must not learn which club holds an ID number (security plan Task 2.2): only an
+  // admin's refusal names the club.
   await expect(alert).toContainText(
-    `This ID is already registered at ${legacyClub} under an older record.`,
+    'This ID is already registered under an older record; ask the union office to resolve it.',
   );
-  await expect(alert).toContainText(
-    'Ask the union office to resolve the duplicate before registering this player.',
-  );
+  await expect(alert).not.toContainText(legacyClub);
   await expect(dialog).toBeVisible();
   await page.screenshot({ path: test.info().outputPath('chair-single.png'), fullPage: true });
 
@@ -277,8 +293,10 @@ test('chair quick-add: the legacy-ID row errors, the clean row is registered', a
   const rowError = dialog.getByText(/under an older record — union office must resolve/);
   await expect(rowError).toBeVisible();
   await expect(
-    dialog.getByRole('note').filter({ hasText: 'Ask the union office to resolve the duplicate' }),
+    dialog.getByRole('note').filter({ hasText: 'ask the union office to resolve it' }),
   ).toHaveCount(1);
+  // A chair is never told which club holds the ID (security plan Task 2.2).
+  await expect(dialog).not.toContainText(await getClubName(request, LEGACY_AT));
   // Where the reason lands relative to what the chair can see without scrolling the grid.
   const errBox = await rowError.boundingBox();
   const vp = page.viewportSize();
@@ -349,12 +367,14 @@ test('roster upload: the review flags a legacy-ID row and leaves it out; the cle
 
   // UI1: /roster/parse consults the ID index, so the review already says what the commit would
   // refuse — the row is flagged (short form + the full reason as a note) and starts excluded.
-  expect(reviewNote).toMatch(new RegExp(`Already at ${legacyClub} under an older record`, 'i'));
+  expect(reviewNote).toMatch(/Already registered under an older record/i);
+  // A chair is never told which club holds the ID (security plan Task 2.2).
+  expect(reviewNote).not.toContain(legacyClub);
   expect(reviewNote).not.toMatch(/new registration/i);
   await expect(
     reviewRow
       .getByRole('note')
-      .filter({ hasText: 'Ask the union office to resolve the duplicate' }),
+      .filter({ hasText: 'ask the union office to resolve it' }),
   ).toBeVisible();
 
   await dialog.getByRole('button', { name: /Register 1 player\b/ }).click();

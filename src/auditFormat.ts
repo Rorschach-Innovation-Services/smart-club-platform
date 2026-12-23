@@ -137,7 +137,9 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   // Public links
   'player.register': 'Registered a player',
   'official.signup': 'Registered as an official',
-  'club.signup': 'Registered a club',
+  'club.signup': 'Asked to register a club',
+  'club.signup-approve': 'Approved a club signup',
+  'club.signup-reject': 'Rejected a club signup',
   // Clubs, players, rosters
   'club.update': 'Edited club',
   'club.delete': 'Deleted club',
@@ -275,11 +277,14 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   // Reads of personal information (kind: 'read')
   'clubs.read': 'Viewed the club list',
   'club.players.read': 'Viewed the club roster',
+  'player.read': "Viewed a player's details",
+  'club.players.export.read': "Exported a club's players",
   'club.clearances.read': "Viewed the club's clearances",
   'club.veterans-candidates.read': 'Searched for veterans players',
   'club.veterans-requests.read': "Viewed the club's veterans requests",
   'club.veterans-affiliates.read': "Viewed the club's veterans affiliates",
   'veterans-requests.read': 'Viewed all veterans requests',
+  'club-signups.read': 'Viewed the pending club signups',
   'reps.read': 'Viewed the club reps',
   'audit.read': 'Viewed the audit trail',
   'certificate.verify.read': 'Checked a clearance certificate',

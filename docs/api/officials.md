@@ -144,12 +144,16 @@ One live link per role; the URL is `<app>/officials/register?t=<token>`. Respons
 `Cache-Control: no-store`; the audit log and the request log never record the token. Unknown
 role: `404`.
 
-| Call         | Response                                                                                                          |
-| ------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `GET`        | `{ "active": true, "createdAt": "..." }` or `{ "active": false }`: presence only, never the URL; not audited      |
-| `POST /copy` | `{ "url": "...", "createdAt": "..." }`, or `404` with no live link: the only read of the URL, audited `link.copy` |
-| `POST`       | `{ "url": "...", "createdAt": "..." }`: mints, or rotates (the old token dies at once)                            |
-| `DELETE`     | `{ "ok": true }`: revokes; idempotent                                                                             |
+| Call         | Response                                                                                                                                         |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`        | `{ "active": true, "createdAt": "...", "expiresAt": "..." }` or `{ "active": false }`: presence and expiry only, never the URL; not audited      |
+| `POST /copy` | `{ "url": "...", "createdAt": "...", "expiresAt": "..." }`, or `404` with no live link (none, or expired): the only read of the URL, `link.copy` |
+| `POST`       | `{ "url": "...", "createdAt": "...", "expiresAt": "..." }`: mints, or rotates (the old token dies at once)                                       |
+| `DELETE`     | `{ "ok": true }`: revokes; idempotent                                                                                                            |
+
+`expiresAt` is derived (`createdAt` + 30 days) for a link minted before expiry existed. An
+expired link still shows on `GET` but copies `404`, the same rule the public page applies
+(including the stored cutoff for legacy links).
 
 The SPA's Copy link calls `POST /admin/official-signup-link/:role/copy` at click time, so each
 copy is one `link.copy` entry (target `signup-link` / the role).

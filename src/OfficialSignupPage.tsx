@@ -3,10 +3,10 @@
  * from the Umpires or Scorers page (`/officials/register?t=<token>`). No auth. The token names
  * the role and the tenant; a submission lands on the register as PENDING until the office
  * approves or merges it (docs/api/officials.md). The done screen never says whether the person
- * was already on the register.
+ * was already on the register. The token is taken off the URL on load and sent in the POST
+ * body (linkToken.ts); a Turnstile check guards the submit (TurnstileWidget.tsx).
  */
 import { useEffect, useState, type ReactNode } from 'react';
-import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { qk } from './query';
 import {
@@ -20,6 +20,8 @@ import {
 } from './api';
 import { useVertical } from './branding';
 import { Field, Section } from './formFields';
+import { useLinkToken } from './linkToken';
+import { TurnstileWidget, botCheckMessage, turnstileEnabled } from './TurnstileWidget';
 
 /** Mirrors the server: names are whitespace-collapsed and at most 60 characters each. */
 export const OFFICIAL_NAME_MAX = 60;
@@ -143,13 +145,14 @@ function FieldError({ id, text }: { id: string; text?: string }) {
 }
 
 export function OfficialSignupPage() {
-  const [params] = useSearchParams();
-  const token = params.get('t');
+  const token = useLinkToken();
   const tenantQuery = useQuery({ queryKey: qk.tenant(), queryFn: getTenant, retry: 0 });
   const branding = tenantQuery.data?.branding;
   const t = useVertical().terms;
 
-  const [state, setState] = useState<'loading' | 'ready' | 'invalid' | 'error' | 'done'>('loading');
+  const [state, setState] = useState<
+    'loading' | 'ready' | 'invalid' | 'expired' | 'error' | 'done'
+  >('loading');
   // Bumped by Retry on the load-error screen.
   const [attempt, setAttempt] = useState(0);
   const [role, setRole] = useState<OfficialRole>('umpire');
@@ -158,6 +161,9 @@ export function OfficialSignupPage() {
   const [errors, setErrors] = useState<Errors>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The Turnstile answer (null until solved); `botKey` remounts the widget for a fresh one.
+  const [botToken, setBotToken] = useState<string | null>(null);
+  const [botKey, setBotKey] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -177,9 +183,11 @@ export function OfficialSignupPage() {
       (err) =>
         live &&
         setState(
-          err instanceof ApiError && (err.status === 400 || err.status === 404)
-            ? 'invalid'
-            : 'error',
+          err instanceof ApiError && err.status === 410
+            ? 'expired'
+            : err instanceof ApiError && (err.status === 400 || err.status === 404)
+              ? 'invalid'
+              : 'error',
         ),
     );
     return () => {
@@ -201,11 +209,17 @@ export function OfficialSignupPage() {
     if (!body || !token) return;
     setBusy(true);
     try {
-      await submitOfficialSignup(token, body);
+      await submitOfficialSignup(token, body, botToken ?? undefined);
       setState('done');
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      if (status === 429) setError('Too many submissions right now. Please try again later.');
+      const bot = botCheckMessage(err instanceof ApiError ? err.code : undefined);
+      // A Turnstile token is single-use: any refused submit needs a fresh one.
+      setBotToken(null);
+      setBotKey((k) => k + 1);
+      if (bot) setError(bot);
+      else if (status === 410) setState('expired');
+      else if (status === 429) setError('Too many submissions right now. Please try again later.');
       else if (status === 404) setState('invalid');
       else
         setError(
@@ -241,6 +255,18 @@ export function OfficialSignupPage() {
         >
           Retry
         </button>
+      </Frame>
+    );
+
+  if (state === 'expired')
+    return (
+      <Frame branding={branding}>
+        <h1 className="ps-title" style={{ fontSize: 22 }}>
+          Link expired
+        </h1>
+        <p className="ps-desc">
+          Registration links work for 30 days. Ask the {t.union} office for a new link.
+        </p>
       </Frame>
     );
 
@@ -378,6 +404,7 @@ export function OfficialSignupPage() {
         </label>
         <FieldError id="os-consent-err" text={errors.consent} />
 
+        <TurnstileWidget key={botKey} action="official-signup" onToken={setBotToken} />
         {error && (
           <div role="alert" style={{ color: 'var(--danger-on-dark)', fontSize: 12.5 }}>
             {error}
@@ -386,7 +413,7 @@ export function OfficialSignupPage() {
         <button
           className="btn btn-teal"
           type="submit"
-          disabled={busy}
+          disabled={busy || (turnstileEnabled() && !botToken)}
           style={{ width: '100%', marginTop: 4, justifyContent: 'center' }}
         >
           {busy ? 'Submitting…' : 'Register'}

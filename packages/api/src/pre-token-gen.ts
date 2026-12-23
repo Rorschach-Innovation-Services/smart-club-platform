@@ -13,6 +13,7 @@ import './instrument.js'; // MUST be first — inits Sentry (no-op without a DSN
 import { Sentry } from './instrument.js';
 import type { PreTokenGenerationTriggerHandler } from 'aws-lambda';
 import { getUser, putAuditEntry, stampFirstLogin } from './repo.js';
+import { noteSignupEmailProven } from './signup-email-proof.js';
 import { buildEntry, newAuditScope, type AuditRowSet } from './audit.js';
 import { PLATFORM_TENANT, type AuditActor, type Membership } from './types.js';
 
@@ -133,6 +134,12 @@ export const handler: PreTokenGenerationTriggerHandler = async (event) => {
       // never let a status-stamp failure break sign-in
     }
   }
+
+  // A club self-signup waits for its rep to prove their email (security plan Task 1.2): a
+  // token mint IS that proof, because the only way in is the emailed one-time code. Bounded
+  // and fail-open like the stamp above. A pending rep has no membership, so the claims
+  // below are `[]` for them until an admin approves.
+  if (sub) await noteSignupEmailProven(sub);
 
   // Read audit (ADR 0023): who signed in, per tenant. Fail-open and time-bounded: an audit
   // failure must never block token issuance.

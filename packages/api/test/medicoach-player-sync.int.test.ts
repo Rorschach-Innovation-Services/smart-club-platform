@@ -972,8 +972,31 @@ describe('admin + operator surface', () => {
       }),
     });
     assert.equal(res.status, 201, await res.clone().text());
-    const body = (await res.json()) as { possibleExistingAt?: string[] };
-    assert.deepEqual(body.possibleExistingAt, ['Other CC']);
+    // A rep gets the warning without the club's name (security plan Task 2.2): naming it would
+    // make a name + date of birth a lookup of where that person is registered.
+    const body = (await res.json()) as { possibleExistingAt?: string[]; possibleExisting?: true };
+    assert.equal(body.possibleExistingAt, undefined);
+    assert.equal(body.possibleExisting, true);
+    // An admin is told the club.
+    const asAdmin = await app.request('/clubs/solo/players', {
+      method: 'POST',
+      headers: headers(ADMIN),
+      body: JSON.stringify({
+        firstName: 'Lwazi',
+        lastName: 'Dube',
+        idNumber: validSaId('1995-04-04', 8),
+        race: 'African',
+        gender: 'Male',
+        nationality: 'South African',
+        cell: '0821234567',
+        team: 'premier',
+        district: 'Test District',
+      }),
+    });
+    assert.equal(asAdmin.status, 201, await asAdmin.clone().text());
+    const adminBody = (await asAdmin.json()) as { possibleExistingAt?: string[] };
+    // Both same-name rows: the original at Other CC and the rep's own registration at Solo CC.
+    assert.deepEqual(adminBody.possibleExistingAt, ['Other CC', 'Solo CC']);
     await clearPlayerSync();
   });
 });

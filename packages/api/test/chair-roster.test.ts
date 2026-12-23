@@ -40,6 +40,9 @@ const REP_HOME = devAuthAs('rep-home', 'chair@home.test', [
 const REP_OTHER = devAuthAs('rep-other', 'chair@other.test', [
   { tenantId: TENANT, role: 'rep', clubIds: ['other'] },
 ]);
+const ADMIN = devAuthAs('admin-roster', 'admin@union.test', [
+  { tenantId: TENANT, role: 'admin', clubIds: [] },
+]);
 const authHeaders = (auth: string) => ({ 'x-tenant': TENANT, 'x-dev-auth': auth });
 
 const LEAGUES: League[] = [
@@ -256,12 +259,9 @@ describe('POST /clubs/:id/roster/parse', () => {
     assert.equal(byRow.get(2)?.gender, 'Female');
     assert.equal(byRow.get(2)?.team, undefined, 'blank age group = senior, team-less');
     assert.deepEqual(byRow.get(3)?.conflict, { type: 'in-club-duplicate' });
-    assert.deepEqual(byRow.get(4)?.conflict, {
-      type: 'cross-club',
-      clubId: 'src',
-      clubName: 'Source CC',
-      status: 'active',
-    });
+    // A rep is not told which club holds the ID (security plan Task 2.2); an admin is (below).
+    assert.deepEqual(byRow.get(4)?.conflict, { type: 'cross-club', status: 'active' });
+    assert.ok(!JSON.stringify(body).includes('Source CC'), 'no club named to a rep');
     assert.equal(byRow.get(5)?.team, 'u11');
 
     const reasons = new Map(sheet.exceptions.map((e) => [e.rowNumber, e.reason]));
@@ -291,9 +291,20 @@ describe('POST /clubs/:id/roster/parse', () => {
       createdAt: '2026-01-01T00:00:00.000Z',
     } as PlayerRegistration);
     try {
+      // A rep: flagged, but the club is not named.
       const body = (await (await parseMultipart()).json()) as ParseResponse;
       const row2 = body.sheets[0].rows.find((r) => r.rowNumber === 2);
       assert.deepEqual(row2?.conflict, {
+        type: 'legacy-id',
+        message:
+          'This ID is already registered under an older record; ask the union office to resolve it.',
+        messageShort: 'Already registered under an older record — union office must resolve',
+      });
+      assert.ok(!JSON.stringify(body).includes(legacyKey), 'the legacy key is never returned');
+      // An admin: the club is named, in the conflict and the message.
+      const asAdmin = (await (await parseMultipart(ADMIN)).json()) as ParseResponse;
+      const byRow = new Map(asAdmin.sheets[0].rows.map((r) => [r.rowNumber, r]));
+      assert.deepEqual(byRow.get(2)?.conflict, {
         type: 'legacy-id',
         clubId: 'src',
         clubName: 'Source CC',
@@ -301,7 +312,12 @@ describe('POST /clubs/:id/roster/parse', () => {
           'This ID is already registered at Source CC under an older record. Ask the union office to resolve the duplicate before registering this player.',
         messageShort: 'Already at Source CC under an older record — union office must resolve',
       });
-      assert.ok(!JSON.stringify(body).includes(legacyKey), 'the legacy key is never returned');
+      assert.deepEqual(byRow.get(4)?.conflict, {
+        type: 'cross-club',
+        clubId: 'src',
+        clubName: 'Source CC',
+        status: 'active',
+      });
     } finally {
       await repo.deletePlayer(TENANT, (await repo.getPlayer(TENANT, 'src', legacyKey))!);
     }
@@ -316,6 +332,43 @@ describe('POST /clubs/:id/roster/parse', () => {
     assert.equal(res.status, 200);
     const body = (await res.json()) as ParseResponse;
     assert.equal(body.sheets[0].rows.length, 4);
+  });
+
+  test('more than 500 data rows is refused with a clear, typed 400 (no row returned)', async () => {
+    const wb = new ExcelJS.Workbook();
+    // Two sheets: the cap counts the whole request, not one sheet.
+    for (const [name, n] of [
+      ['Seniors', 300],
+      ['More', 201],
+    ] as const) {
+      const ws = wb.addWorksheet(name);
+      ws.addRow(['First Name', 'Last Name', 'ID Number', 'Gender']);
+      for (let i = 0; i < n; i++) ws.addRow([`P${i}`, name, '9001015009087', 'Male']);
+    }
+    const form = new FormData();
+    form.append(
+      'file',
+      new Blob([Buffer.from(await wb.xlsx.writeBuffer())], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      }),
+      'roster.xlsx',
+    );
+    const res = await app.request('/clubs/home/roster/parse', {
+      method: 'POST',
+      headers: authHeaders(REP_HOME),
+      body: form,
+    });
+    assert.equal(res.status, 400);
+    const body = (await res.json()) as {
+      error: string;
+      code?: string;
+      rows?: number;
+      maxRows?: number;
+    };
+    assert.equal(body.code, 'ROSTER_TOO_MANY_ROWS');
+    assert.equal(body.rows, 501);
+    assert.equal(body.maxRows, 500);
+    assert.match(body.error, /upload at most 500 at a time/);
   });
 
   test('a rep cannot parse for a club outside their scope (403)', async () => {
@@ -498,7 +551,8 @@ describe('POST /clubs/:id/roster/commit', () => {
       ],
     );
     assert.equal(body.results[0].sheet, 'Players');
-    assert.equal(body.results[2].fromClubName, 'Source CC');
+    // A rep is not told the source club until it accepts (security plan Task 2.2).
+    assert.equal(body.results[2].fromClubName, undefined);
     assert.match(body.results[4].error ?? '', /dob does not match the id number/);
     assert.match(body.results[5].error ?? '', /idNumber is required/);
     assert.deepEqual(body.summary, {

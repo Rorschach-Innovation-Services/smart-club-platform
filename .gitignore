@@ -109,3 +109,20 @@ people-cases.json
 results.json
 results-bad.json
 results-phase1.json
+
+# Blanket rule for script output in packages/api (security plan Task 7.2): every --confirm run
+# writes a JSON snapshot there, and new scripts keep inventing new names (shift-emcu-*,
+# vets-promotion-*, …) that the per-script patterns above miss. Prod snapshots hold club,
+# player and contact data, so nothing JSON or spreadsheet at that level is repo content except
+# the package and tsconfig files below. Move-and-purge steps: docs/runbooks/backups-and-recovery.md.
+packages/api/*.json
+!packages/api/package.json
+!packages/api/package-lock.json
+!packages/api/tsconfig.json
+!packages/api/tsconfig.seed.json
+packages/api/*.xlsx
+packages/api/*.xls
+packages/api/*.csv
+# Same at the repo root: fixture backups have landed here too. Root config JSON stays tracked.
+/*-backup-*.json
+/*.xlsx

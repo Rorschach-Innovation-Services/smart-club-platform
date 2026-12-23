@@ -8,12 +8,13 @@
  */
 import { useEffect, useId, useState } from 'react';
 import type { ReactNode, ChangeEventHandler } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
+import { useLinkToken } from './linkToken';
 import {
   getRegistration,
   submitRegistration,
   getRegistrationIdDocUploadUrl,
-  uploadToPresigned,
+  uploadPresignedPost,
   ApiError,
 } from './api';
 import {
@@ -39,6 +40,7 @@ import {
 import { formatDayYear } from './dates';
 import type { TransferWindow } from './types';
 import { CenterCard, Section, Label, Field, Check } from './formFields';
+import { TurnstileWidget, botCheckMessage, turnstileEnabled } from './TurnstileWidget';
 
 /**
  * The player-facing message for a failed submit. A 409 keeps the server's deliberately
@@ -60,7 +62,7 @@ export function registrationErrorMessage(err: unknown, phase: 'upload' | 'submit
   if (err instanceof ApiError && err.status === 409) {
     return 'This person is already registered, or a transfer is already in progress. Contact your club or the union office if you think this is wrong.';
   }
-  // uploadToPresigned's own failure ('upload failed') is a storage answer, not an API one.
+  // uploadPresignedPost's own failure ('upload failed') is a storage answer, not an API one.
   const fromApi = err instanceof ApiError && err.message !== 'upload failed';
   if (fromApi && err.status >= 400 && err.status < 500 && err.message) return err.message;
   return phase === 'upload'
@@ -122,10 +124,10 @@ function isMinor(dob) {
 
 export function RegisterPage() {
   const { clubId } = useParams();
-  const [params] = useSearchParams();
-  const token = params.get('t');
+  // Read once from `?t=`, then dropped from the address bar; the POSTs carry it in the body.
+  const token = useLinkToken();
 
-  const [state, setState] = useState('loading'); // loading | ready | invalid | done
+  const [state, setState] = useState('loading'); // loading | ready | invalid | expired | done
   const [clubName, setClubName] = useState('');
   const [leagues, setLeagues] = useState([]);
   // Tenant district list; the constant fallback covers deploy skew (SPA ahead of API).
@@ -134,8 +136,10 @@ export function RegisterPage() {
   // `directory` entries are operator-entered clubs not yet on the system — previous-club
   // picks only (a pick opens a union-office clearance), never current-club options.
   const [clubs, setClubs] = useState<{ id: string; name: string; directory?: boolean }[]>([]);
-  // Set when the submit opened a transfer — drives the clearance success variant.
-  const [clearanceFrom, setClearanceFrom] = useState('');
+  // Set when the submit opened a transfer — drives the clearance success variant. The server
+  // never says which club the transfer comes from (an anonymous link must not learn where an ID
+  // number is registered), so the page says only that a clearance is needed.
+  const [clearanceRequired, setClearanceRequired] = useState(false);
   // Set when a submit raced a window closing (the server's structured 409): nothing was recorded.
   const [closedOnSubmit, setClosedOnSubmit] = useState<{ nextWindow?: TransferWindow } | null>(
     null,
@@ -144,6 +148,9 @@ export function RegisterPage() {
   const [idFile, setIdFile] = useState<File | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The Turnstile answer (null until solved); `botKey` remounts the widget for a fresh one.
+  const [botToken, setBotToken] = useState<string | null>(null);
+  const [botKey, setBotKey] = useState(0);
   // Sport vertical: 'positions' profiles swap the cricket playing-profile fields for one
   // Position select; modules gate the previous-club (clearances) and veterans questions.
   const vertical = useVertical();
@@ -175,8 +182,8 @@ export function RegisterPage() {
         setDistricts(r.districts ?? DISTRICTS);
         setClubs(r.clubs ?? []);
         setState('ready');
-      } catch {
-        if (live) setState('invalid');
+      } catch (err) {
+        if (live) setState(err instanceof ApiError && err.status === 410 ? 'expired' : 'invalid');
       }
     })();
     return () => {
@@ -260,6 +267,7 @@ export function RegisterPage() {
     !!idFile &&
     (!minor || !!d.guardianName) &&
     d.consentChecked &&
+    (!turnstileEnabled() || !!botToken) &&
     !busy;
 
   // A disabled Register button is otherwise silent, so surface the first blocking
@@ -281,7 +289,9 @@ export function RegisterPage() {
                 ? 'Enter the parent/guardian’s name for a player under 18.'
                 : !d.consentChecked
                   ? 'Tick the consent box to continue.'
-                  : '';
+                  : turnstileEnabled() && !botToken
+                    ? 'Complete the security check.'
+                    : '';
 
   function pickFile(e) {
     const file = e.target.files?.[0];
@@ -309,71 +319,81 @@ export function RegisterPage() {
       // Presign + upload the ID document first so its meta rides on the registration POST
       // (one atomic create, mirroring the portal's create-then-record but without auth).
       const ct = idFile.type || 'application/pdf';
-      const { uploadUrl, objectKey, contentType } = await getRegistrationIdDocUploadUrl(
+      const { post, objectKey, contentType } = await getRegistrationIdDocUploadUrl(
         clubId,
         token,
         ct,
       );
-      await uploadToPresigned(uploadUrl, idFile, contentType);
+      await uploadPresignedPost(post, idFile);
       phase = 'submit';
-      const res = await submitRegistration(clubId, token, {
-        firstName: d.firstNames.trim(),
-        lastName: d.surname.trim(),
-        idType: d.idType,
-        idNumber: d.idNumber.trim(),
-        dob: isPassport ? d.dob : undefined,
-        nationality: d.nationality,
-        race: d.race,
-        gender: d.gender,
-        cell: d.phone,
-        email: d.email || undefined,
-        postalAddress: d.postalAddress || undefined,
-        postalCode: d.postalCode || undefined,
-        team: d.team,
-        district: d.district,
-        // Dropdown pick sends the club id (backend opens a clearance when the player
-        // is found there); 'Other' sends the typed name; first registration sends the
-        // documented '—' convention. No club list ⇒ legacy free-text behavior.
-        // Clearances module off ⇒ the previous-club section is hidden, so send nothing.
-        ...(!clearancesOn
-          ? {}
-          : clubs.length === 0
-            ? { lastClub: d.lastClub.trim() || undefined }
-            : d.lastClubChoice === '__other__'
+      const res = await submitRegistration(
+        clubId,
+        token,
+        {
+          firstName: d.firstNames.trim(),
+          lastName: d.surname.trim(),
+          idType: d.idType,
+          idNumber: d.idNumber.trim(),
+          dob: isPassport ? d.dob : undefined,
+          nationality: d.nationality,
+          race: d.race,
+          gender: d.gender,
+          cell: d.phone,
+          email: d.email || undefined,
+          postalAddress: d.postalAddress || undefined,
+          postalCode: d.postalCode || undefined,
+          team: d.team,
+          district: d.district,
+          // Dropdown pick sends the club id (backend opens a clearance when the player
+          // is found there); 'Other' sends the typed name; first registration sends the
+          // documented '—' convention. No club list ⇒ legacy free-text behavior.
+          // Clearances module off ⇒ the previous-club section is hidden, so send nothing.
+          ...(!clearancesOn
+            ? {}
+            : clubs.length === 0
               ? { lastClub: d.lastClub.trim() || undefined }
-              : d.lastClubChoice === '__first__'
-                ? { lastClub: '—' }
-                : d.lastClubChoice
-                  ? { lastClubId: d.lastClubChoice }
-                  : {}),
-        // Only sent when the current-club dropdown is shown AND the player picked a club
-        // other than the link club — that registers them into (and holds them for) that
-        // club instead. Omitted ⇒ backend defaults the destination to the link club.
-        ...(currentClubId !== clubId ? { currentClubId } : {}),
-        // Veterans second-club affiliation — sent only when the player answered "yes" and picked
-        // a club. The server derives the club name and validates it (≠ current club, on-system).
-        ...(veteransOn && d.vetsChoice === 'yes' && d.vetsClubId
-          ? { veteransClubId: d.vetsClubId }
-          : {}),
-        // Positions profile sends only the (optional) position; cricket sends its profile.
-        ...(positionsMode
-          ? { position: d.position || undefined }
-          : {
-              battingHand: d.battingHand || undefined,
-              bowlingHand: d.bowlingHand || undefined,
-              battingType: d.battingType || undefined,
-              bowlerType: d.bowlerType || undefined,
-              isAllRounder: d.isAllRounder,
-              isWk: d.isWk,
-            }),
-        guardianName: minor ? d.guardianName : undefined,
-        idDocMeta: { objectKey, size: idFile.size, contentType },
-      });
-      if (res?.clearance?.fromClubName) setClearanceFrom(res.clearance.fromClubName);
+              : d.lastClubChoice === '__other__'
+                ? { lastClub: d.lastClub.trim() || undefined }
+                : d.lastClubChoice === '__first__'
+                  ? { lastClub: '—' }
+                  : d.lastClubChoice
+                    ? { lastClubId: d.lastClubChoice }
+                    : {}),
+          // Only sent when the current-club dropdown is shown AND the player picked a club
+          // other than the link club — that registers them into (and holds them for) that
+          // club instead. Omitted ⇒ backend defaults the destination to the link club.
+          ...(currentClubId !== clubId ? { currentClubId } : {}),
+          // Veterans second-club affiliation — sent only when the player answered "yes" and picked
+          // a club. The server derives the club name and validates it (≠ current club, on-system).
+          ...(veteransOn && d.vetsChoice === 'yes' && d.vetsClubId
+            ? { veteransClubId: d.vetsClubId }
+            : {}),
+          // Positions profile sends only the (optional) position; cricket sends its profile.
+          ...(positionsMode
+            ? { position: d.position || undefined }
+            : {
+                battingHand: d.battingHand || undefined,
+                bowlingHand: d.bowlingHand || undefined,
+                battingType: d.battingType || undefined,
+                bowlerType: d.bowlerType || undefined,
+                isAllRounder: d.isAllRounder,
+                isWk: d.isWk,
+              }),
+          guardianName: minor ? d.guardianName : undefined,
+          idDocMeta: { objectKey, size: idFile.size, contentType },
+        },
+        botToken ?? undefined,
+      );
+      if (res?.clearanceRequired) setClearanceRequired(true);
       setState('done');
     } catch (err) {
+      // A Turnstile token is single-use: any refused submit needs a fresh one.
+      setBotToken(null);
+      setBotKey((k) => k + 1);
       const closed = closedWindowOf(err);
+      const bot = botCheckMessage(err instanceof ApiError ? err.code : undefined);
       if (closed) setClosedOnSubmit(closed);
+      else if (bot) setError(bot);
       else setError(registrationErrorMessage(err, phase));
     } finally {
       setBusy(false);
@@ -384,6 +404,18 @@ export function RegisterPage() {
   // synchronously, and that screen renders vertical copy too.
   if (!tenantSettled || state === 'loading') {
     return <CenterCard>Checking your registration link…</CenterCard>;
+  }
+  if (state === 'expired') {
+    return (
+      <CenterCard>
+        <h1 className="ps-title" style={{ fontSize: 22 }}>
+          Link expired
+        </h1>
+        <p className="ps-desc">
+          Registration links work for 30 days. Ask your {t.club} for a new link.
+        </p>
+      </CenterCard>
+    );
   }
   if (state === 'invalid') {
     return (
@@ -403,35 +435,17 @@ export function RegisterPage() {
       currentClubId === clubId
         ? clubName
         : currentClubOptions.find((c) => c.id === currentClubId)?.name || clubName;
-    if (clearanceFrom) {
-      // The server names the clearance's REAL source: it may match the player's directory
-      // pick, or a real club it auto-routed to via the ID-number match — so classify by
-      // what came back, not by what was picked. A directory source has no club on the
-      // system to notify; only the Union office can act on that clearance.
-      const fromDirectory = clubs.some(
-        (cl) => cl.directory && cl.name.trim().toLowerCase() === clearanceFrom.trim().toLowerCase(),
-      );
+    if (clearanceRequired) {
       return (
         <CenterCard>
           <h1 className="ps-title" style={{ fontSize: 22 }}>
             Registration received — clearance pending
           </h1>
           <p className="ps-desc">
-            {fromDirectory ? (
-              <>
-                Because you were last registered at <strong>{clearanceFrom}</strong>, a clearance
-                request has been raised for the {t.office} to review. You&apos;ll appear on{' '}
-                {joiningClubName}&apos;s roster as <em>clearance pending</em> until the {t.office}{' '}
-                approves the transfer.
-              </>
-            ) : (
-              <>
-                Because you were last registered at <strong>{clearanceFrom}</strong>, a clearance
-                request has been sent to them. You&apos;ll appear on {joiningClubName}&apos;s roster
-                as <em>clearance pending</em> until {clearanceFrom} (or the {t.office}) approves the
-                transfer.
-              </>
-            )}
+            You were registered at another {t.club} before, so a clearance is needed before you can
+            play for {joiningClubName}. Your previous {t.club} and the {t.office} have been asked to
+            approve it. Until then you&apos;ll appear on {joiningClubName}&apos;s roster as{' '}
+            <em>clearance pending</em>.
           </p>
         </CenterCard>
       );
@@ -903,6 +917,7 @@ export function RegisterPage() {
           </span>
         </label>
 
+        <TurnstileWidget key={botKey} action="player-registration" onToken={setBotToken} />
         {error && <div style={{ color: 'var(--danger-on-dark)', fontSize: 12.5 }}>{error}</div>}
         {!error && !canSubmit && disabledReason && (
           <div

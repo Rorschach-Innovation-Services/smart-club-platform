@@ -314,15 +314,15 @@ export interface TenantConfig {
    * repo.updateClubSignupLink (targeted update) — PUT /tenant/config strips it from patches
    * so a concurrent Settings save can't resurrect a revoked link.
    */
-  clubSignupLink?: { token: string; createdAt: string };
+  clubSignupLink?: SignupLinkPointer;
   /**
    * Pointers to the official self-registration links (TOKEN# items, kind 'official-signup'),
    * one live link per role. Same rules as clubSignupLink: written ONLY via
    * repo.updateOfficialSignupLink, stripped from Settings saves, never in a public payload.
    */
   officialSignupLinks?: {
-    umpire?: { token: string; createdAt: string };
-    scorer?: { token: string; createdAt: string };
+    umpire?: SignupLinkPointer;
+    scorer?: SignupLinkPointer;
   };
   /** Admin-managed league catalogue clubs opt into. Empty for a fresh tenant. */
   leagues?: League[];
@@ -594,7 +594,11 @@ export interface Club {
    * is the master switch).
    */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /**
+   * The live player registration link. `expiresAt` (ISO) is set on links minted since the
+   * security plan's Task 4.3; an older link has none and does not expire (reg-links.ts).
+   */
+  playerRegLink?: { token: string; createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI (e.g. seeded comm-log events). */
   demo?: boolean;
   onboardedAt?: string;
@@ -602,10 +606,66 @@ export interface Club {
   onboardedVia?: 'self-signup';
   /** When the rep submitted the self-signup (implied POPIA consent, ISO). Only on self-signups. */
   signupConsentAt?: string;
+  /** Self-signups only: when a tenant admin approved the pending signup (ISO), and who. */
+  signupApprovedAt?: string;
+  signupApprovedBy?: string;
   /** Optimistic-concurrency version + audit trail. */
   version: number;
   changedBy?: string;
   changedAt?: string;
+}
+
+/**
+ * The CONFIG pointer to a club or official signup link (TOKEN# item). `expiresAt` (ISO) is set
+ * on links minted since the security plan's Task 1.2; an older pointer has only `createdAt`,
+ * and the link then expires 30 days after it (see signup-links.ts).
+ */
+export interface SignupLinkPointer {
+  token: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+/**
+ * A club self-signup waiting for a tenant admin (security plan Task 1.2). The club itself is
+ * not written until an admin approves: this row holds what the form sent. `status` moves
+ * pending → approved | rejected once, by a conditional update, so a double click has one
+ * effect. A decided row is kept as a tombstone with the contact fields removed and a TTL
+ * (`expiresAt`, epoch seconds), so a repeated Approve or Reject answers as a replay.
+ */
+export interface PendingClubSignup {
+  tenant: string;
+  clubId: string;
+  status: 'pending' | 'approved' | 'rejected';
+  /** The Cognito sub of the rep's login (provisioned at signup, with no membership). */
+  sub: string;
+  clubName?: string;
+  district?: string;
+  repName?: string;
+  repEmail?: string;
+  /** Normalised 0XXXXXXXXX, when given. */
+  repCell?: string;
+  /** Submit time: also the club's implied POPIA consent time (`signupConsentAt`). */
+  submittedAt: string;
+  /**
+   * When the rep first signed in after submitting (email OTP), stamped by the PreTokenGen
+   * trigger. That sign-in is the proof the address is theirs; Approve refuses without it.
+   */
+  emailProvenAt?: string;
+  decidedAt?: string;
+  /** The deciding admin's email. */
+  decidedBy?: string;
+  /**
+   * Whether this signup CREATED the rep's Cognito login (false: the address already had one).
+   * Only a login the signup created may be deleted when the signup goes (reject, expiry,
+   * erasure); a row without the field never deletes one.
+   */
+  createdBySignup?: boolean;
+  /**
+   * DynamoDB TTL, epoch seconds: on a tombstone (30 days), and on an unproven signup (the 72 h
+   * expiry plus a week's grace; removed when the email is proven).
+   */
+  expiresAt?: number;
 }
 
 /** Outbound invite channels. */

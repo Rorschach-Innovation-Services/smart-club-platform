@@ -53,7 +53,12 @@ describe('custom metric alarms', () => {
   });
 
   it('cover every metric the API emits, the roster parse included', () => {
-    const watched = new Set(CUSTOM_METRIC_ALARMS.map((a) => a.metricName));
+    // The limiter and read-breadth metrics (security plan Task 2.2) are alarmed in sst.config.ts
+    // through its securityMetricAlarm helper (>= threshold); every other metric through this list.
+    const helperAlarmed = [
+      ...read('../sst.config.ts').matchAll(/securityMetricAlarm\(\s*'\w+',\s*'(\w+)'/g),
+    ].map((m) => m[1]);
+    const watched = new Set([...CUSTOM_METRIC_ALARMS.map((a) => a.metricName), ...helperAlarmed]);
     for (const name of emittedMetricNames()) expect(watched, name).toContain(name);
     expect(CUSTOM_METRIC_ALARMS.find((a) => a.metricName === 'RosterParseRows')).toBeTruthy();
   });

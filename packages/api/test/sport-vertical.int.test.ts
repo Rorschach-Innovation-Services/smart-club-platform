@@ -11,6 +11,8 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
@@ -105,6 +107,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig('dolphins');
   ({ app } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   const created = await app.request('/platform/tenants', {
     method: 'POST',
@@ -123,14 +127,14 @@ before(async () => {
     ['fc-b', 'Beta High'],
   ]) {
     await repo.createClub('fc', mkClub(id, name));
-    await repo.putToken(`${id}-token`, 'fc', id, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `${id}-token`, 'fc', id, '2026-06-01T00:00:00.000Z');
   }
   for (const [id, name] of [
     ['dv-a', 'Vertical A CC'],
     ['dv-b', 'Vertical B CC'],
   ]) {
     await repo.createClub('dolphins', mkClub(id, name));
-    await repo.putToken(`${id}-token`, 'dolphins', id, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `${id}-token`, 'dolphins', id, '2026-06-01T00:00:00.000Z');
   }
 });
 
@@ -553,10 +557,8 @@ describe('registration with the clearances module on (cricket) is unchanged', ()
       position: 'Striker',
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), {
-      ok: true,
-      clearance: { fromClubName: 'Vertical B CC' },
-    });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const p = await findPlayer('dolphins', 'dv-a', 'DV001');
     assert.equal(p?.status, 'clearance-pending');
     assert.equal(p?.position, undefined);

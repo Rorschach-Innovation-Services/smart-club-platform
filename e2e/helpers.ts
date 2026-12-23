@@ -185,10 +185,16 @@ export async function seedPendingClearance(
     clrRes.ok(),
     `POST /clubs/${opts.to}/clearances → ${clrRes.status()} ${await clrRes.text()}`,
   ).toBeTruthy();
-  const created = (await clrRes.json()) as { id: string };
-
+  // The request route echoes nothing about the matched player or the clearance (security plan
+  // Task 2.2: `{ status: 'requested' }` only), so find it by the run-unique player name instead.
   const all = await getAllClearances(request);
-  const found = all.find((c) => c.id === created.id);
+  const found = all.find(
+    (c) =>
+      c.playerName === `${firstName} ${lastName}` &&
+      c.fromClubId === opts.from &&
+      c.toClubId === opts.to &&
+      c.status === 'pending',
+  );
   expect(found, 'seeded clearance should appear in GET /admin/clearances').toBeTruthy();
   return found!;
 }
@@ -206,13 +212,14 @@ export async function seedPendingClearance(
  * Steps:
  *   1. mint the link club's player reg-link token (admin) — this rotates the demo club's token,
  *      which is fine for the e2e stack;
- *   2. POST the public registration with a `local/…` ID-doc objectKey — assertOwnObjectKey returns
- *      early for `local/` keys, so no presigned upload (and thus no UPLOADS_BUCKET)
- *      is needed, unlike the id-doc upload route;
+ *   2. stage the ID document through the real public upload (stageRegIdDoc), then POST the public
+ *      registration naming that staged key — the route accepts only a key its own upload-url
+ *      route minted and whose object exists;
  *   3. read the clearance back from GET /admin/clearances by the unique player name.
  *
- * Returns the admin-list view plus the ID-doc `objectKey` the registration carried, so a test can
- * assert the moved row keeps byte-identical ID-doc metadata.
+ * Returns the admin-list view plus the ID-doc `objectKey` STORED on the registered row (the submit
+ * promotes the staged upload to a fresh final key), so a test can assert the moved row keeps
+ * byte-identical ID-doc metadata.
  */
 export async function seedRegistrationClearance(
   request: APIRequestContext,
@@ -221,7 +228,6 @@ export async function seedRegistrationClearance(
   const suffix = nextSuffix();
   // A passport identity sidesteps RSA-ID checksum math: dob is supplied directly (idType passport).
   const idNumber = `E2E${suffix.toUpperCase().replace(/-/g, '')}`;
-  const objectKey = `local/${TENANT}/${opts.linkClub}/reg-e2e-${suffix}.png`;
 
   const linkRes = await request.post(`${API_BASE}/clubs/${opts.linkClub}/reg-link`, {
     headers: apiHeaders(adminAuthHeader()),
@@ -231,6 +237,7 @@ export async function seedRegistrationClearance(
     `POST /clubs/${opts.linkClub}/reg-link → ${linkRes.status()} ${await linkRes.text()}`,
   ).toBeTruthy();
   const { playerRegLink } = (await linkRes.json()) as { playerRegLink: { token: string } };
+  const stagedKey = await stageRegIdDoc(request, opts.linkClub, playerRegLink.token);
 
   const regRes = await request.post(
     `${API_BASE}/register/${opts.linkClub}?t=${encodeURIComponent(playerRegLink.token)}`,
@@ -251,7 +258,7 @@ export async function seedRegistrationClearance(
         team: opts.team ?? 'premier',
         district: 'Durban Central',
         lastClubId: opts.prevClub,
-        idDocMeta: { objectKey, size: 100, contentType: 'image/png' },
+        idDocMeta: { objectKey: stagedKey, size: E2E_ID_PNG.length, contentType: 'image/png' },
       },
     },
   );
@@ -267,7 +274,31 @@ export async function seedRegistrationClearance(
     found,
     'seeded registration clearance should appear in GET /admin/clearances',
   ).toBeTruthy();
-  return { ...found!, idDocObjectKey: objectKey };
+  // The key the registered row actually stores — the promoted final key, not the staged one.
+  const row = await getPlayerByName(request, opts.linkClub, opts.name);
+  expect(row, `the registration should be on ${opts.linkClub}'s roster`).toBeTruthy();
+  const storedKey = (await getPlayerDetail(request, opts.linkClub, row!.naturalKey)).idDocMeta
+    ?.objectKey;
+  expect(storedKey, 'the registered row should carry its promoted ID-doc key').toBeTruthy();
+  return { ...found!, idDocObjectKey: storedKey! };
+}
+
+/**
+ * One player's full record (GET /clubs/:id/players/:nk, as admin). The roster LIST is a projection
+ * without ID numbers or ID-document keys (security plan Task 2.2); this detail route is where
+ * `idDocMeta` lives.
+ */
+export async function getPlayerDetail(
+  request: APIRequestContext,
+  clubId: string,
+  naturalKey: string,
+): Promise<SeededPlayer> {
+  const res = await request.get(
+    `${API_BASE}/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}`,
+    { headers: apiHeaders(adminAuthHeader()) },
+  );
+  expect(res.ok(), `GET /clubs/${clubId}/players/:nk → ${res.status()}`).toBeTruthy();
+  return (await res.json()) as SeededPlayer;
 }
 
 /** A roster row as returned by GET /clubs/:id/players — only the fields the specs assert on. */
@@ -424,6 +455,51 @@ export async function mintRegLink(request: APIRequestContext, clubId: string): P
   return playerRegLink.token;
 }
 
+/** A 1x1 transparent PNG — the smallest valid image the public ID-doc upload accepts. */
+export const E2E_ID_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+  'base64',
+);
+
+/**
+ * Stage a public registration's ID document through the REAL upload flow and return the staged
+ * objectKey: POST /register/:clubId/id-doc/upload-url (token in the body, as the SPA sends it),
+ * then post the multipart form it grants — its `fields` plus the `file` part — exactly like an S3
+ * presigned POST. Under dev:local:demo the grant points at the API's own /local-uploads sink.
+ *
+ * Each registration needs its own staged upload: the submit promotes (copies, then deletes) the
+ * staged object, so a key cannot be reused.
+ */
+export async function stageRegIdDoc(
+  request: APIRequestContext,
+  clubId: string,
+  token: string,
+): Promise<string> {
+  const presign = await request.post(`${API_BASE}/register/${clubId}/id-doc/upload-url`, {
+    headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
+    data: { contentType: 'image/png', token },
+  });
+  expect(
+    presign.ok(),
+    `POST /register/${clubId}/id-doc/upload-url → ${presign.status()} ${await presign.text()}`,
+  ).toBeTruthy();
+  const { objectKey, post } = (await presign.json()) as {
+    objectKey: string;
+    post: { url: string; fields: Record<string, string> };
+  };
+  const upload = await request.post(post.url, {
+    multipart: {
+      ...post.fields,
+      file: { name: 'id.png', mimeType: 'image/png', buffer: E2E_ID_PNG },
+    },
+  });
+  expect(
+    upload.ok(),
+    `ID-doc upload to ${post.url} → ${upload.status()} ${await upload.text()}`,
+  ).toBeTruthy();
+  return objectKey;
+}
+
 /** The Union field set a public registration needs, with a passport identity (no RSA checksum). */
 function regPayload(opts: {
   name: string;
@@ -432,7 +508,7 @@ function regPayload(opts: {
   lastClubId?: string;
   currentClubId?: string;
   veteransClubId?: string;
-  idDocObjectKey?: string;
+  idDocObjectKey: string;
 }): Record<string, unknown> {
   return {
     firstName: 'Test',
@@ -449,11 +525,9 @@ function regPayload(opts: {
     ...(opts.lastClubId ? { lastClubId: opts.lastClubId } : {}),
     ...(opts.currentClubId ? { currentClubId: opts.currentClubId } : {}),
     ...(opts.veteransClubId ? { veteransClubId: opts.veteransClubId } : {}),
-    // A `local/…` ID-doc key: assertOwnObjectKey returns early for it, so no presigned upload
-    // is needed (the browser upload path can't run in the demo stack — presign has no local twin).
     idDocMeta: {
-      objectKey: opts.idDocObjectKey ?? `local/${TENANT}/${opts.name}-${Date.now()}.png`,
-      size: 100,
+      objectKey: opts.idDocObjectKey,
+      size: E2E_ID_PNG.length,
       contentType: 'image/png',
     },
   };
@@ -463,6 +537,10 @@ function regPayload(opts: {
  * POST a public self-registration through the REAL register route (unauthenticated — the token
  * authorizes it). Returns the raw Playwright response so the caller asserts status / reads the
  * body (a plain-active registration returns `{ ok: true }`; a clearance one includes `clearance`).
+ *
+ * The ID document is staged through the real upload first (stageRegIdDoc), one upload per call.
+ * Pass `idDocObjectKey` only when the upload itself cannot be granted (registration closed: the
+ * upload-url route refuses too) and the test is about the submit's own refusal.
  */
 export async function registerViaApi(
   request: APIRequestContext,
@@ -480,7 +558,10 @@ export async function registerViaApi(
 ) {
   return request.post(`${API_BASE}/register/${clubId}?t=${encodeURIComponent(token)}`, {
     headers: { 'content-type': 'application/json', 'x-tenant': TENANT },
-    data: regPayload(opts),
+    data: regPayload({
+      ...opts,
+      idDocObjectKey: opts.idDocObjectKey ?? (await stageRegIdDoc(request, clubId, token)),
+    }),
   });
 }
 
@@ -559,6 +640,9 @@ export async function createActivePlayer(
       idNumber,
       team: opts.team,
       veteransClubId: opts.veteransClubId,
+      // The admin roster route takes a `local/…` key without an upload (unlike the public
+      // register route, which needs a staged upload — see stageRegIdDoc).
+      idDocObjectKey: `local/${TENANT}/${opts.name}-${Date.now()}.png`,
     }),
   });
   expect(

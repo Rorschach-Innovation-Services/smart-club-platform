@@ -17,6 +17,8 @@ export const TENANT_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
  * Names a tenant may never claim ('*' is the PLATFORM_TENANT sentinel). `scouting-pending` is
  * the Uploads bucket's top-level staging prefix for scouting CSVs, which a lifecycle rule
  * expires after a day: a tenant of that name would have its own objects under the rule.
+ * `staging` is the same for public link uploads (register-player.ts
+ * PUBLIC_UPLOAD_STAGING_PREFIX), expired after 2 days.
  */
 export const RESERVED_TENANT_SLUGS = [
   'www',
@@ -24,6 +26,7 @@ export const RESERVED_TENANT_SLUGS = [
   'platform',
   'admin',
   'scouting-pending',
+  'staging',
   '*',
 ] as const;
 

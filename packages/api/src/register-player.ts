@@ -162,13 +162,19 @@ export function legacyKeyHit(
 /**
  * The chair/admin-facing reason for an `existing-registration-under-legacy-key` refusal. Written
  * for a chair: the fix (merging the records) is a union-office step, so it says who to ask.
+ * Pass the matched club's name ONLY for an admin caller: for a rep, naming the club that already
+ * holds an ID number would make the refusal an ID-number → club lookup (security plan Task 2.2).
  */
-export const legacyKeyMessage = (clubName: string) =>
-  `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`;
+export const legacyKeyMessage = (clubName?: string) =>
+  clubName
+    ? `This ID is already registered at ${clubName} under an older record. Ask the union office to resolve the duplicate before registering this player.`
+    : 'This ID is already registered under an older record; ask the union office to resolve it.';
 
 /** The same refusal sized for a grid cell (quick-add Result); the full text rides as a tooltip. */
-export const legacyKeyShortMessage = (clubName: string) =>
-  `Already at ${clubName} under an older record — union office must resolve`;
+export const legacyKeyShortMessage = (clubName?: string) =>
+  clubName
+    ? `Already at ${clubName} under an older record — union office must resolve`
+    : 'Already registered under an older record — union office must resolve';
 
 /**
  * The notices for a newly opened clearance (index.ts's notifyClearanceOpened: source chair,
@@ -503,6 +509,63 @@ type Materialized = { kind: 'opened'; clearance: PlayerClearance };
 
 /** The basename shape of a public-link ID upload (POST /register/:clubId/id-doc/upload-url). */
 export const PUBLIC_REG_UPLOAD_RE = /\/reg-[0-9a-f-]{36}-id\.(pdf|jpg|png)$/;
+
+/**
+ * The Uploads bucket's top-level prefix for PUBLIC (anonymous, link-authorised) uploads before
+ * their submit (owner decision, Dec 2026). The browser can only ever write here; the submit
+ * copies the bytes it checked to the final key and deletes the staged object, and a bucket
+ * lifecycle rule (infra/uploads.ts) expires anything left under it after 2 days. `staging` is
+ * a reserved tenant slug (tenant-validation.ts), so no tenant's own prefix falls under the rule.
+ */
+export const PUBLIC_UPLOAD_STAGING_PREFIX = 'staging/';
+
+/** Split an optional dev:local `local/` marker off a key. */
+const splitLocal = (objectKey: string): { local: string; key: string } =>
+  objectKey.startsWith('local/')
+    ? { local: 'local/', key: objectKey.slice('local/'.length) }
+    : { local: '', key: objectKey };
+
+/** Whether `key` (no `local/`) is `<tenant>/<clubId>/reg-<uuid>-id.<ext>`, nothing nested. */
+function isRegBasenameUnder(tenant: string, clubId: string, key: string): boolean {
+  const prefix = `${tenant}/${clubId}/`;
+  if (!key.startsWith(prefix)) return false;
+  const rest = key.slice(prefix.length);
+  return !rest.includes('/') && PUBLIC_REG_UPLOAD_RE.test(`/${rest}`);
+}
+
+/**
+ * Whether `objectKey` is exactly a key POST /register/:clubId/id-doc/upload-url mints for this
+ * tenant and link club: `staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`, or the same under
+ * `local/` in local mode. The registration submit accepts only these, so it can never record an
+ * object another route put anywhere else, and the discard paths delete only what this route
+ * minted.
+ */
+export function isPublicRegUploadKey(tenant: string, clubId: string, objectKey: string): boolean {
+  const { key } = splitLocal(objectKey);
+  if (!key.startsWith(PUBLIC_UPLOAD_STAGING_PREFIX)) return false;
+  return isRegBasenameUnder(tenant, clubId, key.slice(PUBLIC_UPLOAD_STAGING_PREFIX.length));
+}
+
+/**
+ * A NEW final key for one submit of a staged registration upload:
+ * `<tenant>/<clubId>/reg-<fresh uuid>-id.<ext>` (keeping a `local/` marker). Never derived from
+ * the staged name: two submits of one upload (a double tap) must not share a final object, or
+ * the one refused as a duplicate deletes the document the registered player's row names. Only
+ * for a key isPublicRegUploadKey accepts; throws otherwise so a caller can never promote a
+ * foreign key.
+ */
+export function publicRegFinalKey(tenant: string, clubId: string, stagingKey: string): string {
+  if (!isPublicRegUploadKey(tenant, clubId, stagingKey))
+    throw new Error('not a staged registration upload key');
+  const { local, key } = splitLocal(stagingKey);
+  const ext = key.slice(key.lastIndexOf('.') + 1);
+  return `${local}${tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
+}
+
+/** Whether `objectKey` is a promoted (final) registration upload key for this link club. */
+export function isPublicRegFinalKey(tenant: string, clubId: string, objectKey: string): boolean {
+  return isRegBasenameUnder(tenant, clubId, splitLocal(objectKey).key);
+}
 
 /** The write half of registerPlayerForClub (mutates `player`). Returns the clearance it opened.
  *  Every write branch is window-gated (assertRegistrationOpen): nothing is written while closed. */

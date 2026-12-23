@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Routes, Route } from 'react-router-dom';
+import { MemoryRouter, Routes, Route, useLocation } from 'react-router-dom';
 import { renderWithProviders } from './test-utils';
 import { qk } from './query';
 
@@ -22,13 +22,27 @@ vi.mock('./api', async (importActual) => {
 
 import { OfficialSignupPage } from './OfficialSignupPage';
 import { ApiError, getOfficialSignup, submitOfficialSignup } from './api';
+import { forgetLinkTokensForTests } from './linkToken';
+
+/** Shows the router's current search string, to check the token left the address bar. */
+function SearchProbe() {
+  return <div data-testid="search">{useLocation().search}</div>;
+}
 
 function renderPage(url = '/officials/register?t=tok') {
   const user = userEvent.setup();
   renderWithProviders(
     <MemoryRouter initialEntries={[url]}>
       <Routes>
-        <Route path="/officials/register" element={<OfficialSignupPage />} />
+        <Route
+          path="/officials/register"
+          element={
+            <>
+              <OfficialSignupPage />
+              <SearchProbe />
+            </>
+          }
+        />
       </Routes>
     </MemoryRouter>,
     { seed: [[qk.tenant(), {}]] },
@@ -49,6 +63,7 @@ describe('OfficialSignupPage', () => {
   beforeEach(() => {
     vi.mocked(getOfficialSignup).mockReset();
     vi.mocked(submitOfficialSignup).mockReset();
+    forgetLinkTokensForTests();
   });
 
   it('umpire link: umpire heading and the four umpire fields only', async () => {
@@ -75,16 +90,20 @@ describe('OfficialSignupPage', () => {
     await user.type(screen.getByLabelText('Home address'), '1  Test Road, Durban');
     await user.click(screen.getByRole('checkbox'));
     await user.click(screen.getByRole('button', { name: 'Register' }));
-    expect(submitOfficialSignup).toHaveBeenCalledWith('tok', {
-      firstNames: 'Andile Sipho',
-      surname: 'Ngubane',
-      phone: '0821234567',
-      email: 'andile@example.org',
-      consent: true,
-      idNumber: '9001015009087',
-      emergencyPhone: '0835550001',
-      address: '1 Test Road, Durban',
-    });
+    expect(submitOfficialSignup).toHaveBeenCalledWith(
+      'tok',
+      {
+        firstNames: 'Andile Sipho',
+        surname: 'Ngubane',
+        phone: '0821234567',
+        email: 'andile@example.org',
+        consent: true,
+        idNumber: '9001015009087',
+        emergencyPhone: '0835550001',
+        address: '1 Test Road, Durban',
+      },
+      undefined,
+    );
   });
 
   it('requires names, a valid SA cell and consent before sending anything', async () => {
@@ -115,12 +134,16 @@ describe('OfficialSignupPage', () => {
     await fillRequired(user);
     await user.click(screen.getByRole('checkbox'));
     await user.click(screen.getByRole('button', { name: 'Register' }));
-    expect(submitOfficialSignup).toHaveBeenCalledWith('tok', {
-      firstNames: 'Andile Sipho',
-      surname: 'Ngubane',
-      phone: '0821234567',
-      consent: true,
-    });
+    expect(submitOfficialSignup).toHaveBeenCalledWith(
+      'tok',
+      {
+        firstNames: 'Andile Sipho',
+        surname: 'Ngubane',
+        phone: '0821234567',
+        consent: true,
+      },
+      undefined,
+    );
     expect(await screen.findByRole('heading', { name: 'Registration received' })).toBeTruthy();
     expect(screen.getByText(/review them before you are appointed/)).toBeTruthy();
     expect(screen.queryByText(/already/i)).toBeNull();
@@ -168,6 +191,37 @@ describe('OfficialSignupPage', () => {
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('heading', { name: 'Umpire registration' })).toBeTruthy();
     expect(getOfficialSignup).toHaveBeenCalledTimes(3);
+  });
+
+  it('takes the token off the address bar and still sends it', async () => {
+    asRole('umpire');
+    vi.mocked(submitOfficialSignup).mockResolvedValue({ ok: true });
+    const { user } = renderPage('/officials/register?t=tok&utm=x');
+    await screen.findByRole('heading', { name: 'Umpire registration' });
+    expect(screen.getByTestId('search').textContent).toBe('?utm=x');
+    await fillRequired(user);
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Register' }));
+    expect(vi.mocked(submitOfficialSignup).mock.calls[0][0]).toBe('tok');
+  });
+
+  it('an expired link (410) says so', async () => {
+    vi.mocked(getOfficialSignup).mockRejectedValue(new ApiError(410, 'expired', 'link_expired'));
+    renderPage();
+    expect(await screen.findByRole('heading', { name: 'Link expired' })).toBeTruthy();
+  });
+
+  it('a failed security check asks them to complete it again', async () => {
+    asRole('umpire');
+    vi.mocked(submitOfficialSignup).mockRejectedValueOnce(
+      new ApiError(403, 'failed', 'bot_check_failed'),
+    );
+    const { user } = renderPage();
+    await screen.findByRole('heading', { name: 'Umpire registration' });
+    await fillRequired(user);
+    await user.click(screen.getByRole('checkbox'));
+    await user.click(screen.getByRole('button', { name: 'Register' }));
+    expect(await screen.findByText(/security check did not pass/)).toBeTruthy();
   });
 
   it('a 400 from the GET is an invalid link', async () => {

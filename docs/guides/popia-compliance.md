@@ -166,6 +166,24 @@ released veterans series (not on the self-settable `club.leagues`), and every fi
 logged to CloudWatch (tenant, club, rep, query length, result count) as an enumeration-risk audit
 trail.
 
+## Roster list minimisation and read-breadth metering {#read-breadth}
+
+The roster list (`GET /clubs/:id/players`) carries name, team, status and the non-identifying
+fields the table needs; the ID number, date of birth, contact details, address, guardian and
+race are only on the single-player detail route, for a tenant admin or the owning club's rep
+(security plan Task 2.2; [clubs.md](../api/clubs.md)). The admin spreadsheet export has its own
+audited, daily-capped route. A clearance request answers only `{status:'requested'}`, and a
+registration that needs a clearance never names the previous club, so neither can be used to
+look up where an ID number is registered.
+
+The read-breadth meter ([security-read-breadth.md](security-read-breadth.md)) stores, per
+signed-in person and tenant, **counts** of players read per hour, day and week, and for reads of
+players at clubs the person does not represent, one marker per (window, player) holding the
+player's natural key (a hash, not the ID number). No names and no ID numbers are stored. Every
+counter and marker carries a DynamoDB TTL: it expires a week after its week ends (at most about
+two weeks). Markers are not removed by player or tenant erasure; the TTL bounds them instead,
+and a natural key of an erased player matches nothing once the player row is gone.
+
 ## Tenant isolation
 
 Each union's data is partitioned under `TENANT#<t>#` and access is gated by the caller's
@@ -334,7 +352,8 @@ the server; the shared lists store only the names an operator chose to add.
   on an erase request.
 - **Uploads never committed.** A file uploaded but not committed (the tab closed mid-upload,
   or the commit refused it) sits under `scouting-pending/<slug>/` until a bucket lifecycle
-  rule deletes it, within a day. Nothing lists it and no one can download it in that time.
+  rule deletes it, within a day (its bytes then stay one more day as a noncurrent version, see
+  Retention). Nothing lists it and no one can download it in that time.
 
 ## Umpire and scorer registers {#officials}
 
@@ -397,6 +416,21 @@ Not automated in v1 — flagged as an operational follow-up.
 **Audit trail:** every audit row (headline, detail and pointers) expires **2 years (730 days)**
 after the change it records, through DynamoDB TTL; reads hide expired rows before TTL
 deletes them. Erasing a union deletes all of its audit rows at once.
+
+**Recovery copies (ADR 0029):** erased data does not vanish from the recovery layers at once.
+A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
+**30 days**, EXCEPT on person erasure: erasing a person deletes every version and delete marker
+of their documents at once (owner decision, Dec 2026; `upload-versions.ts`); table rows stay in
+point-in-time recovery for **35 days**; on prod, the daily AWS Backup copy of the table and the
+Uploads bucket is kept **35 days**, under a governance-mode Vault Lock (deleted early only by
+removing the lock, which pages), and copied to the dedicated backup account for the same 35 days
+once that is set up. For an erased person's files the bound is therefore **35 days** (the
+recovery points taken before the erasure). For other deletions and overwrites it is still about
+65 days (a recovery point taken up to 30 days later can hold the noncurrent version, and is kept
+35 days). A table row has no noncurrent copy for a later backup to
+capture, so its bound stays 35 days (PITR, and the backups taken before the erasure). None of these copies is served by the platform. A restore from any of
+them re-applies every erasure made after the recovery point before the data is used
+(`docs/runbooks/backups-and-recovery.md`).
 
 ### Retired document types
 

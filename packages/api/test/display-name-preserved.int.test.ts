@@ -17,6 +17,7 @@ import type { Server } from 'node:http';
 import { createHash } from 'node:crypto';
 import type { TenantConfig } from '../src/types.js';
 import { dynaliteEnv, startDynalite, stopDynalite } from './dynalite-harness.js';
+import { approvePendingSignup } from './signup-approval-helper.js';
 
 const DDB_PORT = 4913; // unique
 const TABLE = 'SmartClubDisplayNamePreservedTest';
@@ -157,7 +158,9 @@ describe('displayName survives whole-profile writes', () => {
         repCell: '083 555 0001',
       }),
     });
-    assert.equal(res.status, 201, await res.text());
+    assert.equal(res.status, 202, await res.text());
+    // The membership is written when an admin approves the signup.
+    await approvePendingSignup(app, T, ADMIN, 'beta-cc');
     const u = await repo.getUser(subFor(email));
     assert.ok(u?.memberships.some((m) => m.tenantId === T));
     assert.equal(u?.displayName, 'Chair Person');

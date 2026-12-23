@@ -7,6 +7,8 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -88,6 +90,8 @@ const P_AW = { teamId: 'african-warriors', clubId: 'african-warriors', name: 'Af
 before(async () => {
   ddb = await startDynalite(DDB_PORT, TABLE);
   app = (await import('../src/index.js')).app;
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   keys = await import('../src/keys.js');
   cr = await import('../src/captains-reports.js');
@@ -201,7 +205,7 @@ async function oneEntry(fn: () => Response | Promise<Response>, expectStatus = 2
 
 describe('self-registration links', () => {
   test('player registration: tenant + a shared registration-link actor', async () => {
-    await repo.putToken('reg-token-audit-123', T, 'umzinto', new Date().toISOString());
+    await putRegLink(repo, 'reg-token-audit-123', T, 'umzinto', new Date().toISOString());
     tokens.push('reg-token-audit-123');
     const ctx = (await (await app.request('/register/umzinto?t=reg-token-audit-123')).json()) as {
       leagues: Array<{ key: string }>;
@@ -278,7 +282,7 @@ describe('self-registration links', () => {
             repEmail: 'robin@auditsignup.test',
           }),
         }),
-      201,
+      202,
     );
     assert.equal(club.entry.action, 'club.signup');
     assert.equal(club.entry.tenant, T);
@@ -322,15 +326,18 @@ describe('self-registration links', () => {
       });
       assert.deepEqual(added, [], `${p} is presence only: no entry`);
     }
+    const pointer = (await repo.getTenantConfig(T))!.clubSignupLink!;
     assert.deepEqual(await (await call('GET', '/admin/club-signup-link')).json(), {
-      clubSignupLink: { createdAt: (await repo.getTenantConfig(T))!.clubSignupLink!.createdAt },
+      clubSignupLink: { createdAt: pointer.createdAt, expiresAt: pointer.expiresAt },
     });
     const offState = (await (await call('GET', '/admin/official-signup-link/umpire')).json()) as {
       active: boolean;
       createdAt?: string;
+      expiresAt?: string;
     };
     assert.equal(offState.active, true);
     assert.equal(typeof offState.createdAt, 'string');
+    assert.equal(typeof offState.expiresAt, 'string');
 
     // Copying either live link hands out its token: one copy entry, recorded without it.
     const clubCopy = await oneEntry(() => call('POST', '/admin/club-signup-link/copy'));
@@ -426,11 +433,12 @@ describe('player registration link (club record)', () => {
 
   test('no club read carries the token; the copy hands it out once, audited without it', async () => {
     const minted = (await (await call('POST', '/clubs/umzinto/reg-link')).json()) as {
-      playerRegLink: { token: string; createdAt: string };
+      playerRegLink: { token: string; createdAt: string; expiresAt: string };
     };
     rt = minted.playerRegLink.token;
     tokens.push(rt);
-    const createdAt = minted.playerRegLink.createdAt;
+    const { createdAt, expiresAt } = minted.playerRegLink;
+    assert.equal(typeof expiresAt, 'string');
 
     // Every club read: presence and since when, never the token, and no copy entry.
     const reads: Array<[string, string, string]> = [
@@ -454,12 +462,15 @@ describe('player registration link (club record)', () => {
     const one = (await (await call('GET', '/clubs/umzinto')).json()) as {
       playerRegLink?: unknown;
     };
-    assert.deepEqual(one.playerRegLink, { createdAt });
+    assert.deepEqual(one.playerRegLink, { createdAt, expiresAt });
     const list = (await (await call('GET', '/clubs')).json()) as Array<{
       id: string;
       playerRegLink?: unknown;
     }>;
-    assert.deepEqual(list.find((cl) => cl.id === 'umzinto')?.playerRegLink, { createdAt });
+    assert.deepEqual(list.find((cl) => cl.id === 'umzinto')?.playerRegLink, {
+      createdAt,
+      expiresAt,
+    });
     // A club write's response is a club record too.
     const noted = await call('POST', '/clubs/umzinto/notes', { text: 'reg link check' });
     assert.equal(noted.status, 200);
@@ -468,7 +479,9 @@ describe('player registration link (club record)', () => {
     // The copy: admin and the club's own rep, one link.copy each, the token never recorded.
     for (const who of [ADMIN, REP_UMZ]) {
       const copy = await oneEntry(() => call('POST', '/clubs/umzinto/reg-link/copy', {}, who));
-      assert.deepEqual(await copy.res.json(), { playerRegLink: { token: rt, createdAt } });
+      assert.deepEqual(await copy.res.json(), {
+        playerRegLink: { token: rt, createdAt, expiresAt },
+      });
       assert.equal(copy.res.headers.get('cache-control'), 'no-store');
       assert.equal(copy.entry.action, 'link.copy');
       assert.deepEqual(
@@ -502,6 +515,98 @@ describe('player registration link (club record)', () => {
       added.filter((a) => a.action === 'link.copy'),
       [],
     );
+  });
+
+  test('an expired link, or a legacy one past the stored cutoff, shows on the club but copies 404', async () => {
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const created = new Date(Date.now() - 31 * DAY).toISOString();
+    await repo.createClub(
+      T,
+      Object.assign(club('expired-club', 'Expired CC', { name: 'Exp Chair' }), {
+        playerRegLink: { token: 'expired-reg-token', createdAt: created, expiresAt: past },
+      }),
+    );
+    await repo.createClub(
+      T,
+      Object.assign(club('legacy-club', 'Legacy CC', { name: 'Leg Chair' }), {
+        playerRegLink: { token: 'legacy-reg-token', createdAt: created },
+      }),
+    );
+    tokens.push('expired-reg-token', 'legacy-reg-token');
+    const read = (await (await call('GET', '/clubs/expired-club')).json()) as {
+      playerRegLink?: unknown;
+    };
+    assert.deepEqual(read.playerRegLink, { createdAt: created, expiresAt: past });
+    const added = await newHeadlines(async () => {
+      assert.equal((await call('POST', '/clubs/expired-club/reg-link/copy', {})).status, 404);
+    });
+    assert.deepEqual(
+      added.filter((a) => a.action === 'link.copy'),
+      [],
+    );
+    // A legacy link (no expiresAt) copies until the stored cutoff passes, then 404s.
+    const legacyCopy = await call('POST', '/clubs/legacy-club/reg-link/copy', {});
+    assert.equal(legacyCopy.status, 200);
+    assert.deepEqual(await legacyCopy.json(), {
+      playerRegLink: { token: 'legacy-reg-token', createdAt: created },
+    });
+    const before = await repo.getLinkLegacyConfig();
+    await repo.putLinkLegacyConfig({
+      refuseLegacyAfter: {},
+      refuseUnexpiringAfter: { registration: past },
+      updatedAt: new Date().toISOString(),
+    });
+    try {
+      assert.equal((await call('POST', '/clubs/legacy-club/reg-link/copy', {})).status, 404);
+    } finally {
+      await repo.putLinkLegacyConfig(
+        (before as Parameters<typeof repo.putLinkLegacyConfig>[0] | null) ?? {
+          refuseLegacyAfter: {},
+          updatedAt: new Date().toISOString(),
+        },
+      );
+    }
+  });
+
+  test('an expired signup link still shows on its GET, but copies 404', async () => {
+    const cfg = (await repo.getTenantConfig(T))!;
+    const keepClub = cfg.clubSignupLink ?? null;
+    const keepUmpire = cfg.officialSignupLinks?.umpire ?? null;
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const created = new Date(Date.now() - 31 * DAY).toISOString();
+    await repo.updateClubSignupLink(T, {
+      token: 'expired-signup',
+      createdAt: created,
+      expiresAt: past,
+    });
+    // A legacy pointer (no expiresAt) older than 30 days: expired by its derived date.
+    await repo.updateOfficialSignupLink(T, 'umpire', {
+      token: 'legacy-official',
+      createdAt: created,
+    });
+    tokens.push('expired-signup', 'legacy-official');
+    try {
+      assert.deepEqual(await (await call('GET', '/admin/club-signup-link')).json(), {
+        clubSignupLink: { createdAt: created, expiresAt: past },
+      });
+      const off = (await (await call('GET', '/admin/official-signup-link/umpire')).json()) as {
+        active: boolean;
+        expiresAt?: string;
+      };
+      assert.equal(off.active, true);
+      assert.ok(off.expiresAt && Date.parse(off.expiresAt) < Date.now(), 'derived expiry shown');
+      const added = await newHeadlines(async () => {
+        assert.equal((await call('POST', '/admin/club-signup-link/copy')).status, 404);
+        assert.equal((await call('POST', '/admin/official-signup-link/umpire/copy')).status, 404);
+      });
+      assert.deepEqual(
+        added.filter((a) => a.action === 'link.copy'),
+        [],
+      );
+    } finally {
+      await repo.updateClubSignupLink(T, keepClub);
+      await repo.updateOfficialSignupLink(T, 'umpire', keepUmpire);
+    }
   });
 
   test('copy: other tenant, other club rep, signed out, a link token as bearer', async () => {

@@ -31,6 +31,8 @@
  */
 import { test, before, after, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink, regUploadKey } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
@@ -134,6 +136,24 @@ const openClearance = (src: string, dst: string, player: PlayerRegistration) =>
     body: JSON.stringify({ fromClubId: src, playerNaturalKey: player.naturalKey }),
   });
 
+/**
+ * Open a clearance and return the stored row. The create response carries only
+ * `{status:'requested'}` (security plan Task 2.2), so the row is read back from the source club.
+ */
+async function openedClearance(
+  src: string,
+  dst: string,
+  player: PlayerRegistration,
+): Promise<PlayerClearance> {
+  const res = await openClearance(src, dst, player);
+  assert.equal(res.status, 201);
+  const row = (await repo.listClearancesForSource(TENANT, src)).find(
+    (c) => c.playerNaturalKey === player.naturalKey && c.toClubId === dst && c.status === 'pending',
+  );
+  assert.ok(row, 'the clearance was stored');
+  return row;
+}
+
 const commLog = async (clubId: string): Promise<ClubCommEvent[]> =>
   (await repo.getClub(TENANT, clubId))?.commLog ?? [];
 
@@ -194,6 +214,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig(TENANT);
   ({ app } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
 
   // Two real admins, one operator who also holds admin (operator auto-admin), and a rep.
@@ -247,9 +269,7 @@ describe('listTenantAdminEmails', () => {
 describe('clearance creation fan-out', () => {
   test('source chair (clearance), destination chair (clearance-inbound) and every admin are notified', async () => {
     const { src, dst, player } = await seedPair('fan');
-    const res = await openClearance(src, dst, player);
-    assert.equal(res.status, 201);
-    const clearance = (await res.json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const srcLog = await commLog(src);
     assert.deepEqual(srcLog.map((e) => `${e.kind}/${e.channel}/${e.status}`).sort(), [
@@ -371,7 +391,7 @@ describe('directory-source creation fan-out (public registration naming an off-s
     const dst = `${prefix}-dst`;
     const dirId = `${prefix}-dir`;
     await repo.createClub(TENANT, mkClub(dst, `${prefix} Dest CC`));
-    await repo.putToken(`tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, `tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
     const cfg = await repo.getTenantConfig(TENANT);
     assert.ok(cfg, 'precondition: tenant config exists');
     await repo.putTenantConfig({
@@ -403,7 +423,7 @@ describe('directory-source creation fan-out (public registration naming an off-s
         team: teamKey,
         district: 'Ethekwini',
         idDocMeta: {
-          objectKey: `local/${TENANT}/${dst}/dir-${dirSeq}.png`,
+          objectKey: regUploadKey(TENANT, dst, `dir-${dirSeq}`),
           size: 100,
           contentType: 'image/png',
         },
@@ -578,7 +598,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
 
   test('re-sends to the source chair once per day, logs clearance-reminder, and never consumes the cap', async () => {
     const { src, dst, player } = await seedPair('rem');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const first = await remind(clearance.id, src);
     assert.equal(first.status, 200);
@@ -627,7 +647,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
     const { src, dst, player } = await seedPair('remskip', {
       exco: { chair: { name: 'Nobody', email: '', cell: '' } },
     } as Partial<Club>);
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     const skipped = await remind(clearance.id, src);
     assert.equal(skipped.status, 200);
@@ -662,7 +682,7 @@ describe('POST /admin/clearances/:cid/remind', () => {
 
   test('404 unknown, 409 resolved, 422 off-system source, 400 missing fromClubId, 403 for a rep', async () => {
     const { src, dst, player } = await seedPair('remerr');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
 
     assert.equal((await remind('nope', src)).status, 404);
     assert.equal((await remind(clearance.id, '')).status, 400);
@@ -734,7 +754,7 @@ describe('clearance deep links', () => {
 
   test('manual remind links the source chair to the clearance in their club portal', async () => {
     const { src, dst, player } = await seedPair('lnkremind');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
     logged = [];
     const res = await post(
       `/admin/clearances/${clearance.id}/remind`,
@@ -766,7 +786,7 @@ describe('clearance deep links', () => {
   ].entries()) {
     test(`manual remind with Origin ${origin} carries no link and skips WhatsApp`, async () => {
       const { src, dst, player } = await seedPair(`lnkremind-none-${i}`);
-      const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+      const clearance = await openedClearance(src, dst, player);
       logged = [];
       const res = await post(
         `/admin/clearances/${clearance.id}/remind`,
@@ -789,7 +809,7 @@ describe('clearance deep links', () => {
 
   test('reject then reopen link EACH chair to the clearance on their own club page', async () => {
     const { src, dst, player } = await seedPair('lnkresolve');
-    const clearance = (await (await openClearance(src, dst, player)).json()) as PlayerClearance;
+    const clearance = await openedClearance(src, dst, player);
     const linkFor = (club: string) =>
       `(link: ${DEV_ORIGIN}/club/${club}/clearances?clearance=${clearance.id})`;
 
