@@ -878,6 +878,38 @@ export const playerSyncOptOutListKey = (tenant: string) => ({
 });
 
 /**
+ * Sync ref v2 (contract §11): medicoach acknowledged this person's dual-write (an applied real
+ * answer to a push that carried `refV2`), so it holds the alias `refV2 → ref`. Only then may the
+ * person be sent v2-only. Per natural key; holds the acknowledged v2 key (a hash of the ID
+ * number). In the SYNC partition, so tenant erasure takes it; deleted once an erase is applied.
+ */
+export const playerSyncRefV2AckKey = (tenant: string, naturalKey: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  sk: `PLAYERSYNCV2ACK#${naturalKey}`,
+});
+
+export const playerSyncRefV2AckListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  skPrefix: 'PLAYERSYNCV2ACK#',
+});
+
+/**
+ * Sync ref v2 (contract §11.2 `own-row`): an admin chose "Send with v2 ref only" for this person,
+ * so every op goes out with the v2 ref as `ref` and no `refV2`. Per natural key; holds the v2
+ * key (a hash of the ID number) and who/when. In the SYNC partition, so tenant erasure takes it;
+ * deleted once an erase is applied.
+ */
+export const playerSyncV2OnlyMarkKey = (tenant: string, naturalKey: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  sk: `PLAYERSYNCV2ONLY#${naturalKey}`,
+});
+
+export const playerSyncV2OnlyMarkListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  skPrefix: 'PLAYERSYNCV2ONLY#',
+});
+
+/**
  * A stored result whose captain's reports still have to be opened + notified. Written in the
  * same step as the result and deleted once that succeeded, so a failure is retried by the
  * next run instead of being lost (the puller never re-fires the hook for a replay).

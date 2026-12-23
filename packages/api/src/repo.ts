@@ -126,6 +126,10 @@ import {
   playerDistinctListKey,
   playerSyncOptOutKey,
   playerSyncOptOutListKey,
+  playerSyncRefV2AckKey,
+  playerSyncRefV2AckListKey,
+  playerSyncV2OnlyMarkKey,
+  playerSyncV2OnlyMarkListKey,
   reportOpenKey,
   reportOpenListKey,
   umpireKey,
@@ -232,6 +236,9 @@ import type {
   PendingPlayerSync,
   PlayerSyncResolution,
   PlayerSyncOptOut,
+  PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
+  PlayerParkReason,
   PlayerSyncReview,
   ReportOpenMarker,
   Umpire,
@@ -258,6 +265,7 @@ import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
+import { personSyncRefV2Key, withSyncRefV2Key } from './sync-ref-v2.js';
 import { clearPublicAddressCache } from './public-address.js';
 import {
   SCOUT_FILE_KINDS,
@@ -4068,7 +4076,21 @@ export async function resetPendingSyncAttempts(
 // whole partition) remove them. Natural keys are hashed ID numbers: never log one.
 
 /** Fields a fresh change clears from a row (a parked / failed / tombstoned row starts over). */
-const PLAYER_ROW_RESET = 'parked, parkedAt, missingTeamRefs, lastError, lastAttemptAt';
+const PLAYER_ROW_RESET =
+  'parked, parkedAt, parkedReason, refusedRefV2Key, missingTeamRefs, lastError, lastAttemptAt, ' +
+  'changedWhileParkedAt';
+
+/**
+ * A row parked for a §11.2 alias refusal (`ref-alias-refused`): a new change never releases it.
+ * Only an admin does: the bulk Retry (a conflict, after medicoach's repoint script ran) or "Send
+ * with v2 ref only" (own-row). The newer change is recorded on the row and goes out then.
+ */
+const ALIAS_HELD = '(parked = :held AND parkedReason = :rar)';
+const ALIAS_HELD_VALUES = { ':held': true, ':rar': 'ref-alias-refused' };
+
+/** True when the stored row is parked for a §11.2 alias refusal (see {@link ALIAS_HELD}). */
+const isAliasHeld = (r: Record<string, unknown> | undefined) =>
+  r?.parked === true && r.parkedReason === 'ref-alias-refused';
 
 /**
  * Enqueue (or collapse onto) a person's outbox row: "this player changed at `changedAt`".
@@ -4104,9 +4126,14 @@ export async function putPendingPlayerSync(
         UpdateExpression:
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero, ` +
           `eraseFirst = :t${resolutionSet} REMOVE #op, ${PLAYER_ROW_RESET}${resolutionRemove}`,
-        ConditionExpression: '#op = :erase AND changedAt < :c',
+        ConditionExpression: `#op = :erase AND changedAt < :c AND NOT ${ALIAS_HELD}`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':t': true, ':erase': 'erase' },
+        ExpressionAttributeValues: {
+          ...values,
+          ...ALIAS_HELD_VALUES,
+          ':t': true,
+          ':erase': 'erase',
+        },
       }),
     );
     return;
@@ -4122,12 +4149,65 @@ export async function putPendingPlayerSync(
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero` +
           `${resolutionSet} REMOVE ${PLAYER_ROW_RESET}${resolutionRemove}`,
         ConditionExpression:
-          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR #op <> :erase))',
+          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR ' +
+          `#op <> :erase) AND NOT ${ALIAS_HELD})`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':erase': 'erase' },
+        ExpressionAttributeValues: { ...values, ...ALIAS_HELD_VALUES, ':erase': 'erase' },
+      }),
+    );
+    return;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+  // Neither applied: an equal / older change (a no-op), or a row held for a §11.2 alias refusal.
+  // One read tells them apart, so the extra cost falls on those rows only.
+  const held = (
+    await ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        ConsistentRead: true,
+        ProjectionExpression: 'parked, parkedReason, changedAt, #op',
+        ExpressionAttributeNames: { '#op': 'op' },
+      }),
+    )
+  ).Item;
+  if (!isAliasHeld(held) || !(String(held?.changedAt ?? '') < c)) return;
+  // Still parked, never resent by itself: the row takes the newer `changedAt` (the flush rebuilds
+  // the latest state when an admin releases it) and records that a change is waiting. A held
+  // erase tombstone a re-registration replaces still sends the erase first. No `requeuedAt`: the
+  // row is not queued.
+  const erase = held?.op === 'erase';
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        UpdateExpression:
+          'SET changedAt = :c, enqueuedAt = :c, attempts = :zero, changedWhileParkedAt = :c' +
+          (erase ? ', eraseFirst = :t' : '') +
+          (opts.resolution ? ', resolution = :r' : '') +
+          (erase || opts.resolution === null
+            ? ` REMOVE ${[erase ? '#op' : '', opts.resolution === null ? 'resolution' : '']
+                .filter(Boolean)
+                .join(', ')}`
+            : ''),
+        ConditionExpression:
+          `${ALIAS_HELD} AND changedAt < :c AND ` +
+          (erase ? '#op = :erase' : '(attribute_not_exists(#op) OR #op <> :erase)'),
+        ExpressionAttributeNames: { '#op': 'op' },
+        ExpressionAttributeValues: {
+          ':c': c,
+          ':zero': 0,
+          ':erase': 'erase',
+          ...ALIAS_HELD_VALUES,
+          ...(erase ? { ':t': true } : {}),
+          ...(opts.resolution ? { ':r': opts.resolution } : {}),
+        },
       }),
     );
   } catch (err) {
+    // Released or replaced since the read: that writer's state stands (as for any lost race).
     if (!isCcf(err)) throw err;
   }
 }
@@ -4140,21 +4220,52 @@ export async function putPlayerSyncTombstone(
   tenant: string,
   naturalKey: string,
   changedAt: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   const c = isoInstant(changedAt);
+  const key = pendingPlayerSyncKey(tenant, naturalKey);
   const row: PendingPlayerSync = {
     naturalKey,
     changedAt: c,
     enqueuedAt: c,
     attempts: 0,
     op: 'erase',
+    // Contract §11: the rows that carry the v2 key are gone; the erase still sends it.
+    ...(opts.syncRefV2Key ? { syncRefV2Key: opts.syncRefV2Key } : {}),
   };
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...row, ...pendingPlayerSyncKey(tenant, naturalKey) },
-    }),
-  );
+  // A row held for a §11.2 alias refusal stays held: the erase is recorded but waits for the
+  // admin (Send with v2 ref only for own-row; Retry after medicoach's fix for a conflict). The
+  // condition keeps the read and the write together; a lost race is retried once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prev = (
+      await ddb.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }))
+    ).Item as (PendingPlayerSync & Record<string, unknown>) | undefined;
+    const held = isAliasHeld(prev);
+    const keep: Partial<PendingPlayerSync> = held
+      ? {
+          parked: true,
+          parkedReason: 'ref-alias-refused',
+          changedWhileParkedAt: c,
+          ...(prev?.parkedAt ? { parkedAt: prev.parkedAt } : {}),
+          ...(prev?.refusedRefV2Key ? { refusedRefV2Key: prev.refusedRefV2Key } : {}),
+          ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+          ...(prev?.lastAttemptAt ? { lastAttemptAt: prev.lastAttemptAt } : {}),
+        }
+      : {};
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          Item: { ...row, ...keep, ...key },
+          ConditionExpression: held ? ALIAS_HELD : `attribute_not_exists(pk) OR NOT ${ALIAS_HELD}`,
+          ExpressionAttributeValues: ALIAS_HELD_VALUES,
+        }),
+      );
+      return;
+    } catch (err) {
+      if (!isCcf(err) || attempt === 1) throw err;
+    }
+  }
 }
 
 export async function listPendingPlayerSync(tenant: string): Promise<PendingPlayerSync[]> {
@@ -4254,8 +4365,11 @@ export async function markPendingPlayerSyncFailed(
 }
 
 /**
- * Park THIS change: medicoach lacks one of the player's teams, so resending every run only
- * repeats the personal data. Retried by the admin's retry or after a bundle top-up.
+ * Park THIS change: resending every run would only repeat the personal data. By default
+ * medicoach lacks one of the player's teams (retried by the admin's retry or after a bundle
+ * top-up); `opts.reason` names an operator refusal instead (contract §10 sync key, §11.2 ref
+ * alias), with its technical message (codes and statuses only — never a value) as `lastError`.
+ * A new change to the person un-parks the row (`PLAYER_ROW_RESET`).
  */
 export async function parkPendingPlayerSync(
   tenant: string,
@@ -4263,13 +4377,28 @@ export async function parkPendingPlayerSync(
   changedAt: string,
   missingTeamRefs: string[],
   at: string,
+  opts: { reason?: PlayerParkReason; error?: string; refusedRefV2Key?: string | null } = {},
 ): Promise<void> {
+  const reason = opts.reason ?? 'unmapped-team';
+  // The refused v2 key only rides on a §11.2 alias refusal; any other park clears it.
+  const key = reason === 'ref-alias-refused' ? opts.refusedRefV2Key : null;
   await updatePlayerRowIf(
     tenant,
     naturalKey,
     changedAt,
-    'SET parked = :t, parkedAt = :at, missingTeamRefs = :m, lastAttemptAt = :at REMOVE requeuedAt',
-    { ':t': true, ':at': at, ':m': missingTeamRefs.slice(0, 20) },
+    'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
+      (opts.error ? ', lastError = :e' : '') +
+      (key ? ', refusedRefV2Key = :k' : '') +
+      ' REMOVE requeuedAt, changedWhileParkedAt, resendDualWrite' +
+      (key ? '' : ', refusedRefV2Key'),
+    {
+      ':t': true,
+      ':at': at,
+      ':r': reason,
+      ':m': missingTeamRefs.slice(0, 20),
+      ...(opts.error ? { ':e': opts.error.slice(0, 300) } : {}),
+      ...(key ? { ':k': key } : {}),
+    },
   );
 }
 
@@ -4286,15 +4415,27 @@ export async function clearPendingPlayerSyncEraseFirst(
  * Un-park and restart a row (the admin's Retry): it goes out on the next flush with the same
  * `changedAt` (medicoach never applied it). Returns false when there is no such row.
  */
-export async function retryPendingPlayerSync(tenant: string, naturalKey: string): Promise<boolean> {
+export async function retryPendingPlayerSync(
+  tenant: string,
+  naturalKey: string,
+  opts: { dualWrite?: boolean } = {},
+): Promise<boolean> {
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: pendingPlayerSyncKey(tenant, naturalKey),
-        UpdateExpression: `SET attempts = :zero, requeuedAt = :at REMOVE ${PLAYER_ROW_RESET}`,
+        // `dualWrite`: a row released from a §11.2 alias refusal goes out dual-write next.
+        UpdateExpression:
+          'SET attempts = :zero, requeuedAt = :at' +
+          (opts.dualWrite ? ', resendDualWrite = :t' : '') +
+          ` REMOVE ${PLAYER_ROW_RESET}`,
         ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: { ':zero': 0, ':at': new Date().toISOString() },
+        ExpressionAttributeValues: {
+          ':zero': 0,
+          ':at': new Date().toISOString(),
+          ...(opts.dualWrite ? { ':t': true } : {}),
+        },
       }),
     );
     return true;
@@ -4415,6 +4556,89 @@ export async function listPlayerSyncOptOuts(tenant: string): Promise<Set<string>
     ProjectionExpression: 'sk',
   });
   return new Set(items.map((i) => String(i.sk).slice(skPrefix.length)));
+}
+
+/**
+ * Record that medicoach acknowledged this person's dual-write under `syncRefV2Key` (contract
+ * §11). Unconditional: the newest acknowledgement wins (a re-key after a pepper rotation).
+ */
+export async function putPlayerSyncRefV2Ack(
+  tenant: string,
+  ack: PlayerSyncRefV2Ack,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...ack, ...playerSyncRefV2AckKey(tenant, ack.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: string): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncRefV2AckKey(tenant, naturalKey) }),
+  );
+}
+
+/**
+ * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`).
+ * Unconditional: the newest choice wins. Only the admin route writes it, never the flush.
+ */
+export async function putPlayerSyncV2OnlyMark(
+  tenant: string,
+  mark: PlayerSyncV2OnlyMark,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...mark, ...playerSyncV2OnlyMarkKey(tenant, mark.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncV2OnlyMark(
+  tenant: string,
+  naturalKey: string,
+): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncV2OnlyMarkKey(tenant, naturalKey) }),
+  );
+}
+
+/** Every person an admin chose v2-only for: natural key → mark. One SYNC-partition Query. */
+export async function listPlayerSyncV2OnlyMarks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncV2OnlyMark>> {
+  const { pk, skPrefix } = playerSyncV2OnlyMarkListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncV2OnlyMark>();
+  for (const i of items) {
+    const mark = stripKeys<PlayerSyncV2OnlyMark>(i);
+    if (mark?.naturalKey && mark.syncRefV2Key) out.set(mark.naturalKey, mark);
+  }
+  return out;
+}
+
+/** Every acknowledged person, natural key → acknowledgement. One Query of the SYNC partition. */
+export async function listPlayerSyncRefV2Acks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncRefV2Ack>> {
+  const { pk, skPrefix } = playerSyncRefV2AckListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncRefV2Ack>();
+  for (const i of items) {
+    const ack = stripKeys<PlayerSyncRefV2Ack>(i);
+    if (ack?.naturalKey && ack.syncRefV2Key) out.set(ack.naturalKey, ack);
+  }
+  return out;
 }
 
 /** Every opt-out record (reason, note, who, when) — the admin page lists them. */
@@ -4637,6 +4861,7 @@ export async function recordPlayerSyncErase(
   tenant: string,
   naturalKey: string,
   at: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   await deletePlayerReview(tenant, naturalKey);
   await deletePlayerSyncOptOut(tenant, naturalKey);
@@ -4662,8 +4887,13 @@ export async function recordPlayerSyncErase(
       await ddb.send(new DeleteCommand({ TableName: TABLE, Key: { pk: m.pk, sk: m.sk } }));
   }
   if (playerSyncEnabled(await getTenantConfig(tenant)))
-    await putPlayerSyncTombstone(tenant, naturalKey, at);
-  else await deletePendingPlayerSync(tenant, naturalKey);
+    await putPlayerSyncTombstone(tenant, naturalKey, at, opts);
+  else {
+    await deletePendingPlayerSync(tenant, naturalKey);
+    // No erase goes out to clear it, and it names the person (a hash of the ID number).
+    await deletePlayerSyncRefV2Ack(tenant, naturalKey);
+    await deletePlayerSyncV2OnlyMark(tenant, naturalKey);
+  }
 }
 
 export async function putReportOpenMarker(tenant: string, marker: ReportOpenMarker): Promise<void> {
@@ -6882,7 +7112,7 @@ async function createPlayerUnsynced(tenant: string, player: PlayerRegistration):
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...player },
+      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...withSyncRefV2Key(player) },
       ConditionExpression: 'attribute_not_exists(sk)',
     }),
   );
@@ -6932,6 +7162,36 @@ async function setPlayerTeamIfAbsentUnsynced(
         ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#t)',
         ExpressionAttributeNames: { '#t': 'team' },
         ExpressionAttributeValues: { ':t': team },
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Backfill (contract §11, scripts/backfill-sync-ref-v2.ts): store a player row's v2 key when it
+ * has none. Conditional — the row must exist and still lack the key, so a re-run (or a row that
+ * gained one on a write meanwhile) writes nothing. No sync hook: the push derives the same key
+ * from the row either way, so what medicoach is sent does not change. False when it lost.
+ */
+export async function setPlayerSyncRefV2KeyIfAbsent(
+  tenant: string,
+  clubId: string,
+  naturalKey: string,
+  syncRefV2Key: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: playerKey(tenant, clubId, naturalKey),
+        UpdateExpression: 'SET #k = :k',
+        ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#k)',
+        ExpressionAttributeNames: { '#k': 'syncRefV2Key' },
+        ExpressionAttributeValues: { ':k': syncRefV2Key },
       }),
     );
     return true;
@@ -7093,7 +7353,7 @@ async function updatePlayerUnsynced(
     await ddb.send(
       new PutCommand({
         TableName: TABLE,
-        Item: { ...playerKey(tenant, clubId, naturalKey), ...next },
+        Item: { ...playerKey(tenant, clubId, naturalKey), ...withSyncRefV2Key(next) },
         ConditionExpression:
           'attribute_exists(sk) AND (version = :v OR attribute_not_exists(version))',
         ExpressionAttributeValues: { ':v': expectedVersion },
@@ -8361,7 +8621,7 @@ async function createPlayerWithClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -8504,7 +8764,7 @@ async function createPlayerWithSourcelessClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -9084,7 +9344,10 @@ async function resolveClearanceUnsynced(
 
   const destPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, current.toClubId, current.playerNaturalKey), ...movedPlayer },
+    Item: {
+      ...playerKey(tenant, current.toClubId, current.playerNaturalKey),
+      ...(movedPlayer ? withSyncRefV2Key(movedPlayer) : movedPlayer),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const sourceDelete = {
@@ -10458,7 +10721,10 @@ async function reassignClearanceSourceUnsynced(
   const mirrorPut = { TableName: TABLE, Item: mirror };
   const placeholderPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, newFromClub.id, destRow.naturalKey), ...placeholder },
+    Item: {
+      ...playerKey(tenant, newFromClub.id, destRow.naturalKey),
+      ...withSyncRefV2Key(placeholder),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const destUpdate = {
@@ -12883,10 +13149,12 @@ export async function erasePlayerData(
   const auditEntries = new Set([...audit.entryKeys, ...scoutLists.auditEntryKeys]).size;
 
   // ── PLAYER# rows last (the re-run anchor) ──
+  // Contract §11: the person's v2 key, read before the rows that carry it go.
+  const syncRefV2Key = personSyncRefV2Key(rows);
   for (const p of rows) await deletePlayer(tenant, p);
   // Medicoach player sync (ADR 0019): an `erase` tombstone (after the row deletes, whose own
   // change hooks it replaces) and the person's PLAYERREVIEW#/PLAYERDISTINCT# rows.
-  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString());
+  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString(), { syncRefV2Key });
 
   const counts: PlayerErasureCounts = {
     playerRows: rows.length,

@@ -30,6 +30,7 @@
  */
 import { pathToFileURL } from 'node:url';
 import { medicoachSyncSecret, medicoachSyncUrl, sstStage } from '../src/env.js';
+import { syncKeyForTenant } from '../src/medicoach-sync-contract.js';
 import type { MedicoachCorrectionErrorCode } from '../src/result-correction-types.js';
 
 const USAGE =
@@ -135,7 +136,14 @@ export function classifyCorrectionError(err: unknown): SmokeOutcome {
   const e = err as { name?: string; status?: number; code?: string; message?: string };
   switch (e?.name) {
     case 'MedicoachCorrectionAuthError':
-      return { verdict: 'auth-failed', detail: `HTTP ${e.status ?? '401/403'}` };
+      return {
+        verdict: 'auth-failed',
+        detail: `HTTP ${e.status ?? '401/403'}${
+          (e as { syncKeyCode?: string | null }).syncKeyCode
+            ? ` ${(e as { syncKeyCode?: string | null }).syncKeyCode}`
+            : ''
+        }`,
+      };
     case 'MedicoachCorrectionError':
       return classifyAnswer(e.status ?? 0, e.code ?? null);
     case 'MedicoachCorrectionUnreachableError':
@@ -195,7 +203,12 @@ export async function runSmoke(
       method: 'GET',
       headers: {
         accept: 'application/json',
-        ...signRequest({ secret: deps.secret, method: 'GET', pathAndQuery: pq }),
+        ...signRequest({
+          secret: deps.secret,
+          tenant: args.tenant,
+          method: 'GET',
+          pathAndQuery: pq,
+        }),
       },
       signal: AbortSignal.timeout(10_000),
     });
@@ -252,11 +265,29 @@ export async function main(argv: string[], deps: { fetch?: typeof fetch } = {}):
     `  url from ${settingSource('MEDICOACH_SYNC_URL', 'MedicoachSyncUrl')}; ` +
       `secret from ${settingSource('MEDICOACH_SYNC_SECRET', 'MedicoachSyncSecret')}`,
   );
-  if (out.verdict === 'auth-failed')
-    console.log('  Medicoach refused the signature: check MedicoachSyncSecret on both sides.');
+  // Which signature went out (contract §10): the key id is not secret; the key never printed.
+  const key = syncKeyForTenant(args.tenant);
+  console.log(
+    key
+      ? `  signed v2 with key ${key.kid} (keyring from ${settingSource('MEDICOACH_SYNC_KEYS', 'MedicoachSyncKeys')})`
+      : '  signed legacy v1 (no MedicoachSyncKeys entry for this tenant)',
+  );
+  if (out.verdict === 'auth-failed') console.log(`  ${authFailedAdvice(key?.kid ?? null)}`);
   if (out.verdict === 'sync-disabled')
     console.log("  Medicoach has no Smart Club sync secret on this stage: set medicoach's side.");
   return SMOKE_EXIT[out.verdict];
+}
+
+/**
+ * What to check after a refused signature. A keyed tenant signs v2 with its own key, so the
+ * legacy MedicoachSyncSecret is not the thing to check (contract §10).
+ */
+export function authFailedAdvice(kid: string | null): string {
+  return kid
+    ? `Medicoach refused the signature of key ${kid}: check that medicoach has registered ${kid} ` +
+        "for this tenant and that this tenant's MedicoachSyncKeys entry carries the same secret " +
+        '(at least 32 characters). MedicoachSyncSecret is not used for this tenant.'
+    : 'Medicoach refused the signature: check MedicoachSyncSecret on both sides.';
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

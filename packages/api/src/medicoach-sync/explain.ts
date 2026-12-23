@@ -11,6 +11,8 @@
  * (a player ref must never reach a page — see the PII notes in puller.ts).
  */
 
+import { parseMedicoachHttpError, playerEntryRefusalCode } from '../medicoach-sync-contract.js';
+
 /** "We'll try again" — the cron runs every 15 minutes (ADR 0016). */
 const RETRY = "We'll try again automatically in 15 minutes.";
 
@@ -25,9 +27,18 @@ export function explainSyncError(technical: string | null | undefined): string {
       ? `Couldn't reach medicoach — timed out. ${RETRY}`
       : `Couldn't reach medicoach — the connection failed. Check MedicoachSyncUrl if this keeps happening. ${RETRY}`;
 
-  const http = t.match(/^medicoach answered HTTP (\d{3})$/);
+  const http = parseMedicoachHttpError(t);
   if (http) {
-    const code = Number(http[1]);
+    const code = http.status;
+    // Contract §10: medicoach refused this union's sync key. A configuration error on one
+    // side or the other; retrying changes nothing until the key is fixed.
+    if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN')
+      return "medicoach refused this union's sync key: it is registered to a different union (SYNC_KEY_TENANT_FORBIDDEN). Check this union's entry in MedicoachSyncKeys against medicoach's key list. Retrying will not help until the key is fixed.";
+    if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN')
+      return "medicoach refused this union's sync key for this kind of request (SYNC_KEY_SCOPE_FORBIDDEN). Ask the medicoach team to grant the key the missing scope. Retrying will not help until the key is fixed.";
+    // A union with its own sync key signs v2 with it: MedicoachSyncSecret plays no part.
+    if (code === 401 && http.kid)
+      return `medicoach rejected this union's sync key (${http.kid}). Check that medicoach has registered this key id for this union, and that this union's entry in MedicoachSyncKeys carries the same secret medicoach holds. Retrying will not help until the key is fixed.`;
     if (code === 401)
       return 'medicoach rejected our credentials — check the MedicoachSyncSecret matches on both sides.';
     if (code === 403)
@@ -58,6 +69,19 @@ export function explainSyncError(technical: string | null | undefined): string {
     return "This change can't be sent: its schedule doesn't fit the sync format. Edit the fixture to correct it, or drop the change.";
   if (t === 'medicoach reported an error')
     return `medicoach couldn't apply this change and didn't say why. ${RETRY}`;
+  if (t === 'player push held: v2-only is on but SyncRefPepper is unset')
+    return "Player changes are on hold: this union sends v2 player refs only, but this stage's SyncRefPepper is unset or malformed. Set SyncRefPepper (the same value medicoach holds) and deploy; nothing is lost, the changes are sent once it is back.";
   if (t === 'push failed') return `The change couldn't be sent to medicoach. ${RETRY}`;
+  // Per-player refusals (contract §10.1, §11.2, §11.3): the code leads medicoach's message.
+  switch (playerEntryRefusalCode(t)) {
+    case 'SYNC_KEY_SCOPE_FORBIDDEN':
+      return "medicoach refused this union's sync key for this kind of player change (SYNC_KEY_SCOPE_FORBIDDEN). Ask the medicoach team to grant the key the missing scope, then retry. These players are not sent again until then.";
+    case 'REF_ALIAS_REFUSED':
+      return "medicoach refused to link this player's new-style reference to the one it already holds (REF_ALIAS_REFUSED), so the change was not applied. This needs the platform operator: see the sync ref v2 runbook. The player is not sent again until someone retries.";
+    case 'REF_V2_UNALIASED':
+      return `medicoach did not recognise this player's new-style reference (REF_V2_UNALIASED); it was sent again with both references and still not applied. ${RETRY}`;
+    default:
+      break;
+  }
   return `medicoach couldn't apply this change: ${t.replace(/\.$/, '')}. ${RETRY}`;
 }

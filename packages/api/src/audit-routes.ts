@@ -160,6 +160,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'medicoach.player-opt-outs.read',
     ...read,
   },
+  'GET /integrations/medicoach/players/alias-refused': {
+    action: 'medicoach.players.alias-refused.read',
+    ...read,
+  },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
@@ -352,6 +356,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /integrations/medicoach/outbox/retry': { action: 'medicoach.outbox.retry' },
   'POST /integrations/medicoach/outbox/drop': { action: 'medicoach.outbox.drop' },
   'POST /integrations/medicoach/players/retry': { action: 'medicoach.players.retry' },
+  'POST /integrations/medicoach/players/:nk/send-v2-only': {
+    action: 'medicoach.player.send-new-ref-only',
+    entity: player,
+  },
   'POST /integrations/medicoach/player-reviews/:nk/resolve': {
     action: 'medicoach.player-review.resolve',
     entity: player,

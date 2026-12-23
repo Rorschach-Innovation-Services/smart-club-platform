@@ -76,7 +76,12 @@ import {
   type SyncRunSummary,
 } from './puller.js';
 import { sweepOpenCorrections, type CorrectionSweepSummary } from './correction-sweep.js';
-import { flushPlayerOutbox, playerFlushCap, type PlayerFlushSummary } from './players.js';
+import {
+  flushPlayerOutbox,
+  isPlayerRowBlocked,
+  playerFlushCap,
+  type PlayerFlushSummary,
+} from './players.js';
 import { playerSyncEnabled } from './player-placement.js';
 import { reconcileIfDue } from './reconcile.js';
 import {
@@ -160,6 +165,8 @@ interface DigestCounts {
   /** Player-sync items waiting on an admin (ADR 0019) — ride along, never trigger a digest. */
   playerReviews?: number;
   playersParked?: number;
+  /** Players parked for an operator (sync key §10 / ref alias §11.2 refusal), not for a team. */
+  playersBlocked?: number;
   /** Captain squad links opened / notices sent / failed this run. */
   squads?: { opened: number; notified: number; failed: number };
 }
@@ -204,6 +211,7 @@ async function sendOpsDigest(
     const playerBits = [
       c.playerReviews ? `${c.playerReviews} players to review` : '',
       c.playersParked ? `${c.playersParked} players waiting for a team` : '',
+      c.playersBlocked ? `${c.playersBlocked} players on hold until the sync setup is fixed` : '',
     ].filter(Boolean);
     const summary =
       `${orgCopy(config).name}: ${c.resultsPulled} new results, ${c.opened} reports opened, ` +
@@ -239,14 +247,18 @@ async function playerAttention(
   tenant: string,
   config: TenantConfig,
   repo: TenantSyncDeps['repo'],
-): Promise<Pick<DigestCounts, 'playerReviews' | 'playersParked'>> {
+): Promise<Pick<DigestCounts, 'playerReviews' | 'playersParked' | 'playersBlocked'>> {
   if (!playerSyncEnabled(config)) return {};
   try {
     const [reviews, rows] = await Promise.all([
       repo.listPlayerReviews(tenant),
       repo.listPendingPlayerSync(tenant),
     ]);
-    return { playerReviews: reviews.length, playersParked: rows.filter((r) => r.parked).length };
+    return {
+      playerReviews: reviews.length,
+      playersParked: rows.filter((r) => r.parked && !isPlayerRowBlocked(r)).length,
+      playersBlocked: rows.filter(isPlayerRowBlocked).length,
+    };
   } catch {
     return {};
   }
