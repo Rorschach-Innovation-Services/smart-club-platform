@@ -719,13 +719,43 @@ export class TenantCreateConflictError extends Error {
 }
 
 /**
+ * Thrown by createTenantConfig and putTenantConfig while the slug carries an erasure fence
+ * (markTenantErasing): an erasure of it started and has not run to completion, so rows of the
+ * old tenant may still be stored under the slug. Only a finished erasure lifts the fence (its
+ * last step), so the way out is to re-run erase-tenant. Nothing was written.
+ */
+export class TenantErasureUnfinishedError extends Error {
+  constructor(public tenant: string) {
+    super(
+      `the erasure of client ID "${tenant}" has not finished: re-run erase-tenant for it before creating or changing it`,
+    );
+    this.name = 'TenantErasureUnfinishedError';
+  }
+}
+
+/** Strongly consistent: is the slug's erasure fence up? */
+async function tenantFenced(tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantErasingKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk',
+    }),
+  );
+  return !!res.Item;
+}
+
+/**
  * Create a tenant config; fails if the slug is already taken (collision guard) or if a public
  * label record exists for it (a label in use or retired, ADR 0024 — this also blocks reusing an
  * erased renamed tenant's slug). One transaction: the CONFIG Put plus a ConditionCheck on
  * `PUBLICADDR#<slug>`. The dynalite (offline/test) path has no TransactWriteItems → reads then a
  * conditional Put, throwing the same TenantSlugUnavailableError shapes in the same precedence.
  * A `TransactionConflict` cancellation (a race; checked after both conditions) throws
- * TenantCreateConflictError.
+ * TenantCreateConflictError. A third ConditionCheck refuses a slug whose erasure fence is up
+ * (TenantErasureUnfinishedError): left rows of an unfinished erasure must never become the new
+ * tenant's. The create never lifts the fence.
  */
 export async function createTenantConfig(config: TenantConfig): Promise<void> {
   // gsi1 (the platform tenant registry) is derived HERE, at the write choke
@@ -737,6 +767,7 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
     if (await getTenantConfig(config.tenant)) throw new TenantSlugUnavailableError('exists');
     if (await getPublicLabelRecord(config.tenant))
       throw new TenantSlugUnavailableError('address-in-use');
+    if (await tenantFenced(config.tenant)) throw new TenantErasureUnfinishedError(config.tenant);
     try {
       await ddb.send(
         new PutCommand({
@@ -768,6 +799,13 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },
+            {
+              ConditionCheck: {
+                TableName: TABLE,
+                Key: tenantErasingKey(config.tenant),
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
           ],
         }),
       );
@@ -776,15 +814,13 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
       if (reasons?.[0] === 'ConditionalCheckFailed') throw new TenantSlugUnavailableError('exists');
       if (reasons?.[1] === 'ConditionalCheckFailed')
         throw new TenantSlugUnavailableError('address-in-use');
+      if (reasons?.[2] === 'ConditionalCheckFailed')
+        throw new TenantErasureUnfinishedError(config.tenant);
       if (reasons?.some((code) => code === 'TransactionConflict'))
         throw new TenantCreateConflictError();
       throw err;
     }
   }
-  // A fence left by an erasure that died after deleting the old CONFIG row would otherwise
-  // refuse this new tenant's approvals for good. The create won, so the old CONFIG row is
-  // gone: any erasure of this slug is already past its fence and drain.
-  await clearTenantErasing(config.tenant);
   invalidatePlayerSyncFlag(config.tenant);
   clearPublicAddressCache();
 }
@@ -813,7 +849,7 @@ export async function markTenantErasing(tenant: string, at: string): Promise<voi
   );
 }
 
-/** Lift the erasure fence (eraseTenantData's last step; createTenantConfig clears a stale one). */
+/** Lift the erasure fence: eraseTenantData's last step, and nothing else's. */
 export async function clearTenantErasing(tenant: string): Promise<void> {
   await ddb.send(new DeleteCommand({ TableName: TABLE, Key: tenantErasingKey(tenant) }));
 }
@@ -844,7 +880,14 @@ export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
   return !!config.Item && !fence.Item;
 }
 
+/**
+ * Whole-item write of a tenant's CONFIG row. Refused while the slug's erasure fence is up
+ * (TenantErasureUnfinishedError), so no save, seed (`--force`) or import can restore a CONFIG
+ * row an erasure is removing. A request-scoped save that passed this check finishes within the
+ * API Lambda timeout, which the erasure's drain (ERASURE_FENCE_DRAIN_MS) outlasts.
+ */
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
+  if (await tenantFenced(config.tenant)) throw new TenantErasureUnfinishedError(config.tenant);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,

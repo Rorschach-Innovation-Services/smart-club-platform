@@ -20129,6 +20129,10 @@ app.onError((err, c) => {
   // mistake, not ours: answering 500 blames the server for it AND pages Sentry every time
   // a script sends a truncated payload. Nothing else in a request throws SyntaxError.
   if (err instanceof SyntaxError) return c.json({ error: 'body must be valid JSON' }, 400);
+  // A CONFIG write (create, save, seed) on a slug whose erasure has not finished: expected,
+  // and the operator's fix is to re-run erase-tenant (repo.TenantErasureUnfinishedError).
+  if (err instanceof repo.TenantErasureUnfinishedError)
+    return c.json({ code: 'tenant_erasing', error: err.message }, 409);
   // Unexpected (non-HttpError) → report. Tenant/user/role were tagged in authenticate.
   // No-op when Sentry was not initialised (no DSN). 4xx HttpErrors are intentionally
   // excluded above so expected validation/auth failures don't create noise.
