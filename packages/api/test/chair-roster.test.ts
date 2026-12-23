@@ -368,8 +368,11 @@ describe('POST /clubs/:id/roster/parse', () => {
     const lines: string[] = [];
     metrics.setMetricSinkForTests((l) => lines.push(l));
     // ID_MOVING stands in for a canary identity (a stolen-data probe lands on one).
+    // A lookup is checked in every tenant, so no decoy tenant needs declaring here.
+    const secret = (await import('../src/env.js')).canaryKeySecret()!;
     canary.setCanaryLoaderForTests(async () => ({
-      naturalKeys: [identity.playerNaturalKey({ idNumber: ID_MOVING })],
+      keyTags: [canary.canaryKeyTag(secret, identity.playerNaturalKey({ idNumber: ID_MOVING }))],
+      decoyTenants: [],
     }));
     try {
       const res = await parseMultipart();

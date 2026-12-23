@@ -1102,7 +1102,10 @@ async function main(): Promise<void> {
     for (const c of sel.clubs) {
       // Canary players are never messaged (security plan 0.2; fails closed).
       if (!excludeClubIds.has(c.id))
-        playersByClub.set(c.id, await excludeCanaryPlayers(await repo.listPlayers(TENANT, c.id)));
+        playersByClub.set(
+          c.id,
+          await excludeCanaryPlayers(TENANT, await repo.listPlayers(TENANT, c.id)),
+        );
     }
     const audience = buildPlayerAudience({
       clubs: sel.clubs,

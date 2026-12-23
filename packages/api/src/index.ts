@@ -362,6 +362,7 @@ import {
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
 import {
+  canarySendDecision,
   canarySendRefused,
   detectCanaryLookup,
   excludeCanaryPlayers,
@@ -2258,7 +2259,7 @@ async function notifyClearanceOpened(
   opts: ClearanceOpenedNotifyOpts = {},
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(clearance.playerNaturalKey)) return;
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   // Best-effort like the sends: a failed label read means link-less notices, never a failure.
   const linkOrigin = await tenantWebOrigin(tenant).catch((err: unknown) => {
     console.error(`clearance notice: web origin lookup failed for ${tenant}`, err);
@@ -2403,7 +2404,7 @@ async function notifyClearanceAdminSummary(
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
   const kept: PlayerClearance[] = [];
-  for (const x of opened) if (!(await canarySendRefused(x.playerNaturalKey))) kept.push(x);
+  for (const x of opened) if (!(await canarySendRefused(tenant, x.playerNaturalKey))) kept.push(x);
   opened = kept;
   if (opened.length === 0) return;
   try {
@@ -2470,7 +2471,7 @@ async function notifyClearanceResolved(
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(clearance.playerNaturalKey)) return;
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2543,7 +2544,7 @@ async function notifyClearanceReopened(
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(clearance.playerNaturalKey)) return;
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -4389,7 +4390,7 @@ async function notifyVeteransRequestOpened(
   by: string,
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(request.playerNaturalKey)) return;
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const primaryClub = await repo.getClub(tenant, request.primaryClubId);
     if (!primaryClub) return;
@@ -4426,7 +4427,7 @@ async function notifyVeteransRequestResolved(
   opts: { both?: boolean } = {},
 ): Promise<void> {
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(request.playerNaturalKey)) return;
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const kind = outcome === 'accepted' ? 'veterans-request-accepted' : 'veterans-request-declined';
     const notifyClubChair = async (club: Club | null): Promise<void> => {
@@ -4746,9 +4747,10 @@ app.post('/clubs/:id/clearances', async (c) => {
   // Fails open; the response is unchanged either way.
   await detectCanaryLookup(
     'clearance-request',
+    // Only string fields: this optional check must never turn a malformed body into a 500.
     [
-      body.playerNaturalKey,
-      normalizeId(body.idNumber)
+      typeof body.playerNaturalKey === 'string' ? body.playerNaturalKey : undefined,
+      typeof body.idNumber === 'string' && normalizeId(body.idNumber)
         ? playerNaturalKey({ idNumber: compactIdNumber(body.idNumber) })
         : undefined,
     ],
@@ -5518,7 +5520,7 @@ app.post('/clubs/:id/send-fixtures', async (c) => {
   );
 
   // Canary players are never messaged (security plan 0.2; fails closed).
-  const players = await excludeCanaryPlayers(await repo.listPlayers(ra.tenant, id));
+  const players = await excludeCanaryPlayers(ra.tenant, await repo.listPlayers(ra.tenant, id));
 
   const { results } = await sendClubFixtures({ club, players, channels, scheduleText, season });
   auditSendCounts(results);
@@ -18446,7 +18448,7 @@ app.post('/admin/clearances/:cid/remind', async (c) => {
   });
   const portalLink = clearanceChairLink(linkOrigin, fromClub.id, cid);
   // Canary players are never messaged about (security plan 0.2; fails closed).
-  if (await canarySendRefused(clearance.playerNaturalKey))
+  if (await canarySendRefused(ra.tenant, clearance.playerNaturalKey))
     throw new HttpError(422, 'no reminder can be sent for this clearance');
   const today = tenantDate();
   const key = clearanceReminderClaimKey(cid, today);
@@ -18580,11 +18582,19 @@ app.post('/admin/doc-requests', async (c) => {
   const nowMs = Date.now();
   const at = new Date(nowMs).toISOString();
 
-  for (const t of targets) {
-    // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
-    const player = (await canarySendRefused(t.naturalKey))
-      ? null
-      : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
+  // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
+  // An unreadable canary config refuses the whole request before anything is claimed or sent
+  // (503, retry), never a silent "not found" for a real player.
+  const canaryDecisions = await Promise.all(
+    targets.map((t) => canarySendDecision(ra.tenant, t.naturalKey)),
+  );
+  if (canaryDecisions.includes('unavailable'))
+    throw new HttpError(503, 'could not check the selected players right now — try again');
+  for (const [i, t] of targets.entries()) {
+    const player =
+      canaryDecisions[i] === 'canary'
+        ? null
+        : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
     const club = player ? await clubOf(t.clubId) : null;
     if (!player || !club) {
       results.push({ ...t, displayName: 'Unknown player', status: 'skipped_not_found' });

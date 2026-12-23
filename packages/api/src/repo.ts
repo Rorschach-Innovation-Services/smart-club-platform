@@ -509,38 +509,74 @@ export async function getTenantConfig(tenant: string): Promise<TenantConfig | nu
   return stripKeys<TenantConfig>(res.Item);
 }
 
-/** The canary config row (canary.ts): the natural keys of the canary players. */
+/** The canary config row (canary.ts), written only by the seeding CLI. */
 export interface CanaryConfig {
-  /** Natural keys (sha256 identity hashes) of canary players. Never a raw ID number. */
-  naturalKeys: string[];
   /**
-   * The decoy tenants canaries may live in (owner decision, Dec 2026: canaries live in a DECOY
-   * tenant only, never in a real tenant's club). The seeding CLI refuses any other tenant.
-   * Absent on a row written before the decision ⇒ no tenant is a declared decoy yet.
+   * `HMAC-SHA256(CanaryKeySecret, naturalKey)` of each canary player (canary.ts canaryKeyTag).
+   * Never a natural key and never an ID number: a plain hash of an RSA ID can be brute-forced.
    */
-  decoyTenants?: string[];
+  keyTags: string[];
+  /**
+   * The decoy tenants canaries may live in (owner decision, Dec 2026: a DECOY tenant only, never
+   * a real tenant's club). Exclusion runs in these tenants only; the seeding CLI refuses others.
+   */
+  decoyTenants: string[];
+  /** Optimistic-concurrency counter: {@link putCanaryConfig} writes only over the one it read. */
+  version: number;
+  /** When the newest tags were published (the CLI writes their players CANARY_ACTIVATION_MS later). */
+  publishedAt?: string;
   updatedAt: string;
 }
 
 /**
  * Read the canary config row. Strongly consistent: a just-seeded canary must not be missed by a
- * lookup that reads a stale replica. Absent row → null (no canaries).
+ * lookup that reads a stale replica. Absent row → null (no canaries). `abortSignal` cancels the
+ * request (canary.ts bounds every read).
  */
-export async function getCanaryConfig(): Promise<CanaryConfig | null> {
+export async function getCanaryConfig(
+  opts: { abortSignal?: AbortSignal } = {},
+): Promise<CanaryConfig | null> {
   const res = await ddb.send(
     new GetCommand({ TableName: TABLE, Key: canaryConfigKey(), ConsistentRead: true }),
+    opts.abortSignal ? { abortSignal: opts.abortSignal } : {},
   );
   return stripKeys<CanaryConfig>(res.Item);
 }
 
-/** Write the canary config row (the seeding CLI only). */
-export async function putCanaryConfig(config: CanaryConfig): Promise<void> {
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
-    }),
-  );
+/** Another writer changed the canary config since it was read: re-read and retry. */
+export class CanaryConfigConflictError extends Error {
+  constructor() {
+    super('canary config changed since it was read');
+    this.name = 'CanaryConfigConflictError';
+  }
+}
+
+/**
+ * Write the canary config row (the seeding CLI only), over the version that was read:
+ * `expectedVersion` 0 means "no row, or a row without a version". `config.version` must be
+ * `expectedVersion + 1`. A lost race throws {@link CanaryConfigConflictError}, so two seeding runs
+ * can never drop each other's tags.
+ */
+export async function putCanaryConfig(
+  config: CanaryConfig,
+  expectedVersion: number,
+): Promise<void> {
+  if (config.version !== expectedVersion + 1)
+    throw new Error('canary config version must be the expected version + 1');
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
+        ConditionExpression: expectedVersion === 0 ? 'attribute_not_exists(#v)' : '#v = :v',
+        ExpressionAttributeNames: { '#v': 'version' },
+        ...(expectedVersion === 0 ? {} : { ExpressionAttributeValues: { ':v': expectedVersion } }),
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) throw new CanaryConfigConflictError();
+    throw err;
+  }
 }
 
 /**
@@ -12935,6 +12971,17 @@ export async function createCanaryPlayer(
   player: PlayerRegistration,
 ): Promise<void> {
   await createPlayerUnsynced(tenant, player);
+}
+
+/**
+ * Retire a canary (scripts/seed-canaries.ts `--retire`): delete its row WITHOUT the player-sync
+ * hook, as {@link createCanaryPlayer} wrote it without one.
+ */
+export async function deleteCanaryPlayer(
+  tenant: string,
+  player: PlayerRegistration,
+): Promise<void> {
+  await deletePlayerUnsynced(tenant, player);
 }
 
 /** {@link createPlayerUnsynced} + the player-sync hook. */

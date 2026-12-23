@@ -835,7 +835,11 @@ describe('match monitor: canaries', () => {
     const lines: string[] = [];
     metrics.setMetricSinkForTests((l) => lines.push(l));
     canary.resetCanaryCache();
-    canary.setCanaryLoaderForTests(async () => ({ naturalKeys: ['nk-canary'] }));
+    const secret = (await import('../src/env.js')).canaryKeySecret()!;
+    canary.setCanaryLoaderForTests(async () => ({
+      keyTags: [canary.canaryKeyTag(secret, 'nk-canary')],
+      decoyTenants: [T],
+    }));
     const decoy = {
       naturalKey: 'nk-canary',
       clubId: 'a',

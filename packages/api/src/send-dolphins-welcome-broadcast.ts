@@ -821,7 +821,10 @@ async function gather(repo: RepoModule, includeOperators: boolean): Promise<Audi
   const playersByClub = new Map<string, AudiencePlayer[]>();
   // Canary players are never messaged (security plan 0.2; fails closed).
   for (const club of clubs)
-    playersByClub.set(club.id, await excludeCanaryPlayers(await repo.listPlayers(TENANT, club.id)));
+    playersByClub.set(
+      club.id,
+      await excludeCanaryPlayers(TENANT, await repo.listPlayers(TENANT, club.id)),
+    );
   const tenantUsers = await repo.listTenantUsers(TENANT);
   const operators = await repo.listOperators();
   return { clubs, playersByClub, tenantUsers, operators, includeOperators };

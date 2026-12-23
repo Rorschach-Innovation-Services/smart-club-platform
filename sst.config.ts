@@ -302,6 +302,13 @@ export default $config({
     // so no link is minted (and no report notice sent) until it is set:
     //   sst secret set CaptainsReportLinkSecret $(openssl rand -hex 32) --stage <stage>
     const captainsReportLinkSecret = new sst.Secret('CaptainsReportLinkSecret', '');
+    // Canary (decoy player) key-tag HMAC key (packages/api/src/canary.ts). The canary config row
+    // stores HMAC(secret, naturalKey), never a natural key. Defaulted to '' and, unlike the keys
+    // above, an empty value does NOT fail: canaries stay DARK (the seeding CLI refuses, nothing
+    // matches). A config row with tags but no secret raises the CanaryConfigUnusable alarm. Set
+    // before seeding any decoy (docs/runbooks/canary-players.md):
+    //   sst secret set CanaryKeySecret $(openssl rand -hex 32) --stage <stage>
+    const canaryKeySecret = new sst.Secret('CanaryKeySecret', '');
     // Template NAMES/languages are NOT secrets — they live in the code registry
     // packages/api/src/notify/whatsapp-templates.ts. A template name only changes when
     // the template is created/renamed in Meta (a code change, since the sender's param
@@ -560,6 +567,7 @@ export default $config({
           whatsappPhoneNumberId,
           opsDigestCell,
           captainsReportLinkSecret,
+          canaryKeySecret,
         ],
         // A stored result opens captain's reports and emails the link (SES, eu-west-1).
         permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
@@ -583,6 +591,8 @@ export default $config({
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
           CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
           CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
+          // The player push leaves canaries out (canary.ts): '' ⇒ canaries dark.
+          CANARY_KEY_SECRET: canaryKeySecret.value,
         },
       },
     });
@@ -620,6 +630,7 @@ export default $config({
         medicoachSyncUrl,
         medicoachSyncSecret,
         captainsReportLinkSecret,
+        canaryKeySecret,
       ],
       // SES isn't covered by `link` (it's not an SST resource), so grant it directly.
       // SES authorizes by verified identity, not resource ARN, hence resources: ['*'].
@@ -686,6 +697,8 @@ export default $config({
         FROM_EMAIL: fromEmail.value,
         // Veterans-candidate handle HMAC key (ADR 0013). Empty until set → fails closed off-local.
         CANDIDATE_HANDLE_SECRET: candidateHandleSecret.value,
+        // Canary key-tag HMAC key (canary.ts). Empty ⇒ canaries dark, never a failure.
+        CANARY_KEY_SECRET: canaryKeySecret.value,
         WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
         WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
         // Captain's-report ops digest recipient ("Sync now" runs the same sync) — '' ⇒ off.
@@ -764,7 +777,7 @@ export default $config({
       schedule: 'cron(0 5 * * ? *)',
       function: {
         handler: 'packages/api/src/crons/clearance-reminders.handler',
-        link: [table, fromEmail, whatsappAccessToken, whatsappPhoneNumberId],
+        link: [table, fromEmail, whatsappAccessToken, whatsappPhoneNumberId, canaryKeySecret],
         permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
         timeout: '5 minutes',
         environment: {
@@ -781,6 +794,8 @@ export default $config({
           WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
           WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
+          // Reminders leave canaries out (canary.ts): '' ⇒ canaries dark.
+          CANARY_KEY_SECRET: canaryKeySecret.value,
         },
       },
     });

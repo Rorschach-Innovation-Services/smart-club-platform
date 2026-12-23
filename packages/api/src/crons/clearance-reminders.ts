@@ -221,6 +221,7 @@ export async function runClearanceReminders(
       // Canary players are never reminded about or digested (security plan 0.2). Fails closed:
       // an unreadable canary config fails this tenant's run (counted as an error), never sends.
       const pending = await excludeCanaries(
+        tenant,
         (await repo.listAllClearances(tenant)).filter(
           (c) => c.status === 'pending' && daysPending(c, today) >= CLEARANCE_REMINDER_AFTER_DAYS,
         ),

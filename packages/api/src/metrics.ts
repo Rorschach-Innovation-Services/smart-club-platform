@@ -26,6 +26,11 @@ export const METRICS = {
    * value is the row count, so the alarm sums identities looked up, not requests.
    */
   rosterParseRows: 'RosterParseRows',
+  /**
+   * The canary config lists key tags but this function has no `CanaryKeySecret`, so no canary
+   * can be matched (canary.ts). Emitted once per config load (at most every 5 minutes).
+   */
+  canaryConfigUnusable: 'CanaryConfigUnusable',
 } as const;
 
 type Sink = (line: string) => void;

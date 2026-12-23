@@ -215,7 +215,7 @@ async function main(): Promise<void> {
     id: c.id,
     // Canary players never leave in an export (security plan 0.2; fails closed: an unreadable
     // canary config aborts the export).
-    players: await excludeCanaryPlayers(await repo.listPlayers(tenant, c.id)),
+    players: await excludeCanaryPlayers(tenant, await repo.listPlayers(tenant, c.id)),
     affiliations: await repo.listVeteransAffiliations(tenant, c.id),
   }));
   const playersByClub = new Map<string, PlayerRegistration[]>();

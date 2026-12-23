@@ -128,7 +128,17 @@ before(async () => {
   const canaryId = canary.makeCanarySaId({ year: 1979, month: 3, day: 21 }, () => 3);
   canaryNk = identity.playerNaturalKey({ idNumber: canaryId });
   await repo.createCanaryPlayer(T, player('pri', 'Sipho', 'Decoy', canaryId));
-  await repo.putCanaryConfig({ naturalKeys: [canaryNk], updatedAt: '2026-12-20T00:00:00.000Z' });
+  // This suite's tenant is the declared decoy tenant (exclusion runs in decoy tenants only).
+  const secret = (await import('../src/env.js')).canaryKeySecret()!;
+  await repo.putCanaryConfig(
+    {
+      keyTags: [canary.canaryKeyTag(secret, canaryNk)],
+      decoyTenants: [T],
+      version: 1,
+      updatedAt: '2026-12-20T00:00:00.000Z',
+    },
+    0,
+  );
   canary.resetCanaryCache();
 });
 
@@ -211,7 +221,7 @@ describe('canary sibling paths: detected on the raw rows, never returned', () =>
       throw new Error('ddb down');
     });
     await assert.rejects(
-      canary.rosterForCaller('roster-read', [{ naturalKey: realNk }]),
+      canary.rosterForCaller('roster-read', [{ naturalKey: realNk }], { tenant: T }),
       canary.CanaryConfigUnavailableError,
     );
     canary.setCanaryLoaderForTests(null);

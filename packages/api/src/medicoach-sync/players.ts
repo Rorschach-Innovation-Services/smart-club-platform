@@ -46,7 +46,7 @@ import type {
   TenantConfig,
 } from '../types.js';
 import { explainSyncError } from './explain.js';
-import { canaryNaturalKeys } from '../canary.js';
+import { canaryClassifierFor } from '../canary.js';
 import {
   buildPlacementContext,
   civilDateAt,
@@ -340,10 +340,11 @@ export interface PlayerFlushDeps extends PlayerPushDeps {
   only?: string[];
   config?: TenantConfig | null;
   /**
-   * The canary natural keys (default: canary.ts, cached). Canary rows are never pushed; an
-   * unreadable canary config fails the flush before anything is sent (fail closed).
+   * The tenant's canary classifier (default: canary.ts canaryClassifierFor, cached). Canary rows
+   * are never pushed and never count as a duplicate candidate; an unreadable canary config fails
+   * the flush before anything is sent (fail closed).
    */
-  canaryKeys?: () => Promise<ReadonlySet<string>>;
+  canaryClassifier?: (tenant: string) => Promise<(naturalKey: string | undefined) => boolean>;
 }
 
 export interface PlayerFlushSummary {
@@ -433,7 +434,7 @@ export async function flushPlayerOutbox(
     await repo.markPendingPlayerSyncFailed(tenant, row.naturalKey, row.changedAt, error, at());
   };
   // Throws when the canary config is unreadable: nothing is sent, the rows wait for the next run.
-  const canaries = await (deps.canaryKeys ?? canaryNaturalKeys)();
+  const isCanary = await (deps.canaryClassifier ?? canaryClassifierFor)(tenant);
   const snap = await loadPlayerSyncSnapshot(repo, tenant, { config, now: now() });
   const optedOut = await repo.listPlayerSyncOptOuts(tenant);
 
@@ -446,7 +447,7 @@ export async function flushPlayerOutbox(
   for (const row of rows) {
     // A canary (security plan 0.2) never reaches Medicoach, not even as an erase: its row leaves
     // the outbox. The seeding CLI writes canaries without queueing them; this is the backstop.
-    if (canaries.has(row.naturalKey)) {
+    if (isCanary(row.naturalKey)) {
       await repo.deletePendingPlayerSyncIfUnchanged(tenant, row.naturalKey, row.changedAt);
       counts.canary = (counts.canary ?? 0) + 1;
       continue;
@@ -463,7 +464,11 @@ export async function flushPlayerOutbox(
     const intent = erasing ? null : intentOf(snap, row.naturalKey);
     // An admin's link/create resolution already decided who this is: the guard never discards it.
     if (intent?.op === 'upsert' && !row.resolution) {
-      const dups = possibleDuplicates(snap, row.naturalKey, intent.primary);
+      // A canary is never a candidate: a real person who shares a decoy's name and date of
+      // birth is sent as usual, not held for review against a row nobody may see.
+      const dups = possibleDuplicates(snap, row.naturalKey, intent.primary).filter(
+        (nk) => !isCanary(nk),
+      );
       if (dups.length) {
         await repo.putPlayerReview(tenant, {
           naturalKey: row.naturalKey,

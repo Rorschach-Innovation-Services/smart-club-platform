@@ -93,6 +93,16 @@ export const CUSTOM_METRIC_ALARMS: readonly CustomMetricAlarm[] = [
     period: 60,
     threshold: 0,
   },
+  // Canary tags are listed but a function runs without CanaryKeySecret: detection is blind and
+  // the decoy tenant's reads fail closed. Never normal: one is enough.
+  {
+    name: 'CanaryConfigUnusable',
+    description:
+      'Canary key tags are configured but CanaryKeySecret is missing: canaries are blind',
+    metricName: 'CanaryConfigUnusable',
+    period: 300,
+    threshold: 0,
+  },
 ];
 
 /**

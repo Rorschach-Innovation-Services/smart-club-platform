@@ -83,6 +83,7 @@ const player = (clubId: string, first: string, last: string, idNumber: string) =
 
 let canaryId = '';
 let canaryNk = '';
+let canaryTag = '';
 let lines: string[] = [];
 const emf = (name: string) =>
   lines.map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => name in r);
@@ -109,7 +110,12 @@ before(async () => {
   canaryId = canary.makeCanarySaId({ year: 2009, month: 3, day: 21 }, () => 3);
   canaryNk = identity.playerNaturalKey({ idNumber: canaryId });
   await repo.createCanaryPlayer(T, player('club-b', 'Sipho', 'Decoy', canaryId));
-  await repo.putCanaryConfig({ naturalKeys: [canaryNk], updatedAt: '2026-12-20T00:00:00.000Z' });
+  canaryTag = canary.canaryKeyTag((await import('../src/env.js')).canaryKeySecret()!, canaryNk);
+  // This suite's tenant is the declared decoy tenant (exclusion runs in decoy tenants only).
+  await repo.putCanaryConfig(
+    { keyTags: [canaryTag], decoyTenants: [T], version: 1, updatedAt: '2026-12-20T00:00:00.000Z' },
+    0,
+  );
   canary.resetCanaryCache();
 });
 
@@ -125,6 +131,25 @@ beforeEach(() => {
 });
 
 describe('read audit', () => {
+  // Review of #40: these GETs return personal data (an official id is a name slug, a season run
+  // keeps its creator's email, the overview carries each chair's contact), so they are audited.
+  test('notify-status, season runs and the tenant overview each write a read entry', async () => {
+    const OPERATOR = devAuth('sub-op', 'op@test', [
+      { tenantId: '*', role: 'operator', clubIds: [] },
+    ]);
+    for (const [path, auth, action, tenant] of [
+      ['/series/s-none/officials/notify-status', ADMIN, 'series.officials-notify.read', T],
+      ['/season-runs', ADMIN, 'season-runs.read', T],
+      [`/platform/tenants/${T}/overview`, OPERATOR, 'tenant.overview.read', T],
+    ] as const) {
+      const res = await call('GET', path, auth);
+      assert.equal(res.status, 200, path);
+      const e = (await newest(tenant))!;
+      assert.equal(e.action, action, path);
+      assert.equal(e.kind, 'read', path);
+    }
+  });
+
   test('GET /clubs/:id/players writes one read entry: club target, counts, no player values', async () => {
     const res = await call('GET', '/clubs/club-a/players', REP_A);
     assert.equal(res.status, 200);
@@ -277,6 +302,15 @@ describe('read audit', () => {
     assert.ok(Math.abs(days - 730) < 1, `ttl ${days} days`);
   });
 
+  // Review of #40: the audit wait never pushes a slow sign-in past Cognito's 5 s deadline.
+  test('the sign-in audit wait is capped by what is left of the invocation', () => {
+    assert.equal(preToken.signInAuditWaitMs(0), 1500);
+    assert.equal(preToken.signInAuditWaitMs(2400), 1500);
+    assert.equal(preToken.signInAuditWaitMs(3000), 1000);
+    assert.equal(preToken.signInAuditWaitMs(4000), 0);
+    assert.equal(preToken.signInAuditWaitMs(4800), 0);
+  });
+
   test('a sign-in writes user.sign-in per membership tenant; a refresh writes nothing', async () => {
     const memberships = [
       { tenantId: T, role: 'rep' as const, clubIds: ['club-a'] },
@@ -349,12 +383,12 @@ describe('canaries', () => {
     let fail = false;
     canary.setCanaryLoaderForTests(async () => {
       if (fail) throw new Error('ddb down');
-      return { naturalKeys: [canaryNk] };
+      return { keyTags: [canaryTag], decoyTenants: [T] };
     });
     const t0 = Date.now();
-    assert.ok((await canary.canaryNaturalKeys(t0)).has(canaryNk));
+    assert.ok((await canary.canaryState(t0)).tags.has(canaryTag));
     fail = true;
-    assert.ok((await canary.canaryNaturalKeys(t0 + canary.CANARY_CACHE_MS + 1)).has(canaryNk));
+    assert.ok((await canary.canaryState(t0 + canary.CANARY_CACHE_MS + 1)).tags.has(canaryTag));
   });
 
   test('a clearance request for a canary ID raises CanaryTouched and answers as before', async () => {
@@ -371,6 +405,17 @@ describe('canaries', () => {
     assert.ok(!JSON.stringify(lines).includes(canaryNk), 'the natural key is never logged');
   });
 
+  // Review of #40: the optional detection key must never turn a malformed body into a 500.
+  test('a clearance request with a non-string idNumber beside a natural key answers as before', async () => {
+    const res = await call('POST', '/clubs/club-a/clearances', REP_A, {
+      fromClubId: 'club-a-missing',
+      playerNaturalKey: canaryNk,
+      idNumber: 123,
+    });
+    assert.equal(res.status, 404);
+    assert.equal(emf('CanaryTouched').length, 1, 'the natural key is still checked');
+  });
+
   test('a clearance request for a real ID raises no canary alarm', async () => {
     await call('POST', '/clubs/club-a/clearances', REP_A, {
       fromClubId: 'club-b',
@@ -382,15 +427,16 @@ describe('canaries', () => {
 
   test('canary exclusion and send refusal', async () => {
     const rows = [{ naturalKey: canaryNk }, { naturalKey: 'real' }];
-    assert.deepEqual(await canary.excludeCanaryPlayers(rows), [{ naturalKey: 'real' }]);
-    assert.equal(await canary.canarySendRefused(canaryNk), true);
-    assert.equal(await canary.canarySendRefused('real'), false);
+    assert.deepEqual(await canary.excludeCanaryPlayers(T, rows), [{ naturalKey: 'real' }]);
+    assert.equal(await canary.canarySendRefused(T, canaryNk), true);
+    assert.equal(await canary.canarySendRefused(T, 'real'), false);
     canary.setCanaryLoaderForTests(async () => {
       throw new Error('ddb down');
     });
     // Fails closed: unknown config ⇒ refuse the send, refuse to build the list.
-    assert.equal(await canary.canarySendRefused('real'), true);
-    await assert.rejects(canary.excludeCanaryPlayers(rows), {
+    assert.equal(await canary.canarySendRefused(T, 'real'), true);
+    assert.equal(await canary.canarySendDecision(T, 'real'), 'unavailable');
+    await assert.rejects(canary.excludeCanaryPlayers(T, rows), {
       name: 'CanaryConfigUnavailableError',
     });
     // Detection fails open: no throw, no alarm.
@@ -494,6 +540,47 @@ describe('request log', () => {
       }),
     ) as { params: Record<string, string> };
     assert.equal(entry.params.id, 'e1');
+  });
+
+  // Review of #40: an umpire's or scorer's id is a slug of their name (`u-jane-smith`).
+  test('requestLogLine drops the official id on every umpire and scorer route', () => {
+    for (const pattern of [
+      '/umpires/:id',
+      '/umpires/:id/approve',
+      '/umpires/:id/erase-preview',
+      '/scorers/:id',
+      '/scorers/:id/merge',
+    ]) {
+      const raw = rl.requestLogLine({
+        method: 'POST',
+        pattern,
+        params: { id: 'u-jane-smith' },
+        status: 200,
+        requestId: 'r1',
+      });
+      assert.ok(!raw.includes('jane'), pattern);
+    }
+    // A club id on another route is still logged; a param that only starts the same is not hit.
+    const club = JSON.parse(
+      rl.requestLogLine({
+        method: 'GET',
+        pattern: '/clubs/:id',
+        params: { id: 'umzinto' },
+        status: 200,
+        requestId: 'r1',
+      }),
+    ) as { params: Record<string, string> };
+    assert.equal(club.params.id, 'umzinto');
+    const index = JSON.parse(
+      rl.requestLogLine({
+        method: 'POST',
+        pattern: '/captains-reports/:id/umpires/:index/attribute',
+        params: { id: 'rep-1', index: '0' },
+        status: 200,
+        requestId: 'r1',
+      }),
+    ) as { params: Record<string, string> };
+    assert.deepEqual(index.params, { id: 'rep-1', index: '0' });
   });
 
   test('requestLogLine drops any sha256-shaped value whatever the param name', () => {
