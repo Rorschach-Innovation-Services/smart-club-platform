@@ -25,6 +25,16 @@ export type EntityType =
 
 const tenantPrefix = (tenant: string) => `TENANT#${tenant}`;
 
+/**
+ * The erasure fence (repo.markTenantErasing), in its OWN partition: no config save, cohort
+ * clear or tenant-partition query ever touches it, so a whole-row config Put from a stale read
+ * cannot wipe it while an erasure is running.
+ */
+export const tenantErasingKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#ERASING`,
+  sk: 'FENCE',
+});
+
 /** Tenant config item (branding, deadline, knownClubs, requiredDocs override). */
 export const tenantConfigKey = (tenant: string) => ({
   pk: tenantPrefix(tenant),
