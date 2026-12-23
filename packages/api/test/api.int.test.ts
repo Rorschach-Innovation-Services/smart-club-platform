@@ -5181,7 +5181,9 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   // Public endpoint: no auth headers at all (the token self-describes the tenant).
   const publicGet = (token: string) => app.request(`/club-signup?t=${token}`);
 
-  type LinkBody = { clubSignupLink: { token?: string; createdAt: string } | null };
+  type LinkBody = { clubSignupLink: { token: string; createdAt: string } | null };
+  /** The GET: presence and creation time only. */
+  type LinkState = { clubSignupLink: { createdAt: string } | null };
 
   before(async () => {
     await repo.putTenantConfig({
@@ -5206,7 +5208,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.ok(clubSignupLink?.token, 'a token was minted');
     assert.ok(clubSignupLink?.createdAt, 'createdAt is stamped');
 
-    const got = (await (await adminGet()).json()) as LinkBody;
+    const got = (await (await adminGet()).json()) as LinkState;
     assert.deepEqual(
       got.clubSignupLink,
       { createdAt: clubSignupLink!.createdAt },
