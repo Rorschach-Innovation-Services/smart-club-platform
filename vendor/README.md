@@ -30,5 +30,9 @@ depends on a third-party host being up or serving the same bytes.
 2. Compute its integrity: `echo "sha512-$(openssl dgst -sha512 -binary <file> | openssl base64 -A)"`
    and compare it with any checksum SheetJS publishes for that release.
 3. Copy it here, delete the old tarball, point `package.json` at the new file, run
-   `npm install --package-lock-only`, and update this file (version, URL, both checksums).
-4. Run `npm ci` in a clean checkout and the spreadsheet import / export tests.
+   `npm install --package-lock-only --ignore-scripts`, and update this file (version, URL, both
+   checksums). `--ignore-scripts` is needed here: without it npm runs the root `preinstall`
+   against the old lockfile, which still names the deleted tarball, so the guard fails with
+   `ENOENT`. Check that the lockfile's new `integrity` equals the sha512 from step 2.
+4. Run `npm ci` (scripts enabled, so the guard checks the new archive) in a clean checkout and
+   the spreadsheet import / export tests.
