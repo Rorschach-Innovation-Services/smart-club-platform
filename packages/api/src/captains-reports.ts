@@ -52,6 +52,7 @@ import { playingVenue } from './venue-clash.js';
 import { SYNC_REF_V2_KEY_PATTERN } from './sync-ref-v2.js';
 import { TENANT_UTC_OFFSET_MINUTES, tenantDate } from './tenant-time.js';
 import { noticeWindowOverride, setNoticeWindowOverride } from './notice-window.js';
+import { rosterForCaller } from './canary.js';
 import type {
   CaptainsReport,
   CaptainsReportDelivery,
@@ -2107,7 +2108,12 @@ async function forwardCandidatesWithKeys(
   report: CaptainsReport,
   secret: string,
 ): Promise<Array<ForwardCandidate & { naturalKey: string }>> {
-  const players = await repo.listPlayers(tenant, report.clubId);
+  // Served to the chair's link: through the one canary-safe roster read.
+  const players = await rosterForCaller(
+    'captains-report-forward',
+    await repo.listPlayers(tenant, report.clubId),
+    { tenant },
+  );
   return players
     .filter((p) => (p.status ?? 'active') === 'active' && !p.isMinor)
     .map((p) => {

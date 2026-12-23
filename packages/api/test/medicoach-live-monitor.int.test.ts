@@ -824,3 +824,63 @@ describe('match monitor', () => {
     }
   });
 });
+
+// Canary sibling paths (review of #40): the monitor's roster check reads through the one
+// canary-safe roster read, so a canary on a checked roster raises CanaryTouched and is never
+// matched (it reads as unregistered, like any unknown ref).
+describe('match monitor: canaries', () => {
+  test('a canary on a checked roster is detected and never matched', async () => {
+    const canary = await import('../src/canary.js');
+    const metrics = await import('../src/metrics.js');
+    const lines: string[] = [];
+    metrics.setMetricSinkForTests((l) => lines.push(l));
+    canary.resetCanaryCache();
+    canary.setCanaryLoaderForTests(async () => ({ naturalKeys: ['nk-canary'] }));
+    const decoy = {
+      naturalKey: 'nk-canary',
+      clubId: 'a',
+      firstName: 'Zed',
+      lastName: 'Decoy',
+      dob: '1995-01-01',
+      isMinor: false,
+      consentAt: '2026-01-01T00:00:00.000Z',
+      createdAt: '2026-01-01T00:00:00.000Z',
+    } as unknown as Parameters<typeof repo.createCanaryPlayer>[1];
+    await repo.createCanaryPlayer(T, decoy);
+    try {
+      body = {
+        version: 1,
+        tenant: T,
+        date: DAY,
+        generatedAt: '2026-10-04T08:42:00.000Z',
+        matches: [
+          liveMatch(REF('s1', 'f1'), {
+            players: [
+              {
+                side: 'home',
+                name: 'Zed Decoy',
+                ref: `smartclub:${T}:player:nk-canary`,
+                addedDuringMatch: false,
+                addedAt: null,
+              },
+            ],
+          }),
+        ],
+      };
+      const res = await get(`?date=${DAY}`);
+      assert.equal(res.status, 200);
+      const r = (await res.json()) as MatchMonitorResponse;
+      assert.notEqual(r.matches[0].live!.players[0].check, 'registered');
+      const where = lines
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+        .filter((x) => 'CanaryTouched' in x)
+        .map((x) => x.Where);
+      assert.ok(where.length >= 1 && where.every((w) => w === 'match-monitor'), String(where));
+    } finally {
+      await repo.deletePlayer(T, decoy).catch(() => undefined);
+      canary.setCanaryLoaderForTests(null);
+      canary.resetCanaryCache();
+      metrics.setMetricSinkForTests(null);
+    }
+  });
+});

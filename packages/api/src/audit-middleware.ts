@@ -90,6 +90,18 @@ const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404]);
  */
 const RECORDED_READ_REFUSALS: ReadonlySet<number> = new Set([403, 404]);
 
+/**
+ * A refused read keeps the route, status, actor and tenant only: no target, mention or count.
+ * The requested id is the caller's input, not a record they reached, and for a player it is the
+ * ID-derived natural key: a 404 for an erased player would otherwise write that key back into
+ * the audit trail the erasure just scrubbed.
+ */
+function stripRefusedRead(scope: AuditScope): void {
+  scope.targets = [];
+  scope.mentions = [];
+  delete scope.counts;
+}
+
 /** The handler's route: the last matched non-middleware entry. */
 function matchedPattern(c: Context<HonoEnv>): string | undefined {
   try {
@@ -291,6 +303,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
   }
   if (audited?.erases)
     redactScopeFor(scope, audited.erases, { blankIds: audited.erases === 'player' });
+  if (audited?.read && RECORDED_READ_REFUSALS.has(status)) stripRefusedRead(scope);
   const set = buildEntry(scope, {
     status,
     requestId: st.requestId,
