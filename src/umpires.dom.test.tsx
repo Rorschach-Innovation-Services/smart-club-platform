@@ -852,6 +852,26 @@ describe('AdminUmpiresView — erase, pending and the registration link', () => 
       /Link active since 1 Oct 2026/,
     );
   });
+  it('an expired link says so and cannot be copied', async () => {
+    const { user } = setupFull({
+      signupLink: {
+        load: vi.fn().mockResolvedValue({
+          url: 'https://app.example/officials/register?t=old',
+          createdAt: '2020-10-01T08:00:00Z',
+          expiresAt: '2020-10-31T08:00:00Z',
+        }),
+        create: vi.fn(),
+        revoke: vi.fn(),
+      },
+    });
+    await user.click(screen.getByRole('button', { name: 'Registration link' }));
+    expect((await screen.findByTestId('signup-link-state')).textContent).toMatch(
+      /This link expired on 31 Oct 2020/,
+    );
+    expect(screen.queryByLabelText('Link to share')).toBeNull();
+    expect(screen.getByTestId('signup-link-copy')).toHaveProperty('disabled', true);
+    expect(screen.getByRole('button', { name: 'Replace link' })).toBeTruthy();
+  });
 });
 
 describe('AdminUmpiresView — stale registrations, merge refusals and the delete preview', () => {

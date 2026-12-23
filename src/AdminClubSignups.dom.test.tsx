@@ -89,6 +89,40 @@ describe('AdminClubSignupsView', () => {
     await waitFor(() => expect(rejectClubSignup).toHaveBeenCalledWith('sharks-cc'));
   });
 
+  it('a failed decision that empties the queue still shows its error', async () => {
+    // The reject claimed the row (so the refetch no longer lists it) but then failed.
+    vi.mocked(listClubSignups).mockResolvedValueOnce([row()]).mockResolvedValue([]);
+    vi.mocked(rejectClubSignup).mockRejectedValue(new ApiError(500, 'cleanup failed'));
+    const { user } = renderView();
+    await user.click(await screen.findByRole('button', { name: 'Reject — Sharks CC' }));
+    await user.click(screen.getByRole('button', { name: 'Yes, reject' }));
+    expect(await screen.findByText(/signups are waiting for approval/)).toBeTruthy();
+    expect(screen.getByRole('alert').textContent).toMatch(/cleanup failed/);
+  });
+
+  it('a failed approve refreshes the club list too (the club may already be written)', async () => {
+    vi.mocked(listClubSignups).mockResolvedValue([row()]);
+    vi.mocked(approveClubSignup).mockRejectedValue(new ApiError(500, 'close failed'));
+    const user = userEvent.setup();
+    const { client } = renderWithProviders(<AdminClubSignupsView />, {
+      seed: [[qk.tenant(), {}]],
+    });
+    const spy = vi.spyOn(client, 'invalidateQueries');
+    await user.click(await screen.findByRole('button', { name: 'Approve — Sharks CC' }));
+    await user.click(screen.getByRole('button', { name: 'Yes, approve' }));
+    await screen.findByText(/close failed/);
+    expect(spy).toHaveBeenCalledWith({ queryKey: qk.clubs() });
+  });
+
+  it('a decision on a signup that changed since it was opened says so', async () => {
+    vi.mocked(listClubSignups).mockResolvedValue([row()]);
+    vi.mocked(approveClubSignup).mockRejectedValue(new ApiError(409, 'x', 'signup_changed'));
+    const { user } = renderView();
+    await user.click(await screen.findByRole('button', { name: 'Approve — Sharks CC' }));
+    await user.click(screen.getByRole('button', { name: 'Yes, approve' }));
+    expect(await screen.findByText(/This signup changed since you opened it/)).toBeTruthy();
+  });
+
   it('an empty queue says so', async () => {
     vi.mocked(listClubSignups).mockResolvedValue([]);
     renderView();
