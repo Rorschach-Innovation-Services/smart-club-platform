@@ -1981,11 +1981,14 @@ export const changeUserEmail = (sub: string, email: string) =>
 // Feed filters. `actor` is an actor key (a sub, or `link:…`) or an email; `type` a record
 // type; `from` / `to` ISO dates (inclusive). `limit` bounds the rows READ, so a page can come
 // back short or empty while a `cursor` remains — keep following it.
+// `kind`: `change` hides views of personal information (read entries), `read` shows only them;
+// omitted, both.
 export interface AuditFeedQuery {
   from?: string;
   to?: string;
   actor?: string;
   type?: string;
+  kind?: 'read' | 'change';
   cursor?: string;
   limit?: number;
 }
@@ -1993,7 +1996,7 @@ const auditPath = (type: string, id: string) =>
   `${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
 const auditEntryPath = (at: string, id: string) =>
   `${encodeURIComponent(at)}/${encodeURIComponent(id)}`;
-type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit'>;
+type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit' | 'kind'>;
 
 /** The union's activity feed (union admins; union-visible entries only). */
 export const getAuditFeed = (query: AuditFeedQuery = {}) =>

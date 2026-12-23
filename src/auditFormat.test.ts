@@ -30,6 +30,15 @@ describe('auditActionSentence', () => {
     );
   });
 
+  it('reads the audited reads and sign-ins as views', () => {
+    expect(auditActionSentence(entry('club.players.read'))).toBe('Viewed the club roster');
+    expect(auditActionSentence(entry('clubs.read'))).toBe('Viewed the club list');
+    expect(auditActionSentence(entry('player.id-doc.view'))).toBe("Viewed a player's ID document");
+    expect(auditActionSentence(entry('club.doc.view'))).toBe('Viewed a club document');
+    expect(auditActionSentence(entry('user.sign-in'))).toBe('Signed in');
+    expect(fallbackSentence('venue.read')).toBe('Viewed venue');
+  });
+
   it('reads a classified series edit as what it did', () => {
     expect(auditActionSentence(entry('series.fixtures.edit'))).toBe('Edited fixtures');
     expect(auditActionSentence(entry('series.approve'))).toBe('Approved fixtures');

@@ -3,11 +3,14 @@
  *
  * `auditMiddleware` (registered right after CORS) opens the request's audit scope around the
  * whole chain and, after the handler, writes at most ONE entry:
- *   - mutating method (or an audited GET) and status < 400 → `ok`;
+ *   - mutating method (or an audited GET: a link copy, or a `read` of personal information)
+ *     and status < 400 → `ok`;
  *   - mutating method (or an audited GET) and 5xx → `failed`;
  *   - anything a handler recorded (auditSet action/counts, auditTarget, auditMention) → written
  *     whatever the method/status (4xx ⇒ `failed`), e.g. a 409 thrown after a committed write;
- *   - a plain 4xx with nothing recorded → nothing; a `skip` route → only if recorded;
+ *   - a plain 4xx with nothing recorded → nothing, EXCEPT a `read` route refused with 403 / 404
+ *     for a signed-in tenant member → `failed` (a probe of other clubs leaves a trace);
+ *   - a `skip` route → only if recorded;
  *   - a request the handler marked unchanged (audit.auditNoChange) with nothing recorded →
  *     nothing (e.g. a settings save equal to what is stored).
  *
@@ -21,6 +24,9 @@
  *
  * An erasing route (`erases` in the registry) is flushed after its scrub, so its own entry is
  * stripped of the erased type's labels and values first (audit.redactScopeFor).
+ *
+ * After the entry, every request gets one access line (request-log.ts): the route pattern and
+ * safe path params, the status and the caller's sub — the path the gateway log leaves out.
  *
  * Fail-open: the change is already committed when the entry is written, so an audit failure
  * never changes the response — it goes to Sentry plus one PII-free `console.error` line. A
@@ -50,6 +56,7 @@ import {
   type AuditedRouteSpec,
 } from './audit-routes.js';
 import * as repo from './repo.js';
+import { logRequest } from './request-log.js';
 import { PLATFORM_TENANT, type AuditActor } from './types.js';
 
 type Writer = (set: AuditRowSet) => Promise<void>;
@@ -76,6 +83,12 @@ const states = new WeakMap<AuditScope, RequestState>();
 
 /** Statuses that drop a bulk request's started rows when the handler recorded nothing. */
 const REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 401, 403, 404]);
+
+/**
+ * Refusals of an audited READ that are recorded anyway (outcome `failed`), when the caller is a
+ * signed-in member of the tenant: a sweep of other clubs' rosters must leave a trace.
+ */
+const RECORDED_READ_REFUSALS: ReadonlySet<number> = new Set([403, 404]);
 
 /** The handler's route: the last matched non-middleware entry. */
 function matchedPattern(c: Context<HonoEnv>): string | undefined {
@@ -220,14 +233,34 @@ export const auditMiddleware: MiddlewareHandler<HonoEnv> = async (c, next) => {
   } catch (err) {
     logFailure(err, scope, st);
   }
+  logRequestLine(c, st);
 };
+
+/** The Lambda's access line for this request (request-log.ts). Never throws. */
+function logRequestLine(c: Context<HonoEnv>, st: RequestState): void {
+  try {
+    const spec = st.spec && !isSkipped(st.spec) ? st.spec : undefined;
+    logRequest({
+      method: st.method,
+      ...(st.pattern ? { pattern: st.pattern } : {}),
+      params: st.pattern ? auditPathParams(st.pattern, c.req.path) : {},
+      ...(spec?.redactParams ? { redact: spec.redactParams } : {}),
+      status: c.res?.status ?? 500,
+      requestId: st.requestId,
+      ...(c.get('auth')?.sub ? { sub: c.get('auth')!.sub } : {}),
+      ...(c.get('requestAuth')?.tenant ? { tenant: c.get('requestAuth')!.tenant } : {}),
+    });
+  } catch {
+    /* never let logging break the response */
+  }
+}
 
 async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): Promise<void> {
   const status = c.res?.status ?? 500;
   const { spec, pattern, method } = st;
   const audited = spec && !isSkipped(spec) ? spec : undefined;
   const mutating = MUTATING_METHODS.has(method);
-  // A GET is audited only when the registry lists it (a link copy).
+  // A GET is audited only when the registry lists it (a link copy, or a `read` route).
   const auditedRequest = (mutating && !(spec && isSkipped(spec))) || (!mutating && !!audited);
 
   // A bulk request refused before the handler recorded anything (bad input, not signed in,
@@ -242,7 +275,11 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
   if (scope.recorded || st.started) write = true;
   else if (scope.unchanged) write = false;
   else if (!auditedRequest) write = false;
-  else write = status < 400 || status >= 500;
+  else
+    write =
+      status < 400 ||
+      status >= 500 ||
+      (!!audited?.read && RECORDED_READ_REFUSALS.has(status) && !!c.get('requestAuth'));
   if (!write) return;
 
   if (mutating && pattern && !spec)
@@ -259,6 +296,7 @@ async function flush(c: Context<HonoEnv>, scope: AuditScope, st: RequestState): 
     requestId: st.requestId,
     ...(pattern ? { route: { method, pattern } } : {}),
     action: audited?.action ?? 'unknown',
+    ...(audited?.read ? { kind: 'read' as const } : {}),
   });
   await writeOrHeadline(set, scope, st);
 }

@@ -43,6 +43,12 @@ export const tenantConfigGsi1 = (slug: string) => ({
   gsi1sk: slug,
 });
 
+/**
+ * The canary config row (security plan Task 0.2): the platform-wide set of canary natural keys.
+ * Outside every tenant partition, so no tenant query, listing or erasure ever reaches it.
+ */
+export const canaryConfigKey = () => ({ pk: 'PLATFORM#CANARY', sk: 'CONFIG' });
+
 /** gsi1pk used to enumerate every tenant CONFIG row (platform registry). */
 export const tenantsListGsi1pk = () => 'PLATFORM#TENANTS';
 

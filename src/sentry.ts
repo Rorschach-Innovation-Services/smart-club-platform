@@ -36,19 +36,33 @@ function scrub<T>(value: T): T {
   return scrubbed === json ? value : (JSON.parse(scrubbed) as T);
 }
 
+/**
+ * What `beforeSend` does to an event: drop `user` entirely (POPIA data minimisation:
+ * `sendDefaultPii: false` does not strip a user set with `Sentry.setUser`, so nothing here may
+ * rely on callers never setting one), then scrub link tokens. Exported for tests.
+ */
+export function minimiseEvent<T extends object>(event: T): T {
+  if (event && 'user' in event) {
+    const { user: _user, ...rest } = event as T & { user?: unknown };
+    return scrub(rest as T);
+  }
+  return scrub(event);
+}
+
 if (import.meta.env.VITE_SENTRY_DSN) {
   Sentry.init({
     dsn: import.meta.env.VITE_SENTRY_DSN,
     environment: import.meta.env.VITE_SENTRY_ENVIRONMENT ?? 'unknown',
     release: import.meta.env.VITE_SENTRY_RELEASE,
-    sendDefaultPii: true,
+    // POPIA data minimisation: no IP address or user identity on browser events.
+    sendDefaultPii: false,
     tracesSampleRate: 0, // errors only
     integrations: [], // no tracing / no replay integrations
     // AbortError is the browser cancelling in-flight work — a fetch abandoned on
     // navigation/unmount, or a media load interrupted (seen on /tutorials in prod).
     // Deliberate cancellation, not a defect; never worth an alert.
     ignoreErrors: [/^AbortError\b/, /The operation was aborted/i],
-    beforeSend: (event) => scrub(event),
+    beforeSend: (event) => minimiseEvent(event),
     beforeBreadcrumb: (crumb) => scrub(crumb),
   });
 }

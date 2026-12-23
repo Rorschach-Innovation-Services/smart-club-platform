@@ -164,7 +164,39 @@ intact, and a retry finishes it without redoing what was done.
 admins (own tenant, `visibility: 'tenant'` only); the same three under
 `/platform/tenants/:slug/audit…` for operators (every visibility); `GET /platform/audit` and
 `GET /platform/audit/entry/:at/:id` for platform-level entries. Entries from the operator
-portal are operator-only. Reads are not audited.
+portal are operator-only. Reading the audit trail is not itself audited.
+
+### Read entries (security plan Phase 0)
+
+A small set of reads of personal data also leaves an entry, marked `kind: 'read'`, so a
+compromised account's sweep of rosters or documents can be reconstructed afterwards. Same
+rows, TTL (2 years), masking and pointers as change entries; the registry decides which reads
+(`read: true` in `audit-routes.ts`) and the coverage test pins the list:
+
+- `GET /clubs/:id/players` (`club.players.read`, the club as target, `counts.players`) and
+  the admin club list `GET /clubs` (`clubs.read`, `counts.clubs`, no targets). The roster
+  itself (names, ID numbers) is never copied into the entry.
+- The other bulk reads of personal data: a club's and the union's clearances (raw ID numbers),
+  registration reviews, the team list, document requests, the Match Centre player reviews and
+  opt-outs, and the veterans candidate search.
+- The chair roster parse `POST /clubs/:id/roster/parse` (`club.roster.parse.read`,
+  `counts: { rows, otherClubMatches }`). It writes nothing, but it looks every uploaded ID
+  number up against every club and names the club each is at, so it is recorded like a read.
+- Every document view-URL issue: a player's ID document, a clearance certificate, a club
+  document (console and operator portal), the admin certificate view.
+- Sign-ins: the Cognito pre-token-generation trigger writes `user.sign-in` (no targets) to
+  each union the person holds a membership in (operator: the platform partition). Token
+  refreshes are not sign-ins. The write is bounded (1.5 s) and never blocks a sign-in: a
+  failure goes to Sentry and the log without the person's email.
+
+A read refused with 403 or 404 for a signed-in member of the union IS recorded (`outcome:
+'failed'`, the status, the target the path named), so a sweep of other clubs' rosters leaves a
+trace. Other refusals (400, 401) write nothing. A read entry is one extra write on each audited
+request; the roster GET is the only frequent one.
+
+Read entries are kept out of the change feed: the feed and history routes take
+`kind=change` (the console's default) or `kind=read`. One admin Players view writes one
+read entry per club, so an unfiltered feed would bury the changes.
 
 The feed's person filter (`actor`) takes an actor key or an email. An email is resolved
 through the tenant's user markers (one GSI query, as Team & Access reads) to that member's sub,
@@ -191,7 +223,8 @@ falls back to the headlines, kept when the entry's actor email snapshot matches
   entry of a result correction whose answer never reached the admin's request, in that admin's
   name with `via: 'reconcile'`. It is a person's change found late, not the job's own.
   The actor model leaves room for a `system:` / `cli:` actor later.
-- Exports, document views and sign-ins.
+- Exports (they keep their own `EXPORT#` row) and every read not listed under "Read
+  entries" above (fixtures, squads, the public Match Centre, link opens).
 - Anything before deploy: the 2 November change cannot be attributed.
 - It is an application-level record, not tamper-proof: someone with AWS access to the table
   can alter it.

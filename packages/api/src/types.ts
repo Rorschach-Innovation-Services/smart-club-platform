@@ -2167,6 +2167,8 @@ export interface PlayerPushCounts {
   unreached?: number;
   /** Queued changes dropped unsent because the person opted out. Absent on older rows. */
   optedOut?: number;
+  /** Canary rows dropped from the outbox (security plan 0.2): never pushed to Medicoach. */
+  canary?: number;
   /**
    * Players parked for an operator: medicoach refused the sync key for their op (§10) or their
    * ref alias (§11.2). Never resent by themselves. Absent on older rows.
@@ -2635,6 +2637,11 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /**
+   * `read` marks a read entry (ADR 0023, read audit): a person viewed personal information (a
+   * club's player list, the club list, a document) or signed in. Absent on change entries.
+   */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;
