@@ -102,6 +102,7 @@ describe('parseSmokeArgs', () => {
       stage: 'dev',
       tenant: 'dolphins',
       ref: null,
+      expectKey: null,
     });
     assert.deepEqual(
       parseSmokeArgs(['--stage=dev', '--tenant=t', '--ref=smartclub:t:fixture:s:f']),
@@ -109,6 +110,7 @@ describe('parseSmokeArgs', () => {
         stage: 'dev',
         tenant: 't',
         ref: 'smartclub:t:fixture:s:f',
+        expectKey: null,
       },
     );
   });
@@ -283,6 +285,7 @@ describe('main(): the stage guard, the exit status, and what it prints', () => {
     'MEDICOACH_SYNC_SECRET',
     'SST_RESOURCE_MedicoachSyncUrl',
     'SST_RESOURCE_MedicoachSyncSecret',
+    'MEDICOACH_SYNC_KEYS',
   ];
   let saved: Record<string, string | undefined> = {};
   let out: string[] = [];
@@ -338,6 +341,39 @@ describe('main(): the stage guard, the exit status, and what it prints', () => {
     assert.match(out.join('\n'), /REFUSED: --stage=prod but sst shell stage is dev/);
     assert.equal(await main(['--stage', 'dev'], { fetch: m.fetchImpl }), 1);
     assert.equal(m.calls(), 0);
+  });
+
+  test('--expect-key: a legacy fallback or another key exits 1 before any request', async () => {
+    linked();
+    const page = { version: 1, tenant: 't', nextCursor: 'c', hasMore: false, fixtures: [] };
+    const m = mc(200, page);
+    const argv = ['--stage', 'dev', '--tenant', 't', '--expect-key', 'sc-t-1'];
+    // No MedicoachSyncKeys entry: this stage would sign legacy v1.
+    assert.equal(await main(argv, { fetch: m.fetchImpl }), 1);
+    assert.match(out.join('\n'), /REFUSED: --expect-key=sc-t-1 but this stage signs legacy v1/);
+    process.env.MEDICOACH_SYNC_KEYS = JSON.stringify({
+      t: { kid: 'sc-t-2', secret: 'x'.repeat(40) },
+    });
+    assert.equal(await main(argv, { fetch: m.fetchImpl }), 1);
+    assert.match(out.join('\n'), /but this stage signs v2 with key sc-t-2/);
+    assert.equal(m.calls(), 0);
+    // The expected key: the request goes out.
+    process.env.MEDICOACH_SYNC_KEYS = JSON.stringify({
+      t: { kid: 'sc-t-1', secret: 'x'.repeat(40) },
+    });
+    await main(argv, { fetch: m.fetchImpl });
+    assert.equal(m.calls(), 1);
+    assert.equal(parseSmokeArgs(argv).expectKey, 'sc-t-1');
+  });
+
+  test('a signed-ok run says it proved read-live only, not push', async () => {
+    linked();
+    const page = { version: 1, tenant: 't', nextCursor: 'c', hasMore: false, fixtures: [] };
+    assert.equal(
+      await main(['--stage', 'dev', '--tenant', 't'], { fetch: mc(200, page).fetchImpl }),
+      0,
+    );
+    assert.match(out.join('\n'), /read check only: this proves read-live, not push/);
   });
 
   test('a ref of another tenant exits 1 before any request', async () => {

@@ -2,7 +2,7 @@
  * READ-ONLY post-deploy smoke check: does medicoach accept this stage's signed requests?
  *
  *   npx sst shell --stage <stage> -- npx tsx packages/api/scripts/smoke-medicoach-signing.ts \
- *     --stage <stage> --tenant <tenant> [--ref <externalRef>]
+ *     --stage <stage> --tenant <tenant> [--ref <externalRef>] [--expect-key <kid>]
  *
  * Makes ONE signed GET with the API's own client code and the stage's linked
  * `MedicoachSyncUrl` / `MedicoachSyncSecret` (env.ts: MEDICOACH_SYNC_URL / _SECRET first, then
@@ -13,6 +13,15 @@
  *    signed and checked as the puller does (the page must pass the §1 schema and echo the
  *    tenant). The puller's fetch is inline in its run loop, so it is mirrored here, not shared.
  * Neither changes anything in medicoach or smart club.
+ *
+ * `--expect-key <kid>`: the tenant must sign v2 with that key (contract §10). If this stage
+ * would sign with another key, or legacy v1 (no `MedicoachSyncKeys` entry), it exits 1 before
+ * any request, so a legacy fallback can never pass as a working tenant key.
+ *
+ * What it does NOT prove: both calls are GETs, so they need only the key's `read-live` scope.
+ * A key without `push` passes here and is still refused for a correction submission and every
+ * schedule / squad / player push. `signed-ok` is read connectivity, not readiness to correct a
+ * result: check the key's scopes with medicoach (docs/runbooks/medicoach-sync-keys.md).
  *
  * Verdicts (exit status):
  *  - `signed-ok` (0): a 2xx that passes the contract, or one of §9's own business refusals
@@ -34,22 +43,24 @@ import { syncKeyForTenant } from '../src/medicoach-sync-contract.js';
 import type { MedicoachCorrectionErrorCode } from '../src/result-correction-types.js';
 
 const USAGE =
-  'usage: smoke-medicoach-signing --stage <stage> --tenant <tenant> [--ref <externalRef>]';
+  'usage: smoke-medicoach-signing --stage <stage> --tenant <tenant> [--ref <externalRef>] [--expect-key <kid>]';
 
 export interface SmokeArgs {
   stage: string;
   tenant: string;
   ref: string | null;
+  /** The kid this tenant must sign v2 with; null = whatever the keyring says. */
+  expectKey?: string | null;
 }
 
 /** `--flag value` or `--flag=value`; throws (message = the reason) on anything else. Pure. */
 export function parseSmokeArgs(argv: string[]): SmokeArgs {
-  const out: Partial<SmokeArgs> = { ref: null };
+  const out: Partial<SmokeArgs> = { ref: null, expectKey: null };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     // Never echoed: a stray positional may be a pasted secret or URL.
     if (!arg.startsWith('--'))
-      throw new Error('unexpected argument (flags only: --stage, --tenant, --ref)');
+      throw new Error('unexpected argument (flags only: --stage, --tenant, --ref, --expect-key)');
     const eq = arg.indexOf('=');
     const flag = eq >= 0 ? arg.slice(0, eq) : arg;
     const value = (eq >= 0 ? arg.slice(eq + 1) : (argv[++i] ?? '')).trim();
@@ -57,6 +68,7 @@ export function parseSmokeArgs(argv: string[]): SmokeArgs {
     if (flag === '--stage') out.stage = value;
     else if (flag === '--tenant') out.tenant = value;
     else if (flag === '--ref') out.ref = value;
+    else if (flag === '--expect-key') out.expectKey = value;
     else throw new Error(`unknown flag "${flag}"`);
   }
   if (!out.stage) throw new Error('--stage is required');
@@ -251,6 +263,18 @@ export async function main(argv: string[], deps: { fetch?: typeof fetch } = {}):
     console.error(`REFUSED: --stage=${args.stage} but sst shell stage is ${actual ?? '(none)'}`);
     return 1;
   }
+  // Which signature would go out (contract §10): the key id is not secret; the key never printed.
+  const key = syncKeyForTenant(args.tenant);
+  if (args.expectKey && key?.kid !== args.expectKey) {
+    console.error(
+      `REFUSED: --expect-key=${args.expectKey} but this stage signs ` +
+        (key
+          ? `v2 with key ${key.kid}`
+          : 'legacy v1 (no MedicoachSyncKeys entry for this tenant)') +
+        `; keyring from ${settingSource('MEDICOACH_SYNC_KEYS', 'MedicoachSyncKeys')}`,
+    );
+    return 1;
+  }
   const out = await runSmoke(args, {
     url: medicoachSyncUrl(),
     secret: medicoachSyncSecret(),
@@ -265,14 +289,17 @@ export async function main(argv: string[], deps: { fetch?: typeof fetch } = {}):
     `  url from ${settingSource('MEDICOACH_SYNC_URL', 'MedicoachSyncUrl')}; ` +
       `secret from ${settingSource('MEDICOACH_SYNC_SECRET', 'MedicoachSyncSecret')}`,
   );
-  // Which signature went out (contract §10): the key id is not secret; the key never printed.
-  const key = syncKeyForTenant(args.tenant);
   console.log(
     key
       ? `  signed v2 with key ${key.kid} (keyring from ${settingSource('MEDICOACH_SYNC_KEYS', 'MedicoachSyncKeys')})`
       : '  signed legacy v1 (no MedicoachSyncKeys entry for this tenant)',
   );
   if (out.verdict === 'auth-failed') console.log(`  ${authFailedAdvice(key?.kid ?? null)}`);
+  // A GET needs only `read-live`: say so, so a pass is never read as "corrections will work".
+  if (out.verdict === 'signed-ok')
+    console.log(
+      '  read check only: this proves read-live, not push (corrections, schedule and player pushes)',
+    );
   if (out.verdict === 'sync-disabled')
     console.log("  Medicoach has no Smart Club sync secret on this stage: set medicoach's side.");
   return SMOKE_EXIT[out.verdict];

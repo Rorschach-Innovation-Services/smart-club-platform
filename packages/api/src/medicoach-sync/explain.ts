@@ -13,6 +13,23 @@
 
 import { parseMedicoachHttpError } from '../medicoach-sync-contract.js';
 
+/**
+ * Whether a failed push request means later requests in the same flush would fail the same way,
+ * so the flush must not send them (contract §10.3: a 403 is a configuration error, never
+ * hot-retried; a wrong key answers 401):
+ * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
+ * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only the scope this request needed;
+ * - null: anything else (a timeout, a 5xx), where the next request may well get through.
+ * The rows a stopped flush did not send stay queued with the refusal; the next run tries again.
+ */
+export function flushStopFor(message: string): 'all' | 'op' | null {
+  const http = parseMedicoachHttpError(message);
+  if (!http) return null;
+  if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
+  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
+  return null;
+}
+
 /** "We'll try again" — the cron runs every 15 minutes (ADR 0016). */
 const RETRY = "We'll try again automatically in 15 minutes.";
 

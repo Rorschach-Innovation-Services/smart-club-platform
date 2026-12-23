@@ -48,11 +48,13 @@ no fixtures, no results, no player pushes.
 
    ```sh
    npx sst shell --stage <stage> -- npx tsx packages/api/scripts/smoke-medicoach-signing.ts \
-     --stage <stage> --tenant <tenant>
+     --stage <stage> --tenant <tenant> --expect-key sc-<tenant>-1
    ```
 
-   Expect `signed-ok` and `signed v2 with key sc-<tenant>-1`. The smoke makes a GET only, so it
-   proves the key and `read-live`, not `push` / `remove` / `erase`. Watch the next player flush
+   Expect `signed-ok` and `signed v2 with key sc-<tenant>-1`. With `--expect-key` a stage that
+   would sign legacy v1 or with another key exits 1 before any request, so a legacy fallback
+   cannot pass. The smoke makes a GET only, so it proves the key and `read-live`, not `push` /
+   `remove` / `erase`: a key without `push` passes and is still refused for result corrections. Watch the next player flush
    in the admin page (Medicoach sync → Players) for a `SYNC_KEY_SCOPE_FORBIDDEN` row.
 
 Do steps 3 to 5 for every new tenant during onboarding

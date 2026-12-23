@@ -64,7 +64,7 @@ import {
   introducedClashes,
   venueAliasesFor,
 } from '../venue-clash.js';
-import { explainSyncError } from './explain.js';
+import { explainSyncError, flushStopFor } from './explain.js';
 import { seriesIsSyncMapped } from './series-results.js';
 import type {
   Club,
@@ -993,7 +993,15 @@ export async function flushScheduleOutbox(
   const createdBySeries = new Map<string, string[]>();
   const push = (into: Map<string, string[]>, seriesId: string, ref: string) =>
     into.set(seriesId, [...(into.get(seriesId) ?? []), ref]);
+  // A key refusal (401, wrong tenant, missing `push` scope) that every later batch would meet
+  // too: every schedule request needs the same scope, so the rest of the flush is not sent.
+  // Those rows stay queued with the reason (§10.3: never hot-retry a refusal).
+  let refused: string | null = null;
   for (const batch of pushBatches(sendable)) {
+    if (refused) {
+      for (const row of batch) await failRow(row, refused, true);
+      continue;
+    }
     const body = JSON.stringify({
       version: MEDICOACH_SYNC_VERSION,
       tenant,
@@ -1046,6 +1054,10 @@ export async function flushScheduleOutbox(
       log(`[medicoach-sync] ${tenant}: schedule push failed — ${message}`);
       requestError ??= message;
       for (const row of batch) await failRow(row, message, true);
+      if (flushStopFor(message)) {
+        refused = message;
+        log(`[medicoach-sync] ${tenant}: schedule push stopped for this run — ${message}`);
+      }
       continue;
     }
     for (const row of batch) {

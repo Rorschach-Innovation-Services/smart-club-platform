@@ -825,6 +825,58 @@ describe('void sweep and the §8 outbox', () => {
     assert.equal((await reqOf('umzinto')).pushOutcome?.reason, 'gave-up');
   });
 
+  /** Both sides submitted: two outbox rows, so a flush makes two requests. */
+  async function bothSubmitted(): Promise<void> {
+    await submitted();
+    await player(K(2), 'african-warriors', 'Away');
+    const r = await reqOf('african-warriors');
+    const roster = await squad.squadRoster(repo, T, r, 'x');
+    await squad.saveSquad(
+      { repo, now: () => AT_1900, linkSecret: () => 'x' },
+      {
+        tenant: T,
+        request: r,
+        body: {
+          expectedModified: r.modified,
+          players: [roster[0].id],
+          captainId: roster[0].id,
+          guests: [],
+          submit: true,
+        },
+      },
+    );
+    assert.equal((await repo.listPendingSquadSync(T)).length, 2);
+  }
+
+  const httpFetch = (status: number, body: string, seen: unknown[]) =>
+    (async (_url: string, init: { body: string }) => {
+      seen.push(JSON.parse(init.body));
+      return new Response(body, { status });
+    }) as unknown as typeof fetch;
+
+  test('a key refusal stops the flush: later squads are not sent and stay queued', async () => {
+    await bothSubmitted();
+    const seen: unknown[] = [];
+    const sum = await flush(
+      httpFetch(403, JSON.stringify({ code: 'SYNC_KEY_SCOPE_FORBIDDEN' }), seen),
+    );
+    assert.equal(seen.length, 1, 'the second squad is not sent');
+    assert.equal(sum.sent, 1);
+    assert.equal(sum.errors, 2);
+    const left = await repo.listPendingSquadSync(T);
+    assert.equal(left.length, 2);
+    assert.ok(
+      left.every((r) => r.lastError === 'medicoach answered HTTP 403 SYNC_KEY_SCOPE_FORBIDDEN'),
+    );
+  });
+
+  test('a 503 does not stop the squad flush: the next squad is still tried', async () => {
+    await bothSubmitted();
+    const seen: unknown[] = [];
+    await flush(httpFetch(503, '{}', seen));
+    assert.equal(seen.length, 2);
+  });
+
   test('transport errors never advance the unmapped bound; only unmapped answers give up', async () => {
     await submitted();
     const captured: string[] = [];
