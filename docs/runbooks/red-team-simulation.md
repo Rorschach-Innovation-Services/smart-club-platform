@@ -92,5 +92,7 @@ the caller from the `x-dev-auth` header, so on a local stage the script sends ea
 instead of as a bearer token: give `SIM_REP_TOKEN` and `SIM_ADMIN_TOKEN` as base64 JSON
 `{"sub","email","memberships":[{"tenantId","role","clubIds"}]}`, the same value the e2e helpers
 build (`e2e/helpers.ts`, `encodeDevAuth`). Seed the rest through the local API as for dev.
+Row 4 reports MANUAL and sends no burst: the local API does not apply the per-login limiter to
+`x-dev-auth` callers, so only dev can show it.
 
 Tests (guard, stage preflight, confirm flag, judges, burst pacing, table, fake-API runs): `packages/api/test/red-team-sim.test.ts`.

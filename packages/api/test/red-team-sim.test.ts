@@ -659,6 +659,23 @@ describe('runSimulation', () => {
     assert.equal(exitCodeFor(rows), 0);
   });
 
+  test('a local stage sends no burst and marks the throttle row MANUAL', async () => {
+    const { http, calls } = fakeApi(true);
+    const local = {
+      ...fullEnv,
+      SIM_STAGE: 'local',
+      SIM_API_URL: 'http://localhost:3333',
+      SIM_API_ID: undefined,
+    };
+    const rows = await runSimulation(local, http, TOP_OF_MINUTE);
+    assert.deepEqual(
+      rows.map((r) => r.outcome),
+      ['PASS', 'PASS', 'PASS', 'MANUAL', 'PASS'],
+    );
+    assert.match(rows[3].detail, /check this row on dev/);
+    assert.equal(calls.filter((c) => c.path === '/me').length, 0);
+  });
+
   test('a hardened stage passes every row; the only POST is the signup replay', async () => {
     const { http, calls } = fakeApi(true);
     const rows = await runSimulation(fullEnv, http, TOP_OF_MINUTE);

@@ -700,10 +700,20 @@ export async function runSimulation(
     results.push(judgeRosterProjection(null), judgeClearanceOracle(null));
   }
 
-  // 4. Throttle: a paced burst of the cheapest signed-in read, inside one minute window.
-  results.push(
-    judgeThrottle(rep ? await runBurst(http, rep, burstSize(env), clock) : null, projection),
-  );
+  // 4. Throttle: a paced burst of the cheapest signed-in read, inside one minute window. A local
+  // stack exempts x-dev-auth callers from the per-login limiter (user-rate-limit.ts), so a
+  // burst there proves nothing: no request is sent and the row says to check on dev.
+  if ((env.SIM_STAGE ?? '').trim() === 'local')
+    results.push({
+      step: '4',
+      control: 'per-user throttle (429)',
+      outcome: 'MANUAL',
+      detail: 'a local stack does not limit dev-auth callers: check this row on dev',
+    });
+  else
+    results.push(
+      judgeThrottle(rep ? await runBurst(http, rep, burstSize(env), clock) : null, projection),
+    );
 
   // 5. Expired registration link.
   const expired = env.SIM_EXPIRED_REG_TOKEN?.trim();
