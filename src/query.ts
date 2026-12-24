@@ -95,6 +95,7 @@ export const qk = {
     time,
   ],
   signupLink: () => ['signup-link', t()],
+  clubSignups: () => ['club-signups', t()],
   // Audit trail (ADR 0023). The feed key carries its filters; every audit key shares the
   // ['audit', tenant] prefix, which main.tsx's withToast invalidates after every write so an
   // open Activity page or History refreshes. (Operator-portal audit keys are separate.)

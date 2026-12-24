@@ -26,6 +26,7 @@ import {
 } from '@aws-sdk/client-cognito-identity-provider';
 import * as repo from './repo.js';
 import { userPoolId } from './env.js';
+import { cognitoEmailVerified } from './cognito-users.js';
 import {
   formatErasurePlan,
   parseEraseArgs,
@@ -41,23 +42,30 @@ async function main(): Promise<void> {
   }
   const { tenant, mode } = args;
 
+  const cognito = new CognitoIdentityProviderClient({});
+  // A signup rep's login is deleted only while nobody has proved its email (tenant-erasure.ts).
+  const loginProven = (email: string) => cognitoEmailVerified(cognito, userPoolId(), email);
+
   if (mode === 'dry-run') {
     // Same reads as the real run; nothing is changed (signup links included).
-    const members = await planMemberErasure(tenant);
+    const members = await planMemberErasure(tenant, { loginProven });
     console.log(formatErasurePlan(await repo.planTenantErasure(tenant), members));
     return;
   }
 
-  const cognito = new CognitoIdentityProviderClient({});
-  const { deleted, members } = await runTenantErasure(tenant, async (m) => {
-    try {
-      await cognito.send(
-        new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
-      );
-    } catch (err) {
-      console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
-    }
-  });
+  const { deleted, members } = await runTenantErasure(
+    tenant,
+    async (m) => {
+      try {
+        await cognito.send(
+          new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
+        );
+      } catch (err) {
+        console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
+      }
+    },
+    { loginProven },
+  );
   console.log(
     `erased tenant "${tenant}": ${deleted} items + ${members.length} user link(s) removed.`,
   );

@@ -25,6 +25,16 @@ export type EntityType =
 
 const tenantPrefix = (tenant: string) => `TENANT#${tenant}`;
 
+/**
+ * The erasure fence (repo.markTenantErasing), in its OWN partition: no config save, cohort
+ * clear or tenant-partition query ever touches it, so a whole-row config Put from a stale read
+ * cannot wipe it while an erasure is running.
+ */
+export const tenantErasingKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#ERASING`,
+  sk: 'FENCE',
+});
+
 /** Tenant config item (branding, deadline, knownClubs, requiredDocs override). */
 export const tenantConfigKey = (tenant: string) => ({
   pk: tenantPrefix(tenant),
@@ -470,6 +480,35 @@ export const tokenKey = (token: string) => ({
   pk: `TOKEN#${token}`,
   sk: 'META',
 });
+
+/**
+ * A pending club self-signup (security plan Task 1.2), one row per proposed club id, in its
+ * own tenant partition so the admin queue is one Query. Erasure enumerates it explicitly.
+ */
+export const pendingSignupKey = (tenant: string, clubId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  sk: `CLUB#${clubId}`,
+});
+
+/** Query keys for every pending-signup row in a tenant. */
+export const pendingSignupsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  skPrefix: 'CLUB#',
+});
+
+/**
+ * GLOBAL per-login pointer to an undecided club signup: `{ tenant, clubId }`, no contact
+ * details. The PreTokenGen trigger reads it (one Query by the signing-in sub) to stamp that
+ * the rep proved their email, and the cleanup paths read it to know whether a login without a
+ * USER# record still has another signup waiting before they delete the Cognito account.
+ */
+export const signupSubKey = (sub: string, tenant: string, clubId: string) => ({
+  pk: `SIGNUPSUB#${sub}`,
+  sk: `${tenant}#${clubId}`,
+});
+
+/** The pk holding every signup pointer for one login. */
+export const signupSubPk = (sub: string) => `SIGNUPSUB#${sub}`;
 
 /**
  * Clearance-certificate registry item. GLOBAL (not tenant-prefixed) like TOKEN#: the public

@@ -126,6 +126,7 @@ import {
   formatTime,
   formatWeekdayDay,
   formatWeekdayDayYear,
+  isPastStamp,
 } from './dates';
 import { exportRowsToXlsx, exportSheetsToXlsx, clubExportRow, playerExportRow } from './exportXlsx';
 import { Sentry } from './sentry';
@@ -3568,6 +3569,8 @@ export function AdminSettingsView({
   }
 
   // Same generate/revoke handlers the share modal uses (threaded from main.jsx).
+  // The server refuses an expired token: never call it active or offer to copy it.
+  const signupLinkExpired = !!signupLink && isPastStamp(signupLink.expiresAt);
   const signupUrl = signupLink
     ? `${(typeof window !== 'undefined' && window.location.origin) || ''}/signup?t=${signupLink.token}`
     : '';
@@ -3729,15 +3732,27 @@ export function AdminSettingsView({
           sub={`One link for the whole ${vt.union} — ${vt.clubs} open it to register themselves.`}
         >
           <div style={{ ...rowStyle, marginBottom: 12 }}>
-            <span style={chip(!!signupLink)}>{signupLink ? 'Link active' : 'No link'}</span>
+            <span style={chip(!!signupLink && !signupLinkExpired)}>
+              {signupLinkExpired ? 'Link expired' : signupLink ? 'Link active' : 'No link'}
+            </span>
             {signupLink && (
-              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                since {formatStampDay(signupLink.createdAt)}
+              <span
+                style={{ fontSize: 12, color: 'var(--muted)' }}
+                data-testid="club-signup-link-when"
+              >
+                {signupLinkExpired ? (
+                  <>expired {formatStampDay(signupLink.expiresAt)} · regenerate it to share again</>
+                ) : (
+                  <>
+                    since {formatStampDay(signupLink.createdAt)}
+                    {signupLink.expiresAt && <> · expires {formatStampDay(signupLink.expiresAt)}</>}
+                  </>
+                )}
               </span>
             )}
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {signupLink && (
+            {signupLink && !signupLinkExpired && (
               <Btn tone="outline" size="sm" icon={Icon.Form} onClick={copySignupUrl}>
                 Copy link
               </Btn>
@@ -4221,9 +4236,11 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
   const [busy, setBusy] = useStateA<'generate' | 'revoke' | null>(null); // null | 'generate' | 'revoke'
 
   const activeSince = signupLink ? formatStamp(signupLink.createdAt) : null;
+  // The server refuses an expired token: say so and hide the share buttons.
+  const expired = !!signupLink && isPastStamp(signupLink.expiresAt);
 
   function doCopy() {
-    if (!url) return;
+    if (!url || expired) return;
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(url).then(() => {
         setCopied(true);
@@ -4323,9 +4340,9 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   margin: '0 auto 18px',
                 }}
               >
-                Generate one link for the whole {vt.union}. {vt.Clubs} open it, register themselves
-                with their {vt.chair}&apos;s details, and appear in your cohort immediately — no
-                manual onboarding.
+                Generate one link for the whole {vt.union}. {vt.Clubs} open it and register
+                themselves with their {vt.chair}&apos;s details. Each signup confirms its email,
+                then waits under {vt.Club} signups until you approve it.
               </p>
               <Btn tone="teal" icon={Icon.Plus} onClick={generate} disabled={!!busy}>
                 {busy === 'generate' ? 'Generating…' : 'Generate link'}
@@ -4370,55 +4387,73 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                 >
                   {url}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Active since {activeSince}
-                </div>
+                {expired ? (
+                  <div
+                    className="insights-callout warn"
+                    role="alert"
+                    data-testid="share-signup-link-expired"
+                    style={{ fontSize: 12, marginTop: 8 }}
+                  >
+                    This link expired on {formatStamp(signupLink.expiresAt)}. {vt.Clubs} cannot
+                    register with it. Generate a new link and share that one.
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
+                    Active since {activeSince}
+                    {signupLink.expiresAt && (
+                      <> · expires {formatStamp(signupLink.expiresAt)}. Generate a new link then.</>
+                    )}{' '}
+                    {vt.Clubs} that sign up wait for your approval under {vt.Club} signups.
+                  </div>
+                )}
               </div>
 
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, 1fr)',
-                  gap: 8,
-                  marginBottom: 10,
-                }}
-              >
-                <Btn
-                  tone={copied ? 'teal' : 'outline'}
-                  icon={copied ? Icon.Check : Icon.Form}
-                  onClick={doCopy}
-                >
-                  {copied ? 'Copied' : 'Copy link'}
-                </Btn>
-                <a
-                  href={mailtoUrl}
-                  className="btn btn-outline"
+              {!expired && (
+                <div
                   style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gap: 8,
+                    marginBottom: 10,
                   }}
                 >
-                  <Icon.Mail /> Email
-                </a>
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-outline"
-                  style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Icon.Arrow /> WhatsApp
-                </a>
-              </div>
+                  <Btn
+                    tone={copied ? 'teal' : 'outline'}
+                    icon={copied ? Icon.Check : Icon.Form}
+                    onClick={doCopy}
+                  >
+                    {copied ? 'Copied' : 'Copy link'}
+                  </Btn>
+                  <a
+                    href={mailtoUrl}
+                    className="btn btn-outline"
+                    style={{
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                    }}
+                  >
+                    <Icon.Mail /> Email
+                  </a>
+                  <a
+                    href={waUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn btn-outline"
+                    style={{
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 6,
+                    }}
+                  >
+                    <Icon.Arrow /> WhatsApp
+                  </a>
+                </div>
+              )}
 
               <div
                 style={{
@@ -4443,9 +4478,10 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   What happens next
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ink)', lineHeight: 1.5 }}>
-                  A club rep opens the link, registers the club and their own sign-in in one form,
-                  then continues through affiliation → compliance documents → CQI. The club shows up
-                  in your cohort the moment they submit.
+                  A club rep opens the link and registers the club and their own sign-in in one
+                  form, then confirms their email. The signup waits under {vt.Club} signups until
+                  you approve it; only then does the club join your cohort and continue through
+                  affiliation → compliance documents → CQI.
                 </div>
               </div>
 

@@ -14,7 +14,7 @@ import {
   type PossibleMatch,
 } from './api';
 import { useCopyLink } from './copyLink';
-import { formatDayYear, formatStamp, formatStampDay } from './dates';
+import { formatDayYear, formatStamp, formatStampDay, isPastStamp } from './dates';
 
 /** What these helpers read of a register row (umpires and scorers both fit). */
 export interface OfficialRow {
@@ -748,8 +748,8 @@ export function DeleteOfficialDialog({
 /* ─── Self-registration link ─── */
 
 export interface SignupLinkHandlers {
-  load: () => Promise<{ url: string | null; createdAt?: string }>;
-  create: () => Promise<{ url: string; createdAt: string }>;
+  load: () => Promise<{ url: string | null; createdAt?: string; expiresAt?: string }>;
+  create: () => Promise<{ url: string; createdAt: string; expiresAt?: string }>;
   revoke: () => Promise<unknown>;
 }
 
@@ -763,7 +763,11 @@ export function SignupLinkModal({
   link: SignupLinkHandlers;
   onClose: () => void;
 }) {
-  const [link, setLink] = useState<{ url: string | null; createdAt?: string } | null>(null);
+  const [link, setLink] = useState<{
+    url: string | null;
+    createdAt?: string;
+    expiresAt?: string;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'create' | 'replace' | 'revoke' | null>(null);
   const [confirm, setConfirm] = useState<'replace' | 'revoke' | null>(null);
@@ -810,6 +814,8 @@ export function SignupLinkModal({
     }
   }
   const has = !!link?.url;
+  // The server refuses an expired token, so never present one as working or offer to copy it.
+  const expired = has && isPastStamp(link?.expiresAt);
   let body: ReactNode;
   if (!link && !error) body = <p className="ph-desc">Loading…</p>;
   else if (link && !has)
@@ -834,29 +840,39 @@ export function SignupLinkModal({
   else if (link && has)
     body = (
       <>
-        <p className="ph-desc" data-testid="signup-link-state">
-          Link active since {formatStampDay(link.createdAt)}. Registrations wait on the Pending tab
-          until you approve them.
-        </p>
-        <input
-          className="input"
-          readOnly
-          value={link.url ?? ''}
-          aria-label="Link to share"
-          data-testid="signup-link-url"
-          style={{
-            ...DIALOG_INPUT,
-            margin: '10px 0 0',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-          }}
-          onFocus={(e) => e.currentTarget.select()}
-        />
+        {expired ? (
+          <p className="ph-desc" data-testid="signup-link-state">
+            This link expired on {formatStampDay(link.expiresAt)}. Nobody can register with it now.
+            Replace it and share the new link.
+          </p>
+        ) : (
+          <p className="ph-desc" data-testid="signup-link-state">
+            Link active since {formatStampDay(link.createdAt)}
+            {link.expiresAt ? `, expires ${formatStampDay(link.expiresAt)}` : ''}. Registrations
+            wait on the Pending tab until you approve them.
+          </p>
+        )}
+        {!expired && (
+          <input
+            className="input"
+            readOnly
+            value={link.url ?? ''}
+            aria-label="Link to share"
+            data-testid="signup-link-url"
+            style={{
+              ...DIALOG_INPUT,
+              margin: '10px 0 0',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            }}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        )}
         {confirm === null ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
             <Btn
               tone="ink"
               icon={Icon.Form}
-              disabled={busyId !== null || !!busy}
+              disabled={busyId !== null || !!busy || expired}
               data-testid="signup-link-copy"
               onClick={() => copy(role)}
             >

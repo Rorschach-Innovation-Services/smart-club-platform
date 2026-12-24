@@ -15,6 +15,7 @@ import type { Server } from 'node:http';
 // Pure module (no env reads at load) — safe to import before the env block below.
 import { DEFAULT_DISTRICTS } from '../src/catalogue.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { approvePendingSignup } from './signup-approval-helper.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -5406,13 +5407,27 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal((await signupPost(validBody(), 'player-reg-tok')).status, 404);
   });
 
-  test('happy path: creates the club with provenance and the rep login (201)', async () => {
+  /** Approve a pending signup as this suite's admin (signup-approval-helper.ts). */
+  const approve = (clubId: string, tenant = T, auth = SADMIN) =>
+    approvePendingSignup(app, tenant, auth, clubId);
+
+  test('happy path: files a pending signup; approval creates the club and the rep login', async () => {
     const res = await signupPost(validBody());
-    assert.equal(res.status, 201);
-    const body = (await res.json()) as { clubId: string; clubName: string; email: string };
+    assert.equal(res.status, 202);
+    const body = (await res.json()) as {
+      clubId: string;
+      clubName: string;
+      email: string;
+      status: string;
+    };
     assert.equal(body.clubId, 'sharks-cc');
     assert.equal(body.clubName, 'Sharks CC');
     assert.equal(body.email, 'robin@sharks.test');
+    assert.equal(body.status, 'pending');
+    assert.equal(await repo.getClub(T, 'sharks-cc'), null, 'no club before approval');
+    assert.equal(await repo.getUser(await subFor('robin@sharks.test')), null, 'no access yet');
+
+    await approve('sharks-cc');
 
     // Admin view: the club exists with chair contact + signup provenance.
     const clubRes = await app.request('/clubs/sharks-cc', { headers: sHeaders(SADMIN) });
@@ -5432,7 +5447,7 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(club.exco?.chair?.cell, '0835550001', 'cell stored normalized (spaces stripped)');
     assert.equal(club.onboardedVia, 'self-signup');
     assert.ok(club.signupConsentAt, 'implied POPIA consent timestamp stamped on submit');
-    assert.equal(club.changedBy, 'robin@sharks.test');
+    assert.equal(club.changedBy, 'signup-admin@su.test', 'the approving admin wrote the club');
 
     // The rep's USER# membership was created (deterministic LOCAL_AUTH sub).
     const user = await repo.getUser(await subFor('robin@sharks.test'));
@@ -5445,9 +5460,10 @@ describe('public club self-registration (/club-signup)', () => {
   test('replay (same club + same chair email) is a 200 with no duplicate membership', async () => {
     const res = await signupPost(validBody());
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { clubId: string; replayed?: boolean };
+    const body = (await res.json()) as { clubId: string; replayed?: boolean; status?: string };
     assert.equal(body.clubId, 'sharks-cc');
     assert.equal(body.replayed, true);
+    assert.equal(body.status, 'active', 'the club was approved');
 
     const user = await repo.getUser(await subFor('robin@sharks.test'));
     const m = user?.memberships.find((mm) => mm.tenantId === T);
@@ -5467,7 +5483,7 @@ describe('public club self-registration (/club-signup)', () => {
     const first = await signupPost(
       validBody({ clubName: 'Kingsmead-CC', repEmail: 'kc1@kings.test' }),
     );
-    assert.equal(first.status, 201);
+    assert.equal(first.status, 202);
     assert.equal(((await first.json()) as { clubId: string }).clubId, 'kingsmead-cc');
 
     // "Kingsmead CC" differs as a name but slugs to the SAME id → name_taken, not a 500.
@@ -5478,8 +5494,9 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(((await second.json()) as { code?: string }).code, 'name_taken');
 
     assert.equal(await repo.getUser(await subFor('kc2@kings.test')), null, 'no orphan user');
-    const club = await repo.getClub(T, 'kingsmead-cc');
-    assert.equal(club?.name, 'Kingsmead-CC', 'the original club is untouched');
+    assert.deepEqual(await repo.listSignupPointers(await subFor('kc2@kings.test')), []);
+    const pending = await repo.getPendingSignup(T, 'kingsmead-cc');
+    assert.equal(pending?.clubName, 'Kingsmead-CC', 'the first signup is untouched');
   });
 
   test('invalid input is rejected (400) before any club or account is created', async () => {
@@ -5508,12 +5525,9 @@ describe('public club self-registration (/club-signup)', () => {
     ];
     for (const [cell, clubName, email] of variants) {
       const res = await signupPost(validBody({ clubName, repEmail: email, repCell: cell }));
-      assert.equal(res.status, 201, cell);
+      assert.equal(res.status, 202, cell);
       const { clubId } = (await res.json()) as { clubId: string };
-      const club = (await (
-        await app.request(`/clubs/${clubId}`, { headers: sHeaders(SADMIN) })
-      ).json()) as { exco?: { chair?: { cell?: string } } };
-      assert.equal(club.exco?.chair?.cell, '0835550001', cell);
+      assert.equal((await repo.getPendingSignup(T, clubId))?.repCell, '0835550001', cell);
     }
   });
 
@@ -5531,6 +5545,7 @@ describe('public club self-registration (/club-signup)', () => {
       assert.match(body.error ?? '', /South African cell/, cell);
       assert.equal(await repo.getUser(await subFor(email)), null, `${email} not minted`);
       assert.equal(await repo.getClub(T, slug), null, `${clubName} not created`);
+      assert.equal(await repo.getPendingSignup(T, slug), null, `${clubName} not filed`);
     }
   });
 
@@ -5538,7 +5553,8 @@ describe('public club self-registration (/club-signup)', () => {
     const res = await signupPost(
       validBody({ clubName: 'No Cell CC', repEmail: 'nocell@su.test', repCell: undefined }),
     );
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    await approve('no-cell-cc');
     const club = (await (
       await app.request('/clubs/no-cell-cc', { headers: sHeaders(SADMIN) })
     ).json()) as { exco?: { chair?: { cell?: string } } };
@@ -5559,7 +5575,13 @@ describe('public club self-registration (/club-signup)', () => {
     });
 
     const res = await signupPost(validBody({ clubName: 'Second CC', repEmail: email }));
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    assert.deepEqual(
+      (await repo.getUser(sub))?.memberships.find((mm) => mm.tenantId === T)?.clubIds,
+      ['old-club'],
+      'a pending signup grants nothing',
+    );
+    await approve('second-cc');
 
     const user = await repo.getUser(sub);
     const m = user?.memberships.find((mm) => mm.tenantId === T);
@@ -5592,7 +5614,8 @@ describe('public club self-registration (/club-signup)', () => {
     });
 
     const res = await signupPost(validBody({ clubName: 'Boss CC', repEmail: email }));
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    await approve('boss-cc');
     assert.ok(await repo.getClub(T, 'boss-cc'), 'the club was created');
 
     const user = await repo.getUser(sub);
@@ -5627,7 +5650,7 @@ describe('public club self-registration (/club-signup)', () => {
       validBody({ clubName: 'Last Within Cap CC', repEmail: 'cap30@rc.test' }),
       rcToken,
     );
-    assert.equal(within.status, 201, 'signup #30 is still within the cap');
+    assert.equal(within.status, 202, 'signup #30 is still within the cap');
 
     const over = await signupPost(
       validBody({ clubName: 'Over Cap CC', repEmail: 'cap31@rc.test' }),
@@ -5636,6 +5659,7 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(over.status, 429, 'signup #31 hits the hourly cap');
     assert.equal(await repo.getUser(await subFor('cap31@rc.test')), null, 'no account minted');
     assert.equal(await repo.getClub(RT, 'over-cap-cc'), null, 'no club created');
+    assert.equal(await repo.getPendingSignup(RT, 'over-cap-cc'), null, 'no signup filed');
 
     // Window expiry: the counter takes nowIso, so age the window out and the same
     // token admits signups again without any admin action.
@@ -5930,8 +5954,9 @@ describe('DELETE /clubs/:id (admin club deletion)', () => {
         repEmail: 'self-rep@seam.test',
       }),
     });
-    assert.equal(signup.status, 201);
+    assert.equal(signup.status, 202);
     const { clubId } = (await signup.json()) as { clubId: string };
+    await approvePendingSignup(app, T, DADMIN, clubId);
 
     // The signup created a CONFIRMED user with a deterministic offline sub.
     const { createHash } = await import('node:crypto');

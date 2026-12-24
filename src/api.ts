@@ -99,6 +99,7 @@ import type {
   ClubSignupLink,
   ClubSignupInfo,
   ClubSignupResult,
+  PendingClubSignup,
   PostponementRequest,
   AuditPage,
   AuditEntryWithDetail,
@@ -1154,11 +1155,16 @@ export const mergePendingOfficial = <T = Umpire | Scorer>(
     { method: 'POST', body: { targetId, submittedAt, ...(contact ? { contact } : {}) } },
   );
 export const getOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string | null; createdAt?: string }>(`/admin/official-signup-link/${role}`);
+  request<{ url: string | null; createdAt?: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}`,
+  );
 export const createOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string; createdAt: string }>(`/admin/official-signup-link/${role}`, {
-    method: 'POST',
-  });
+  request<{ url: string; createdAt: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}`,
+    {
+      method: 'POST',
+    },
+  );
 export const revokeOfficialSignupLink = (role: OfficialRole) =>
   request<{ ok: true }>(`/admin/official-signup-link/${role}`, { method: 'DELETE' });
 export const getOfficialSignup = (token: string) =>
@@ -1177,12 +1183,17 @@ export interface OfficialSignupBody {
   emergencyPhone?: string;
   address?: string;
 }
-export const submitOfficialSignup = (token: string, body: OfficialSignupBody) =>
+// The token travels in the body, not the URL (security plan Task 1.2); `turnstileToken` is the
+// bot-check answer (absent when the deployment has no Turnstile site key).
+export const submitOfficialSignup = (
+  token: string,
+  body: OfficialSignupBody,
+  turnstileToken?: string,
+) =>
   request<{ ok: true }>('/official-signup', {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body,
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
 
 // ── Result confirmation (the office's "checked and validated") ──
@@ -1976,6 +1987,21 @@ export const generateClubSignupLink = () =>
   request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link', { method: 'POST' });
 export const revokeClubSignupLink = () => request('/admin/club-signup-link', { method: 'DELETE' });
 
+// ── Pending club signups (admin) ──
+// A self-signup files a pending row; the club and the rep's access exist only once approved.
+// Approve answers 409 `email_unconfirmed` until the rep has signed in once with the emailed code.
+export const listClubSignups = () => request<PendingClubSignup[]>('/admin/club-signups');
+export const approveClubSignup = (clubId: string) =>
+  request<{ clubId: string; status: 'approved'; replayed?: boolean }>(
+    `/admin/club-signups/${encodeURIComponent(clubId)}/approve`,
+    { method: 'POST' },
+  );
+export const rejectClubSignup = (clubId: string) =>
+  request<{ clubId: string; status: 'rejected'; replayed?: boolean }>(
+    `/admin/club-signups/${encodeURIComponent(clubId)}/reject`,
+    { method: 'POST' },
+  );
+
 // ── Veterans squad-selection requests (admin, ADR 0013) ──
 // Every veterans request in the tenant, listed once via the canonical gsi1 (public shape —
 // the PII natural key is stripped server-side). Drives the union-admin oversight console.
@@ -2017,7 +2043,12 @@ export const getRegistration = (clubId: string, token: string) =>
 // `transferWindow: { closed, nextWindow? }` on ApiError.details — nothing is recorded. Body may
 // include `currentClubId` to register into a club other than the one whose link was used — no
 // consent from that club is required.
-export const submitRegistration = (clubId: string, token: string, body: unknown) =>
+export const submitRegistration = (
+  clubId: string,
+  token: string,
+  body: Record<string, unknown>,
+  turnstileToken?: string,
+) =>
   request<{
     ok: boolean;
     clearance?: { fromClubName: string };
@@ -2025,7 +2056,7 @@ export const submitRegistration = (clubId: string, token: string, body: unknown)
     method: 'POST',
     auth: false,
     query: { t: token },
-    body,
+    body: { ...body, ...(turnstileToken ? { turnstileToken } : {}) },
   });
 // Token-scoped presign for the self-registering player's ID document (no auth). Returns
 // { uploadUrl, objectKey, contentType }; PUT the file via uploadToPresigned, then send the
@@ -2044,13 +2075,18 @@ export const getRegistrationIdDocUploadUrl = (clubId: string, token: string, con
 // ── Public club signup (the tenant-wide self-registration link) ──
 export const getClubSignup = (token: string) =>
   request<ClubSignupInfo>('/club-signup', { auth: false, query: { t: token } });
-// 201 echoes { clubId, clubName, email }; a 200 replay carries only { clubId, replayed }.
-export const submitClubSignup = (token: string, body: unknown) =>
+// 202 { clubId, clubName, email, status: 'pending' }: the signup waits for the office to approve
+// it. A 200 replay carries { clubId, replayed, status }. The token travels in the body, not the
+// URL; `turnstileToken` is the bot-check answer (absent with no Turnstile site key).
+export const submitClubSignup = (
+  token: string,
+  body: Record<string, unknown>,
+  turnstileToken?: string,
+) =>
   request<ClubSignupResult>('/club-signup', {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body,
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
 
 // ── Platform operator portal (/platform/*) ──
