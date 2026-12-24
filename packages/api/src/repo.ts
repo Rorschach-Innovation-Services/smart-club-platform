@@ -77,6 +77,7 @@ import {
   readBreadthKey,
   readBreadthConfigKey,
   linkLegacyConfigKey,
+  tenantErasingKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -794,13 +795,43 @@ export class TenantCreateConflictError extends Error {
 }
 
 /**
+ * Thrown by createTenantConfig and putTenantConfig while the slug carries an erasure fence
+ * (markTenantErasing): an erasure of it started and has not run to completion, so rows of the
+ * old tenant may still be stored under the slug. Only a finished erasure lifts the fence (its
+ * last step), so the way out is to re-run erase-tenant. Nothing was written.
+ */
+export class TenantErasureUnfinishedError extends Error {
+  constructor(public tenant: string) {
+    super(
+      `the erasure of client ID "${tenant}" has not finished: re-run erase-tenant for it before creating or changing it`,
+    );
+    this.name = 'TenantErasureUnfinishedError';
+  }
+}
+
+/** Strongly consistent: is the slug's erasure fence up? */
+async function tenantFenced(tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantErasingKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk',
+    }),
+  );
+  return !!res.Item;
+}
+
+/**
  * Create a tenant config; fails if the slug is already taken (collision guard) or if a public
  * label record exists for it (a label in use or retired, ADR 0024 — this also blocks reusing an
  * erased renamed tenant's slug). One transaction: the CONFIG Put plus a ConditionCheck on
  * `PUBLICADDR#<slug>`. The dynalite (offline/test) path has no TransactWriteItems → reads then a
  * conditional Put, throwing the same TenantSlugUnavailableError shapes in the same precedence.
  * A `TransactionConflict` cancellation (a race; checked after both conditions) throws
- * TenantCreateConflictError.
+ * TenantCreateConflictError. A third ConditionCheck refuses a slug whose erasure fence is up
+ * (TenantErasureUnfinishedError): left rows of an unfinished erasure must never become the new
+ * tenant's. The create never lifts the fence.
  */
 export async function createTenantConfig(config: TenantConfig): Promise<void> {
   // gsi1 (the platform tenant registry) is derived HERE, at the write choke
@@ -812,6 +843,7 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
     if (await getTenantConfig(config.tenant)) throw new TenantSlugUnavailableError('exists');
     if (await getPublicLabelRecord(config.tenant))
       throw new TenantSlugUnavailableError('address-in-use');
+    if (await tenantFenced(config.tenant)) throw new TenantErasureUnfinishedError(config.tenant);
     try {
       await ddb.send(
         new PutCommand({
@@ -843,6 +875,13 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },
+            {
+              ConditionCheck: {
+                TableName: TABLE,
+                Key: tenantErasingKey(config.tenant),
+                ConditionExpression: 'attribute_not_exists(pk)',
+              },
+            },
           ],
         }),
       );
@@ -851,6 +890,8 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
       if (reasons?.[0] === 'ConditionalCheckFailed') throw new TenantSlugUnavailableError('exists');
       if (reasons?.[1] === 'ConditionalCheckFailed')
         throw new TenantSlugUnavailableError('address-in-use');
+      if (reasons?.[2] === 'ConditionalCheckFailed')
+        throw new TenantErasureUnfinishedError(config.tenant);
       if (reasons?.some((code) => code === 'TransactionConflict'))
         throw new TenantCreateConflictError();
       throw err;
@@ -870,7 +911,59 @@ function cancellationCodes(err: unknown): Array<string | undefined> | null {
   return (reasons ?? []).map((r) => r?.Code);
 }
 
+/**
+ * Fence a tenant for erasure: put its fence item (keys.tenantErasingKey, a separate item, so
+ * no config save can overwrite it). Signup approval refuses a fenced or missing tenant (see
+ * tenantAcceptsApprovals); the erase-tenant CLI then waits out every request already past that
+ * check before it lists anything. Idempotent, so a re-run after a failed erasure fences again.
+ * eraseTenantData deletes it as its LAST step; a failed run leaves it up (the tenant is half
+ * erased, so approvals stay refused until a re-run finishes).
+ */
+export async function markTenantErasing(tenant: string, at: string): Promise<void> {
+  await ddb.send(
+    new PutCommand({ TableName: TABLE, Item: { ...tenantErasingKey(tenant), tenant, at } }),
+  );
+}
+
+/** Lift the erasure fence: eraseTenantData's last step, and nothing else's. */
+export async function clearTenantErasing(tenant: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: tenantErasingKey(tenant) }));
+}
+
+/**
+ * Whether a tenant may still take a signup approval: its CONFIG row exists and it has no
+ * erasure fence (markTenantErasing). Both reads are strongly consistent.
+ */
+export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
+  const [config, fence] = await Promise.all([
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantErasingKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+  ]);
+  return !!config.Item && !fence.Item;
+}
+
+/**
+ * Whole-item write of a tenant's CONFIG row. Refused while the slug's erasure fence is up
+ * (TenantErasureUnfinishedError), so no save, seed (`--force`) or import can restore a CONFIG
+ * row an erasure is removing. A request-scoped save that passed this check finishes within the
+ * API Lambda timeout, which the erasure's drain (ERASURE_FENCE_DRAIN_MS) outlasts.
+ */
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
+  if (await tenantFenced(config.tenant)) throw new TenantErasureUnfinishedError(config.tenant);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
@@ -11028,6 +11121,14 @@ export class PendingSignupExistsError extends Error {
   }
 }
 
+/** The signup row could not be written and did not land; its pointer was taken back. */
+export class PendingSignupWriteFailedError extends Error {
+  constructor(cause: unknown) {
+    super('the signup could not be saved', { cause });
+    this.name = 'PendingSignupWriteFailedError';
+  }
+}
+
 /** How long a decided signup's tombstone is kept (it answers repeated Approve / Reject). */
 const SIGNUP_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60;
 
@@ -11086,7 +11187,21 @@ export async function createPendingSignup(rec: PendingClubSignup): Promise<void>
       }),
     );
   } catch (err) {
-    if (!isCcf(err)) throw err;
+    if (!isCcf(err)) {
+      // The row write failed for another reason (throttled, a timeout). It may still have
+      // landed: then this is a success. Otherwise take the pointer back (best-effort) and
+      // throw: the caller removes the login, which needs the pointer gone first. A re-read
+      // that fails too leaves both; the pointer's TTL is the backstop.
+      let there: PendingClubSignup | null;
+      try {
+        there = await getPendingSignup(rec.tenant, rec.clubId);
+      } catch {
+        throw err;
+      }
+      if (there?.sub === rec.sub && there.submittedAt === rec.submittedAt) return;
+      await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer })).catch(() => {});
+      throw new PendingSignupWriteFailedError(err);
+    }
     const there = await getPendingSignup(rec.tenant, rec.clubId);
     if (there?.sub !== rec.sub)
       await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer }));
@@ -11123,8 +11238,11 @@ export async function listPendingSignups(tenant: string): Promise<PendingClubSig
 
 /**
  * Decide a pending signup: `pending` → `approved` | `rejected`, by a conditional update, so
- * exactly one of two racing requests wins. True for the winner; false when the row is missing
- * or already decided (the caller re-reads it to answer).
+ * exactly one of two racing requests wins. The update is bound to the submission the admin
+ * checked (`expected`: its login and submit time): a rejected id can be filed again, and a
+ * decision read against one submission must never land on the one that replaced it. True for
+ * the winner; false when the row is missing, already decided, or another submission (the
+ * caller re-reads it to answer).
  */
 export async function claimPendingSignup(
   tenant: string,
@@ -11132,6 +11250,7 @@ export async function claimPendingSignup(
   decision: 'approved' | 'rejected',
   by: string,
   at: string,
+  expected: Pick<PendingClubSignup, 'sub' | 'submittedAt'>,
 ): Promise<boolean> {
   try {
     await ddb.send(
@@ -11139,9 +11258,17 @@ export async function claimPendingSignup(
         TableName: TABLE,
         Key: pendingSignupKey(tenant, clubId),
         UpdateExpression: 'SET #s = :d, decidedAt = :at, decidedBy = :by',
-        ConditionExpression: 'attribute_exists(pk) AND #s = :pending',
-        ExpressionAttributeNames: { '#s': 'status' },
-        ExpressionAttributeValues: { ':d': decision, ':at': at, ':by': by, ':pending': 'pending' },
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND submittedAt = :submittedAt',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: {
+          ':d': decision,
+          ':at': at,
+          ':by': by,
+          ':pending': 'pending',
+          ':sub': expected.sub,
+          ':submittedAt': expected.submittedAt,
+        },
       }),
     );
     return true;
@@ -11167,10 +11294,21 @@ export async function reopenPendingSignup(tenant: string, clubId: string): Promi
   );
 }
 
+/** Remove one signup's per-login pointer. Idempotent. */
+export async function deleteSignupPointer(
+  tenant: string,
+  clubId: string,
+  sub: string,
+): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+}
+
 /**
- * Close a decided signup: the row becomes a tombstone (status, club id and name, decision and
- * the submit time kept; the rep's name, email, cell, district and login removed) that expires
- * after 30 days, and the per-login pointer goes. Idempotent.
+ * Close a decided signup: the per-login pointer goes, then the row becomes a tombstone (status,
+ * club id and name, decision and the submit time kept; the rep's name, email, cell, district
+ * and login removed) that expires after 30 days. Idempotent. The pointer goes FIRST: until the
+ * row is closed it still names the login, so a decision cut short here is finished by the next
+ * request (the routes resume a decided row that still has its `sub`).
  */
 export async function closePendingSignup(
   tenant: string,
@@ -11178,6 +11316,7 @@ export async function closePendingSignup(
   sub: string,
   nowMs = Date.now(),
 ): Promise<void> {
+  await deleteSignupPointer(tenant, clubId, sub);
   await swallowCcf(() =>
     ddb.send(
       new UpdateCommand({
@@ -11194,7 +11333,6 @@ export async function closePendingSignup(
       }),
     ),
   );
-  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
 }
 
 /**
@@ -11599,8 +11737,17 @@ export async function updateOfficialSignupLink(
 
 // ── Users ──
 
-export async function getUser(sub: string): Promise<UserProfile | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: userKey(sub) }));
+export async function getUser(
+  sub: string,
+  opts: { consistent?: boolean } = {},
+): Promise<UserProfile | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: userKey(sub),
+      ...(opts.consistent ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<UserProfile>(res.Item);
 }
 
@@ -11747,14 +11894,23 @@ export async function listOperators(): Promise<Array<{ sub: string; email: strin
  * `memberships`, adds markers for new ones.
  */
 export async function putUser(user: UserProfile): Promise<void> {
+  const next = withFreshMembershipsRev(user);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
       // META item carries memberships; no gsi1 (markers do the indexing).
-      Item: { ...userKey(user.sub), ...user },
+      Item: { ...userKey(user.sub), ...next },
     }),
   );
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
+}
+
+/**
+ * The profile with a NEW membershipsRev. Every whole-item META write goes through this, so
+ * putUserIfMembershipsUnchanged notices any write since its read (types.UserProfile).
+ */
+function withFreshMembershipsRev(user: UserProfile): UserProfile {
+  return { ...user, membershipsRev: randomUUID() };
 }
 
 /**
@@ -11965,6 +12121,46 @@ export async function decrementAdminCount(tenant: string): Promise<void> {
 }
 
 /**
+ * Write a user's META item only if nobody has written its memberships since the caller read
+ * `prev` (null = there was no USER# record), then reconcile the markers. The guard is
+ * `membershipsRev`, which every whole-item META write replaces with a fresh token
+ * (withFreshMembershipsRev). False when another write got there first, or the profile was
+ * deleted: the caller re-reads (strongly) and tries again. Used by the signup approval, so a
+ * revoke or another approval landing in between is never overwritten.
+ */
+export async function putUserIfMembershipsUnchanged(
+  user: UserProfile,
+  prev: UserProfile | null,
+): Promise<boolean> {
+  const rev = prev?.membershipsRev;
+  const next = withFreshMembershipsRev(user);
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...userKey(user.sub), ...next },
+        ...(prev === null
+          ? { ConditionExpression: 'attribute_not_exists(pk)' }
+          : rev === undefined
+            ? {
+                ConditionExpression:
+                  'attribute_exists(pk) AND attribute_not_exists(membershipsRev)',
+              }
+            : {
+                ConditionExpression: 'membershipsRev = :rev',
+                ExpressionAttributeValues: { ':rev': rev },
+              }),
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  await reconcileUserMarkers(next);
+  return true;
+}
+
+/**
  * Write a user's META item and adjust the tenant's CONFIG.adminCount ATOMICALLY in a
  * single TransactWriteItems, then reconcile the user's TENANT# markers.
  *
@@ -12012,6 +12208,7 @@ export async function writeUserWithAdminDelta(
     return;
   }
 
+  const next = withFreshMembershipsRev(user);
   try {
     await ddb.send(
       new TransactWriteCommand({
@@ -12019,7 +12216,7 @@ export async function writeUserWithAdminDelta(
           {
             Put: {
               TableName: TABLE,
-              Item: { ...userKey(user.sub), ...user },
+              Item: { ...userKey(user.sub), ...next },
             },
           },
           {
@@ -12041,7 +12238,7 @@ export async function writeUserWithAdminDelta(
     }
     throw err;
   }
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -12096,15 +12293,16 @@ export async function pruneAdminMembership(user: UserProfile, tenant: string): P
     await putUser(user);
     return;
   }
+  const next = withFreshMembershipsRev(user);
   await ddb.send(
     new TransactWriteCommand({
       TransactItems: [
-        { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...user } } },
+        { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...next } } },
         { Update: { TableName: TABLE, Key: tenantConfigKey(tenant), ...decrement } },
       ],
     }),
   );
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -12468,6 +12666,8 @@ export async function eraseTenantData(tenant: string): Promise<number> {
   await deleteUploadObjects(e.objectKeys);
   await deleteUploadPrefixes(e.prefixes);
   clearPublicAddressCache();
+  // Last: only a finished erasure lifts the fence, so a slug can be created again.
+  await clearTenantErasing(tenant);
   return e.keys.length;
 }
 

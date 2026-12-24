@@ -147,6 +147,16 @@ export function formatStamp(iso?: string): string {
   return d.isValid() ? d.format('D MMM YYYY, HH:mm') : '';
 }
 
+/**
+ * Whether a timestamp has passed (at or before `nowMs`). Same rule as the server's
+ * signup-link expiry check (`at <= now` is expired). No or unparseable timestamp: false.
+ */
+export function isPastStamp(iso?: string, nowMs = Date.now()): boolean {
+  if (!iso) return false;
+  const at = Date.parse(iso);
+  return Number.isFinite(at) && at <= nowMs;
+}
+
 /* ─── Arithmetic ─── */
 
 /**

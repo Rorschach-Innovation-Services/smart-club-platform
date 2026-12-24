@@ -106,6 +106,15 @@ export interface UserProfile {
   memberships: Membership[];
   onboardingSeen: Record<string, boolean>;
   /**
+   * A fresh random token stamped by EVERY whole-item write of the USER# META record (putUser,
+   * writeUserWithAdminDelta, pruneAdminMembership, putUserIfMembershipsUnchanged). The signup
+   * approval's write is conditional on the token it read, so any membership change landing in
+   * between (a revoke, another approval) makes it re-read instead of restoring stale access.
+   * A token, not a counter: two stale writers could otherwise land the same number (ABA).
+   * Absent on rows not written since this field existed.
+   */
+  membershipsRev?: string;
+  /**
    * First-ever sign-in timestamp (ISO), stamped once per user lifetime by the
    * PreTokenGen trigger. Absent ⇒ the user has been invited but never signed in
    * (status 'pending'). Drives the Team & Access "Active / Not signed in" pill.
