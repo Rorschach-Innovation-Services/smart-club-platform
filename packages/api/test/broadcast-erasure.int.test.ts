@@ -91,6 +91,70 @@ describe('broadcast deliveries in tenant erasure', () => {
   });
 });
 
+describe('broadcast erasure order and the fence', () => {
+  test('a delivery row left unprocessed keeps its pointer, so a rerun still removes it', async () => {
+    const T = 'bcast-d';
+    await repo.putBroadcastDelivery(T, delivery('run-x', 'wamid.x1'));
+    await repo.putBroadcastDelivery(T, delivery('run-x', 'wamid.x2'));
+    const stuck = K.broadcastDeliveryKey(T, 'run-x', 'wamid.x1');
+    const pointer = K.broadcastRunPointerKey(T, 'run-x');
+
+    // DynamoDB deletes a BatchWrite's keys in no set order and may return any of them as
+    // unprocessed. Here the row is never processed; the pointer is accepted whenever offered.
+    const { BatchWriteCommand, DynamoDBDocumentClient } = await import('@aws-sdk/lib-dynamodb');
+    const original = DynamoDBDocumentClient.prototype.send;
+    DynamoDBDocumentClient.prototype.send = async function (this: unknown, command: unknown) {
+      if (command instanceof BatchWriteCommand) {
+        const reqs = command.input.RequestItems![TABLE] as Array<{
+          DeleteRequest: { Key: { pk: string; sk: string } };
+        }>;
+        const isStuck = (r: (typeof reqs)[number]) =>
+          r.DeleteRequest.Key.pk === stuck.pk && r.DeleteRequest.Key.sk === stuck.sk;
+        const rest = reqs.filter((r) => !isStuck(r));
+        if (rest.length)
+          await (original as (c: unknown) => Promise<unknown>).call(
+            this,
+            new BatchWriteCommand({ RequestItems: { [TABLE]: rest } }),
+          );
+        const held = reqs.filter(isStuck);
+        return { UnprocessedItems: held.length ? { [TABLE]: held } : {} };
+      }
+      return (original as (c: unknown) => Promise<unknown>).call(this, command);
+    } as typeof original;
+    try {
+      await assert.rejects(
+        withLocalUploads(() => repo.eraseTenantData(T)),
+        /still unprocessed/,
+      );
+    } finally {
+      DynamoDBDocumentClient.prototype.send = original;
+    }
+    assert.ok(await getRaw(stuck), 'the unprocessed row is still stored');
+    assert.ok(await getRaw(pointer), 'its pointer is still stored, so a rerun can find it');
+
+    await withLocalUploads(() => repo.eraseTenantData(T));
+    assert.equal(await getRaw(stuck), null);
+    assert.equal(await getRaw(pointer), null);
+    assert.deepEqual(await repo.listBroadcastDeliveries(T, 'run-x'), []);
+  });
+
+  test('nothing is written while the tenant is fenced for erasure', async () => {
+    const T = 'bcast-e';
+    await repo.markTenantErasing(T, new Date().toISOString());
+    try {
+      await assert.rejects(
+        repo.putBroadcastDelivery(T, delivery('run-f', 'wamid.f1')),
+        repo.TenantErasureUnfinishedError,
+      );
+    } finally {
+      await repo.clearTenantErasing(T);
+    }
+    assert.equal(await getRaw(K.broadcastRunPointerKey(T, 'run-f')), null);
+    assert.equal(await getRaw(K.broadcastDeliveryKey(T, 'run-f', 'wamid.f1')), null);
+    assert.equal(await getRaw(K.whatsappMessageKey('wamid.f1')), null);
+  });
+});
+
 describe('broadcastResidueNote', () => {
   test('says plainly which rows erasure cannot reach and when they are gone', () => {
     const note = repo.broadcastResidueNote(new Date('2027-01-10T00:00:00Z'));

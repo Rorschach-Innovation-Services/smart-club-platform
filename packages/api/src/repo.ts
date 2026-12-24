@@ -6563,46 +6563,49 @@ export interface BroadcastDelivery {
 }
 
 /**
- * Record a broadcast WhatsApp send: the delivery row plus the `WAMSG#<wamid>` lookup (kind
- * 'broadcast') the status webhook resolves it through. The run pointer is written FIRST, so tenant
- * erasure ({@link listBroadcastErasureKeys}) can always reach a delivery row that exists; the
- * pointer's expiry is renewed on each write, so it outlives every row of its run.
+ * Record a broadcast WhatsApp send: the run pointer, the delivery row and the `WAMSG#<wamid>`
+ * lookup (kind 'broadcast') the status webhook resolves it through, in ONE transaction with the
+ * erasure fence check. So a delivery row never exists without its pointer (tenant erasure,
+ * {@link listBroadcastErasureKeys}, always reaches it), and nothing is written once the tenant is
+ * fenced for erasure ({@link TenantErasureUnfinishedError}). The pointer's expiry is renewed on
+ * each write, so it outlives every row of its run.
  */
 export async function putBroadcastDelivery(tenant: string, d: BroadcastDelivery): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...broadcastRunPointerKey(tenant, d.runId),
-        runId: d.runId,
-        lastWrittenAt: new Date(now * 1000).toISOString(),
-        expiresAt: now + BROADCAST_DELIVERY_TTL_SECONDS,
-      },
-    }),
-  );
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...broadcastDeliveryKey(tenant, d.runId, d.wamid),
-        ...d,
-        expiresAt: now + BROADCAST_DELIVERY_TTL_SECONDS,
-      },
-    }),
-  );
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...whatsappMessageKey(d.wamid),
-        kind: 'broadcast',
-        tenant,
-        runId: d.runId,
-        expiresAt: now + WHATSAPP_MESSAGE_TTL_SECONDS,
-      },
-    }),
-  );
+  const expiresAt = now + BROADCAST_DELIVERY_TTL_SECONDS;
+  const pointer = {
+    ...broadcastRunPointerKey(tenant, d.runId),
+    runId: d.runId,
+    lastWrittenAt: new Date(now * 1000).toISOString(),
+    expiresAt,
+  };
+  const row = { ...broadcastDeliveryKey(tenant, d.runId, d.wamid), ...d, expiresAt };
+  const lookup = {
+    ...whatsappMessageKey(d.wamid),
+    kind: 'broadcast',
+    tenant,
+    runId: d.runId,
+    expiresAt: now + WHATSAPP_MESSAGE_TTL_SECONDS,
+  };
+  if (localEndpoint) {
+    // dynalite has no TransactWriteItems: the same guard, then the pointer before the row.
+    await assertTenantsNotFenced([tenant]);
+    for (const Item of [pointer, row, lookup])
+      await ddb.send(new PutCommand({ TableName: TABLE, Item }));
+    return;
+  }
+  const put = (Item: Record<string, unknown>) => ({ Put: { TableName: TABLE, Item } });
+  try {
+    await ddb.send(
+      new TransactWriteCommand({
+        TransactItems: [fenceConditionCheck(tenant), put(pointer), put(row), put(lookup)],
+      }),
+    );
+  } catch (err) {
+    if (cancellationCodes(err)?.[0] === 'ConditionalCheckFailed')
+      throw new TenantErasureUnfinishedError(tenant);
+    throw err;
+  }
 }
 
 export async function getBroadcastDelivery(
@@ -6641,7 +6644,10 @@ export function broadcastResidueNote(now: Date = new Date()): string | null {
 
 /**
  * Every broadcast key of a tenant, for tenant erasure: each run pointer and every row of the run
- * it names. One Query of the pointer partition, then one per run; no scan.
+ * it names. One Query of the pointer partition, then one per run; no scan. Both reads are strongly
+ * consistent, so a pointer or row written just before is listed. Deletion order is erasureTiers'
+ * job, not this list's: one BatchWrite deletes its keys in no set order, so the delivery rows go
+ * in an earlier tier than their pointers ({@link isBroadcastDeliveryKey}).
  */
 async function listBroadcastErasureKeys(
   tenant: string,
@@ -6651,6 +6657,7 @@ async function listBroadcastErasureKeys(
     KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
     ExpressionAttributeValues: { ':p': broadcastRunsPk(tenant), ':s': 'RUN#' },
     ProjectionExpression: 'pk, sk, runId',
+    ConsistentRead: true,
   });
   const keys: Array<{ pk: string; sk: string }> = [];
   for (const p of pointers) {
@@ -6659,12 +6666,20 @@ async function listBroadcastErasureKeys(
       KeyConditionExpression: 'pk = :p',
       ExpressionAttributeValues: { ':p': broadcastPartitionPk(tenant, String(p.runId)) },
       ProjectionExpression: 'pk, sk',
+      ConsistentRead: true,
     });
     for (const r of rows) keys.push({ pk: r.pk as string, sk: r.sk as string });
-    // The pointer goes after its rows, so a retry after a partial erase still finds them.
     keys.push({ pk: p.pk as string, sk: p.sk as string });
   }
   return keys;
+}
+
+/**
+ * Whether `key` is one of the tenant's broadcast delivery rows (`<t>#BCAST#<runId>`), never its
+ * `<t>#BCASTRUNS` pointers: the prefix ends in `#BCAST#`, which `#BCASTRUNS` does not match.
+ */
+function isBroadcastDeliveryKey(tenant: string, key: { pk: string }): boolean {
+  return key.pk.startsWith(broadcastPartitionPk(tenant, ''));
 }
 
 /** Every delivery row of one broadcast run. */
@@ -13412,7 +13427,16 @@ function erasureTiers(
     // from the re-listing while the record still holds it.
     if (group === MEMBER_STEP_GROUP) continue;
     if (group === 'clubs') parent.push(key);
-    else if (group === 'clearance certificates' || key.pk.startsWith('SIGNUPSUB#')) leaf.push(key);
+    // Rows found only through a row in a later tier go first: certificates (found through their
+    // clearance), signup pointers (through the pending signup) and broadcast delivery rows
+    // (through the run pointer). batchDelete throws before the next tier starts, so the row that
+    // finds them goes only once they are all gone, and a rerun still lists what is left.
+    else if (
+      group === 'clearance certificates' ||
+      key.pk.startsWith('SIGNUPSUB#') ||
+      isBroadcastDeliveryKey(tenant, key)
+    )
+      leaf.push(key);
     else child.push(key);
   }
   return [uniqueKeys(leaf), uniqueKeys(child), uniqueKeys(parent), root];
