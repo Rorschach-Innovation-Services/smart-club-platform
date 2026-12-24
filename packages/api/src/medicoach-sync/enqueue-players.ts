@@ -33,13 +33,19 @@
  */
 import { pathToFileURL } from 'node:url';
 import { medicoachSyncSecret, medicoachSyncUrl } from '../env.js';
-import { syncRefPepper, syncRefV2Only, type SyncRefPepper } from '../sync-ref-v2.js';
-import type { PlayerSyncRefV2Ack } from '../types.js';
+import {
+  syncRefPepper,
+  syncRefV1OffRequested,
+  syncRefV2Only,
+  type SyncRefPepper,
+} from '../sync-ref-v2.js';
+import type { PlayerSyncRefV2Ack, PlayerSyncV2OnlyMark } from '../types.js';
 import { playerSyncEnabled, unclassifiedLeagueKeys } from './player-placement.js';
 import { PlayerPushEntrySchema, type PlayerPushEntry } from '../medicoach-sync-contract.js';
 import {
   buildPlayerEntry,
   entryRefV2,
+  phaseBRefV2,
   playerPushBatchSize,
   intentOf,
   loadPlayerSyncSnapshot,
@@ -146,8 +152,17 @@ export function predictionEntries(
   pepper: SyncRefPepper | null = syncRefPepper(),
   /** Contract §11: who medicoach acknowledged (v2-only for them alone); default none. */
   acks: ReadonlyMap<string, Pick<PlayerSyncRefV2Ack, 'syncRefV2Key'>> = new Map(),
-): { entries: PlayerPushEntry[]; unfit: { total: number; byClub: Map<string, number> } } {
+  /** Contract §11.6: v2-only marks (used when `features.syncRefV1Off` is on); default none. */
+  marks: ReadonlyMap<string, Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'>> = new Map(),
+): {
+  entries: PlayerPushEntry[];
+  unfit: { total: number; byClub: Map<string, number> };
+  /** §11.6: people left out because v1 is off and they have no v2 ref key (never sent v1). */
+  noV2Key: number;
+} {
   const v2Only = syncRefV2Only(snap.config, pepper);
+  const v1Off = syncRefV1OffRequested(snap.config);
+  let noV2Key = 0;
   const entries: PlayerPushEntry[] = [];
   const byClub = new Map<string, number>();
   let total = 0;
@@ -155,11 +170,16 @@ export function predictionEntries(
     const intent = intentOf(snap, nk);
     if (intent.op === 'upsert' && possibleDuplicates(snap, nk, intent.primary).length) continue;
     const row = { naturalKey: nk, changedAt };
+    const phaseB = v1Off ? phaseBRefV2(snap, row, pepper, acks, marks) : null;
+    if (phaseB && !phaseB.key) {
+      noV2Key++;
+      continue;
+    }
     const entry = buildPlayerEntry(
       tenant,
       row,
       intent,
-      entryRefV2(snap, row, pepper, acks, v2Only),
+      phaseB ?? entryRefV2(snap, row, pepper, acks, v2Only),
     );
     if (PlayerPushEntrySchema.safeParse(entry).success) {
       entries.push(entry);
@@ -172,7 +192,7 @@ export function predictionEntries(
         : 'unknown club';
     byClub.set(club, (byClub.get(club) ?? 0) + 1);
   }
-  return { entries, unfit: { total, byClub } };
+  return { entries, unfit: { total, byClub }, noV2Key };
 }
 
 async function main(): Promise<void> {
@@ -207,14 +227,16 @@ async function main(): Promise<void> {
       console.log('\n  MedicoachSyncUrl/Secret unset: no medicoach prediction (dry run only).');
       return;
     }
-    const { entries, unfit } = predictionEntries(
+    const { entries, unfit, noV2Key } = predictionEntries(
       tenant,
       snap,
       plan,
       new Date().toISOString(),
       syncRefPepper(),
       await repo.listPlayerSyncRefV2Acks(tenant),
+      (await repo.listPlayerSyncV2OnlyMarks(tenant)) ?? new Map(),
     );
+    if (noV2Key) line('not sent: features.syncRefV1Off is on and no v2 ref key', noV2Key);
     if (unfit.total) {
       // The flush would hold these too ("does not fit the sync contract"); sending them in a
       // prediction batch would fail the whole batch of 50.

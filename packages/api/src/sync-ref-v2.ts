@@ -20,6 +20,10 @@
  * hold the alias); everyone else keeps getting both refs. Switched on without a pepper, the player
  * push is held (never a silent fall back to v1).
  *
+ * Phase B (contract §11.6): the per-tenant switch `features.syncRefV1Off` (operator-only, absent
+ * = off) sends NO v1 ref at all: every entry is v2-only (see `phaseBRefV2` in
+ * medicoach-sync/players.ts). Switched on without a pepper, the player push is held too.
+ *
  * PERSONAL DATA: an identity string holds the raw ID number and a v2 key is still a hash of it.
  * Never log either; counts only.
  */
@@ -35,6 +39,8 @@ export const SYNC_REF_PEPPER_KID_PATTERN = /^[a-z0-9-]{1,32}$/;
 export const SYNC_REF_V2_KEY_PATTERN = /^v2\.[a-z0-9-]{1,32}\.[0-9a-f]{64}$/;
 /** The per-tenant "emit v2 only" switch (deploy step 4): `TenantConfig.features.syncRefV2Only`. */
 export const SYNC_REF_V2_ONLY_FEATURE = 'syncRefV2Only';
+/** The per-tenant "emit no v1 ref" switch (contract §11.6, Phase B): `features.syncRefV1Off`. */
+export const SYNC_REF_V1_OFF_FEATURE = 'syncRefV1Off';
 
 export interface SyncRefPepper {
   kid: string;
@@ -231,18 +237,47 @@ export function syncRefV2Only(
   return false;
 }
 
-/** The loud message for "v2-only is on but there is no usable pepper". Counts and slugs only. */
-export function syncRefV2HeldMessage(tenant: string | undefined): string {
+/**
+ * Whether the tenant's operator switched v1 refs off (`features.syncRefV1Off`, absent = off;
+ * contract §11.6). On, no entry, squad or captain ref carries a v1 player ref.
+ */
+export function syncRefV1OffRequested(config: TenantConfig | null | undefined): boolean {
+  return hasFeature(config, SYNC_REF_V1_OFF_FEATURE);
+}
+
+/**
+ * The loud message for "a v2 switch is on but there is no usable pepper". Names the switch that
+ * is on (`syncRefV1Off` when only that one is). Slugs only.
+ */
+export function syncRefV2HeldMessage(
+  tenant: string | undefined,
+  feature: string = SYNC_REF_V2_ONLY_FEATURE,
+): string {
   return (
-    `features.${SYNC_REF_V2_ONLY_FEATURE} is on for ${tenant ?? '(unknown tenant)'} but ` +
+    `features.${feature} is on for ${tenant ?? '(unknown tenant)'} but ` +
     'SyncRefPepper is unset or malformed: the player push is held until it is set'
   );
 }
 
-/** True when the player push must be held: v2-only switched on and no usable pepper. */
+/** Which held-push switch is on (v2-only first): for the message. */
+function heldFeature(config: TenantConfig | null | undefined): string {
+  return syncRefV2OnlyRequested(config) ? SYNC_REF_V2_ONLY_FEATURE : SYNC_REF_V1_OFF_FEATURE;
+}
+
+/** Report a held push loudly (Sentry, `job: sync-ref-v2`). Slugs only. */
+export function reportSyncRefV2Held(config: TenantConfig | null | undefined): void {
+  report('error', syncRefV2HeldMessage(config?.tenant, heldFeature(config)));
+}
+
+/** The held-push message for this tenant's config (names the switch that is on). */
+export function syncRefV2HeldMessageFor(config: TenantConfig | null | undefined): string {
+  return syncRefV2HeldMessage(config?.tenant, heldFeature(config));
+}
+
+/** True when the player push must be held: v2-only or v1-off switched on and no usable pepper. */
 export function syncRefV2Held(
   config: TenantConfig | null | undefined,
   pepper: SyncRefPepper | null,
 ): boolean {
-  return syncRefV2OnlyRequested(config) && !pepper;
+  return (syncRefV2OnlyRequested(config) || syncRefV1OffRequested(config)) && !pepper;
 }

@@ -44,7 +44,9 @@ import {
   personSyncRefV2Key,
   syncRefPepper,
   syncRefV2Held,
-  syncRefV2HeldMessage,
+  syncRefV2HeldMessageFor,
+  reportSyncRefV2Held,
+  syncRefV1OffRequested,
   syncRefV2Only,
   type SyncRefPepper,
 } from '../sync-ref-v2.js';
@@ -309,12 +311,86 @@ export function entryRefV2(
  */
 export function applyV2OnlyMark(
   v2: PlayerRefV2,
-  mark: Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'> | undefined,
+  mark:
+    | (Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'> & Partial<Pick<PlayerSyncV2OnlyMark, 'by'>>)
+    | undefined,
 ): PlayerRefV2 & { byAdmin: boolean } {
   if (!mark || !SYNC_REF_V2_KEY_PATTERN.test(mark.syncRefV2Key)) return { ...v2, byAdmin: false };
   if (v2.key !== null && v2.key !== mark.syncRefV2Key) return { ...v2, byAdmin: false };
-  return { key: mark.syncRefV2Key, v2Only: true, byAdmin: true };
+  return { key: mark.syncRefV2Key, v2Only: true, byAdmin: !isSystemV2OnlyMark(mark) };
 }
+
+/**
+ * `PlayerSyncV2OnlyMark.by` of a mark the flush wrote itself (contract §11.6): a person first sent
+ * v2-only while `features.syncRefV1Off` was on, whom medicoach may hold under the v2 ref alone.
+ */
+export const PHASE_B_V2_ONLY_MARK_BY = 'system:sync-ref-v1-off';
+
+/** A mark the flush wrote (Phase B), not an admin's "Send with v2 ref only". */
+export function isSystemV2OnlyMark(mark: Partial<Pick<PlayerSyncV2OnlyMark, 'by'>>): boolean {
+  return typeof mark.by === 'string' && mark.by.startsWith('system:');
+}
+
+/**
+ * The v2 ref for one entry on a tenant with `features.syncRefV1Off` (contract §11.6): ALWAYS
+ * v2-only, never a v1 ref. The key, in order: the key medicoach acknowledged (whatever its kid:
+ * the alias medicoach holds), else a v2-only mark's key, else the person's current key (a person
+ * medicoach has never acknowledged: a new registrant, whose first push creates or links them
+ * under the v2 ref).
+ *
+ * Held (key null, with the reason) instead of ever guessing a key medicoach may not hold:
+ * - `needs-dual-write`: the row waits for a dual-write resend (an alias Retry: the current key's
+ *   alias was refused, so medicoach holds no alias for it, or one of another person);
+ * - `erase-unaliased`: an erase (or an owed erase first) for a person with no acknowledgement
+ *   and no mark. The current key is NEVER used for an erase: it may be unaliased, or the alias
+ *   of someone else, and an erase must never reach the wrong person;
+ * - `no-key`: no key at all (no pepper and nothing stored).
+ */
+export type PhaseBHold = 'needs-dual-write' | 'erase-unaliased' | 'no-key';
+export function phaseBRefV2(
+  snap: Pick<PlayerSyncSnapshot, 'rowsByNk'>,
+  row: Pick<PendingPlayerSync, 'naturalKey' | 'syncRefV2Key'> &
+    Partial<Pick<PendingPlayerSync, 'op' | 'eraseFirst' | 'resendDualWrite'>>,
+  pepper: SyncRefPepper | null,
+  acks: ReadonlyMap<string, Pick<PlayerSyncRefV2Ack, 'syncRefV2Key'>>,
+  marks: ReadonlyMap<string, Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'>>,
+): { key: string | null; v2Only: true; firstV2: boolean; hold?: PhaseBHold } {
+  const valid = (k: string | undefined) => (k && SYNC_REF_V2_KEY_PATTERN.test(k) ? k : null);
+  if (row.resendDualWrite)
+    return { key: null, v2Only: true, firstV2: false, hold: 'needs-dual-write' };
+  const known =
+    valid(acks.get(row.naturalKey)?.syncRefV2Key) ?? valid(marks.get(row.naturalKey)?.syncRefV2Key);
+  if (known) return { key: known, v2Only: true, firstV2: false };
+  if (row.op === 'erase' || row.eraseFirst === true)
+    return { key: null, v2Only: true, firstV2: false, hold: 'erase-unaliased' };
+  const key = rowSyncRefV2Key(snap, row, pepper);
+  return key
+    ? { key, v2Only: true, firstV2: true }
+    : { key: null, v2Only: true, firstV2: false, hold: 'no-key' };
+}
+
+/** `lastError` / park message of a Phase B hold (§11.6). Plain words, no ref or key. */
+export function phaseBHoldMessage(hold: PhaseBHold): string {
+  switch (hold) {
+    case 'needs-dual-write':
+      return (
+        `${V1_OFF_HELD_ERROR}: held, not sent: this change needs a dual-write (the v1 ref) after an ` +
+        'alias refusal, and features.syncRefV1Off is on. Resolve the alias with medicoach first.'
+      );
+    case 'erase-unaliased':
+      return (
+        `${V1_OFF_HELD_ERROR}: erase held, not sent: medicoach has never acknowledged a v2 ref ` +
+        'for this person and features.syncRefV1Off is on, so the erase could not reach them ' +
+        'safely. To send it with the v1 ref, accept v1 again for this tenant (medicoach first, then ' +
+        'features.syncRefV1Off off) and Retry.'
+      );
+    default:
+      return `${V1_OFF_HELD_ERROR}: held, not sent: this person has no v2 ref key and features.syncRefV1Off is on.`;
+  }
+}
+
+/** The stable prefix of a Phase B hold's message (§11.6). */
+export const V1_OFF_HELD_ERROR = 'V1_OFF_HELD';
 
 /** Alert names (stable; counts, tenant and op only — never a ref). */
 export const SYNC_KEY_FORBIDDEN_EVENT = 'medicoach-player-push-sync-key-forbidden';
@@ -322,6 +398,10 @@ export const REF_ALIAS_REFUSED_EVENT = 'medicoach-player-push-ref-alias-refused'
 export const REF_V2_UNALIASED_EVENT = 'medicoach-player-push-ref-v2-unaliased';
 /** An admin chose "Send with v2 ref only" for a person (§11.2 `own-row`). */
 export const V2_ONLY_BY_ADMIN_EVENT = 'medicoach-player-push-v2-only-by-admin';
+/** Medicoach refused a v1 ref (contract §11.6: its v1 switch is on while ours is off). */
+export const REF_V1_REFUSED_EVENT = 'medicoach-player-push-ref-v1-refused';
+/** Phase B: a row not sent because it needs a dual-write (or has no v2 key) while v1 is off. */
+export const V1_OFF_HELD_EVENT = 'medicoach-player-push-v1-off-held';
 
 type RefusalReporter = (
   level: 'warn' | 'error',
@@ -366,13 +446,17 @@ export function setPlayerPushRefusalReporter(next: RefusalReporter): RefusalRepo
 }
 
 /**
- * A row parked for an operator (contract §10 sync key, §11.2 ref alias), as opposed to one
+ * A row parked for an operator (contract §10 sync key, §11.2 ref alias, §11.6 erase with no
+ * v2 alias), as opposed to one
  * waiting for a team (`unmapped-team`, or no reason on rows parked before the field existed).
  */
 export function isPlayerRowBlocked(r: Pick<PendingPlayerSync, 'parked' | 'parkedReason'>): boolean {
   return (
     r.parked === true &&
-    (r.parkedReason === 'sync-key-forbidden' || r.parkedReason === 'ref-alias-refused')
+    (r.parkedReason === 'sync-key-forbidden' ||
+      r.parkedReason === 'ref-alias-refused' ||
+      // §11.6: an erase that cannot be delivered with v1 off waits for an operator too.
+      r.parkedReason === 'erase-unaliased')
   );
 }
 
@@ -616,9 +700,9 @@ export async function flushPlayerOutbox(
   // usable pepper HOLDS the push: never a silent fall back to v1 refs (loud, rows kept queued).
   const pepper = deps.pepper !== undefined ? deps.pepper : syncRefPepper();
   if (syncRefV2Held(config, pepper)) {
-    const message = syncRefV2HeldMessage(tenant);
+    const message = syncRefV2HeldMessageFor(config);
     log(`[medicoach-sync] ${tenant}: ${message}`);
-    syncRefV2Only(config, pepper); // reports it (Sentry)
+    reportSyncRefV2Held(config); // Sentry
     await repo.putSyncLog(tenant, {
       id: randomUUID(),
       at: at(),
@@ -644,6 +728,8 @@ export async function flushPlayerOutbox(
   const v2Only = syncRefV2Only(config, pepper);
   // Throws when the canary config is unreadable: nothing is sent, the rows wait for the next run.
   const isCanary = await (deps.canaryClassifier ?? canaryClassifierFor)(tenant);
+  // Contract §11.6 (Phase B): no v1 ref goes out at all for this tenant.
+  const v1Off = syncRefV1OffRequested(config);
   const snap = await loadPlayerSyncSnapshot(repo, tenant, { config, now: now() });
   const optedOut = await repo.listPlayerSyncOptOuts(tenant);
   const acks = await repo.listPlayerSyncRefV2Acks(tenant);
@@ -660,7 +746,10 @@ export async function flushPlayerOutbox(
     dualKey: string | null;
     /** Sent v2-only because an admin chose "Send with v2 ref only" (§11.2 own-row). */
     byAdmin: boolean;
+    /** Phase B: sent v2-only to a person medicoach has never acknowledged (§11.6). */
+    firstV2?: boolean;
   }> = [];
+  let v1OffHeld = 0;
   for (const row of rows) {
     // A canary (security plan 0.2) never reaches Medicoach, not even as an erase: its row leaves
     // the outbox. The seeding CLI writes canaries without queueing them; this is the backstop.
@@ -700,11 +789,39 @@ export async function flushPlayerOutbox(
         continue;
       }
     }
-    const computed = entryRefV2(snap, row, pepper, acks, v2Only);
-    // Released by the admin's Retry from a §11.2 alias refusal: dual-write, never v2-only.
-    const v2 = row.resendDualWrite
-      ? { key: computed.key, v2Only: false, byAdmin: false }
-      : applyV2OnlyMark(computed, marks.get(row.naturalKey));
+    let v2: PlayerRefV2 & { byAdmin: boolean; firstV2?: boolean };
+    if (v1Off) {
+      // §11.6: v2-only for everyone. A row released for a dual-write resend, or with no v2 key,
+      // cannot be sent without a v1 ref: it stays queued, unsent and loud.
+      const b = phaseBRefV2(snap, row, pepper, acks, marks);
+      if (!b.key) {
+        v1OffHeld++;
+        const message = phaseBHoldMessage(b.hold ?? 'no-key');
+        // Operator-visible on the row. An erase with no known alias parks (never retried by
+        // itself); the others keep their dual-write stamp and wait, noted.
+        if (b.hold === 'erase-unaliased')
+          await repo.parkPendingPlayerSync(tenant, row.naturalKey, row.changedAt, [], at(), {
+            reason: 'erase-unaliased',
+            error: message,
+          });
+        else
+          await repo.notePendingPlayerSyncHeld(
+            tenant,
+            row.naturalKey,
+            row.changedAt,
+            message,
+            at(),
+          );
+        continue;
+      }
+      v2 = { key: b.key, v2Only: true, byAdmin: false, firstV2: b.firstV2 };
+    } else {
+      const computed = entryRefV2(snap, row, pepper, acks, v2Only);
+      // Released by the admin's Retry from a §11.2 alias refusal: dual-write, never v2-only.
+      v2 = row.resendDualWrite
+        ? { key: computed.key, v2Only: false, byAdmin: false }
+        : applyV2OnlyMark(computed, marks.get(row.naturalKey));
+    }
     if (pepper && !v2.key) v2Missing++;
     const entry = buildPlayerEntry(tenant, row, intent, v2);
     const check = PlayerPushEntrySchema.safeParse(entry);
@@ -719,6 +836,7 @@ export async function flushPlayerOutbox(
       intent,
       dualKey: entry.refV2 ? v2.key : null,
       byAdmin: v2.byAdmin,
+      ...(v2.firstV2 && v2.key ? { firstV2: true } : {}),
     });
     if (v2.byAdmin) counts.v2OnlyByAdmin = (counts.v2OnlyByAdmin ?? 0) + 1;
   }
@@ -728,6 +846,16 @@ export async function flushPlayerOutbox(
       `[medicoach-sync] ${tenant}: ${counts.v2OnlyByAdmin} player change(s) sent with the v2 ref ` +
         'only, as an admin chose (contract §11.2 own-row)',
     );
+
+  if (v1OffHeld) {
+    // Counts only: never who. Loud: these rows wait until the switch is off or a key exists.
+    const line =
+      `${V1_OFF_HELD_EVENT}: ${v1OffHeld} player change(s) held unsent — features.syncRefV1Off ` +
+      'is on and they need a dual-write (an alias Retry), are an erase with no known v2 alias, ' +
+      'or have no v2 ref key';
+    log(`[medicoach-sync] ${tenant}: ${line}`);
+    reportPlayerPushRefusal('error', V1_OFF_HELD_EVENT, tenant, line);
+  }
 
   // Counts only: a person without a v2 key goes out with the v1 ref alone (in v2-only mode too:
   // medicoach knows them by v1, so that is safe; the backfill gives them a key).
@@ -819,7 +947,7 @@ export async function flushPlayerOutbox(
     }
     const resendItems: Item[] = [];
     for (const item of batch) {
-      const { row, entry, intent, dualKey, byAdmin } = item;
+      const { row, entry, intent, dualKey, byAdmin, firstV2 } = item;
       const r = results.get(entry.ref);
       if (!r) {
         await failRow(row, 'medicoach returned no result for this player');
@@ -844,6 +972,20 @@ export async function flushPlayerOutbox(
           const ack = { naturalKey: row.naturalKey, syncRefV2Key: dualKey, ackedAt: at() };
           await repo.putPlayerSyncRefV2Ack(tenant, ack);
           acks.set(row.naturalKey, ack);
+        } else if (firstV2 && !marks.has(row.naturalKey)) {
+          // §11.6: medicoach now knows this person by the v2 ref (it may hold them under it
+          // alone). The mark keeps them v2-only should features.syncRefV1Off be switched off.
+          const key = refV2KeyOf(tenant, entry.ref);
+          if (key) {
+            const mark = {
+              naturalKey: row.naturalKey,
+              syncRefV2Key: key,
+              by: PHASE_B_V2_ONLY_MARK_BY,
+              at: at(),
+            };
+            await repo.putPlayerSyncV2OnlyMark(tenant, mark);
+            marks.set(row.naturalKey, mark);
+          }
         }
       }
       switch (r.status) {
@@ -860,8 +1002,14 @@ export async function flushPlayerOutbox(
             // operator decides; never retried by itself, never acknowledged.
             await block(row, 'ref-alias-refused', message, dualKey);
             alert(REF_ALIAS_REFUSED_EVENT, 'error', entry.op);
+          } else if (code === 'REF_V1_REFUSED') {
+            // §11.6: medicoach refuses v1 refs for this tenant while we still send them (our
+            // features.syncRefV1Off is off). A configuration mismatch: retried, loud.
+            alert(REF_V1_REFUSED_EVENT, 'error', entry.op);
+            await failRow(row, message);
           } else if (
             code === 'REF_V2_UNALIASED' &&
+            !v1Off &&
             !resend &&
             !byAdmin &&
             !entry.refV2 &&
@@ -880,6 +1028,28 @@ export async function flushPlayerOutbox(
             if (dual && PlayerPushEntrySchema.safeParse(dual).success)
               resendItems.push({ row, entry: dual, intent, dualKey: key, byAdmin: false });
             else await failRow(row, message);
+          } else if (code === 'REF_V2_UNALIASED' && v1Off && entry.op === 'erase') {
+            // §11.6: an erase medicoach holds no alias for cannot be delivered without the v1
+            // ref. Parked under its own reason (never retried forever), loud. The answer
+            // disproves the key it was sent under: that acknowledgement (or system mark) goes,
+            // as in the dual-write branch above, so nothing counts this person as reached.
+            alert(REF_V2_UNALIASED_EVENT, 'error', entry.op);
+            const sentKey = refV2KeyOf(tenant, entry.ref);
+            if (sentKey && acks.get(row.naturalKey)?.syncRefV2Key === sentKey) {
+              await repo.deletePlayerSyncRefV2Ack(tenant, row.naturalKey);
+              acks.delete(row.naturalKey);
+            }
+            const mark = marks.get(row.naturalKey);
+            if (mark && mark.syncRefV2Key === sentKey && isSystemV2OnlyMark(mark)) {
+              await repo.deletePlayerSyncV2OnlyMark(tenant, row.naturalKey);
+              marks.delete(row.naturalKey);
+            }
+            await block(
+              row,
+              'erase-unaliased',
+              `${message.slice(0, 160)} | ${V1_OFF_HELD_ERROR}: erase parked: medicoach holds no ` +
+                'alias for this v2 ref and features.syncRefV1Off is on (see the runbook)',
+            );
           } else {
             if (code === 'REF_V2_UNALIASED') alert(REF_V2_UNALIASED_EVENT, 'error', entry.op);
             await failRow(row, message);

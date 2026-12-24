@@ -226,7 +226,7 @@ describe('shared contract checksum', () => {
   const DOCS = path.resolve(EXAMPLES, '..');
   const PINNED: Record<string, string> = {
     'medicoach-sync-contract.md':
-      '53b5a5da5be7e8e05cc0fdbe278df13c51409537c1b67545e5abd380e91b282d',
+      '3c8e963f181cf22e7da63cf443c4ed97b73ae3bad71a9a3259652bc2f1e717e1',
     'medicoach-sync-examples/changes-knockout-reschedule.json':
       '7040b5a70f49a4adcefe173659126e383c1d0813c5ab0581748fb6e4e8634aa4',
     'medicoach-sync-examples/changes-live-result.json':
