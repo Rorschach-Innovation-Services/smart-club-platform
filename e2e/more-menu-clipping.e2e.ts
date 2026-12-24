@@ -167,15 +167,20 @@ test.beforeEach(async ({ page }) => {
  */
 async function lastItemReachable(page: Page, card: Locator, shot: string, testInfo: TestInfo) {
   const more = card.getByRole('button', { name: /^More for / });
-  await card.evaluate((el) => el.scrollIntoView({ block: 'end' }));
-  // Sub-pixel rounding can leave "⋯" a fraction past the edge; Playwright's click would then
-  // scroll it in, which is not the menu's doing.
-  await more.scrollIntoViewIfNeeded();
-  // Let the page settle (late-loading rows above can still nudge it) before measuring.
+  // Let the page settle before measuring. Late-loading data still grows the list after the
+  // first scroll (the All fixtures table was seen growing ~190px), which pushed a tall last
+  // row back past the bottom edge. That bites on Tuesdays: the spec's "this week" fixture
+  // then falls on the Sunday BEFORE the results' Monday, so a (taller) result row sorts last
+  // in the All fixtures table. So scroll on EVERY poll, not once, and measure only once a
+  // scroll moves nothing.
   let prev = '';
   await expect
     .poll(
       async () => {
+        await card.evaluate((el) => el.scrollIntoView({ block: 'end' }));
+        // Sub-pixel rounding can leave "⋯" a fraction past the edge; Playwright's click would
+        // then scroll it in, which is not the menu's doing.
+        await more.scrollIntoViewIfNeeded();
         const now = JSON.stringify([await card.boundingBox(), await scrollOffsets(card)]);
         const same = now === prev;
         prev = now;
