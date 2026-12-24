@@ -65,6 +65,12 @@ url:               https://xxxx.cloudfront.net
 >   --stage dev --tenant dolphins [--ref smartclub:dolphins:fixture:<seriesId>:<fixtureId>]
 > ```
 >
+> For a tenant with its own sync key (contract §10) add `--expect-key <kid>`: a stage that would
+> sign legacy v1 or with another key then exits 1 before any request. `signed-ok` proves read
+> access (`read-live`) only, not the `push` scope a correction submission needs: confirm the
+> key's scopes with medicoach ([medicoach-sync-keys.md](../runbooks/medicoach-sync-keys.md))
+> before relying on corrections.
+>
 > `signed-ok` (exit 0) is a 2xx that passes the contract (a §1 page must echo the tenant), or one
 > of §9's own refusals such as `NO_MC_TEAM` or `CORRECTION_WINDOW_CLOSED` (medicoach verified the
 > signature before refusing); any other coded answer is `inconclusive`. `auth-failed` (exit 1, a

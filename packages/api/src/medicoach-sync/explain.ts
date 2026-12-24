@@ -11,6 +11,25 @@
  * (a player ref must never reach a page — see the PII notes in puller.ts).
  */
 
+import { parseMedicoachHttpError } from '../medicoach-sync-contract.js';
+
+/**
+ * Whether a failed push request means later requests in the same flush would fail the same way,
+ * so the flush must not send them (contract §10.3: a 403 is a configuration error, never
+ * hot-retried; a wrong key answers 401):
+ * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
+ * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only the scope this request needed;
+ * - null: anything else (a timeout, a 5xx), where the next request may well get through.
+ * The rows a stopped flush did not send stay queued with the refusal; the next run tries again.
+ */
+export function flushStopFor(message: string): 'all' | 'op' | null {
+  const http = parseMedicoachHttpError(message);
+  if (!http) return null;
+  if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
+  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
+  return null;
+}
+
 /** "We'll try again" — the cron runs every 15 minutes (ADR 0016). */
 const RETRY = "We'll try again automatically in 15 minutes.";
 
@@ -25,9 +44,18 @@ export function explainSyncError(technical: string | null | undefined): string {
       ? `Couldn't reach medicoach — timed out. ${RETRY}`
       : `Couldn't reach medicoach — the connection failed. Check MedicoachSyncUrl if this keeps happening. ${RETRY}`;
 
-  const http = t.match(/^medicoach answered HTTP (\d{3})$/);
+  const http = parseMedicoachHttpError(t);
   if (http) {
-    const code = Number(http[1]);
+    const code = http.status;
+    // Contract §10: medicoach refused this union's sync key. A configuration error on one
+    // side or the other; retrying changes nothing until the key is fixed.
+    if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN')
+      return "medicoach refused this union's sync key: it is registered to a different union (SYNC_KEY_TENANT_FORBIDDEN). Check this union's entry in MedicoachSyncKeys against medicoach's key list. Retrying will not help until the key is fixed.";
+    if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN')
+      return "medicoach refused this union's sync key for this kind of request (SYNC_KEY_SCOPE_FORBIDDEN). Ask the medicoach team to grant the key the missing scope. Retrying will not help until the key is fixed.";
+    // A union with its own sync key signs v2 with it: MedicoachSyncSecret plays no part.
+    if (code === 401 && http.kid)
+      return `medicoach rejected this union's sync key (${http.kid}). Check that medicoach has registered this key id for this union, and that this union's entry in MedicoachSyncKeys carries the same secret medicoach holds. Retrying will not help until the key is fixed.`;
     if (code === 401)
       return 'medicoach rejected our credentials — check the MedicoachSyncSecret matches on both sides.';
     if (code === 403)

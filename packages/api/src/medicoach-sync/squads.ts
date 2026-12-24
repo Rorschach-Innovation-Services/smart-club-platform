@@ -27,12 +27,14 @@ import {
   FIXTURE_SQUAD_PATH,
   FixtureSquadResponseSchema,
   MEDICOACH_SYNC_VERSION,
+  medicoachHttpErrorMessage,
   signRequest,
   type FixtureSquadPush,
   type FixtureSquadResponse,
 } from '../medicoach-sync-contract.js';
 import { parseSquadRequestId } from '../squad-requests.js';
 import { tenantDate } from '../tenant-time.js';
+import { flushStopFor } from './explain.js';
 import type { PendingSquadSync, SquadRequest } from '../types.js';
 
 type RepoModule = typeof import('../repo.js');
@@ -92,6 +94,7 @@ export async function postFixtureSquad(
         'content-type': 'application/json',
         ...signRequest({
           secret: deps.secret,
+          tenant: body.tenant,
           method: 'POST',
           pathAndQuery: FIXTURE_SQUAD_PATH,
           body: json,
@@ -103,7 +106,7 @@ export async function postFixtureSquad(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(`medicoach answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, body.tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();
@@ -177,6 +180,9 @@ export async function flushSquadOutbox(
   }
   out.status = 'ok';
   const today = tenantDate(now());
+  // A key refusal (401, wrong tenant, missing `push` scope) that every later squad would meet
+  // too: the rest of the flush is not sent, and those rows stay queued with the reason (§10.3).
+  let refused: string | null = null;
   for (const row of rows) {
     const key = parseSquadRequestId(row.requestId);
     const req = key
@@ -203,18 +209,23 @@ export async function flushSquadOutbox(
       continue;
     }
     const at = now().toISOString();
+    if (refused) {
+      out.errors++;
+      await repo.markPendingSquadSyncFailed(tenant, row.requestId, refused, at);
+      continue;
+    }
     let res: FixtureSquadResponse;
     try {
       out.sent++;
       res = await postFixtureSquad(fixtureSquadBody(tenant, req, row), deps);
     } catch (err) {
       out.errors++;
-      await repo.markPendingSquadSyncFailed(
-        tenant,
-        row.requestId,
-        err instanceof Error ? err.message : 'push failed',
-        at,
-      );
+      const message = err instanceof Error ? err.message : 'push failed';
+      await repo.markPendingSquadSyncFailed(tenant, row.requestId, message, at);
+      if (flushStopFor(message)) {
+        refused = message;
+        log(`[squad-push] ${tenant}: stopped for this run — ${message}`);
+      }
       continue;
     }
     if (!res.applied && res.reason === 'fixture-unmapped') {
