@@ -6,7 +6,12 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { CaptainsReport, Series } from '../src/types.js';
-import { freePort, minimalTenantConfig, noIdleTimeout } from './dynalite-harness.js';
+import {
+  freePort,
+  minimalTenantConfig,
+  noIdleTimeout,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -856,7 +861,7 @@ describe('tenant erasure', () => {
   test('removes OFFICIALERASE# audit rows and every audit-trail row', async () => {
     assert.ok((await repo.listOfficialEraseLogs(TENANT)).length > 0);
     assert.ok((await repo.listAuditKeys(TENANT)).length > 0);
-    await repo.eraseTenantData(TENANT);
+    await withLocalUploads(() => repo.eraseTenantData(TENANT));
     assert.equal((await repo.listOfficialEraseLogs(TENANT)).length, 0);
     assert.equal((await repo.listAuditKeys(TENANT)).length, 0);
   });

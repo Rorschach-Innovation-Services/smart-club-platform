@@ -23,7 +23,13 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { Club, PlayerRegistration, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import {
+  dynaliteEnv,
+  freePort,
+  startDynalite,
+  stopDynalite,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubMedicoachPlayerSync';
@@ -842,7 +848,7 @@ describe('erasure', () => {
     await repo.createClub(t2, mkClub('solo', 'Solo CC', ['premier']));
     await repo.createPlayer(t2, mkPlayer());
     assert.equal((await repo.listPendingPlayerSync(t2)).length, 1);
-    await repo.eraseTenantData(t2);
+    await withLocalUploads(() => repo.eraseTenantData(t2));
     assert.equal((await repo.listPendingPlayerSync(t2)).length, 0);
   });
 });

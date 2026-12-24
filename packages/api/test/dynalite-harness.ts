@@ -142,3 +142,31 @@ export function minimalTenantConfig(tenant: string) {
     submissionDeadline: '2026-01-01',
   } as unknown as import('../src/types.js').TenantConfig;
 }
+
+/**
+ * Run `fn` with an uploads store that answers: the dev:local on-disk twin (STAGE=local + a
+ * fresh temp LOCAL_UPLOADS_DIR) for `local/` keys, and an S3 client whose calls succeed with
+ * nothing listed for the rest. Then restore all of it. Tenant erasure deletes uploads strictly
+ * (a failure stops it), and the harness's `test-uploads` bucket has no S3 behind it. For suites
+ * that test table rows; S3 behaviour itself is tested in erasure-uploads.test.ts.
+ */
+export async function withLocalUploads<T>(fn: () => Promise<T>): Promise<T> {
+  const { mkdtempSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { S3Client } = await import('@aws-sdk/client-s3');
+  const prev = { dir: process.env.LOCAL_UPLOADS_DIR, stage: process.env.STAGE };
+  process.env.LOCAL_UPLOADS_DIR = mkdtempSync(path.join(os.tmpdir(), 'sc-erase-uploads-'));
+  process.env.STAGE = 'local';
+  const realSend = S3Client.prototype.send;
+  S3Client.prototype.send = (async () => ({})) as unknown as typeof realSend;
+  try {
+    return await fn();
+  } finally {
+    S3Client.prototype.send = realSend;
+    if (prev.dir === undefined) delete process.env.LOCAL_UPLOADS_DIR;
+    else process.env.LOCAL_UPLOADS_DIR = prev.dir;
+    if (prev.stage === undefined) delete process.env.STAGE;
+    else process.env.STAGE = prev.stage;
+  }
+}

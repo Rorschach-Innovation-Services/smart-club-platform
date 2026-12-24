@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 // Pure module (no env reads at load) — safe to import before the env block below.
 import { DEFAULT_DISTRICTS } from '../src/catalogue.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 import { approvePendingSignup } from './signup-approval-helper.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
@@ -1073,7 +1073,7 @@ describe('eraseTenantData removes INVITE# idempotency markers', () => {
     const replay = await repo.claimInviteSend('erasetest', 'ec', 'kE', ['email']);
     assert.ok(replay, 'marker should exist before erasure (replay, not fresh claim)');
 
-    await repo.eraseTenantData('erasetest');
+    await withLocalUploads(() => repo.eraseTenantData('erasetest'));
 
     // After erasure the marker is gone, so the same key claims fresh (returns null).
     assert.equal(
@@ -1184,7 +1184,7 @@ describe('audit trail rows under tenant, club and cohort erasure', () => {
         }),
       );
     assert.ok((await auditRows(T)).length > 0, 'precondition');
-    await repo.eraseTenantData(T);
+    await withLocalUploads(() => repo.eraseTenantData(T));
     assert.deepEqual(await auditRows(T), []);
     assert.deepEqual(await repo.listAuditKeys(T), []);
   });
@@ -2614,7 +2614,7 @@ describe('veterans second-club affiliations', () => {
         source: 'registration',
       });
     }
-    await repo.eraseTenantData('vetten');
+    await withLocalUploads(() => repo.eraseTenantData('vetten'));
     assert.equal((await repo.listVeteransAffiliations('vetten', 'c1')).length, 0);
     await repo.clearCohort('vetcohort');
     assert.equal((await repo.listVeteransAffiliations('vetcohort', 'c1')).length, 0);
@@ -5686,7 +5686,7 @@ describe('public club self-registration (/club-signup)', () => {
     const etToken = await mintLink(ET, ETADMIN);
     assert.equal((await signupGet(etToken)).status, 200, 'link works before erasure');
 
-    await repo.eraseTenantData(ET);
+    await withLocalUploads(() => repo.eraseTenantData(ET));
 
     assert.equal((await signupGet(etToken)).status, 404);
     assert.equal((await signupPost(validBody({ repEmail: 'late@eu.test' }), etToken)).status, 404);

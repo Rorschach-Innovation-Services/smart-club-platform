@@ -14,7 +14,13 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AuditEntry, TenantConfig } from '../src/types.js';
-import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import {
+  dynaliteEnv,
+  freePort,
+  startDynalite,
+  stopDynalite,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubResultPostsEditsTest';
@@ -309,7 +315,7 @@ describe('shared slide edits', () => {
 describe('erasure', () => {
   test('tenant erasure and cohort clear remove the edits with the watches', async () => {
     for (const [T, erase] of [
-      ['rp-erase', (t: string) => repo.eraseTenantData(t)],
+      ['rp-erase', (t: string) => withLocalUploads(() => repo.eraseTenantData(t))],
       ['rp-clear', (t: string) => repo.clearCohort(t)],
     ] as const) {
       await repo.putTenantConfig(config(T));

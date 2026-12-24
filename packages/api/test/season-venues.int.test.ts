@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { CompetitionStructure, SeasonCalendar, SeasonRun, Venue } from '../src/types.js';
 import { bindSetup, startRunBody } from './season-run-harness.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -1089,7 +1089,7 @@ describe('erasure reaches venues and season runs', () => {
     assert.equal((await repo.listVenues(T)).length, 1);
     assert.equal((await repo.listSeasonRuns(T)).length, 1);
 
-    await repo.eraseTenantData(T);
+    await withLocalUploads(() => repo.eraseTenantData(T));
 
     assert.deepEqual(await repo.listVenues(T), [], 'venues must not survive erasure');
     assert.deepEqual(await repo.listSeasonRuns(T), [], 'season runs must not survive erasure');

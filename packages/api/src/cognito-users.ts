@@ -303,3 +303,26 @@ export async function adminDeleteCognitoUser(
     console.warn(`could not delete Cognito user ${email}:`, (err as Error).message);
   }
 }
+
+/**
+ * Delete a login for tenant erasure (erase-tenant): STRICT, unlike
+ * {@link adminDeleteCognitoUser}. A UserNotFoundException is success (already gone: a re-run
+ * after a crash between this and the USER# delete). Any other error is thrown, so the erasure
+ * stops with its fence up and a re-run, which still finds the USER# record, retries the delete.
+ * No-op offline (LOCAL_AUTH=1).
+ */
+export async function eraseCognitoLogin(
+  cognito: CognitoIdentityProviderClient,
+  userPoolId: string,
+  email: string,
+): Promise<void> {
+  if (LOCAL) return;
+  try {
+    await cognito.send(
+      new AdminDeleteUserCommand({ UserPoolId: userPoolId, Username: email.trim().toLowerCase() }),
+    );
+  } catch (err) {
+    if ((err as { name?: string }).name === 'UserNotFoundException') return;
+    throw err;
+  }
+}
