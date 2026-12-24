@@ -10,7 +10,7 @@
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/keys — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -840,7 +840,7 @@ describe('snapshot containment and erasure', () => {
     await repo.rejectClearance(T, 'et-src', 'et-clr', { at: 't', by: 'admin' });
     assert.ok(await repo.getClearanceRaw(T, 'et-src', 'et-clr'), 'rejected canonical exists');
 
-    const removed = await repo.eraseTenantData(T);
+    const removed = await withLocalUploads(() => repo.eraseTenantData(T));
     assert.ok(removed > 0, 'the tenant wipe deleted items');
     assert.equal(
       await repo.getClearanceRaw(T, 'et-src', 'et-clr'),

@@ -7,7 +7,7 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Scorer, Series, TenantConfig, Umpire } from '../src/types.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -848,7 +848,7 @@ describe('tenant erasure', () => {
   test('removes the official signup tokens', async () => {
     const u = await mint('umpire');
     const s = await mint('scorer');
-    await repo.eraseTenantData(TENANT);
+    await withLocalUploads(() => repo.eraseTenantData(TENANT));
     assert.equal(await repo.getToken(u), null);
     assert.equal(await repo.getToken(s), null);
   });

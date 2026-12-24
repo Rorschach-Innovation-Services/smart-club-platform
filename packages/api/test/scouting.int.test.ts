@@ -1050,6 +1050,9 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.deepEqual(plan.prefixes, [
       { prefix: `${PLAN}/scouting/`, objects: 1 },
       { prefix: `scouting-pending/${PLAN}/`, objects: 1 },
+      // The whole tenant prefix (it holds the scouting file above too) and the amendment backups.
+      { prefix: `${PLAN}/`, objects: 1 },
+      { prefix: `_backups/fixture-amendments/${PLAN}/`, objects: 0 },
       // Public link uploads not yet submitted (register-player.ts PUBLIC_UPLOAD_STAGING_PREFIX).
       { prefix: `staging/${PLAN}/`, objects: 0 },
     ]);
@@ -1087,7 +1090,7 @@ describe('tenant erasure dry run (planTenantErasure / erase-tenant --dry-run)', 
     assert.deepEqual(afterwards.groups, []);
     assert.deepEqual(
       afterwards.prefixes.map((p) => p.objects),
-      [0, 0, 0],
+      [0, 0, 0, 0, 0],
     );
   });
 

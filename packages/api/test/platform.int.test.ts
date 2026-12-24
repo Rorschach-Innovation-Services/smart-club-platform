@@ -26,7 +26,7 @@ import {
 import { DEFAULT_REQUIRED_DOCS, resolveRequiredDocs } from '../src/catalogue.js';
 import type { CompetitionStructure, SeasonCalendar, TenantConfig } from '../src/types.js';
 import { bindSetup } from './season-run-harness.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load,
 // index.ts reads TUTORIALS_BASE_URL / TUTORIALS_BUCKET at module load.
@@ -3880,7 +3880,7 @@ describe('season runs (ADR 0008)', () => {
   test('tenant erasure sweeps season runs', async () => {
     await repo.putSeasonRun(T, run({ id: 'to-erase' }) as never);
     assert.ok(await repo.getSeasonRun(T, 'to-erase'));
-    await repo.eraseTenantData(T);
+    await withLocalUploads(() => repo.eraseTenantData(T));
     assert.equal(await repo.getSeasonRun(T, 'to-erase'), null);
     assert.deepEqual(await repo.listSeasonRuns(T), []);
   });

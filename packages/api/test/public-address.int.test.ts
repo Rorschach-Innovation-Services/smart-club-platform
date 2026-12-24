@@ -20,7 +20,13 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AuditDetail, AuditEntry } from '../src/types.js';
-import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import {
+  dynaliteEnv,
+  freePort,
+  startDynalite,
+  stopDynalite,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'PublicAddressTest';
@@ -258,8 +264,8 @@ describe('erasure leaves tombstones', () => {
     await raw.send(
       new DeleteCommand({ TableName: TABLE, Key: { pk: 'TENANT#erasex', sk: 'CONFIG' } }),
     );
-    await repo.eraseTenantData('erasex');
-    await repo.eraseTenantData('erasex'); // a second retry is a no-op, not an error
+    await withLocalUploads(() => repo.eraseTenantData('erasex'));
+    await withLocalUploads(() => repo.eraseTenantData('erasex')); // a second retry is a no-op, not an error
     assert.equal(await repo.getTenantPublicAddress('erasex'), null, 'address record deleted');
     for (const label of ['erasex', 'erasebrand']) {
       const rec = await labelRecord(label);
