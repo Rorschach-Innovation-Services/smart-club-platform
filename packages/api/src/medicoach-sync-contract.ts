@@ -786,6 +786,63 @@ export const SYNC_KEY_REFUSAL_CODES = [
 ] as const;
 export type SyncKeyRefusalCode = (typeof SYNC_KEY_REFUSAL_CODES)[number];
 
+/**
+ * Per-entry refusal codes medicoach puts at the START of a `/players` result's `message` when
+ * the status is `error` (the strict §4 result has no code field). Medicoach writes each as
+ * `${code}: <reason>` (`scopeRefusalMessage` in its sync-keys.ts; `REF_V2_UNALIASED` /
+ * `REF_ALIAS_REFUSED` in its players service), so they are matched as that exact prefix:
+ * - `SYNC_KEY_SCOPE_FORBIDDEN` (§10.1): the key lacks this op's scope. Not applied; permanent
+ *   until the key carries the scope, so never retried by itself.
+ * - `REF_V2_UNALIASED` (§11.3): a v2-only erase/remove medicoach holds no alias for. Not
+ *   applied; resend the entry in dual-write form (`ref` = v1, `refV2`).
+ * - `REF_ALIAS_REFUSED` (§11.2): the `refV2 → ref` alias is refused. Medicoach writes
+ *   `REF_ALIAS_REFUSED: <reason>: <text>` with `<reason>` one of `own-row` / `conflict` /
+ *   `ref-not-v1`; the bare `REF_ALIAS_REFUSED: <text>` still matches. Not applied; an operator
+ *   decides, never retried by itself.
+ */
+export const PLAYER_ENTRY_REFUSAL_CODES = [
+  'SYNC_KEY_SCOPE_FORBIDDEN',
+  'REF_V2_UNALIASED',
+  'REF_ALIAS_REFUSED',
+] as const;
+export type PlayerEntryRefusalCode = (typeof PLAYER_ENTRY_REFUSAL_CODES)[number];
+
+/** The refusal code of an `error` result's message, or null (any other error). */
+export function playerEntryRefusalCode(
+  message: string | null | undefined,
+): PlayerEntryRefusalCode | null {
+  const m = String(message ?? '');
+  return PLAYER_ENTRY_REFUSAL_CODES.find((code) => m.startsWith(`${code}:`)) ?? null;
+}
+
+/** The fixed `<reason>` of a `REF_ALIAS_REFUSED: <reason>: <text>` message (contract §11.2). */
+export const REF_ALIAS_REFUSED_REASONS = ['own-row', 'conflict', 'ref-not-v1'] as const;
+export type RefAliasRefusedReason = (typeof REF_ALIAS_REFUSED_REASONS)[number];
+
+/**
+ * The own-row refusal exactly as medicoach wrote it before the reasons were added (medicoach
+ * players service `ensureRefAlias`, before c36dbf26a). Older medicoach builds wrote this text in
+ * the own-row case only, so this one message, byte for byte, still counts as `own-row`. Any other
+ * bare message is treated as `conflict`, as §11.2 says.
+ */
+export const LEGACY_REF_ALIAS_OWN_ROW_MESSAGE =
+  "REF_ALIAS_REFUSED: refV2 has its own medicoach mapping; send this person's v2 ref as ref; not applied";
+
+/**
+ * Why medicoach refused an alias (§11.2), or null when the message is not a `REF_ALIAS_REFUSED`.
+ * A message with no known reason is `conflict` (needs a medicoach operator), except the legacy
+ * own-row message above. Only `own-row` may be resent v2-only, and only by an admin.
+ */
+export function refAliasRefusedReason(
+  message: string | null | undefined,
+): RefAliasRefusedReason | null {
+  const m = String(message ?? '');
+  if (playerEntryRefusalCode(m) !== 'REF_ALIAS_REFUSED') return null;
+  if (m === LEGACY_REF_ALIAS_OWN_ROW_MESSAGE) return 'own-row';
+  const rest = m.slice('REF_ALIAS_REFUSED:'.length);
+  return REF_ALIAS_REFUSED_REASONS.find((r) => rest.startsWith(` ${r}:`)) ?? 'conflict';
+}
+
 /** A fresh nonce: 24 random bytes, base64url (32 characters). One per request, retries too. */
 export function newSyncNonce(): string {
   return randomBytes(24).toString('base64url');

@@ -874,6 +874,37 @@ describe('the ops digest after a sync run', () => {
     }
   });
 
+  test('the digest counts players on hold apart from players waiting for a team', async () => {
+    const cfg = (await repo.getTenantConfig('dolphins'))!;
+    await repo.putTenantConfig({
+      ...cfg,
+      features: { ...cfg.features, medicoachSync: true },
+      integrations: { medicoach: { ...cfg.integrations?.medicoach, playerSync: true } },
+    });
+    const at = '2026-12-20T10:00:00.000Z';
+    const rows = [
+      ['nk-digest-team', 'unmapped-team'],
+      ['nk-digest-key', 'sync-key-forbidden'],
+      ['nk-digest-alias', 'ref-alias-refused'],
+    ] as const;
+    for (const [nk, reason] of rows) {
+      await repo.putPendingPlayerSync('dolphins', nk, at);
+      await repo.parkPendingPlayerSync('dolphins', nk, at, [], at, { reason });
+    }
+    try {
+      page = liveResultPage('live');
+      await syncRun();
+      assert.equal(digests.length, 1);
+      assert.match(
+        digests[0].summary,
+        /0 failed; 1 players waiting for a team, 2 players on hold until the sync setup is fixed$/,
+      );
+    } finally {
+      for (const [nk] of rows) await repo.deletePendingPlayerSync('dolphins', nk);
+      await repo.putTenantConfig(cfg);
+    }
+  });
+
   test('a quiet run sends nothing', async () => {
     page = liveResultPage('live');
     await syncRun();

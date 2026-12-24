@@ -9,8 +9,9 @@
  *
  * where `identity` is EXACTLY the lowercased string `playerNaturalKey` hashes. The pepper is the
  * SST secret `SyncRefPepper` (env `SYNC_REF_PEPPER`), the ring `kid:secret[,kid:secret]` (current
- * first, each secret ≥ 32 characters); medicoach holds the same ring. Smart club derives with the
- * current (first) entry; a stored key keeps the kid it was derived under.
+ * first, each secret ≥ 32 characters; the §11.1 grammar, and any malformed entry rejects the whole
+ * value); medicoach holds the same ring. Smart club derives with the current (first) entry; a
+ * stored key keeps the kid it was derived under.
  *
  * Rollout: the v2 key is stored on each player row (`syncRefV2Key`, stamped on write and by
  * `scripts/backfill-sync-ref-v2.ts`) and pushed as `refV2` next to `ref` (dual-write). The
@@ -44,25 +45,36 @@ export interface SyncRefPepper {
 export const MIN_SYNC_REF_PEPPER_LENGTH = 32;
 
 /**
- * Parse the pepper ring exactly as the contract (§11.1) and medicoach (`parsePepperRing`) do:
- * `kid:secret[,kid:secret]`, current first. Each comma part is trimmed and split on its first
- * `:`; a part with a bad kid, a secret under {@link MIN_SYNC_REF_PEPPER_LENGTH} characters or a
- * repeated kid is dropped. Smart club derives with the first valid entry (the current one).
- * Empty ⇒ no pepper and no problem; any dropped part, or nothing valid ⇒ a problem (which never
- * echoes a value). Never throws.
+ * Parse the pepper ring with the contract's §11.1 grammar, the one medicoach's
+ * `parsePepperRing` uses:
+ *
+ *   ring = entry *("," entry)
+ *
+ * each entry trimmed of surrounding whitespace and split on its FIRST `:` into `kid` and
+ * `secret`; `kid` matches {@link SYNC_REF_PEPPER_KID_PATTERN}; `secret` is at least
+ * {@link MIN_SYNC_REF_PEPPER_LENGTH} characters (it may contain `:`, never `,`); a repeated kid
+ * is invalid. The FIRST entry is the current pepper, the one smart club derives with.
+ *
+ * Smart club is stricter than "drop the bad entry": ANY malformed entry (an empty one between
+ * commas included) rejects the WHOLE value. Dropping a malformed first entry would silently
+ * promote the next pepper to current, and every key derived from then on would be under a kid
+ * the operator did not mean to be current. So a bad value is never partly used: the pepper is
+ * null, and the problem is reported loudly (it names entry positions, never a kid or a secret).
+ *
+ * Empty (or whitespace) ⇒ no pepper and no problem. Never throws.
  */
 export function parseSyncRefPepper(raw: string | null | undefined): {
   pepper: SyncRefPepper | null;
+  /** Every entry, current first; empty unless the whole value is valid. */
+  ring: SyncRefPepper[];
   problem: string | null;
 } {
   const text = (raw ?? '').trim();
-  if (!text) return { pepper: null, problem: null };
+  if (!text) return { pepper: null, ring: [], problem: null };
   const ring: SyncRefPepper[] = [];
-  let invalid = 0;
-  for (const part of text
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)) {
+  const bad: number[] = [];
+  text.split(',').forEach((rawPart, i) => {
+    const part = rawPart.trim();
     const at = part.indexOf(':');
     const kid = at > 0 ? part.slice(0, at) : '';
     const secret = at > 0 ? part.slice(at + 1) : '';
@@ -71,26 +83,24 @@ export function parseSyncRefPepper(raw: string | null | undefined): {
       secret.length < MIN_SYNC_REF_PEPPER_LENGTH ||
       ring.some((r) => r.kid === kid)
     ) {
-      invalid++;
-      continue;
+      bad.push(i + 1);
+      return;
     }
     ring.push({ kid, secret });
-  }
-  const shape =
-    'expected <pepperKid>:<secret>[,<pepperKid>:<secret>], pepperKid [a-z0-9-]{1,32}, ' +
-    `secret at least ${MIN_SYNC_REF_PEPPER_LENGTH} characters`;
-  if (!ring.length)
+  });
+  if (bad.length) {
+    const shape =
+      'expected <pepperKid>:<secret>[,<pepperKid>:<secret>], pepperKid [a-z0-9-]{1,32}, ' +
+      `secret at least ${MIN_SYNC_REF_PEPPER_LENGTH} characters, no repeated pepperKid`;
     return {
       pepper: null,
-      problem: `SyncRefPepper is malformed (${shape}): player pushes carry no refV2`,
+      ring: [],
+      problem:
+        `SyncRefPepper is rejected: entr${bad.length === 1 ? 'y' : 'ies'} ${bad.join(', ')} ` +
+        `malformed (${shape}); the whole value is unused, so player pushes carry no refV2`,
     };
-  return {
-    pepper: ring[0],
-    problem: invalid
-      ? `SyncRefPepper has ${invalid} malformed entr${invalid === 1 ? 'y' : 'ies'} (${shape}), ` +
-        `dropped: deriving with pepper ${ring[0].kid}`
-      : null,
-  };
+  }
+  return { pepper: ring[0], ring, problem: null };
 }
 
 type Reporter = (level: 'warn' | 'error', problem: string) => void;

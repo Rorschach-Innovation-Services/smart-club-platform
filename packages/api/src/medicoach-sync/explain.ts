@@ -11,13 +11,14 @@
  * (a player ref must never reach a page — see the PII notes in puller.ts).
  */
 
-import { parseMedicoachHttpError } from '../medicoach-sync-contract.js';
+import { parseMedicoachHttpError, playerEntryRefusalCode } from '../medicoach-sync-contract.js';
 
 /**
  * Whether a failed push request means later requests in the same flush would fail the same way,
  * so the flush must not send them (contract §10.3: a 403 is a configuration error, never
  * hot-retried; a wrong key answers 401):
- * - `all`: a 401 (our signature or this tenant's key) or `SYNC_KEY_TENANT_FORBIDDEN`;
+ * - `all`: a 401 (our signature or this tenant's key), `SYNC_KEY_TENANT_FORBIDDEN`, or any
+ *   other 403 (contract §10.3: a 403 is a configuration error, never hot-retried);
  * - `op`: `SYNC_KEY_SCOPE_FORBIDDEN`, which refuses only the scope this request needed;
  * - null: anything else (a timeout, a 5xx), where the next request may well get through.
  * The rows a stopped flush did not send stay queued with the refusal; the next run tries again.
@@ -26,7 +27,7 @@ export function flushStopFor(message: string): 'all' | 'op' | null {
   const http = parseMedicoachHttpError(message);
   if (!http) return null;
   if (http.code === 'SYNC_KEY_SCOPE_FORBIDDEN') return 'op';
-  if (http.code === 'SYNC_KEY_TENANT_FORBIDDEN' || http.status === 401) return 'all';
+  if (http.status === 401 || http.status === 403) return 'all';
   return null;
 }
 
@@ -89,5 +90,16 @@ export function explainSyncError(technical: string | null | undefined): string {
   if (t === 'player push held: v2-only is on but SyncRefPepper is unset')
     return "Player changes are on hold: this union sends v2 player refs only, but this stage's SyncRefPepper is unset or malformed. Set SyncRefPepper (the same value medicoach holds) and deploy; nothing is lost, the changes are sent once it is back.";
   if (t === 'push failed') return `The change couldn't be sent to medicoach. ${RETRY}`;
+  // Per-player refusals (contract §10.1, §11.2, §11.3): the code leads medicoach's message.
+  switch (playerEntryRefusalCode(t)) {
+    case 'SYNC_KEY_SCOPE_FORBIDDEN':
+      return "medicoach refused this union's sync key for this kind of player change (SYNC_KEY_SCOPE_FORBIDDEN). Ask the medicoach team to grant the key the missing scope, then retry. These players are not sent again until then.";
+    case 'REF_ALIAS_REFUSED':
+      return "medicoach refused to link this player's new-style reference to the one it already holds (REF_ALIAS_REFUSED), so the change was not applied. This needs the platform operator: see the sync ref v2 runbook. The player is not sent again until someone retries.";
+    case 'REF_V2_UNALIASED':
+      return `medicoach did not recognise this player's new-style reference (REF_V2_UNALIASED); it was sent again with both references and still not applied. ${RETRY}`;
+    default:
+      break;
+  }
   return `medicoach couldn't apply this change: ${t.replace(/\.$/, '')}. ${RETRY}`;
 }

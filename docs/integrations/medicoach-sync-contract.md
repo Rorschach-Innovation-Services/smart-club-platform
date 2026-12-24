@@ -1084,10 +1084,14 @@ its tenants and scopes, so a leak is contained to that grant.
     | scope | requests |
     |---|---|
     | `read-live` | every GET (`/changes`, `/live`, scorecards, `/import/connection-summary`, the §9 GET) and the read-only `POST /import/check-refs` |
-    | `push` | `POST /schedule`, `POST /fixture-squad`, the §9 POSTs, and a `/players` entry with `op: "upsert"` |
+    | `push` | `POST /schedule`, `POST /fixture-squad`, the §9 POSTs, and a `/players` entry with `op: "upsert"` (an upsert with fewer `teamRefs` still removes, within the §4 guards) |
     | `remove` | a `/players` entry with `op: "remove"` |
     | `erase` | a `/players` entry with `op: "erase"` — deliberately its own scope (POPIA, irreversible) |
-    A `/players` batch needs every scope its entries use.
+    Each `/players` entry needs its op's scope. An entry whose scope the key lacks answers
+    `error` with `message` starting `SYNC_KEY_SCOPE_FORBIDDEN` (not applied; a configuration error:
+    do not retry it until the key carries the scope) and the rest of the batch applies. Only a
+    batch in which every entry lacks its scope is a 403. (Smart club sends erase, remove and upsert
+    as separate requests, so a mixed batch is the exception.)
 - Medicoach: one linked SST secret, `SmartClubSyncKeyring` (JSON
   `{"keys":[{"kid","secret","tenants","scopes"}]}`); `secret` is `current` or `current,next`
   during a rotation (both verify: set `old,new` → smart club switches → set `new`). Smart club: SST
@@ -1112,7 +1116,7 @@ its tenants and scopes, so a leak is contained to that grant.
 | unknown / malformed `kid`, missing or malformed nonce, bad timestamp, bad signature | 401 `UNAUTHORIZED` |
 | nonce seen in the last 10 minutes (a replay) | 401 `UNAUTHORIZED` |
 | verified key, tenant not bound / absent / a foreign ref in the body | 403 `SYNC_KEY_TENANT_FORBIDDEN` |
-| verified key, missing scope | 403 `SYNC_KEY_SCOPE_FORBIDDEN` |
+| verified key, missing scope (`/players`: every entry lacks it; else per entry, §10.1) | 403 `SYNC_KEY_SCOPE_FORBIDDEN` |
 | nonce store unavailable | 503 `SYNC_UNAVAILABLE` (retry later with a NEW nonce) |
 | no key and no legacy secret on the stage | 503 `SYNC_DISABLED` (unchanged) |
 A 403 is a configuration error on one side: do not hot-retry it. A 403 does not consume the
@@ -1135,7 +1139,9 @@ The §4 breaker HOLDS upsert/remove removals but exempts `erase`. A second, neve
 now watches every applied `/players` call: more than **10** players taken off mapped sides
 (removals and erasures together), or more than **30 %** of any one side's live roster ⇒ Sentry
 `smartclub-sync-mass-removal` (level `error`, tags tenant, team ids only) + a
-`smartclub_player_mass_removal` CloudWatch line. Dry runs never alarm. The result is unchanged.
+`smartclub_player_mass_removal` CloudWatch line. The same alarm fires when one tenant's calls
+take more than **20** players off mapped sides over this UTC hour and the previous one together.
+Dry runs never alarm and are never counted. The result is unchanged.
 
 ### 10.5 Versioning
 Additive within contract v1 (`version: 1` stays on every payload). A v2-capable sender talks to an
@@ -1157,9 +1163,18 @@ hex64 = HMAC-SHA256(pepper[pepperKid], lowercase("sa-id-" + idNumber))
 - `idNumber` is normalised like v1: the trimmed form, then the compact form (all whitespace
   removed). Smart Club emits the compact form; Medicoach accepts either when it checks an
   `idNumber`.
-- The pepper is the cross-system secret `SyncRefPepper`, written as `kid:secret[,kid:secret]`
-  (current first, next second, for rotation). The kid is `[a-z0-9-]{1,32}`, and Medicoach drops a
-  secret shorter than 32 characters (fail closed). The secret is a separate secret from the
+- The pepper is the cross-system secret `SyncRefPepper`, a RING (current first, next second, for
+  rotation). Both sides MUST parse it with exactly this grammar:
+  `ring = entry *("," entry)`; each entry is trimmed of surrounding whitespace and split on its
+  FIRST `:` into `kid` and `secret`; `kid` matches `[a-z0-9-]{1,32}`; `secret` is at least 32
+  characters and cannot contain `,` (it may contain `:`); a repeated kid is invalid. ANY
+  malformed entry, an empty one included (a leading, trailing or doubled comma), makes the
+  WHOLE value invalid: both sides refuse it, use no pepper at all and report it loudly, never
+  the value. Neither side drops the bad entry and keeps the rest, because dropping a bad first
+  entry would silently make the next pepper current. With no pepper, Smart Club's pushes carry
+  no `refV2` (a v2-only tenant's push is held), and Medicoach corroborates no v2 key (§11.3)
+  and refuses to run its alias backfill. An empty value is unset, not malformed. A one-entry
+  ring `kid:secret` is the common case. The secret is a separate secret from the
   `idNumberIdx` pepper. Merging the two later is a re-key migration of every v2 ref, so they are
   kept apart until a deliberate decision is made.
 - Known answer (both repos pin it): pepper secret `pepper-secret`, ID `0001015009087`, gives hex
@@ -1172,45 +1187,97 @@ hex64 = HMAC-SHA256(pepper[pepperKid], lowercase("sa-id-" + idNumber))
 A §4 entry may carry `refV2` (optional; the schema is strict, so Medicoach deploys first) next to
 its v1 `ref`.
 - The `refV2` must be a v2 player ref of the push's tenant. Otherwise that entry is `error`.
-- On an applied real run (`created`, `linked`, `updated`, `unchanged`, `removed`, `erased`,
-  `stale`), Medicoach records an alias `refV2 → ref`. The alias is keyed by
-  `sha256(refV2)`, so no ref sits in a key. Dry runs and `needs-review` record nothing.
+- On a real run, Medicoach records an alias `refV2 → ref` BEFORE the entry applies, whatever its
+  outcome (`needs-review` and `unmapped-team` included). The alias is keyed by `sha256(refV2)`, so
+  no ref sits in a key. Dry runs record nothing.
+- Any answer other than `error` to a real-run entry carrying `refV2` ACKNOWLEDGES its alias. An
+  `error` answer acknowledges nothing.
 - One athlete keeps ONE canonical ref. An alias never creates a second forward ref, so
   erase-on-last-ref and the erase tombstone work exactly as in §4.
-- An alias is never repointed. If `refV2` already names a different canonical ref, the old alias
-  stays, and Medicoach sends a Sentry warning `smartclub-ref-alias-conflict`. The push result is
-  unchanged.
-- An erase keeps the alias. A late upsert under the v2 ref therefore reaches the v1 tombstone and
-  answers `stale`; it never recreates the player.
+- An alias is never repointed. A refused alias answers `error`, the entry is NOT applied, and
+  the `message` is `REF_ALIAS_REFUSED: <reason>: <text>`. `<reason>` is one of three fixed
+  values; `<text>` is for people and may change:
+  - `own-row`: `refV2` already has its own Medicoach mapping (a person created or erased under
+    the v2 ref alone). Aliasing would hide that mapping, so the person could never be erased
+    (Sentry `smartclub-sync-ref-alias-refused`). Act: a Smart Club operator may resend that
+    entry v2-only, with the v2 ref as `ref` and no `refV2`, for every op of that person.
+  - `conflict`: `refV2` is already the alias of another canonical ref. The old alias stays
+    (Sentry `smartclub-sync-ref-alias-conflict`). Act: a Medicoach operator investigates; Smart
+    Club must not resend the entry in any form. `backfill-smartclub-ref-v2-aliases.ts --verify
+    --list` reports each conflict's alias key. The operator then runs
+    `repoint-smartclub-ref-alias.ts` (owner-run, dry run first): it repoints the alias at the
+    v1 ref Smart Club named, or deletes it. It refuses a target that is an erase tombstone,
+    missing, or in another tenant, and it never moves or deletes an erased person's alias (it
+    keeps reaching the tombstone until it expires). Once it has run, Smart Club resends the
+    entry in dual-write form.
+  - `ref-not-v1`: `ref` is itself a v2 ref while `refV2` is sent (an alias always points at a
+    v1 ref). Act: fix the entry's form; never resend it unchanged.
+  Only `own-row` may be resent v2-only by an operator. A parser must still accept a message
+  that is just `REF_ALIAS_REFUSED: <text>` (no known reason): treat it as needing a Medicoach
+  operator, like `conflict`.
+- An erase keeps the alias until the erase tombstone expires: the alias takes the tombstone's
+  expiry, never a longer or shorter one. A late upsert under the v2 ref therefore reaches the v1
+  tombstone and answers `stale`; it never recreates the player. A genuine re-registration (a
+  newer upsert after the erase, sent dual-write like any first push) ends that expiry: once the
+  v1 mapping is live again Medicoach keeps the alias for good. Until such a push the alias still
+  expires with the old tombstone.
+- The v1 ref stays the stored canonical ref of every athlete until step 5: v2 takes the ID-number
+  hash off the wire, not out of Medicoach storage. Step 5 needs a re-key of every stored v1 ref
+  (forward and reverse rows, tombstones, review rows and the stored team sets) to its v2 ref, then
+  the alias rows go.
 
 ### 11.3 v2-only refs
 When an entry's `ref` is itself a v2 ref, Medicoach resolves it through the alias to the
 canonical ref, processes the entry under that ref, and echoes the SENT ref in the result.
 - If the alias read fails, that entry is `error`, "could not apply; retry later". Medicoach never
   guesses.
-- With no alias, the v2 ref is a new ref. The tiered matcher still links it, and the v2 key
+- With no alias, an `erase` or `remove` of a v2 ref Medicoach holds no row for is NOT applied: the
+  answer is `error` with `message` starting `REF_V2_UNALIASED`. Act: resend the entry in dual-write
+  form (`ref` = v1, `refV2`). It is never answered `erased` or `removed`, because the person may be
+  held under the v1 ref.
+- With no alias, an upsert's v2 ref is a new ref. The tiered matcher still links it, and the v2 key
   corroborates an `idNumber` when the pepper kid is known. If the pepper kid is unknown, nothing
   corroborates (never a false match), and Medicoach reports `smartclub_sync_ref_pepper_missing`
   once per container.
-- §8 squad `players[].ref` and `captainRef` resolve v2 refs through the same alias.
+- §8 squad `players[].ref` and `captainRef` resolve v2 refs through the same alias. A v1 squad ref
+  cannot reach a person held under a v2 ref alone (Medicoach cannot derive one from the other), so
+  for such a person Smart Club sends the v2 ref in §8. The §6 `captainRef` is the player's v1 ref
+  when one exists, else the v2 ref Smart Club sent.
 
 ### 11.4 Rollout (each step only after the previous one is live)
 1. This contract section, in both repos.
 2. Medicoach API accepts both forms (`sst secret set SyncRefPepper '<kid>:<secret>'`; the
    alias table starts empty).
 3. Smart Club dual-writes (`ref` = v1, `refV2`), using the same pepper. The owner runs Smart
-   Club's backfill (`scripts/backfill-sync-ref-v2.ts`: dry run, `APPLY=1`, `--verify`) and
-   then re-pushes every player, so every existing athlete gets an alias.
-4. Smart Club emits v2 only, per tenant (`features.syncRefV2Only`), and only once
-   step 3's re-push has finished for that tenant.
+   Club's backfill (`scripts/backfill-sync-ref-v2.ts`: dry run, `APPLY=1`, `--verify`). Then,
+   per tenant, the owner runs Medicoach's `backfill-smartclub-ref-v2-aliases.ts` (dry run,
+   `APPLY=1`, then `--verify` reads 0). It verifies each stored v1 ref against the player's
+   stored `idNumber` and writes the alias itself, inactive and removed people included. Smart
+   Club's dual-write re-push then covers the refs that report lists as unverifiable: every
+   alias written or confirmed is recorded on Medicoach's own v1 mapping (a non-reversible
+   hash), so `--verify` counts those people once their alias is live.
+4. Smart Club emits v2 only, per tenant (`features.syncRefV2Only`), once Medicoach's `--verify`
+   reads 0 for that tenant, and then ONLY for a person whose alias Medicoach has acknowledged
+   (§11.2). Every other entry stays dual-write, a new registrant's first push included.
 5. Medicoach drops v1, in a later contract version.
 
+Rolling back step 4 (`syncRefV2Only` off) is UNSAFE once anyone is held under a v2 ref alone
+(Medicoach reports `smartclub-sync-ref-v2-unaliased`): their dual-write entries answer
+`REF_ALIAS_REFUSED: own-row`. Fix forward instead. If a rollback has happened, Smart Club sends each such
+person's v2 ref as `ref`, with no `refV2`, for every op.
+
 Known gaps, recorded:
-- A v2-only ref that arrives with no alias, for an athlete Medicoach already holds under v1,
-  links through the matcher and leaves that player with two refs. Step 3's re-push closes this
-  before step 4.
+- Closed: a v2-only ref with no alias for an athlete Medicoach holds under v1 (it would link
+  through the matcher and give that player two refs). Step 4 sends v2 only for acknowledged
+  aliases.
 - The §7 live refs, the bundle `externalRef` and the captains-report refs stay v1 until a later
   version.
+- Closed: Medicoach computes an alias only when the stored `idNumber` hashes to the v1 natural
+  key. A person with no stored ID, a different stored ID, or a non-SA-ID natural key (passport,
+  name and date of birth) is unverifiable, and only Smart Club's dual-write push can alias
+  them. Medicoach records each alias on its v1 mapping, so `--verify` counts such a person once
+  a dual-write push has aliased them (an erased person's alias never counts). The step 4 gate
+  reads 0 once Smart Club has re-pushed every unverifiable person in dual-write form.
 
 ### 11.5 Versioning
 This is contract v1.11. It is additive: `refV2` is optional, and v1 refs keep their meaning.

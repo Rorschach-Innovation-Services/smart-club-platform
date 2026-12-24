@@ -192,7 +192,9 @@ import { buildConnectionView, buildOverviewRow } from './medicoach-sync/connecti
 import {
   INTERACTIVE_PUSH_TIMEOUT_MS,
   flushPlayerOutbox,
+  isPlayerRowBlocked,
   playerSyncCoverageProbe,
+  reportV2OnlyByAdmin,
 } from './medicoach-sync/players.js';
 import { enrichPlayerReview, rowLoader } from './medicoach-sync/player-review-detail.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
@@ -565,9 +567,11 @@ import {
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
+  refAliasRefusedReason,
   UnsafePathSegmentError,
   verifySignature as verifySyncSignature,
 } from './medicoach-sync-contract.js';
+import { personSyncRefV2Key, SYNC_REF_V2_KEY_PATTERN, syncRefPepper } from './sync-ref-v2.js';
 import { SCORECARD_ANSWER_PROBLEM, submissionProblems } from '../../engine/src/captainsReport.js';
 import { hasFeature, hasModule } from './features.js';
 import {
@@ -7072,7 +7076,9 @@ app.get('/integrations/medicoach/status', async (c) => {
     attention: {
       conflicts: conflicts.length,
       playerReviews: playerReviews.length,
-      playersParked: playerRows.filter((r) => r.parked).length,
+      // Waiting for a team only; rows parked for an operator (§10 / §11.2) are counted apart.
+      playersParked: playerRows.filter((r) => r.parked && !isPlayerRowBlocked(r)).length,
+      playersBlocked: playerRows.filter(isPlayerRowBlocked).length,
       total: conflicts.length + playerReviews.length + playerRows.filter((r) => r.parked).length,
     },
     pendingReports: markers.length,
@@ -7342,8 +7348,14 @@ app.post('/integrations/medicoach/outbox/drop', async (c) => {
  * stuck (STUCK_ATTEMPTS+ failed pushes, still retried) and reviews waiting on an admin.
  */
 function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: number) {
-  const parked = rows.filter((r) => r.parked);
+  // Parked for an operator (contract §10 sync key, §11.2 ref alias): never resent by itself.
+  const isBlocked = isPlayerRowBlocked;
+  const blocked = rows.filter(isBlocked);
+  const parked = rows.filter((r) => r.parked && !isBlocked(r));
   const live = rows.filter((r) => !r.parked);
+  const blockedError = [...blocked].sort((a, b) =>
+    String(b.lastAttemptAt ?? '').localeCompare(String(a.lastAttemptAt ?? '')),
+  )[0]?.lastError;
   const stuck = live.filter((r) => r.attempts >= STUCK_ATTEMPTS);
   // Re-queued by an admin (retry / review resolution) and not sent yet.
   const queued = live.filter((r) => !!r.requeuedAt);
@@ -7361,6 +7373,8 @@ function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: 
     optedOut,
     missingTeamRefs: [...new Set(parked.flatMap((r) => r.missingTeamRefs ?? []))].sort(),
     ...(lastError ? { lastError, lastErrorText: explainSyncError(lastError) } : {}),
+    blocked: blocked.length,
+    ...(blockedError ? { blockedError, blockedErrorText: explainSyncError(blockedError) } : {}),
   };
 }
 
@@ -7385,15 +7399,123 @@ app.post('/integrations/medicoach/players/retry', async (c) => {
     throw new HttpError(400, 'scope must be parked, stuck or all');
   let requeued = 0;
   for (const r of await repo.listPendingPlayerSync(tenant)) {
+    // A §11.2 alias refusal: own-row has its own admin action (send with the v2 ref only; a
+    // dual-write resend is only refused again), so Retry skips it. A conflict (or a refusal with
+    // no known reason), once a medicoach operator repointed or deleted the alias, and a
+    // ref-not-v1, once the Smart Club fix is out, are released by this Retry and resent in
+    // dual-write form (the v1 ref as `ref`, `refV2`), whatever the acknowledgement says.
+    const aliasHeld = r.parked === true && r.parkedReason === 'ref-alias-refused';
+    if (aliasHeld && refAliasRefusedReason(r.lastError) === 'own-row') continue;
     const stuck = !r.parked && r.attempts >= STUCK_ATTEMPTS;
     if (scope === 'parked' && !r.parked) continue;
     if (scope === 'stuck' && !stuck) continue;
     if (scope === 'all' && !r.parked && !stuck) continue;
-    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey)) requeued++;
+    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey, { dualWrite: aliasHeld }))
+      requeued++;
   }
   // Counts only: which people were re-queued is not named (bulk, operational).
   auditSet({ counts: { requeued } });
   return c.json({ requeued });
+});
+
+/**
+ * The people whose ref alias medicoach refused (contract §11.2), one row each, for the admin
+ * page: `own-row` may be sent with the v2 ref only (POST …/send-v2-only); `conflict` (and a
+ * refusal with no known reason) needs a medicoach operator first, and `ref-not-v1` a Smart Club
+ * fix; then the bulk Retry resends either, dual-write. Personal data (names): admins only, like
+ * the rest of /integrations. The natural key is the person's handle for the action, as on the
+ * review routes.
+ */
+app.get('/integrations/medicoach/players/alias-refused', async (c) => {
+  const { tenant } = c.get('requestAuth')!;
+  await requirePlayerSync(tenant);
+  const rows = (await repo.listPendingPlayerSync(tenant)).filter(
+    (r) => r.parked && r.parkedReason === 'ref-alias-refused',
+  );
+  const load = rowLoader(repo, tenant);
+  const clubs = rows.length ? await repo.listClubs(tenant) : [];
+  const out = await Promise.all(
+    rows.map(async (r) => {
+      const row = await load(r.naturalKey, null);
+      const reason = refAliasRefusedReason(r.lastError) ?? 'conflict';
+      return {
+        naturalKey: r.naturalKey,
+        name: row ? `${row.firstName} ${row.lastName}`.trim() : null,
+        club: clubs.find((cl) => cl.id === row?.clubId)?.name ?? null,
+        op: r.op === 'erase' || r.eraseFirst ? 'erase' : 'change',
+        reason,
+        canSendV2Only: reason === 'own-row',
+        parkedAt: r.parkedAt ?? null,
+        // A newer change arrived while held; it goes out once the row is released.
+        newerChangeWaiting: !!r.changedWhileParkedAt,
+      };
+    }),
+  );
+  safeAudit(() => auditSet({ counts: { people: out.length } }));
+  return c.json(out.sort((a, b) => String(b.parkedAt).localeCompare(String(a.parkedAt))));
+});
+
+/**
+ * "Send with v2 ref only" (contract §11.2 `own-row`): medicoach refused this person's alias
+ * because their v2 ref has its own medicoach mapping, and the contract's answer is to send the v2
+ * ref as `ref`, with no `refV2`, for every op of that person. This marks the person (who, when,
+ * the v2 key) and un-parks the row, then sends it at once like a review resolution (a failure
+ * leaves it queued for the cron). Refused for any other row: never automatic, never for a
+ * `conflict` (the v2 ref is ANOTHER person's alias: a v2-only send would reach them) or
+ * `ref-not-v1`. Loud: audit + Sentry warning (tenant and a count only).
+ */
+app.post('/integrations/medicoach/players/:nk/send-v2-only', async (c) => {
+  const auth = c.get('requestAuth')!;
+  const { tenant } = auth;
+  const config = await requirePlayerSync(tenant);
+  const nk = c.req.param('nk');
+  const row = await repo.getPendingPlayerSync(tenant, nk);
+  if (!row) throw new HttpError(404, 'no queued change for this player');
+  const reason =
+    row.parked && row.parkedReason === 'ref-alias-refused'
+      ? refAliasRefusedReason(row.lastError)
+      : null;
+  if (reason !== 'own-row')
+    throw new HttpError(
+      409,
+      reason
+        ? `medicoach refused this player's ref alias (${reason}): a medicoach operator must ` +
+          'look at it; it cannot be sent with the v2 ref only'
+        : 'only a player medicoach refused with own-row can be sent with the v2 ref only',
+    );
+  // The key medicoach refused (stored at park time), else the person's key now (rows parked
+  // before the key was stored).
+  let key: string | null =
+    row.refusedRefV2Key && SYNC_REF_V2_KEY_PATTERN.test(row.refusedRefV2Key)
+      ? row.refusedRefV2Key
+      : row.syncRefV2Key && SYNC_REF_V2_KEY_PATTERN.test(row.syncRefV2Key)
+        ? row.syncRefV2Key
+        : null;
+  if (!key) {
+    const person = await rowLoader(repo, tenant)(nk, null);
+    key = person ? personSyncRefV2Key([person], syncRefPepper()) : null;
+  }
+  if (!key) throw new HttpError(409, "this player's v2 ref cannot be worked out here");
+  const at = now();
+  await repo.putPlayerSyncV2OnlyMark(tenant, {
+    naturalKey: nk,
+    syncRefV2Key: key,
+    by: auth.email,
+    at,
+  });
+  await repo.retryPendingPlayerSync(tenant, nk);
+  auditTarget({
+    type: 'player',
+    id: nk,
+    op: 'resolve',
+    changes: [{ field: 'medicoach.refMode', from: 'dual-write', to: 'v2-only' }],
+  });
+  reportV2OnlyByAdmin(tenant);
+  const delivered = await deliverResolvedPlayers(tenant, config, [nk]);
+  auditSet({
+    counts: { sent: delivered.sent, queued: delivered.queued, review: delivered.review },
+  });
+  return c.json(delivered);
 });
 
 /** A review as the page shows it. The other person's natural key never leaves the server. */

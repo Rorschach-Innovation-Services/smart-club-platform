@@ -2081,8 +2081,8 @@ export type PlayerSyncResolution =
  * sent. No personal data is stored — the payload is rebuilt at flush — except `op: 'erase'`.
  */
 /**
- * Sync ref v2 (contract §11): medicoach applied a push that carried this person's `refV2`, so it
- * holds the alias. `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
+ * Sync ref v2 (contract §11): medicoach answered (anything but `error`) a push that carried this
+ * person's `refV2`, so it holds the alias (§11.2). `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
  * `playerSyncRefV2AckKey`.
  */
 export interface PlayerSyncRefV2Ack {
@@ -2090,6 +2090,24 @@ export interface PlayerSyncRefV2Ack {
   syncRefV2Key: string;
   ackedAt: string;
 }
+
+/**
+ * Sync ref v2 (contract §11.2 `own-row`): an admin chose "Send with v2 ref only" for a person
+ * medicoach refused the alias of because the v2 ref has its own medicoach mapping. Every op of
+ * that person (upsert, remove, erase) then goes out with the v2 ref as `ref` and no `refV2`,
+ * while their v2 key is still `syncRefV2Key` (never logged). Never written automatically.
+ * Deleted once an erase is applied. See keys.ts `playerSyncV2OnlyMarkKey`.
+ */
+export interface PlayerSyncV2OnlyMark {
+  naturalKey: string;
+  syncRefV2Key: string;
+  /** Who chose it (the admin's email) and when. */
+  by: string;
+  at: string;
+}
+
+/** Why a player-outbox row is parked (see `PendingPlayerSync.parkedReason`). */
+export type PlayerParkReason = 'unmapped-team' | 'sync-key-forbidden' | 'ref-alias-refused';
 
 export interface PendingPlayerSync {
   naturalKey: string;
@@ -2114,6 +2132,35 @@ export interface PendingPlayerSync {
   /** Medicoach lacks one of the player's teams: not resent every run (admin retry / top-up). */
   parked?: boolean;
   parkedAt?: string;
+  /**
+   * Why the row is parked; absent = `unmapped-team` (rows parked before this field existed).
+   * The other two need an operator, and the row is never resent until the admin's Retry or a
+   * new change to the person:
+   * - `sync-key-forbidden`: medicoach refused this union's sync key for this op (contract §10,
+   *   `SYNC_KEY_SCOPE_FORBIDDEN` / `SYNC_KEY_TENANT_FORBIDDEN`);
+   * - `ref-alias-refused`: medicoach refused the person's `refV2 → ref` alias (§11.2,
+   *   `REF_ALIAS_REFUSED`). A new change (an erase included) does NOT release it: only the
+   *   admin's Retry (a conflict, after medicoach's repoint) or "Send with v2 ref only"
+   *   (own-row) does; the change is recorded (`changedWhileParkedAt`).
+   */
+  parkedReason?: PlayerParkReason;
+  /**
+   * `ref-alias-refused` only: the v2 key the refused entry carried as `refV2` (a hash of the ID
+   * number, never logged), so the admin's "Send with v2 ref only" marks exactly that key.
+   */
+  refusedRefV2Key?: string;
+  /**
+   * `ref-alias-refused` only: a newer change to the person arrived while the row was held (a
+   * new change never releases it; `changedAt` moved to that change, which goes out once an
+   * admin releases the row). Cleared on release or a new park.
+   */
+  changedWhileParkedAt?: string;
+  /**
+   * Released by the admin's Retry from a §11.2 alias refusal (a conflict after medicoach's
+   * repoint, a ref-not-v1 after the Smart Club fix): the next send is dual-write (`ref` = v1,
+   * `refV2`), never v2-only. Kept through a newer change; cleared when the row parks again.
+   */
+  resendDualWrite?: boolean;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */
@@ -2187,6 +2234,15 @@ export interface PlayerPushCounts {
   optedOut?: number;
   /** Canary rows dropped from the outbox (security plan 0.2): never pushed to Medicoach. */
   canary?: number;
+  /**
+   * Players parked for an operator: medicoach refused the sync key for their op (§10) or their
+   * ref alias (§11.2). Never resent by themselves. Absent on older rows.
+   */
+  blocked?: number;
+  /** v2-only entries medicoach answered `REF_V2_UNALIASED`, resent in dual-write form (§11.3). */
+  resentDualWrite?: number;
+  /** Entries sent v2-only because an admin chose "Send with v2 ref only" (§11.2 `own-row`). */
+  v2OnlyByAdmin?: number;
 }
 
 /** Who changed a fixture's schedule. `medicoach` = the Slice 3 inbound apply (never echoed). */

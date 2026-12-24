@@ -48,6 +48,7 @@ const PII_GET_READS = [
   'GET /admin/squad-requests',
   'GET /integrations/medicoach/player-reviews',
   'GET /integrations/medicoach/player-opt-outs',
+  'GET /integrations/medicoach/players/alias-refused',
   'GET /integrations/medicoach/live',
   'GET /verify/:serial',
   'GET /series',

@@ -21,8 +21,8 @@
  * Writes nothing medicoach sees: the player push already derives the same key from the row. For
  * medicoach to LEARN each person's v2 ref, every person must be pushed once with `refV2`:
  * `npm run enqueue-players -- --tenant <t> --all --confirm` (`--all` includes the people sent as
- * `remove`). The flush records each acknowledgement (an applied answer to a push carrying
- * `refV2`); `--verify` fails until every person (opted-out people aside) is acknowledged under
+ * `remove`). The flush records each acknowledgement (any answer other than `error` to a push
+ * carrying `refV2`, contract §11.2); `--verify` fails until every person (opted-out people aside) is acknowledged under
  * the key their rows carry. Only then switch the tenant to v2-only.
  *
  * Refusals: `--stage` must equal the sst shell's stage; the pepper (`SyncRefPepper`) must be set
@@ -225,7 +225,7 @@ export async function runSyncRefV2Backfill(
     );
     log(`verify: ${rows - lacking} of ${rows} player row(s) carry a v2 key`);
     // Medicoach must have ACKNOWLEDGED each person's dual-write under the key their rows carry
-    // (an applied answer to a push with refV2): only then does it hold the alias, and only then
+    // (any non-error answer to a push with refV2, §11.2): only then does it hold the alias, and only then
     // will the flush send that person v2-only. Opted-out people are never pushed again.
     const [acks, optedOut] = await Promise.all([
       deps.repo.listPlayerSyncRefV2Acks(args.tenant),

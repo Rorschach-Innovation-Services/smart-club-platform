@@ -97,23 +97,38 @@ describe('identity and keys', () => {
     );
   });
 
-  test('pepper parsing: the ring, as the contract and medicoach parse it', () => {
+  test('pepper parsing: the §11.1 ring grammar, current first', () => {
     assert.equal(MIN_SYNC_REF_PEPPER_LENGTH, 32);
-    assert.deepEqual(parseSyncRefPepper(''), { pepper: null, problem: null });
+    assert.deepEqual(parseSyncRefPepper(''), { pepper: null, ring: [], problem: null });
+    assert.deepEqual(parseSyncRefPepper('  \n'), { pepper: null, ring: [], problem: null });
     assert.deepEqual(parseSyncRefPepper(`p1:${S32}`), {
       pepper: { kid: 'p1', secret: S32 },
+      ring: [{ kid: 'p1', secret: S32 }],
       problem: null,
     });
-    // A colon inside the secret stays in it (split on the FIRST colon of each part).
+    // Exactly 32 characters is enough; the kid may be 1 or 32 characters of [a-z0-9-].
+    assert.equal(S32.length >= 32, true);
+    const s32 = 'x'.repeat(32);
+    assert.deepEqual(parseSyncRefPepper(`a:${s32}`).pepper, { kid: 'a', secret: s32 });
+    const kid32 = `${'a'.repeat(30)}-9`;
+    assert.equal(kid32.length, 32);
+    assert.deepEqual(parseSyncRefPepper(`${kid32}:${s32}`).pepper, { kid: kid32, secret: s32 });
+    // A colon inside the secret stays in it (split on the FIRST colon of each entry).
     assert.deepEqual(parseSyncRefPepper(`p1:${S32}:b`).pepper, { kid: 'p1', secret: `${S32}:b` });
-    // A ring copied from medicoach: current first, next second. Smart club derives with the
-    // current entry, never with `<current>,<next>` glued together.
+    // A ring copied from medicoach: current first, next second, each entry trimmed. Smart club
+    // derives with the current entry, never with `<current>,<next>` glued together.
     const ring = parseSyncRefPepper(` p1:${S32} , p2:${S32B} `);
-    assert.deepEqual(ring, { pepper: { kid: 'p1', secret: S32 }, problem: null });
-    // Malformed parts are dropped (and reported); the first valid one is used.
-    const partly = parseSyncRefPepper(`p0:short,p1:${S32},p1:${S32B}`);
-    assert.deepEqual(partly.pepper, { kid: 'p1', secret: S32 });
-    assert.match(partly.problem ?? '', /2 malformed entries/);
+    assert.deepEqual(ring, {
+      pepper: { kid: 'p1', secret: S32 },
+      ring: [
+        { kid: 'p1', secret: S32 },
+        { kid: 'p2', secret: S32B },
+      ],
+      problem: null,
+    });
+  });
+
+  test('pepper parsing: ANY malformed entry rejects the whole value, loudly', () => {
     for (const bad of [
       'nokid',
       `:${S32}`,
@@ -122,13 +137,57 @@ describe('identity and keys', () => {
       `p1:${'x'.repeat(31)}`,
       `${'a'.repeat(33)}:${S32}`,
       `p_1:${S32}`,
+      `p.1:${S32}`,
+      // a valid current entry never rescues a bad next one, nor the other way round
+      `p1:${S32},p2:short`,
+      `p0:short,p1:${S32}`,
+      // a repeated kid
+      `p1:${S32},p1:${S32B}`,
+      // an empty entry between, before or after the commas
+      `p1:${S32},,p2:${S32B}`,
+      `,p1:${S32}`,
+      `p1:${S32},`,
     ]) {
       const r = parseSyncRefPepper(bad);
       assert.equal(r.pepper, null, bad);
-      assert.match(r.problem ?? '', /malformed/);
+      assert.deepEqual(r.ring, [], bad);
+      assert.match(r.problem ?? '', /rejected: entr(y|ies) \d/, bad);
+      assert.match(r.problem ?? '', /whole value is unused/);
       assert.ok(!(r.problem ?? '').includes(bad), 'never echoes the value');
-      assert.ok(!(r.problem ?? '').includes(S32));
+      assert.ok(!(r.problem ?? '').includes(S32), 'never echoes a secret');
+      assert.ok(!(r.problem ?? '').includes(S32B), 'never echoes a secret');
     }
+    // The positions are named so the operator can find the bad entry without seeing it.
+    assert.match(parseSyncRefPepper(`p1:${S32},p2:short`).problem ?? '', /entry 2 malformed/);
+    assert.match(parseSyncRefPepper(`a:b,p1:${S32},c:d`).problem ?? '', /entries 1, 3 malformed/);
+  });
+
+  test('pepper parsing: the §11.1 known-answer vector through the parsed ring', () => {
+    // The contract's vector uses the 13-character secret `pepper-secret` on purpose, which the
+    // parser must refuse as a real pepper (under 32 characters) ...
+    const short = parseSyncRefPepper('p1:pepper-secret');
+    assert.equal(short.pepper, null);
+    assert.match(short.problem ?? '', /entry 1 malformed/);
+    // ... while the derivation itself, given that pepper, yields the pinned hex and ref.
+    assert.equal(
+      syncRefV2Key(KAT.identity, PEPPER),
+      'v2.p1.499af34a38aae02d77359f3d96105a89af55ceb19fe12ccf0564e223d08a5812',
+    );
+    assert.equal(
+      `smartclub:t1:player:${syncRefV2Key(playerIdentity({ idNumber: '0001015009087' }), PEPPER)}`,
+      'smartclub:t1:player:v2.p1.499af34a38aae02d77359f3d96105a89af55ceb19fe12ccf0564e223d08a5812',
+    );
+    // A parsed, valid ring derives with its FIRST entry's kid and secret.
+    const parsed = parseSyncRefPepper(`p1:${S32},p2:${S32B}`).pepper!;
+    assert.equal(parsed.kid, 'p1');
+    assert.equal(
+      syncRefV2Key(KAT.identity, parsed),
+      syncRefV2Key(KAT.identity, { kid: 'p1', secret: S32 }),
+    );
+    assert.notEqual(
+      syncRefV2Key(KAT.identity, parsed),
+      syncRefV2Key(KAT.identity, { kid: 'p2', secret: S32B }),
+    );
   });
 
   test('the env pepper: unset warns once; malformed reports and acts as unset', () => {
@@ -342,6 +401,7 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
       pepper,
       config,
       log: (l) => logs.push(l),
+      canaryKeys: async () => new Set(),
     });
     return { players: bodies.flatMap((b) => b.players), summary, logs, deletedAcks };
   };
