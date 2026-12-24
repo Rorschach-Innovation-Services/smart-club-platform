@@ -378,8 +378,12 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
     features: Record<string, boolean>,
     pepper: SyncRefPepper | null,
     acks: Map<string, { naturalKey: string; syncRefV2Key: string; ackedAt: string }> = new Map(),
+    canaryClassifier: (
+      tenant: string,
+    ) => Promise<(naturalKey: string | undefined) => boolean> = async () => () => false,
   ) => {
     const deletedAcks: string[] = [];
+    const dropped: string[] = [];
     const config = {
       tenant: T,
       features: { medicoachSync: true, ...features },
@@ -399,7 +403,10 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
         deletePlayerSyncRefV2Ack: async (_t: string, nk: string) => {
           deletedAcks.push(nk);
         },
-        deletePendingPlayerSyncIfUnchanged: async () => true,
+        deletePendingPlayerSyncIfUnchanged: async (_t: string, nk: string) => {
+          dropped.push(nk);
+          return true;
+        },
       } as Record<string, unknown>,
       { get: (t, k) => t[k as string] ?? (async () => undefined) },
     );
@@ -424,10 +431,36 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
       pepper,
       config,
       log: (l) => logs.push(l),
-      canaryKeys: async () => new Set(),
+      canaryClassifier,
     });
-    return { players: bodies.flatMap((b) => b.players), summary, logs, deletedAcks };
+    return { players: bodies.flatMap((b) => b.players), summary, logs, deletedAcks, dropped };
   };
+
+  test('a canary (#40: per-tenant classifier) is never sent, under v2-only and v1-off too', async () => {
+    for (const features of [{}, { syncRefV2Only: true }, { syncRefV1Off: true }]) {
+      const asked: string[] = [];
+      const { players, summary, dropped } = await run(features, PEPPER, new Map(), async (t) => {
+        asked.push(t);
+        return (nk) => nk === KAT.v1NaturalKey;
+      });
+      assert.deepEqual(asked, [T], 'the classifier is asked for this tenant');
+      assert.equal(summary.counts.canary, 1);
+      assert.equal(dropped[0], KAT.v1NaturalKey, 'the canary row leaves the outbox first');
+      const sent = JSON.stringify(players);
+      assert.ok(!sent.includes(KAT.v1NaturalKey) && !sent.includes(KAT.refV2), 'no ref of it');
+      // The real tombstone still goes (under v1-off it has no v2 key, so it is held instead).
+      if (!('syncRefV1Off' in features)) assert.equal(players.length, 1);
+    }
+  });
+
+  test('an unreadable canary config sends nothing (fails closed)', async () => {
+    await assert.rejects(
+      run({ syncRefV1Off: true }, PEPPER, new Map(), async () => {
+        throw new Error('canary config unavailable');
+      }),
+      /canary config unavailable/,
+    );
+  });
 
   test('dual-write: the keyed tombstone sends refV2; the unkeyed one v1 only (counted)', async () => {
     const { players, summary, logs } = await run({}, PEPPER);

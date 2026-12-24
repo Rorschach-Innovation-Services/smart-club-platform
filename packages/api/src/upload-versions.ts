@@ -14,9 +14,17 @@
  *  - a prefix (a clearance's certificate folder) matches everything under it;
  *  - `local/` keys (the dev:local sink, no versions) and malformed prefixes are skipped.
  *
- * Never throws: erasure is re-runnable and a failed version purge must not abort it half-way.
- * A failure is logged and counted (`UploadVersionPurgeFailed`, alarmed in sst.config.ts) so it
- * is loud; the noncurrent lifecycle rule still removes what was missed within 30 days.
+ * Tenant erasure (repo.eraseTenantData) purges the same way under EVERY prefix of the tenant
+ * (`<tenant>/`, `staging/<tenant>/`, `scouting-pending/<tenant>/`, the amendment backups), and
+ * its final check counts what is left with {@link countObjectVersions}: the fence lifts only
+ * when no version or delete marker remains. Only the locked AWS Backup recovery points outlive
+ * an erasure, for their documented retention (ADR 0029).
+ *
+ * {@link purgeObjectVersions} never throws: person erasure is re-runnable and a failed version
+ * purge must not abort it half-way. A failure is logged and counted (`UploadVersionPurgeFailed`,
+ * alarmed in sst.config.ts) so it is loud, and returned in `failures`: tenant erasure turns any
+ * failure into an error (repo.purgeUploadVersions `strict`) before a row that names the object
+ * goes. The noncurrent lifecycle rule still removes what person erasure missed within 30 days.
  */
 import { DeleteObjectsCommand, ListObjectVersionsCommand, type S3Client } from '@aws-sdk/client-s3';
 import { emitMetric } from './metrics.js';
@@ -50,6 +58,39 @@ function targets(objectKeys: string[], prefixes: string[]): Target[] {
     out.set(`p:${prefix}`, { prefix, exact: false });
   }
   return [...out.values()];
+}
+
+/**
+ * How many NONCURRENT versions and delete markers are stored under each prefix in `bucket`
+ * (current versions are what ListObjectsV2 counts, so they are left out here). Throws on a
+ * listing failure or a refused prefix: tenant erasure's final check must not read a failure as
+ * "nothing left".
+ */
+export async function countObjectVersions(
+  s3: Pick<S3Client, 'send'>,
+  bucket: string,
+  prefix: string,
+): Promise<number> {
+  if (!PREFIX_RE.test(prefix) || prefix.includes('..') || prefix.startsWith('local/'))
+    throw new Error('refusing to count versions under a malformed prefix');
+  let count = 0;
+  let keyMarker: string | undefined;
+  let versionIdMarker: string | undefined;
+  do {
+    const page = await s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: bucket,
+        Prefix: prefix,
+        KeyMarker: keyMarker,
+        VersionIdMarker: versionIdMarker,
+      }),
+    );
+    count += (page.Versions ?? []).filter((v) => v.Key?.startsWith(prefix) && !v.IsLatest).length;
+    count += (page.DeleteMarkers ?? []).filter((m) => m.Key?.startsWith(prefix)).length;
+    keyMarker = page.IsTruncated ? page.NextKeyMarker : undefined;
+    versionIdMarker = page.IsTruncated ? page.NextVersionIdMarker : undefined;
+  } while (keyMarker);
+  return count;
 }
 
 /**

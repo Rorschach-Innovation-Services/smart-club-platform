@@ -201,7 +201,7 @@ export class TenantErasureIncompleteError extends Error {
     public left: repo.TenantErasureLeftovers,
   ) {
     super(
-      `erasure of "${tenant}" is not complete (${left.items} item(s), ${left.userMarkers} member(s), ${left.objects} object(s)${left.root ? ', config' : ''} still found): the fence stays up; re-run erase-tenant`,
+      `erasure of "${tenant}" is not complete (${left.items} item(s), ${left.userMarkers} member(s), ${left.objects} object(s), ${left.versions} old object version(s)${left.root ? ', config' : ''} still found): the fence stays up; re-run erase-tenant`,
     );
     this.name = 'TenantErasureIncompleteError';
   }
@@ -269,7 +269,14 @@ export async function runTenantErasure(
     // first pass (it sits under the tenant prefix with no row naming it) goes now.
     deleted += await repo.eraseTenantData(tenant, clubIds);
     left = await repo.tenantErasureLeftovers(tenant, clubIds);
-    if (!late.length && !left.items && !left.userMarkers && !left.objects && !left.root) {
+    if (
+      !late.length &&
+      !left.items &&
+      !left.userMarkers &&
+      !left.objects &&
+      !left.versions &&
+      !left.root
+    ) {
       await repo.clearTenantErasing(tenant);
       return { deleted, members };
     }

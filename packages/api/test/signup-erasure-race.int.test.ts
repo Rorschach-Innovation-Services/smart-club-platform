@@ -949,7 +949,7 @@ describe('a resumable erasure, and grants while it runs', () => {
 
   async function assertGone(T: string, file: string) {
     const left = await repo.tenantErasureLeftovers(T);
-    assert.deepEqual(left, { items: 0, userMarkers: 0, objects: 0, root: false });
+    assert.deepEqual(left, { items: 0, userMarkers: 0, objects: 0, versions: 0, root: false });
     assert.equal(existsSync(file), false, 'the ID document is gone');
     assert.deepEqual(await repo.listSignupPointers(subFor(`rep@${T}.test`)), []);
   }
@@ -1210,7 +1210,12 @@ describe('erasure under failures and late writes', () => {
   test('writes to a fenced tenant are refused with a public message; reads and removals go on', async () => {
     const T = 'fenced-writes';
     await makeTenant(T);
-    await repo.putClub(T, { id: 'fw-cc', name: 'FW CC' } as never);
+    // The token must also be the club's current link (#43 resolveRegLink).
+    await repo.putClub(T, {
+      id: 'fw-cc',
+      name: 'FW CC',
+      playerRegLink: { token: 'fw-reg-token', createdAt: new Date().toISOString() },
+    } as never);
     await repo.putToken('fw-reg-token', T, 'fw-cc', new Date().toISOString());
     await repo.markTenantErasing(T, new Date().toISOString());
     const headers = {
@@ -1302,6 +1307,7 @@ describe('erasure under failures and late writes', () => {
       items: 0,
       userMarkers: 0,
       objects: 0,
+      versions: 0,
       root: false,
     });
     assert.deepEqual(await repo.listPlayers(T, 'gone-cc'), []);
@@ -1365,5 +1371,53 @@ describe('upload URLs signed before the fence', () => {
   test('a slug that could name a shared top-level folder is never purged whole', async () => {
     await assert.rejects(repo.eraseTenantData('scouting-pending'), /not a tenant slug/);
     await assert.rejects(repo.eraseTenantData('_backups'), /not a tenant slug/);
+  });
+});
+
+describe('erasure and old object versions (ADR 0029 decision 5, versioned Uploads bucket)', () => {
+  test('every tenant prefix, staging included, is purged of old versions strictly, before any row goes', async () => {
+    const T = 'versions-purge';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'v-cc', name: 'V CC' } as never);
+    const calls: Array<{ prefixes: string[]; strict?: boolean; clubStored: boolean }> = [];
+    repo.setUploadVersionPurgeForTests(async (_keys, prefixes, opts) => {
+      calls.push({ prefixes, strict: opts.strict, clubStored: !!(await repo.getClub(T, 'v-cc')) });
+    });
+    try {
+      await repo.eraseTenantData(T);
+    } finally {
+      repo.setUploadVersionPurgeForTests(null);
+    }
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].strict, true);
+    assert.equal(calls[0].clubStored, true, 'the purge runs before the rows are deleted');
+    for (const p of [`${T}/`, `staging/${T}/`, `scouting-pending/${T}/`])
+      assert.ok(calls[0].prefixes.includes(p), `purged ${p}`);
+  });
+
+  test('a failed version purge stops the erasure with the rows (and the fence) in place', async () => {
+    const T = 'versions-fail';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'vf-cc', name: 'VF CC' } as never);
+    repo.setUploadVersionPurgeForTests(async () => {
+      throw new repo.UploadDeleteError(1, 'old versions');
+    });
+    try {
+      await assert.rejects(
+        erasure.runTenantErasure(T, async () => {}, { drain: noDrain, waitUntil: noDrain }),
+        repo.UploadDeleteError,
+      );
+    } finally {
+      repo.setUploadVersionPurgeForTests(null);
+    }
+    assert.ok(await repo.getClub(T, 'vf-cc'), 'the club row stays for the re-run');
+    assert.ok(await repo.tenantErasingAt(T), 'the fence stays up');
+    // The re-run finishes it.
+    await erasure.runTenantErasure(T, async () => {}, {
+      drain: noDrain,
+      pause: noDrain,
+      waitUntil: noDrain,
+    });
+    assert.equal(await repo.tenantErasingAt(T), null, 'fence lifted');
   });
 });

@@ -24,7 +24,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { readdir, rm } from 'node:fs/promises';
-import { purgeObjectVersions } from './upload-versions.js';
+import { countObjectVersions, purgeObjectVersions } from './upload-versions.js';
 import path from 'node:path';
 import {
   clubKey,
@@ -395,7 +395,11 @@ export class UploadDeleteError extends Error {
   }
 }
 
-type UploadVersionPurge = (objectKeys: string[], prefixes: string[]) => Promise<unknown>;
+type UploadVersionPurge = (
+  objectKeys: string[],
+  prefixes: string[],
+  opts: { strict?: boolean },
+) => Promise<unknown>;
 let uploadVersionPurgeOverride: UploadVersionPurge | null = null;
 
 /** Tests only: record the erasure's version purge instead of calling S3. Null restores it. */
@@ -406,18 +410,26 @@ export function setUploadVersionPurgeForTests(fn: UploadVersionPurge | null): vo
 /**
  * Delete every version and delete marker of these upload keys and prefixes (POPIA erasure on the
  * versioned bucket, upload-versions.ts). Skipped under dev:local (the disk sink has no
- * versions). Never throws.
+ * versions). Best-effort by default (person erasure: never throws, a failure is counted and
+ * alarmed). `strict` (tenant erasure) throws {@link UploadDeleteError} when any purge failed or
+ * there is no bucket, before a row that names the object is deleted, so a re-run retries it.
  */
 export async function purgeUploadVersions(
   objectKeys: string[],
   prefixes: string[] = [],
+  opts: { strict?: boolean } = {},
 ): Promise<void> {
   if (uploadVersionPurgeOverride) {
-    await uploadVersionPurgeOverride(objectKeys, prefixes);
+    await uploadVersionPurgeOverride(objectKeys, prefixes, opts);
     return;
   }
   if (process.env.STAGE === 'local' && process.env.LOCAL_UPLOADS_DIR) return;
-  const r = await purgeObjectVersions(s3, UPLOADS_BUCKET, objectKeys, prefixes);
+  const bucket = uploadsBucketName();
+  if (!bucket) {
+    if (opts.strict) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+    return;
+  }
+  const r = await purgeObjectVersions(s3, bucket, objectKeys, prefixes);
   console.log(
     JSON.stringify({
       msg: 'erase: upload versions purged',
@@ -426,6 +438,20 @@ export async function purgeUploadVersions(
       failures: r.failures,
     }),
   );
+  if (opts.strict && r.failures) throw new UploadDeleteError(r.failures, 'old versions');
+}
+
+/**
+ * How many noncurrent versions and delete markers remain under `prefix` (tenant erasure's final
+ * check, next to {@link countUploadPrefix}). 0 under dev:local (no versions on disk). Strict:
+ * a prefix that cannot be checked, or no bucket, throws or counts as data left, never as none.
+ */
+export async function countUploadPrefixVersions(prefix: string): Promise<number> {
+  if (!isUploadPrefix(prefix)) return 1;
+  if (process.env.STAGE === 'local' && process.env.LOCAL_UPLOADS_DIR) return 0;
+  const bucket = uploadsBucketName();
+  if (!bucket) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+  return countObjectVersions(s3, bucket, prefix);
 }
 
 /** The S3 prefix every artifact of one clearance lives under (its certificate PDFs). */
@@ -13248,8 +13274,9 @@ export async function eraseTenantData(
   for (const token of e.tokens) await deleteToken(token);
   // RESUMABLE ORDER. Something found only through another row goes before that row, so a run
   // that dies at any point leaves every remaining row and object findable by a re-run:
-  //   1. upload objects and prefixes (named by clubs, players, clearances, reviews), strictly:
-  //      a failure stops here, before any row that names an object is gone;
+  //   1. upload objects and prefixes (named by clubs, players, clearances, reviews), then every
+  //      old version and delete marker under them, strictly: a failure stops here, before any
+  //      row that names an object is gone;
   //   2. rows found only through other rows: CERT# items (via clearances) and per-login
   //      signup pointers (via the pending signup rows);
   //   3. every other child row (club partitions, tenant partitions);
@@ -13258,6 +13285,11 @@ export async function eraseTenantData(
   // The fence is NOT lifted here: tenant-erasure.ts lifts it once a re-listing finds nothing.
   await deleteUploadObjects(e.objectKeys, { strict: true });
   await deleteUploadPrefixes(e.prefixes, { strict: true });
+  // The bucket is versioned (ADR 0029), so those deletes only add delete markers. Erasure also
+  // removes every noncurrent version and delete marker under every tenant prefix now, rather
+  // than after the 30-day noncurrent rule (owner decision 5, extended from person erasure to the
+  // whole union). Strict, like the deletes: a failure stops here, before any row goes.
+  await purgeUploadVersions(e.objectKeys, e.prefixes, { strict: true });
   const tiers = erasureTiers(tenant, e.keys);
   for (const tier of tiers) await batchDelete(tier);
   clearPublicAddressCache();
@@ -13333,6 +13365,8 @@ export interface TenantErasureLeftovers {
   userMarkers: number;
   /** Upload objects still under the erased prefixes. */
   objects: number;
+  /** Noncurrent versions and delete markers still under the erased prefixes (versioned bucket). */
+  versions: number;
   /** CONFIG or the public address record still stored. */
   root: boolean;
 }
@@ -13355,14 +13389,17 @@ export async function tenantErasureLeftovers(
   const items = live.filter((k) => k.group !== MEMBER_STEP_GROUP).length;
   const userMarkers = live.length - items;
   let objects = 0;
-  for (const prefix of new Set(e.prefixes))
+  let versions = 0;
+  for (const prefix of new Set(e.prefixes)) {
     objects += await countUploadPrefix(prefix, { strict: true });
+    versions += await countUploadPrefixVersions(prefix);
+  }
   const rootRead = await Promise.all(
     [tenantConfigKey(tenant), tenantPublicAddressKey(tenant)].map((Key) =>
       ddb.send(new GetCommand({ TableName: TABLE, Key, ConsistentRead: true })),
     ),
   );
-  return { items, userMarkers, objects, root: rootRead.some((r) => !!r.Item) };
+  return { items, userMarkers, objects, versions, root: rootRead.some((r) => !!r.Item) };
 }
 
 /**

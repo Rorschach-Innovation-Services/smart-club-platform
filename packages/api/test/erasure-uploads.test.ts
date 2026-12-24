@@ -16,6 +16,7 @@ import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
   ListObjectsV2Command,
+  ListObjectVersionsCommand,
 } from '@aws-sdk/client-s3';
 
 delete process.env.DYNAMO_ENDPOINT;
@@ -156,10 +157,9 @@ describe('a strict erasure never reads "no bucket" or a refused key as nothing t
     }
   });
 
-  test('deletes name no object version: a versioned bucket keeps its old versions (ADR 0029)', async () => {
-    // On a versioned bucket (the #44 stack) these deletes add delete markers and the old
-    // versions stay for UPLOADS_NONCURRENT_DAYS by the owner's decision; erasure does not
-    // override it. Pinned here so a change to that decision is a deliberate one.
+  test('the plain deletes name no version: a delete marker is what they leave', async () => {
+    // Current-object deletes on the versioned bucket (the #44 stack) only add delete markers;
+    // removing the old versions is purgeUploadVersions' job (below).
     const sent = stubS3({ listed: ['t/a.pdf'] });
     await repo.deleteUploadObjects(['t/club/doc.pdf'], { strict: true });
     await repo.deleteUploadPrefixes(['t/scouting/'], { strict: true });
@@ -170,5 +170,89 @@ describe('a strict erasure never reads "no bucket" or a refused key as nothing t
         ?.Objects;
       for (const o of objects ?? []) assert.equal(o.VersionId, undefined);
     }
+  });
+});
+
+/** Answer ListObjectVersions with `versions` / `markers`; DeleteObjects reports `errors`. */
+function stubVersionedS3(opts: {
+  versions?: Array<{ Key: string; VersionId: string; IsLatest?: boolean }>;
+  markers?: Array<{ Key: string; VersionId: string }>;
+  errors?: string[];
+}) {
+  const deleted: Array<{ Key?: string; VersionId?: string }> = [];
+  mock.method(S3Client.prototype, 'send', async (cmd: unknown) => {
+    if (cmd instanceof ListObjectVersionsCommand) {
+      const prefix = cmd.input.Prefix ?? '';
+      return {
+        Versions: (opts.versions ?? []).filter((v) => v.Key.startsWith(prefix)),
+        DeleteMarkers: (opts.markers ?? []).filter((m) => m.Key.startsWith(prefix)),
+        IsTruncated: false,
+      };
+    }
+    if (cmd instanceof DeleteObjectsCommand) {
+      deleted.push(...(cmd.input.Delete?.Objects ?? []));
+      return { Errors: (opts.errors ?? []).map((Key) => ({ Key, Code: 'AccessDenied' })) };
+    }
+    throw new Error(`unexpected ${(cmd as object).constructor.name}`);
+  });
+  return deleted;
+}
+
+describe('tenant erasure removes old versions (ADR 0029 decision 5)', () => {
+  test('a strict purge deletes every version and delete marker under each tenant prefix', async () => {
+    const deleted = stubVersionedS3({
+      versions: [
+        { Key: 't/club/doc.pdf', VersionId: 'v2', IsLatest: false },
+        { Key: 't/club/doc.pdf', VersionId: 'v1', IsLatest: false },
+        { Key: 'staging/t/club/reg-1-id.pdf', VersionId: 's1', IsLatest: false },
+        { Key: 'other/x.pdf', VersionId: 'o1', IsLatest: false },
+      ],
+      markers: [{ Key: 't/club/doc.pdf', VersionId: 'm1' }],
+    });
+    await repo.purgeUploadVersions([], ['t/', 'staging/t/'], { strict: true });
+    assert.deepEqual(deleted.map((o) => `${o.Key}@${o.VersionId}`).sort(), [
+      'staging/t/club/reg-1-id.pdf@s1',
+      't/club/doc.pdf@m1',
+      't/club/doc.pdf@v1',
+      't/club/doc.pdf@v2',
+    ]);
+  });
+
+  test('a strict purge that fails throws (the rows that name the objects stay)', async () => {
+    stubVersionedS3({
+      versions: [{ Key: 't/club/doc.pdf', VersionId: 'v1' }],
+      errors: ['t/club/doc.pdf'],
+    });
+    await assert.rejects(
+      repo.purgeUploadVersions([], ['t/'], { strict: true }),
+      repo.UploadDeleteError,
+    );
+    // Person erasure stays best-effort: counted and alarmed, never thrown.
+    await repo.purgeUploadVersions([], ['t/']);
+  });
+
+  test('a strict purge with no bucket throws; best-effort skips', async () => {
+    await withoutBucket(async () => {
+      await assert.rejects(
+        repo.purgeUploadVersions([], ['t/'], { strict: true }),
+        repo.UploadDeleteError,
+      );
+      await repo.purgeUploadVersions([], ['t/']);
+    });
+  });
+
+  test('the final check counts noncurrent versions and delete markers, not current ones', async () => {
+    stubVersionedS3({
+      versions: [
+        { Key: 'staging/t/a.pdf', VersionId: 'cur', IsLatest: true },
+        { Key: 'staging/t/a.pdf', VersionId: 'old', IsLatest: false },
+      ],
+      markers: [{ Key: 'staging/t/b.pdf', VersionId: 'm' }],
+    });
+    assert.equal(await repo.countUploadPrefixVersions('staging/t/'), 2);
+    assert.equal(await repo.countUploadPrefixVersions('../escape/'), 1, 'refused = data left');
+    await withoutBucket(async () => {
+      await assert.rejects(repo.countUploadPrefixVersions('t/'), repo.UploadDeleteError);
+    });
   });
 });
