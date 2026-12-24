@@ -56,13 +56,16 @@ test('the logger allowlist matches the review', () => {
 });
 
 test('the routes this release adds log no token, natural key or name', () => {
-  const lines = [
+  const routes: Array<{ pattern: string; params: Record<string, string> }> = [
     { pattern: '/clubs/:id/players/:nk', params: { id: 'c1', nk: 'a'.repeat(10) } },
     { pattern: '/integrations/medicoach/players/:nk/send-v2-only', params: { nk: 'nk-1' } },
     { pattern: '/doc-request-link/:token/upload-url', params: { token: 'secret-token' } },
     { pattern: '/admin/club-signups/:clubId/approve', params: { clubId: 'new-cc' } },
     { pattern: '/umpires/:id', params: { id: 'u-jane-smith' } },
-  ].map((x) => requestLogLine({ method: 'POST', status: 200, requestId: 'r', ...x }));
+  ];
+  const lines = routes.map((x) =>
+    requestLogLine({ method: 'POST', status: 200, requestId: 'r', ...x }),
+  );
   const all = lines.join('\n');
   for (const secret of ['secret-token', 'nk-1', 'aaaaaaaaaa', 'jane-smith'])
     assert.ok(!all.includes(secret), `${secret} stays out of the log`);
