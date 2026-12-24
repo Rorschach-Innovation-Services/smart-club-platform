@@ -4,6 +4,7 @@
 # billing reasons, so nothing here is a merge gate and nothing depends on it. Everything it runs
 # also works by hand from the repo root:
 #   node scripts/check-xlsx-pin.mjs
+#   node scripts/verify-vendored.mjs
 #   npm audit --omit=dev --audit-level=critical
 #   npm --prefix packages/api audit --omit=dev --audit-level=critical
 #   docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.21.2 git /repo --redact --verbose
@@ -35,6 +36,8 @@ jobs:
           node-version: 22
       - name: xlsx is pinned to a checksummed tarball
         run: node scripts/check-xlsx-pin.mjs
+      - name: vendored tarballs match the lockfile
+        run: node scripts/verify-vendored.mjs
       - name: npm audit (SPA), report highs
         run: npm audit --omit=dev --audit-level=high || true
       - name: npm audit (SPA), fail on critical

@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 /**
- * SheetJS (`xlsx`) is not on the npm registry past 0.18.5; the SPA installs 0.20.3 from the
- * SheetJS CDN tarball. A URL dependency is only as safe as its lockfile entry, so this check
- * (run by .github/workflows/security-scan.yml, and by hand: `node scripts/check-xlsx-pin.mjs`)
- * fails unless:
- *  - package.json pins an exact, versioned https://cdn.sheetjs.com tarball (no "latest", no range);
- *  - package-lock.json resolves xlsx to that same URL and carries a sha512 integrity hash, which
- *    `npm ci` verifies against the downloaded bytes (a swapped tarball fails the install).
- * To upgrade: change the URL in package.json, `npm install`, review the new integrity, commit both.
+ * SheetJS (`xlsx`) is not on the npm registry past 0.18.5; the SPA installs 0.20.3 from a
+ * tarball vendored in the repo (`vendor/`, see vendor/README.md), downloaded once from the
+ * SheetJS CDN. This check (run by .github/workflows/security-scan.yml, and by hand:
+ * `node scripts/check-xlsx-pin.mjs`) fails unless:
+ *  - package.json pins an exact, versioned `file:vendor/xlsx-<x.y.z>.tgz` (no range, no URL);
+ *  - package-lock.json resolves xlsx to that same file and carries a sha512 integrity hash.
+ * npm does not verify a `file:` tarball against that hash, so `scripts/verify-vendored.mjs` (the
+ * root preinstall, also run by the workflow) hashes the bytes on disk against it.
+ * To upgrade: follow vendor/README.md.
  */
 import { readFileSync } from 'node:fs';
 import process from 'node:process';
@@ -22,8 +23,8 @@ const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
 
 const spec = pkg.dependencies?.xlsx;
 if (!spec) fail('xlsx is not a dependency of package.json (remove this check if that is intended)');
-const m = /^https:\/\/cdn\.sheetjs\.com\/xlsx-(\d+\.\d+\.\d+)\/xlsx-\1\.tgz$/.exec(spec);
-if (!m) fail(`package.json xlsx must be an exact https://cdn.sheetjs.com tarball, got "${spec}"`);
+const m = /^file:vendor\/xlsx-(\d+\.\d+\.\d+)\.tgz$/.exec(spec);
+if (!m) fail(`package.json xlsx must be an exact file:vendor/xlsx-<version>.tgz, got "${spec}"`);
 
 const entry = lock.packages?.['node_modules/xlsx'];
 if (!entry) fail('package-lock.json has no node_modules/xlsx entry (run npm install)');
