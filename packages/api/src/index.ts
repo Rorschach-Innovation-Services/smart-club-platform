@@ -10150,10 +10150,15 @@ function correctionHttpError(
     // Never the admin's doing, and every correction fails until the secret is fixed: page us.
     Sentry.captureException(err, {
       level: 'error',
-      tags: { feature: 'result-correction', medicoachStatus: String(err.status) },
+      tags: {
+        feature: 'result-correction',
+        medicoachStatus: String(err.status),
+        ...(err.syncKeyCode ? { medicoachCode: err.syncKeyCode } : {}),
+      },
     });
     throw new HttpError(502, "medicoach refused smart club's credentials — nothing was changed", {
       code: 'medicoach_auth_failed',
+      ...(err.syncKeyCode ? { technical: `HTTP ${err.status} ${err.syncKeyCode}` } : {}),
     });
   }
   if (err instanceof MedicoachCorrectionError)

@@ -46,6 +46,7 @@ import {
   CHECK_REFS_MAX,
   CheckRefsResponseSchema,
   IMPORT_CHECK_REFS_PATH,
+  medicoachHttpErrorMessage,
   signRequest,
 } from '../medicoach-sync-contract.js';
 import { fixtureSyncRef } from '../fixture-identity.js';
@@ -117,6 +118,7 @@ async function checkRefs(
         'content-type': 'application/json',
         ...signRequest({
           secret: deps.secret,
+          tenant,
           method: 'POST',
           pathAndQuery: IMPORT_CHECK_REFS_PATH,
           body,
@@ -129,7 +131,7 @@ async function checkRefs(
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
   if (res.status === 404) throw new Error('medicoach has no check-refs endpoint yet (HTTP 404)');
-  if (!res.ok) throw new Error(`medicoach answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();

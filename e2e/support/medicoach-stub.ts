@@ -4,8 +4,10 @@ import {
   LIVE_PATH,
   MATCHES_PATH,
   SUMMARY_CORRECTION_PATH_PREFIX,
-  verifySignature,
+  parseSyncKeyring,
+  verifySyncRequest,
   type FixtureChange,
+  type SyncKeyring,
   type SyncResult,
 } from '../../packages/api/src/medicoach-sync-contract';
 import type { InningsScorecardWire } from '../../packages/api/src/medicoach-sync-contract';
@@ -15,7 +17,9 @@ import { medicoachVerifiedPathAndQuery } from '../../packages/api/test/medicoach
  * TEST-ONLY stub of medicoach's sync API for the results-posts e2e suite. It serves the
  * contract endpoints the API's puller and scorecard fetch call, and refuses (401) any request
  * whose HMAC signature (X-Sync-Timestamp / X-Sync-Signature, medicoach-sync-contract.ts) does
- * not verify against the shared secret:
+ * not verify: legacy v1 against the shared secret, or sync auth v2 (contract §10, an
+ * `X-Sync-Key-Id`) against the key of that id, which must be bound to the request's tenant
+ * (`opts.keyring`, default: the `MEDICOACH_SYNC_KEYS` the API is started with):
  *
  *   GET /integrations/smartclub/changes?tenant=&since=&limit=   an incremental, paged feed
  *   GET /integrations/smartclub/matches/:id/scorecard?…         one match's scorecard (or 404)
@@ -87,7 +91,10 @@ export function startMedicoachStub(opts: {
   port: number;
   secret: string;
   host?: string;
+  /** v2 keys by tenant; default parsed from MEDICOACH_SYNC_KEYS (empty ⇒ v1 only). */
+  keyring?: SyncKeyring;
 }): Promise<MedicoachStub> {
+  const keyring = opts.keyring ?? parseSyncKeyring(process.env.MEDICOACH_SYNC_KEYS).keyring;
   let seq = Date.now();
   let feed = new Map<string, Published>(); // by ref: the latest publish wins
   let cards = new Map<string, StubScorecard>();
@@ -162,18 +169,36 @@ export function startMedicoachStub(opts: {
     const url = new URL(pathAndQuery, 'http://stub.local');
     // Verify like DEPLOYED medicoach: API Gateway hands the Lambda a decoded rawPath, so its
     // signedPathAndQuery(c.req.path, …) signs the percent-decoded path plus the raw query.
-    const check = verifySignature({
+    // The tenant a v2 key must be bound to: the query's, else the JSON body's.
+    let tenant = url.searchParams.get('tenant') ?? undefined;
+    if (tenant === undefined && raw)
+      try {
+        const t = (JSON.parse(raw) as { tenant?: unknown }).tenant;
+        if (typeof t === 'string') tenant = t;
+      } catch {
+        /* not JSON: no tenant */
+      }
+    const check = verifySyncRequest({
       secret: opts.secret,
+      keyring,
+      tenant,
       method: req.method ?? 'GET',
       pathAndQuery: medicoachVerifiedPathAndQuery(pathAndQuery),
       body: raw,
       timestampHeader: req.headers['x-sync-timestamp'] as string | undefined,
       signatureHeader: req.headers['x-sync-signature'] as string | undefined,
+      keyIdHeader: req.headers['x-sync-key-id'] as string | undefined,
+      nonceHeader: req.headers['x-sync-nonce'] as string | undefined,
     });
     const answer = (status: number, body: unknown) => {
       log.push({ method: req.method ?? 'GET', path: url.pathname, verified: check.ok, status });
       json(res, status, body);
     };
+    if (!check.ok && check.reason === 'tenant-forbidden')
+      return answer(403, {
+        error: 'sync key not bound to this tenant',
+        code: 'SYNC_KEY_TENANT_FORBIDDEN',
+      });
     if (!check.ok) return answer(401, { error: `bad signature (${check.reason})` });
 
     if (req.method === 'GET' && url.pathname === CHANGES_PATH) {

@@ -71,6 +71,8 @@ const pushes: Array<{ verified: boolean; players: Entry[] }> = [];
 type Answer = { status: string; [k: string]: unknown };
 let answer: (e: Entry) => Answer = () => ({ status: 'created' });
 let httpFail: number | null = null;
+/** Answers a whole player push with this status + JSON body instead (§10 key refusals). */
+let refuse: ((players: Entry[]) => { status: number; body: unknown } | null) | null = null;
 /** Runs while a push is "in flight" (before the stub answers). */
 let duringPush: (() => Promise<void>) | null = null;
 
@@ -100,6 +102,11 @@ function startStub(): Promise<void> {
         pushes.push({ verified: check.ok, players: body.players! });
         if (duringPush) await duringPush();
         if (httpFail) return void res.writeHead(httpFail).end('{"error":"down"}');
+        const refusal = refuse?.(body.players!);
+        if (refusal)
+          return void res
+            .writeHead(refusal.status, { 'content-type': 'application/json' })
+            .end(JSON.stringify(refusal.body));
         const results = body.players!.map((e) => ({ ref: e.ref, ...answer(e) }));
         return void res
           .writeHead(200, { 'content-type': 'application/json' })
@@ -231,6 +238,7 @@ beforeEach(() => {
   pushes.length = 0;
   answer = () => ({ status: 'created' });
   httpFail = null;
+  refuse = null;
   duringPush = null;
 });
 
@@ -890,6 +898,106 @@ describe('erasure', () => {
     assert.equal((await repo.listPendingPlayerSync(t2)).length, 1);
     await withLocalUploads(() => repo.eraseTenantData(t2));
     assert.equal((await repo.listPendingPlayerSync(t2)).length, 0);
+  });
+});
+
+describe('sync key refusals (contract §10)', () => {
+  const scopeRefusal = { status: 403, body: { error: 'no', code: 'SYNC_KEY_SCOPE_FORBIDDEN' } };
+  const prevBatch = process.env.MEDICOACH_SYNC_BATCH_SIZE;
+  const withBatchSize = async (n: number, run: () => Promise<void>) => {
+    process.env.MEDICOACH_SYNC_BATCH_SIZE = String(n);
+    try {
+      await run();
+    } finally {
+      if (prevBatch === undefined) delete process.env.MEDICOACH_SYNC_BATCH_SIZE;
+      else process.env.MEDICOACH_SYNC_BATCH_SIZE = prevBatch;
+    }
+  };
+
+  test('one operation per batch: a key without erase refuses the erase, never the upserts', async () => {
+    const erased = mkPlayer();
+    await repo.createPlayer(T, erased);
+    await repo.erasePlayerData(T, erased.naturalKey, { by: 'admin@test' });
+    const gone = mkPlayer({ status: 'inactive' });
+    await repo.createPlayer(T, gone);
+    const fresh = [mkPlayer(), mkPlayer()];
+    for (const p of fresh) await repo.createPlayer(T, p);
+    // Medicoach's documented example key: push + remove + read-live, no erase.
+    refuse = (entries) => (entries.some((e) => e.op === 'erase') ? scopeRefusal : null);
+    answer = (e) => ({ status: e.op === 'remove' ? 'removed' : 'created' });
+
+    const sum = await flush();
+    // Every request carries one operation, the erase first.
+    assert.deepEqual(
+      pushes.map((p) => [...new Set(p.players.map((e) => e.op))]),
+      [['erase'], ['remove'], ['upsert']],
+    );
+    assert.equal(sum.counts.created, 2);
+    assert.equal(sum.counts.removed, 1);
+    for (const p of [...fresh, gone]) assert.equal(await rowOf(p.naturalKey), null);
+    const owed = await rowOf(erased.naturalKey);
+    assert.equal(owed?.op, 'erase');
+    assert.equal(owed?.lastError, 'medicoach answered HTTP 403 SYNC_KEY_SCOPE_FORBIDDEN');
+    await clearPlayerSync();
+  });
+
+  test('a scope refusal stops that operation only: later erase batches are not sent', async () => {
+    await withBatchSize(1, async () => {
+      const erasing = [mkPlayer(), mkPlayer(), mkPlayer()];
+      for (const p of erasing) {
+        await repo.createPlayer(T, p);
+        await repo.erasePlayerData(T, p.naturalKey, { by: 'admin@test' });
+      }
+      const fresh = [mkPlayer(), mkPlayer()];
+      for (const p of fresh) await repo.createPlayer(T, p);
+      refuse = (entries) => (entries.some((e) => e.op === 'erase') ? scopeRefusal : null);
+
+      const sum = await flush();
+      const ops = pushes.map((p) => p.players.map((e) => e.op).join());
+      assert.deepEqual(ops, ['erase', 'upsert', 'upsert']);
+      assert.equal(sum.counts.sent, 3);
+      assert.equal(sum.counts.created, 2);
+      // Every erase stays owed, with the reason, the unsent ones included.
+      for (const p of erasing) {
+        const row = await rowOf(p.naturalKey);
+        assert.equal(row?.op, 'erase');
+        assert.equal(row?.lastError, 'medicoach answered HTTP 403 SYNC_KEY_SCOPE_FORBIDDEN');
+      }
+    });
+    await clearPlayerSync();
+  });
+
+  for (const [label, refusal, expected] of [
+    [
+      'a tenant refusal',
+      { status: 403, body: { error: { code: 'SYNC_KEY_TENANT_FORBIDDEN' } } },
+      'medicoach answered HTTP 403 SYNC_KEY_TENANT_FORBIDDEN',
+    ],
+    ['a 401 (signature or key)', { status: 401, body: {} }, 'medicoach answered HTTP 401'],
+  ] as const) {
+    test(`${label} stops the whole flush after one request`, async () => {
+      await withBatchSize(1, async () => {
+        const people = [mkPlayer(), mkPlayer(), mkPlayer({ status: 'inactive' })];
+        for (const p of people) await repo.createPlayer(T, p);
+        refuse = () => refusal;
+        const sum = await flush();
+        assert.equal(pushes.length, 1);
+        assert.equal(sum.counts.sent, 1);
+        assert.equal(sum.counts.unreached, 3);
+        for (const p of people) assert.equal((await rowOf(p.naturalKey))?.lastError, expected);
+      });
+      await clearPlayerSync();
+    });
+  }
+
+  test('any other failure (a 503) still tries the next batch', async () => {
+    await withBatchSize(1, async () => {
+      for (let i = 0; i < 2; i++) await repo.createPlayer(T, mkPlayer());
+      httpFail = 503;
+      await flush();
+      assert.equal(pushes.length, 2);
+    });
+    await clearPlayerSync();
   });
 });
 
