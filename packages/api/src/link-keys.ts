@@ -28,12 +28,12 @@
  * candidate ids) are NOT link tokens and stay on that secret.
  */
 import { createHmac, timingSafeEqual } from 'node:crypto';
-import { fromSstResource } from './env.js';
+import { linkedSecret } from './env.js';
 import { emitMetric } from './metrics.js';
 
 export type LinkKind = 'capreport' | 'squad' | 'docreq';
 
-/** Where each kind's keyring comes from: the Lambda env var, else the linked SST secret. */
+/** Where each kind's keyring comes from: the linked SST secret (the env var overrides it in tests and locally). */
 export const LINK_KEY_SOURCES: Record<LinkKind, { env: string; secret: string }> = {
   capreport: { env: 'CAPTAINS_REPORT_LINK_KEYS', secret: 'CaptainsReportLinkKeys' },
   squad: { env: 'SQUAD_LINK_KEYS', secret: 'SquadLinkKeys' },
@@ -107,7 +107,7 @@ const cache = new Map<LinkKind, { raw: string; ring: LinkKeyring }>();
 /** This kind's keyring from the environment (parsed once per distinct value). */
 export function linkKeyring(kind: LinkKind, env: NodeJS.ProcessEnv = process.env): LinkKeyring {
   const src = LINK_KEY_SOURCES[kind];
-  const raw = env[src.env] ?? fromSstResource(src.secret, 'value', env) ?? '';
+  const raw = linkedSecret(src.env, src.secret, env);
   const hit = cache.get(kind);
   if (hit && hit.raw === raw) return hit.ring;
   const ring = parseLinkKeys(raw, kind);

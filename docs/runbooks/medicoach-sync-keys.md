@@ -96,14 +96,32 @@ are sent again once the key is fixed. A 403 is never hot-retried.
 
 ## Exposure of the keys on Smart Club's side
 
-`MedicoachSyncKeys` is linked to the API Lambda and the sync cron. **It also reaches both as the
-plain environment variable `MEDICOACH_SYNC_KEYS`** (`sst.config.ts`), like `MedicoachSyncSecret`.
-So anyone with `lambda:GetFunctionConfiguration` on either function reads every tenant's key.
-Per-tenant keys therefore contain a leak of ONE key, not a read of the function configuration
-here. Medicoach reads its keyring through the SST link only.
+`MedicoachSyncKeys` is linked to the API Lambda and the sync cron, and it reaches them through
+the link only. It is no longer copied into the plain environment. The same applies to
+`SyncRefPepper` and the three link keyrings (`CaptainsReportLinkKeys`, `SquadLinkKeys`,
+`DocRequestLinkKeys`). SST writes linked values into an encrypted file in the function bundle
+(`resource.enc`). The decryption key is in the env as `SST_KEY`. The runtime decrypts that file
+itself (`packages/api/src/env.ts`, `linkedResources` / `linkedSecret`) and does not use the
+`sst` SDK's `Resource`.
 
-Keep `lambda:GetFunctionConfiguration` on these two functions limited to deployers. Dropping the
-env var and reading through the link alone is a follow-up, not part of §10. The runtime reads
-linked values from `SST_RESOURCE_*` variables (`env.ts`, `fromSstResource`) and does not use the
-`sst` SDK's `Resource`. Confirm on a dev stage how SST delivers the linked value to the function
-before relying on the link to keep it out of the function configuration.
+What this changes for exposure:
+
+- `lambda:GetFunctionConfiguration` alone no longer shows any tenant's key: the env holds only
+  `SST_KEY`.
+- Reading the keys now needs both the configuration (for `SST_KEY`) and the code bundle
+  (`lambda:GetFunction`, for the file). Keep both on these two functions limited to deployers.
+- `MedicoachSyncSecret` is a fixed-size single value and is still in the plain env.
+
+Per-tenant keys still limit a leak to ONE key. Medicoach reads its keyring through the SST link
+only.
+
+When a set is missing, the runtime fails loudly in both cases:
+
+- The function cannot decrypt the link file: it logs `sst-link-file-unreadable` and throws.
+- The secret is not linked to that function: it logs `sst-secret-not-linked` once per cold
+  start and treats the secret as unset.
+
+Locally and in tests, the `MEDICOACH_SYNC_KEYS`-style env var still wins. Under `sst shell`,
+the `SST_RESOURCE_*` copy wins. `src/lambdaEnv.test.ts` fails the build if one of these sets is
+copied back into a function's env, or if an env block's estimated size passes 3.5 KB (the
+Lambda limit is 4 KB).
