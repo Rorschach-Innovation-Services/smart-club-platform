@@ -1,6 +1,8 @@
 /**
  * POPIA erasure vs the public signup links (docs/guides/popia-compliance.md): a club or
  * official signup that races a tenant erasure must not leave the person's details behind.
+ * A club signup files a pending row (docs/api/signup.md), so that row and its login pointer
+ * are what must not survive.
  * Real Hono app on an in-process dynalite. The interleavings are made with a pass-through
  * HTTP proxy in front of dynalite that can run a step just before a chosen request reaches
  * the table, or fail a chosen read, so production code carries no test hooks. Run with
@@ -233,6 +235,14 @@ after(async () => {
   await new Promise<void>((resolve) => ddbServer.close(() => resolve()));
 });
 
+/** Nothing of a club signup is left: no pending row, no login pointer, no club, no USER#. */
+async function assertNoSignupLeft(T: string, email: string) {
+  const sub = subFor(email);
+  assert.equal(await repo.getPendingSignup(T, 'late-cc'), null, 'no pending row survives');
+  assert.deepEqual(await repo.listSignupPointers(sub), [], 'no login pointer survives');
+  assert.equal(await repo.getClub(T, 'late-cc'), null, 'no club survives');
+}
+
 describe('erase-tenant run revokes the signup links first', () => {
   test('a club signup made while members are being erased is refused and leaves nothing', async () => {
     const T = 'erase-run';
@@ -258,9 +268,85 @@ describe('erase-tenant run revokes the signup links first', () => {
     assert.ok(late, 'the signup was attempted');
     assert.equal((late as Response).status, 404, 'the link is already dead');
     assert.equal(await repo.getUser(subFor('lee@late.test')), null, 'no USER# record survives');
-    assert.equal(await repo.getClub(T, 'late-cc'), null, 'no club survives');
+    await assertNoSignupLeft(T, 'lee@late.test');
     assert.deepEqual(await repo.listTenantUsers(T), []);
     assert.equal(await repo.getToken(token), null);
+  });
+
+  test('a pending signup is erased with the union, and its login with it', async () => {
+    const T = 'erase-pending';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token)).status, 202);
+    assert.equal((await repo.listSignupPointers(subFor('lee@late.test'))).length, 1);
+    const deletedLogins: string[] = [];
+    await erasure.runTenantErasure(
+      T,
+      async (m) => {
+        deletedLogins.push(m.email);
+      },
+      { loginProven: async () => false },
+    );
+    assert.deepEqual(deletedLogins, ['lee@late.test'], 'the pending rep login is removed');
+    await assertNoSignupLeft(T, 'lee@late.test');
+  });
+
+  test('erasure keeps a pending rep login that was proved, or that the signup did not create', async () => {
+    const T = 'erase-pending-keep';
+    await makeTenant(T);
+    const plant = (email: string, clubId: string, createdBySignup?: boolean) =>
+      repo.createPendingSignup({
+        tenant: T,
+        clubId,
+        status: 'pending',
+        sub: subFor(email),
+        clubName: clubId,
+        district: 'North',
+        repName: 'Rep',
+        repEmail: email,
+        submittedAt: new Date().toISOString(),
+        ...(createdBySignup === undefined ? {} : { createdBySignup }),
+      });
+    await plant('proved@keep.test', 'proved-cc', true);
+    await plant('notmine@keep.test', 'notmine-cc', false);
+    await plant('legacy@keep.test', 'legacy-cc');
+    await plant('gone@keep.test', 'gone-cc', true);
+    const asked: string[] = [];
+    const deletedLogins: string[] = [];
+    await erasure.runTenantErasure(
+      T,
+      async (m) => {
+        deletedLogins.push(m.email);
+      },
+      {
+        loginProven: async (email) => {
+          asked.push(email);
+          return email === 'proved@keep.test';
+        },
+      },
+    );
+    assert.deepEqual(deletedLogins, ['gone@keep.test'], 'only the unproven created login goes');
+    assert.deepEqual(asked.sort(), ['gone@keep.test', 'proved@keep.test']);
+    for (const email of [
+      'proved@keep.test',
+      'notmine@keep.test',
+      'legacy@keep.test',
+      'gone@keep.test',
+    ])
+      await assertNoSignupLeft(T, email);
+  });
+
+  test('without a proof check, erasure deletes no pending rep login', async () => {
+    const T = 'erase-pending-nocheck';
+    await makeTenant(T);
+    const token = await mintClubLink(T);
+    assert.equal((await clubSignup(token)).status, 202);
+    const deletedLogins: string[] = [];
+    await erasure.runTenantErasure(T, async (m) => {
+      deletedLogins.push(m.email);
+    });
+    assert.deepEqual(deletedLogins, [], 'fails safe: a login is kept when nobody can check it');
+    await assertNoSignupLeft(T, 'lee@late.test');
   });
 
   test('revokeSignupLinks is idempotent and leaves the config in place', async () => {
@@ -278,13 +364,13 @@ describe('erase-tenant run revokes the signup links first', () => {
 });
 
 describe('a signup that resolved its link before the erasure revoked it', () => {
-  test('club signup: 410, and its club, USER# record and marker are undone', async () => {
+  test('club signup: 410, and its pending row and login pointer are undone', async () => {
     const T = 'race-club';
     await makeTenant(T);
     const token = await mintClubLink(T);
-    // The whole erasure runs between this request's link check and its club write.
+    // The whole erasure runs between this request's link check and its pending-row write.
     armed = {
-      pkPrefix: `TENANT#${T}#CLUB#`,
+      pkPrefix: `TENANT#${T}#SIGNUP`,
       step: async () => {
         await erasure.runTenantErasure(T, async () => {});
       },
@@ -293,12 +379,12 @@ describe('a signup that resolved its link before the erasure revoked it', () => 
     assert.equal(armed, null, 'the interleaving ran');
     assert.equal(res.status, 410, await res.clone().text());
     assert.match(((await res.json()) as { error: string }).error, /no longer valid/);
-    assert.equal(await repo.getClub(T, 'late-cc'), null);
+    await assertNoSignupLeft(T, 'lee@late.test');
     assert.equal(await repo.getUser(subFor('lee@late.test')), null);
     assert.deepEqual(await repo.listTenantUsers(T), []);
   });
 
-  test("club signup by someone in another union: only this request's membership is undone", async () => {
+  test('club signup by someone with an account: 410, and their record is not touched', async () => {
     const T = 'race-existing';
     await makeTenant(T);
     const token = await mintClubLink(T);
@@ -307,84 +393,22 @@ describe('a signup that resolved its link before the erasure revoked it', () => 
     await repo.putUser({
       sub,
       email,
-      memberships: [{ tenantId: 'other-union', role: 'rep', clubIds: ['their-club'] }],
-      onboardingSeen: {},
-    } as never);
-    armed = {
-      pkPrefix: `TENANT#${T}#CLUB#`,
-      step: () => repo.revokeSignupLinks(T),
-    };
-    const res = await clubSignup(token, { repEmail: email });
-    assert.equal(res.status, 410, await res.clone().text());
-    assert.equal(await repo.getClub(T, 'late-cc'), null);
-    const user = await repo.getUser(sub);
-    assert.ok(user, 'their account stays');
-    assert.deepEqual(
-      user!.memberships.map((m) => [m.tenantId, m.clubIds]),
-      [['other-union', ['their-club']]],
-    );
-    assert.deepEqual(await repo.listTenantUsers(T), []);
-    assert.equal((await repo.listTenantUsers('other-union')).length, 1);
-  });
-
-  test('club signup by a rep of another club in the same union: they keep that club', async () => {
-    const T = 'race-added';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    const email = 'rep@added.test';
-    const sub = subFor(email);
-    await repo.putUser({
-      sub,
-      email,
       memberships: [
+        { tenantId: 'other-union', role: 'rep', clubIds: ['their-club'] },
         { tenantId: T, role: 'rep', clubIds: ['home-club'] },
-        { tenantId: 'elsewhere', role: 'rep', clubIds: ['far-club'] },
       ],
-      onboardingSeen: {},
-    } as never);
-    armed = {
-      pkPrefix: `TENANT#${T}#CLUB#`,
-      step: () => repo.revokeSignupLinks(T),
-    };
-    const res = await clubSignup(token, { repEmail: email });
-    assert.equal(armed, null, 'the interleaving ran');
-    assert.equal(res.status, 410, await res.clone().text());
-    assert.equal(await repo.getClub(T, 'late-cc'), null);
-    const user = await repo.getUser(sub);
-    assert.ok(user, 'their account stays');
-    assert.deepEqual(
-      user!.memberships.map((m) => [m.tenantId, m.role, m.clubIds]).sort(),
-      [
-        ['elsewhere', 'rep', ['far-club']],
-        [T, 'rep', ['home-club']],
-      ].sort(),
-      'only late-cc is taken off their membership in this union',
-    );
-    assert.equal((await repo.listTenantUsers(T)).length, 1);
-  });
-
-  test('club signup by an admin of the union: their record is not touched', async () => {
-    const T = 'race-admin';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    const email = 'chief@admin.test';
-    const sub = subFor(email);
-    await repo.putUser({
-      sub,
-      email,
-      memberships: [{ tenantId: T, role: 'admin', clubIds: [] }],
       onboardingSeen: {},
     } as never);
     const before = await repo.getUser(sub);
     armed = {
-      pkPrefix: `TENANT#${T}#CLUB#`,
+      pkPrefix: `TENANT#${T}#SIGNUP`,
       step: () => repo.revokeSignupLinks(T),
     };
     const res = await clubSignup(token, { repEmail: email });
     assert.equal(armed, null, 'the interleaving ran');
     assert.equal(res.status, 410, await res.clone().text());
-    assert.equal(await repo.getClub(T, 'late-cc'), null);
-    assert.deepEqual(await repo.getUser(sub), before);
+    await assertNoSignupLeft(T, email);
+    assert.deepEqual(await repo.getUser(sub), before, 'a signup never writes the USER# record');
   });
 
   test('official signup: 410, and the pending record it filed is removed', async () => {
@@ -405,120 +429,32 @@ describe('a signup that resolved its link before the erasure revoked it', () => 
     const T = 'no-race';
     await makeTenant(T);
     const res = await clubSignup(await mintClubLink(T), { repEmail: 'calm@club.test' });
-    assert.equal(res.status, 201, await res.clone().text());
-    assert.ok(await repo.getClub(T, 'late-cc'));
-    assert.ok(await repo.getUser(subFor('calm@club.test')));
+    assert.equal(res.status, 202, await res.clone().text());
+    assert.equal((await repo.getPendingSignup(T, 'late-cc'))?.status, 'pending');
+    assert.equal(await repo.getClub(T, 'late-cc'), null, 'the club waits for approval');
     const ump = await umpireSignup(await mintUmpireLink(T));
     assert.equal(ump.status, 200, await ump.clone().text());
     assert.equal((await repo.listUmpires(T)).length, 1);
   });
 });
 
-describe('a replayed club signup that races the erasure', () => {
-  test('the chair resubmits while the union is erased: 410, and no account is left behind', async () => {
-    const T = 'race-replay';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    const first = await clubSignup(token, { repEmail: 'chair@replay.test' });
-    assert.equal(first.status, 201, await first.clone().text());
-    const sub = subFor('chair@replay.test');
-    // The resubmit has matched the existing club (the replay path); the whole erasure
-    // (links, club, the chair's USER# record) runs just before it reads the chair's record.
-    armed = {
-      pkPrefix: `USER#${sub}`,
-      op: 'GetItem',
-      step: async () => {
-        await erasure.runTenantErasure(T, async () => {});
-      },
-    };
-    const res = await clubSignup(token, { repEmail: 'chair@replay.test' });
-    assert.equal(armed, null, 'the interleaving ran');
-    assert.equal(res.status, 410, await res.clone().text());
-    assert.match(((await res.json()) as { error: string }).error, /no longer valid/);
-    assert.equal(await repo.getUser(sub), null, 'the replay does not recreate the account');
-    assert.deepEqual(await repo.listTenantUsers(T), []);
-    assert.equal(await repo.getClub(T, 'late-cc'), null);
-  });
-
-  test('a replay with a live link still answers 200 with the existing club', async () => {
+describe('a replayed club signup', () => {
+  test('a replay with a live link answers 200 and writes nothing', async () => {
     const T = 'replay-calm';
     await makeTenant(T);
     const token = await mintClubLink(T);
-    assert.equal((await clubSignup(token, { repEmail: 'calm@replay.test' })).status, 201);
+    assert.equal((await clubSignup(token, { repEmail: 'calm@replay.test' })).status, 202);
+    const before = await repo.getPendingSignup(T, 'late-cc');
     const res = await clubSignup(token, { repEmail: 'calm@replay.test' });
     assert.equal(res.status, 200, await res.clone().text());
-    assert.deepEqual(await res.json(), { clubId: 'late-cc', replayed: true });
-    assert.ok(await repo.getUser(subFor('calm@replay.test')));
-  });
-
-  test('a replay that changed nothing, its link revoked meanwhile: 410, the record intact', async () => {
-    const T = 'replay-revoked-unchanged';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    assert.equal((await clubSignup(token, { repEmail: 'same@replay.test' })).status, 201);
-    const sub = subFor('same@replay.test');
-    const before = await repo.getUser(sub);
-    assert.ok(before?.memberships.some((m) => m.tenantId === T && m.clubIds.includes('late-cc')));
-    // An admin rotates the link just as the replay reads the chair's record (club on it already).
-    armed = { pkPrefix: `USER#${sub}`, op: 'GetItem', step: () => repo.revokeSignupLinks(T) };
-    const res = await clubSignup(token, { repEmail: 'same@replay.test' });
-    assert.equal(armed, null, 'the interleaving ran');
-    assert.equal(res.status, 410, await res.clone().text());
-    assert.deepEqual(await repo.getUser(sub), before);
-    assert.ok(await repo.getClub(T, 'late-cc'), 'the replay leaves the club alone');
-  });
-
-  test('a replay that appended the club, its link revoked meanwhile: only that club comes off', async () => {
-    const T = 'replay-revoked-added';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    assert.equal((await clubSignup(token, { repEmail: 'two@replay.test' })).status, 201);
-    const sub = subFor('two@replay.test');
-    // The chair's membership has since lost this club and holds another one of the union's.
-    const profile = (await repo.getUser(sub))!;
-    const memberships = profile.memberships.map((m) =>
-      m.tenantId === T ? { ...m, clubIds: ['other-cc'] } : m,
-    );
-    await repo.putUser({ ...profile, memberships });
-    armed = { pkPrefix: `USER#${sub}`, op: 'GetItem', step: () => repo.revokeSignupLinks(T) };
-    const res = await clubSignup(token, { repEmail: 'two@replay.test' });
-    assert.equal(armed, null, 'the interleaving ran');
-    assert.equal(res.status, 410, await res.clone().text());
-    const after = await repo.getUser(sub);
-    assert.ok(after, 'the record stays');
-    assert.deepEqual(after.memberships, memberships);
-  });
-
-  test('a replay whose re-check read fails: 500, the membership kept, no audit row', async () => {
-    const T = 'replay-recheck-fails';
-    await makeTenant(T);
-    const token = await mintClubLink(T);
-    assert.equal((await clubSignup(token, { repEmail: 'flaky@replay.test' })).status, 201);
-    const sub = subFor('flaky@replay.test');
-    // The membership has lost the club, so the replay writes it back before the re-check.
-    const profile = (await repo.getUser(sub))!;
-    await repo.putUser({
-      ...profile,
-      memberships: profile.memberships.filter((m) => m.tenantId !== T),
-    });
-    const trail = await auditHistory(T, 'club', 'late-cc');
-    assert.equal(trail.length, 1, 'precondition: the first signup is in the trail');
-    // The first TOKEN# read is the link check up front; fail the re-check after the writes.
-    failGet = { pkPrefix: `TOKEN#${token}`, skip: 1 };
-    const res = await clubSignup(token, { repEmail: 'flaky@replay.test' });
-    assert.equal(failGet, null, 'the re-check read was failed');
-    assert.equal(res.status, 500, await res.clone().text());
-    const after = await repo.getUser(sub);
-    assert.ok(
-      after?.memberships.some((m) => m.tenantId === T && m.clubIds.includes('late-cc')),
-      'the membership the replay wrote is kept',
-    );
-    assert.deepEqual(await auditHistory(T, 'club', 'late-cc'), trail);
+    assert.deepEqual(await res.json(), { clubId: 'late-cc', replayed: true, status: 'pending' });
+    assert.deepEqual(await repo.getPendingSignup(T, 'late-cc'), before);
+    assert.equal(await repo.getUser(subFor('calm@replay.test')), null);
   });
 });
 
 describe('the link re-check read fails after the signup wrote its record', () => {
-  test('club signup: 500, and the club it wrote is still in the audit trail', async () => {
+  test('club signup: 500, and the signup it filed is still in the audit trail', async () => {
     const T = 'recheck-club';
     await makeTenant(T);
     const token = await mintClubLink(T);
@@ -527,7 +463,7 @@ describe('the link re-check read fails after the signup wrote its record', () =>
     const res = await clubSignup(token, { repEmail: 'flaky@recheck.test' });
     assert.equal(failGet, null, 'the re-check read was failed');
     assert.equal(res.status, 500, await res.clone().text());
-    assert.ok(await repo.getClub(T, 'late-cc'), 'the club was written');
+    assert.equal((await repo.getPendingSignup(T, 'late-cc'))?.status, 'pending', 'it was filed');
     const entries = await auditHistory(T, 'club', 'late-cc');
     assert.deepEqual(
       entries.map((e) => [e.action, e.outcome]),

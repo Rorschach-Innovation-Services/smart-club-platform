@@ -16,7 +16,7 @@ vi.mock('./api', async (importActual) => {
     getRegistration: vi.fn(),
     submitRegistration: vi.fn(),
     getRegistrationIdDocUploadUrl: vi.fn(),
-    uploadToPresigned: vi.fn(),
+    uploadPresignedPost: vi.fn(),
   };
 });
 
@@ -26,7 +26,7 @@ import {
   getRegistration,
   submitRegistration,
   getRegistrationIdDocUploadUrl,
-  uploadToPresigned,
+  uploadPresignedPost,
 } from './api';
 import { qk } from './query';
 
@@ -75,11 +75,11 @@ describe('RegisterPage — transfer windows', () => {
     vi.mocked(getRegistrationIdDocUploadUrl)
       .mockReset()
       .mockResolvedValue({
-        uploadUrl: 'https://s3/put',
+        post: { url: 'https://s3/post', fields: { key: 'k' } },
         objectKey: 'k',
         contentType: 'application/pdf',
       } as never);
-    vi.mocked(uploadToPresigned)
+    vi.mocked(uploadPresignedPost)
       .mockReset()
       .mockResolvedValue(undefined as never);
     vi.mocked(submitRegistration).mockReset();

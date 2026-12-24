@@ -16,6 +16,8 @@ import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { Sentry } from './instrument.js';
 import { PLATFORM_TENANT } from './types.js';
 import { resolvePublicLabel } from './public-address.js';
+import { enforceUserRateLimit } from './user-rate-limit.js';
+import { devTenantHeaderAllowed } from './runtime-guard.js';
 import type { Membership, Role, TenantConfig } from './types.js';
 
 export interface AuthContext {
@@ -37,6 +39,8 @@ export type HonoEnv = {
     requestAuth?: RequestAuth;
     /** Per-request tenant-config memo — see getTenantConfigCached in index.ts. */
     tenantCfg?: { tenant: string; cfg: TenantConfig | null };
+    /** Set once the per-user limiter has counted this request (user-rate-limit.ts). */
+    rateCounted?: boolean;
   };
 };
 
@@ -147,8 +151,9 @@ async function tenantFromOrigin(origin: string | undefined): Promise<TenantResol
 export async function resolveTenant(c: Context): Promise<TenantResolution> {
   // The x-tenant header is a DEV convenience only (no custom domains locally).
   // In prod the host is the authorization boundary, so the header is ignored —
-  // otherwise any caller could target any tenant they hold a membership in.
-  if (process.env.STAGE !== 'prod') {
+  // otherwise any caller could target any tenant they hold a membership in. A Lambda with no
+  // STAGE counts as prod here (and the API refuses to start that way, runtime-guard.ts).
+  if (devTenantHeaderAllowed()) {
     const explicit = c.req.header('x-tenant');
     if (explicit) return resolveLabel(explicit.toLowerCase());
   }
@@ -170,8 +175,10 @@ export async function resolveTenant(c: Context): Promise<TenantResolution> {
 export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
   // LOCAL-DEV ONLY: when LOCAL_AUTH=1 (offline stack, never set in AWS), trust an
   // `x-dev-auth` header carrying base64(JSON {sub,email,memberships}) instead of a
-  // real Cognito JWT — Cognito passwordless OTP can't run offline. Strictly gated.
-  if (process.env.LOCAL_AUTH === '1') {
+  // real Cognito JWT — Cognito passwordless OTP can't run offline. Strictly gated: the API
+  // refuses to start with LOCAL_AUTH on prod or on any Lambda (runtime-guard.ts), and the prod
+  // check repeats here per request as a second lock.
+  if (process.env.LOCAL_AUTH === '1' && process.env.STAGE !== 'prod') {
     const raw = c.req.header('x-dev-auth');
     if (!raw) throw new HttpError(401, 'missing x-dev-auth (local dev)');
     try {
@@ -185,6 +192,7 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     } catch {
       throw new HttpError(401, 'invalid x-dev-auth');
     }
+    await enforceUserRateLimit(c, c.get('auth')!.sub, { localAuth: true });
     await next();
     return;
   }
@@ -209,6 +217,8 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     email: (payload.email as string) ?? '',
     memberships,
   });
+  // Per-user limiter (security plan Task 2.2): every signed-in route passes through here.
+  await enforceUserRateLimit(c, payload.sub as string);
   await next();
 };
 

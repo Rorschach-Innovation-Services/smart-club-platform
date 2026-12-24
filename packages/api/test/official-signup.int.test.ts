@@ -794,6 +794,56 @@ describe('review guards and limits', () => {
   });
 });
 
+describe('link lifetime and the token in the body (security plan Task 1.2)', () => {
+  const DAY = 24 * 3600 * 1000;
+
+  test('a minted link expires in 30 days; the GET shows it', async () => {
+    const res = await call('POST', '/admin/official-signup-link/umpire');
+    const body = await json<{ createdAt: string; expiresAt: string }>(res);
+    assert.equal(Date.parse(body.expiresAt) - Date.parse(body.createdAt), 30 * DAY);
+    const got = await json<{ expiresAt?: string }>(
+      await call('GET', '/admin/official-signup-link/umpire'),
+    );
+    assert.equal(got.expiresAt, body.expiresAt);
+  });
+
+  test('the token in the POST body files the registration', async () => {
+    const tok = await mint('umpire');
+    const res = await app.request('/official-signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...person({ phone: '0827776655' }), token: tok }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.ok((await pendingUmpires()).some((u) => u.phone === '0827776655'));
+  });
+
+  test('an expired link, and a legacy one older than 30 days, answer 410', async () => {
+    for (const [tok, createdAt, expiresAt] of [
+      ['ump-expired', new Date(Date.now() - DAY).toISOString(), Math.floor(Date.now() / 1000) - 60],
+      ['ump-legacy-old', new Date(Date.now() - 31 * DAY).toISOString(), undefined],
+    ] as const) {
+      await repo.putOfficialSignupToken(tok, TENANT, 'umpire', createdAt, expiresAt);
+      await repo.updateOfficialSignupLink(TENANT, 'umpire', { token: tok, createdAt });
+      const get = await call('GET', `/official-signup?t=${tok}`, undefined, null);
+      assert.equal(get.status, 410, tok);
+      assert.equal((await json<{ code: string }>(get)).code, 'link_expired');
+      assert.equal((await submit(tok, person({ phone: '0821110000' }))).status, 410, tok);
+    }
+    assert.ok(!(await pendingUmpires()).some((u) => u.phone === '0821110000'));
+  });
+
+  test('a legacy link younger than 30 days still works', async () => {
+    const createdAt = new Date(Date.now() - 3 * DAY).toISOString();
+    await repo.putOfficialSignupToken('ump-legacy-new', TENANT, 'umpire', createdAt);
+    await repo.updateOfficialSignupLink(TENANT, 'umpire', { token: 'ump-legacy-new', createdAt });
+    assert.equal(
+      (await call('GET', '/official-signup?t=ump-legacy-new', undefined, null)).status,
+      200,
+    );
+  });
+});
+
 describe('tenant erasure', () => {
   test('removes the official signup tokens', async () => {
     const u = await mint('umpire');

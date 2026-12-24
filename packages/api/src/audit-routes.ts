@@ -115,6 +115,7 @@ const auditRead = { action: 'audit.read', read: true } as const;
 export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   // ── Local dev + public ──
   'PUT /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
+  'POST /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
   'POST /register/:clubId': { action: 'player.register', club: 'clubId', tenant: 'handler' },
   'POST /register/:clubId/id-doc/upload-url': { skip: PRESIGN },
   'POST /official-signup': { action: 'official.signup', tenant: 'handler' },
@@ -129,6 +130,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   // issues the certificate records clearance.certificate.issue itself (a change, not a read).
   'GET /clubs': { action: 'clubs.read', ...read },
   'GET /clubs/:id/players': { action: 'club.players.read', entity: club(), ...read },
+  'GET /clubs/:id/players/:nk': {
+    action: 'player.read',
+    entity: player,
+    club: 'id',
+    ...read,
+  },
   // Bulk reads that return raw ID numbers or other personal information (review of #40, item 3).
   'GET /clubs/:id/clearances': { action: 'club.clearances.read', entity: club(), ...read },
   'GET /clubs/:id/veterans-candidates': {
@@ -147,6 +154,8 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     ...read,
   },
   'GET /admin/veterans-requests': { action: 'veterans-requests.read', ...read },
+  // Pending club signups carry the applicant's name, email and cell.
+  'GET /admin/club-signups': { action: 'club-signups.read', ...read },
   'GET /platform/tenants/:slug/reps': { action: 'reps.read', ...platform, ...read },
   'GET /admin/clearances': { action: 'clearances.read', ...read },
   'GET /admin/registration-reviews': { action: 'registration-reviews.read', ...read },
@@ -583,8 +592,23 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: { type: 'signup-link', param: 'role' },
   },
 
+  // ── Pending club signups (security plan Task 1.2) ──
+  'POST /admin/club-signups/:clubId/approve': {
+    action: 'club.signup-approve',
+    entity: club('clubId'),
+  },
+  'POST /admin/club-signups/:clubId/reject': {
+    action: 'club.signup-reject',
+    entity: club('clubId'),
+  },
+
   // ── Admin: exports, erasure, clearances, doc requests, reviews, veterans ──
   'POST /admin/export-log': { skip: 'exports are out of scope (EXPORT# rows record them)' },
+  'GET /admin/clubs/:id/players/export': {
+    action: 'club.players.export.read',
+    entity: club(),
+    ...read,
+  },
   'DELETE /admin/players/:nk': {
     action: 'player.erase',
     bulk: true,

@@ -5,7 +5,8 @@
  * returned. Real Hono app + repo on an in-process dynalite.
  *
  * Paths: the club roster, the veterans finder, a veterans request naming the canary, the squad
- * roster behind squad links and the captain picker, and the captain's-report forward picker.
+ * roster behind squad links and the captain picker, the captain's-report forward picker, and the
+ * admin player export.
  * The match monitor's path is covered in medicoach-live-monitor.int.test.ts.
  */
 import { test, before, after, beforeEach, describe } from 'node:test';
@@ -208,6 +209,15 @@ describe('canary sibling paths: detected on the raw rows, never returned', () =>
       ['Sipho Realname'],
     );
     assert.deepEqual(touches(), ['captains-report-forward']);
+  });
+
+  test('the admin player export', async () => {
+    const res = await call('GET', '/admin/clubs/pri/players/export', ADMIN);
+    assert.equal(res.status, 200);
+    const text = await res.text();
+    assert.ok(text.includes('Realname'));
+    assert.ok(!text.includes('Decoy') && !text.includes(canaryNk));
+    assert.deepEqual(touches(), ['player-export']);
   });
 
   test('a roster with no canary raises no alarm', async () => {

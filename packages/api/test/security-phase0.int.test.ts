@@ -263,6 +263,7 @@ describe('read audit', () => {
       ['/clubs/club-a/veterans-requests', 'club.veterans-requests.read'],
       ['/clubs/club-a/veterans-affiliates', 'club.veterans-affiliates.read'],
       ['/admin/veterans-requests', 'veterans-requests.read'],
+      ['/admin/club-signups', 'club-signups.read'],
     ] as const) {
       const res = await call('GET', path, path.startsWith('/clubs/') ? REP_A : ADMIN);
       assert.ok(res.status < 500, `${path} answered ${res.status}`);

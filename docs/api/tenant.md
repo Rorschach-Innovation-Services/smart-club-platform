@@ -349,7 +349,11 @@ client-side promotion of a previously-returned exception row.
          exceptions, unknownGenderRaw, unknownRaceRaw }], dobOnlyCount,
          juniorLeagueKeys, ageGroupRaws: [{ raw, leagueKey }] }
     | { parseable: false, reason }
+    | { parseable: false, reason, code: 'ROSTER_TOO_MANY_ROWS', rows, maxRows: 500 }
 ```
+
+At most **500 data rows** per parse request, across every sheet. A bigger member database comes
+back `parseable: false` with the typed code and a "split it" reason, and no row is returned.
 
 A junior row whose age band maps to nothing is an `unmapped-age-group` **exception**,
 never silently committed team-less.
@@ -370,6 +374,11 @@ re-commit, counted as `alreadyPresent`, never an error) followed by one
 ```
 200 → { batchId, created, alreadyPresent, crossClubConflicts, playerCount }
 ```
+
+**Metered:** each operator may commit at most 10,000 rows per UTC day
+(`ROSTER_INTAKE_ROWS_PER_DAY`, the `takeDailyAllowance` counter). Every row in the batch is
+charged before any write. A batch that does not fit is refused whole with
+`429 { code: 'roster-intake-daily-cap' }` and takes nothing.
 
 `batchId` is the provenance stamp written onto every created player:
 `intake:roster:<slug>:<yyyymmdd>:<operatorEmail>`.

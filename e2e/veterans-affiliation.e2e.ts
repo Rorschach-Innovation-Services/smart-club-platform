@@ -54,10 +54,9 @@ test('public registration declaring a veterans club records the affiliation with
 }) => {
   // The browser exercises the veterans QUESTION UI (Yes reveals the picker, No hides it, the
   // current/link club is absent from the options), then the registration is submitted through the
-  // API helper. WHY the split: the register page's ID-doc step presigns a real S3 PUT with no
-  // local twin (the /register/:clubId/id-doc/upload-url route has no isLocalUploadsMode branch and
-  // UPLOADS_BUCKET is unset under dev:local:demo), so a browser file upload can't complete in this
-  // stack. The API helper uses a `local/…` ID-doc key, which skips the upload entirely.
+  // API helper, which stages the ID document through the same public upload route the page uses
+  // (stageRegIdDoc) before submitting. The browser flow of the upload itself is covered by the
+  // legacy-key-guard spec; this test is about the veterans question and its outcome.
   const { link, vet } = CLUBS.register;
   const name = `PubReg-${RUN}`;
   const token = await mintRegLink(request, link);

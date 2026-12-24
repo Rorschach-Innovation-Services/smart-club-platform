@@ -607,3 +607,30 @@ describe('officialAppointedEmailContent', () => {
     assert.ok(!html.includes('<script>'));
   });
 });
+
+describe('destination clearance notice: redacted like the outbound view (security plan Task 2.2)', () => {
+  test('without the source club (registration origin) the email names no club but its own', () => {
+    const { subject, text, html } = clearanceOpenedDestEmailContent({
+      chairName: 'Sam',
+      playerName: 'Thabo Nkosi',
+      toClubName: 'Glenwood CC',
+    });
+    assert.equal(subject, 'Incoming clearance — Thabo Nkosi');
+    assert.match(
+      text,
+      /Thabo Nkosi has applied to join Glenwood CC\. A clearance from their previous club is now pending/,
+    );
+    assert.ok(!html.includes('undefined'));
+  });
+
+  test('without the player name (rep-initiated) the email names the chosen club only', () => {
+    const { subject, text } = clearanceOpenedDestEmailContent({
+      chairName: 'Sam',
+      fromClubName: 'Northlands CC',
+      toClubName: 'Glenwood CC',
+    });
+    assert.equal(subject, 'Incoming clearance');
+    assert.match(text, /A player has applied to join Glenwood CC from Northlands CC\./);
+    assert.ok(!text.includes('undefined'));
+  });
+});

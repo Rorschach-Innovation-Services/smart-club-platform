@@ -21,6 +21,7 @@ import {
   filterPlayers,
   hasActiveFilters,
   emptyPlayerFilters,
+  useIdSearchKey,
 } from './playerFilters';
 import { filterClearances, readClearanceLinkId, clearanceLinkMissing } from './clearanceFilters';
 import { GUIDE_URL } from './help/HelpDrawer';
@@ -148,7 +149,7 @@ import {
 import { PlayerDetailModal } from './PlayerDetailModal';
 import { DocRequestModal } from './DocRequestModal';
 import { HistoryButton } from './AuditLog';
-import { RegLinkModal } from './RegLinkModal';
+import { RegLinkModal, regLinkNeedsMint } from './RegLinkModal';
 import { ReleaseDialog } from './ReleaseDialog';
 import { ClashPanel } from './ClashPanel';
 import { UmpireCell, doubleBookingIndex } from './umpires';
@@ -3719,6 +3720,7 @@ export function AdminSettingsView({
             {signupLink && (
               <span style={{ fontSize: 12, color: 'var(--muted)' }}>
                 since {formatStampDay(signupLink.createdAt)}
+                {signupLink.expiresAt && <> · expires {formatStampDay(signupLink.expiresAt)}</>}
               </span>
             )}
           </div>
@@ -4390,7 +4392,12 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   {maskedUrl}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Active since {activeSince} · the full link is fetched when you copy or share it
+                  Active since {activeSince}
+                  {signupLink.expiresAt && (
+                    <> · expires {formatStamp(signupLink.expiresAt)}. Generate a new link then.</>
+                  )}{' '}
+                  · the full link is fetched when you copy or share it. {vt.Clubs} that sign up wait
+                  for your approval under {vt.Club} signups.
                 </div>
               </div>
 
@@ -5214,7 +5221,8 @@ export function AdminClubDetail({
   async function openModal() {
     // Await generation so the modal opens with the link present, not an empty
     // value that only fills in after the next refetch.
-    if (!club.playerRegLink && onGenerateLink) await onGenerateLink();
+    // No link, or an expired one: mint a fresh link (automatic renewal, security plan Task 4.3).
+    if (regLinkNeedsMint(club.playerRegLink) && onGenerateLink) await onGenerateLink();
     setShowLinkModal(true);
   }
   function emailChair() {
@@ -8990,7 +8998,8 @@ function playerRoleLabel(p, playerProfile: 'cricket' | 'positions' = 'cricket') 
 
 const PLAYERS_PER_PAGE = 25;
 
-// `onErasePlayer(naturalKey, playerName)` (main.tsx) runs the tenant-wide erasure; it resolves on
+// `onErasePlayer(naturalKey, playerName, closeDetail)` (main.tsx) runs the tenant-wide erasure; it
+// closes the detail (closeDetail) before the rosters refetch, resolves on
 // success and rejects (already toasted) on failure. Absent ⇒ the detail modal shows no erase zone.
 export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefined }) {
   const vt = useVertical().terms;
@@ -9058,6 +9067,20 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
   const [checked, setChecked] = useStateA<Set<string>>(() => new Set());
   const [docRequestOpen, setDocRequestOpen] = useStateA(false);
   const rowKey = (p) => `${p.clubId}:${p.naturalKey}`;
+  // Full rows for the selected list rows, keyed like the list, in the list's order. A row that has
+  // gone since the roster loaded (deleted meanwhile) is simply left out.
+  const fetchExportRows = async (rows) => {
+    const byClub = new Map<string, Map<string, unknown>>();
+    for (const clubId of new Set<string>(rows.map((p) => p.clubId))) {
+      // eslint-disable-next-line no-await-in-loop -- one club at a time keeps the daily cap honest
+      const full = await api.exportClubPlayers(clubId);
+      byClub.set(clubId, new Map(full.map((p) => [p.naturalKey, p])));
+    }
+    return rows.flatMap((p) => {
+      const row = byClub.get(p.clubId)?.get(p.naturalKey);
+      return row ? [{ ...(row as object), clubId: p.clubId, clubName: p.clubName }] : [];
+    });
+  };
   // Outstanding ID-doc requests (one partition read) → the row's "ID doc requested" indicator.
   const docRequestsQuery = useQuery({ queryKey: qk.docRequests(), queryFn: api.getDocRequests });
   const pendingIdDocRequests = useMemoA(() => {
@@ -9089,7 +9112,11 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
     const incomplete = scope === 'all' && erroredCount > 0;
     setExportingScope(scope);
     try {
-      const data = rows.map((p) =>
+      // The roster list carries no ID numbers, dates of birth or contacts (security plan Task
+      // 2.2), so the file is built from each club's FULL rows, read through the audited,
+      // daily-capped export route — one request per club in the selection, in turn.
+      const full = await fetchExportRows(rows);
+      const data = full.map((p) =>
         playerExportRow(p, (t) => teamLabel[t] || '', roleOf, {
           playerProfile,
           modules: { veterans: veteransOn },
@@ -9106,8 +9133,13 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
       api
         .logPlayerExport({ rowCount: rows.length, scope, erroredClubs: erroredCount })
         .catch((err) => Sentry.captureException(err, { tags: { audit: 'player-export' } }));
-    } catch {
-      toast?.('Export failed — please retry', 'warn');
+    } catch (err) {
+      toast?.(
+        err instanceof ApiError && err.code === 'export-daily-limit'
+          ? 'You have reached the daily export limit. Try again tomorrow.'
+          : 'Export failed — please retry',
+        'warn',
+      );
     } finally {
       setExportingScope(null);
     }
@@ -9121,7 +9153,11 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
     [allPlayers, filters.club],
   );
 
-  const filtered = useMemoA(() => filterPlayers(allPlayers, filters), [allPlayers, filters]);
+  const idKey = useIdSearchKey(filters.q);
+  const filtered = useMemoA(
+    () => filterPlayers(allPlayers, filters, idKey),
+    [allPlayers, filters, idKey],
+  );
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PLAYERS_PER_PAGE));
   const safePage = Math.min(page, totalPages);
@@ -9259,7 +9295,6 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                     />
                   </th>
                   <th>Player</th>
-                  <th>ID number</th>
                   <th>{vt.Club}</th>
                   <th>Team</th>
                   <th>{positionsMode ? 'Position' : 'Role'}</th>
@@ -9269,7 +9304,7 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
               <tbody>
                 {pageRows.map((p) => (
                   <tr
-                    key={`${p.clubId}:${p.naturalKey || p.idNumber}`}
+                    key={`${p.clubId}:${p.naturalKey}`}
                     onClick={() => setSelectedPlayer(p)}
                     style={{ cursor: 'pointer' }}
                   >
@@ -9297,9 +9332,6 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                           </Pill>
                         </div>
                       )}
-                    </td>
-                    <td>
-                      <span className="rost-id">{p.idNumber || '—'}</span>
                     </td>
                     <td>
                       <div style={{ fontSize: 12.5 }}>{p.clubName}</div>
@@ -9412,6 +9444,8 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                     onErasePlayer(
                       selectedPlayer.naturalKey,
                       `${selectedPlayer.firstName ?? ''} ${selectedPlayer.lastName ?? ''}`.trim(),
+                      // Closed before the rosters refetch (main.tsx erasePlayerEverywhere).
+                      () => setSelectedPlayer(null),
                     ).then(() => setSelectedPlayer(null)),
                 }
               : undefined

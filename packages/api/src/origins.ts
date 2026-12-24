@@ -26,6 +26,9 @@
  *   WEB_ORIGIN_MAP       JSON slug → `https://<vanityWebHost>` (canonical per tenant)
  *   WILDCARD_ENABLED     '1' once the wildcard platform is armed
  *   WILDCARD_WEB_SUFFIX  e.g. `.club.medicoach.co.za`
+ *   STAGE                'prod' drops the localhost and `*.cloudfront.net` CORS allowances
+ *                        (security plan Task 6.2): prod serves the SPA only from the vanity
+ *                        and wildcard hosts, never from a bare distribution or a laptop.
  */
 
 import { publicLabelFor } from './public-address.js';
@@ -46,6 +49,7 @@ const WEB_ORIGIN_MAP: Record<string, string> = (() => {
 })();
 
 const WILDCARD_ENABLED = process.env.WILDCARD_ENABLED === '1';
+const IS_PROD = process.env.STAGE === 'prod';
 const WILDCARD_WEB_SUFFIX = process.env.WILDCARD_WEB_SUFFIX ?? '';
 
 /** A safe single DNS label (the public label) — guards the wildcard-origin builder. */
@@ -66,10 +70,11 @@ export function hasVanityWebOrigin(slug: string): boolean {
 }
 
 /**
- * True if `origin` (scheme://host[:port]) is a trusted app origin for CORS: localhost
- * (dev), any *.cloudfront.net (bare-distribution access), an explicit ALLOWED_ORIGINS
- * entry (vanity domains), or — when armed — any `https://<label>.club.medicoach.co.za`
- * wildcard tenant host. Broad by design; link validation uses the stricter check below.
+ * True if `origin` (scheme://host[:port]) is a trusted app origin for CORS: an explicit
+ * ALLOWED_ORIGINS entry (vanity domains), when armed any `https://<label>.club.medicoach.co.za`
+ * wildcard tenant host, and OFF PROD ONLY localhost (dev) and any *.cloudfront.net
+ * (bare-distribution access to a dev stage). Broad by design; link validation uses the
+ * stricter check below.
  */
 export function originAllowed(origin: string): boolean {
   if (ALLOWED_ORIGINS.includes(origin)) return true;
@@ -80,8 +85,8 @@ export function originAllowed(origin: string): boolean {
     return false;
   }
   const { hostname, protocol } = url;
-  if (hostname === 'localhost') return true;
-  if (hostname.endsWith('.cloudfront.net')) return true;
+  if (!IS_PROD && hostname === 'localhost') return true;
+  if (!IS_PROD && hostname.endsWith('.cloudfront.net')) return true;
   if (
     WILDCARD_ENABLED &&
     protocol === 'https:' &&

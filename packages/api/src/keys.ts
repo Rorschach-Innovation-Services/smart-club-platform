@@ -49,6 +49,34 @@ export const tenantConfigGsi1 = (slug: string) => ({
  */
 export const canaryConfigKey = () => ({ pk: 'PLATFORM#CANARY', sk: 'CONFIG' });
 
+/**
+ * Per-user request counters (security plan Task 2.2): one item per (signed-in person, bucket),
+ * e.g. `W#<minute>` for the request limiter or `CLEARANCE#<day>` for the clearance cap. Keyed on
+ * the Cognito `sub`, outside every tenant partition (a person may belong to several unions).
+ * Every item carries `expiresAt`, so TTL clears it within hours of its window closing.
+ */
+export const userRateKey = (sub: string, bucket: string) => ({
+  pk: `RATE#USER#${sub}`,
+  sk: bucket,
+});
+
+/**
+ * The read-breadth meter (security plan Task 2.2): per (tenant, signed-in person), a counter item
+ * per week (`C#w<week>`, attributes per hour, day and week) and one marker item per player read
+ * OUTSIDE the caller's clubs, per window (`M#<window><bucket>#<naturalKey>`). TTL-bound like
+ * {@link userRateKey}; no tenant erasure needs to reach them.
+ */
+export const readBreadthKey = (tenant: string, sub: string, sk: string) => ({
+  pk: `BREADTH#${tenant}#${sub}`,
+  sk,
+});
+
+/** The read-breadth meter's config row: mode (shadow | enforce) and thresholds. Platform-wide. */
+export const readBreadthConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'READ_BREADTH' });
+
+/** The stored legacy-link cutoff row (link-legacy.ts): per link kind, when legacy links stop. */
+export const linkLegacyConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'LINK_LEGACY' });
+
 /** gsi1pk used to enumerate every tenant CONFIG row (platform registry). */
 export const tenantsListGsi1pk = () => 'PLATFORM#TENANTS';
 
@@ -476,6 +504,35 @@ export const tokenKey = (token: string) => ({
   pk: `TOKEN#${token}`,
   sk: 'META',
 });
+
+/**
+ * A pending club self-signup (security plan Task 1.2), one row per proposed club id, in its
+ * own tenant partition so the admin queue is one Query. Erasure enumerates it explicitly.
+ */
+export const pendingSignupKey = (tenant: string, clubId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  sk: `CLUB#${clubId}`,
+});
+
+/** Query keys for every pending-signup row in a tenant. */
+export const pendingSignupsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  skPrefix: 'CLUB#',
+});
+
+/**
+ * GLOBAL per-login pointer to an undecided club signup: `{ tenant, clubId }`, no contact
+ * details. The PreTokenGen trigger reads it (one Query by the signing-in sub) to stamp that
+ * the rep proved their email, and the cleanup paths read it to know whether a login without a
+ * USER# record still has another signup waiting before they delete the Cognito account.
+ */
+export const signupSubKey = (sub: string, tenant: string, clubId: string) => ({
+  pk: `SIGNUPSUB#${sub}`,
+  sk: `${tenant}#${clubId}`,
+});
+
+/** The pk holding every signup pointer for one login. */
+export const signupSubPk = (sub: string) => `SIGNUPSUB#${sub}`;
 
 /**
  * Clearance-certificate registry item. GLOBAL (not tenant-prefixed) like TOKEN#: the public

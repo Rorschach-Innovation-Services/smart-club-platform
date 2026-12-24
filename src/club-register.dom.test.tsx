@@ -32,6 +32,7 @@ import {
   gridRowProblem,
   registerOutcomeMessage,
   BulkOutcomePill,
+  conflictLabel,
 } from './club-register';
 import { ClubPlayersView } from './club';
 import {
@@ -123,6 +124,34 @@ describe('registerOutcomeMessage', () => {
     ).toBe(
       'Sipho Ndlovu registered. Possible existing registration at Kloof CC, Savages CC — check it isn’t the same person under another ID.',
     );
+  });
+});
+
+describe('redacted club names (security plan Task 2.2)', () => {
+  it('a rep’s soft warning (no club names) still warns, naming no club', () => {
+    expect(registerOutcomeMessage(player({ possibleExisting: true }) as never)).toBe(
+      'Sipho Ndlovu registered. Possible existing registration at another club — check it isn’t the same person under another ID.',
+    );
+  });
+
+  it('a rep’s clearance toast does not name the source club', () => {
+    expect(
+      registerOutcomeMessage(
+        player({ outcome: 'clearance-opened', clearance: { id: 'c1' } }) as never,
+      ),
+    ).toMatch(/clearance was opened from their previous club/);
+  });
+
+  it('the roster preview labels a cross-club row without a club name', () => {
+    const { container } = renderWithProviders(
+      <>
+        {conflictLabel({ conflict: { type: 'cross-club', status: 'active' } } as never)}
+        {conflictLabel({ conflict: { type: 'cross-club', status: 'clearance-pending' } } as never)}
+      </>,
+    );
+    expect(container.textContent).toContain('Will open a clearance from their current club');
+    expect(container.textContent).toContain('Transfer already in progress');
+    expect(container.textContent).not.toContain('undefined');
   });
 });
 
@@ -244,7 +273,12 @@ describe('RegisterPlayerForm', () => {
     fireEvent.change(getByLabelText('ID document'), { target: { files: [file] } });
     fireEvent.click(getByRole('button', { name: /register player/i }));
     await waitFor(() => expect(onDone).toHaveBeenCalled());
-    expect(getPlayerIdDocUploadUrl).toHaveBeenCalledWith('alpha', 'nk-sipho', 'application/pdf');
+    expect(getPlayerIdDocUploadUrl).toHaveBeenCalledWith(
+      'alpha',
+      'nk-sipho',
+      'application/pdf',
+      file.size,
+    );
     expect(uploadToPresigned).toHaveBeenCalledWith('https://s3/put', file, 'application/pdf');
     expect(markPlayerIdDoc).toHaveBeenCalledWith('alpha', 'nk-sipho', {
       objectKey: 'k/obj.pdf',

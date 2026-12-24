@@ -366,3 +366,28 @@ export function findCrossClubDuplicates(
   }
   return { duplicateNaturalKeys, report };
 }
+
+/**
+ * Most data rows one roster parse request may hold (owner decision, Dec 2026), across every
+ * worksheet of the workbook: the chair upload and the operator roster intake alike. A bigger
+ * roster is split into several uploads, so one request can neither carry a whole union's
+ * people nor tie up the Lambda.
+ */
+export const ROSTER_PARSE_MAX_ROWS = 500;
+
+/** The typed refusal for a parse over {@link ROSTER_PARSE_MAX_ROWS} data rows, or null. */
+export function rosterParseRowCapError(
+  sheets: ReadonlyArray<{ totalDataRows: number } | null>,
+): {
+  message: string;
+  details: { code: 'ROSTER_TOO_MANY_ROWS'; rows: number; maxRows: number };
+} | null {
+  const rows = sheets.reduce((n, s) => n + (s?.totalDataRows ?? 0), 0);
+  if (rows <= ROSTER_PARSE_MAX_ROWS) return null;
+  return {
+    message:
+      `this spreadsheet has ${rows} player rows; upload at most ${ROSTER_PARSE_MAX_ROWS} ` +
+      'at a time — split it into smaller sheets and upload each one',
+    details: { code: 'ROSTER_TOO_MANY_ROWS', rows, maxRows: ROSTER_PARSE_MAX_ROWS },
+  };
+}

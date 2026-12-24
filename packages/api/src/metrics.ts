@@ -21,6 +21,14 @@ export const METRICS = {
   clearanceRequest: 'ClearanceRequest',
   /** A registration or clearance lookup, a roster read or a roster parse touched a canary. */
   canaryTouched: 'CanaryTouched',
+  /** The per-user limiter or a per-person daily cap refused a request (429). */
+  userRateLimited: 'UserRateLimited',
+  /** The per-user limiter could not write its counter and let the request through. */
+  userRateLimitError: 'UserRateLimitError',
+  /** The read-breadth meter saw a person read more players than their threshold allows. */
+  readBreadthExceeded: 'ReadBreadthExceeded',
+  /** The read-breadth meter could not read its config or write a counter (it failed open). */
+  readBreadthError: 'ReadBreadthError',
   /**
    * Rows a chair roster parse checked against every club (`POST /clubs/:id/roster/parse`): the
    * value is the row count, so the alarm sums identities looked up, not requests.

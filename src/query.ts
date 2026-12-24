@@ -65,6 +65,15 @@ export const qk = {
   tenantConfig: () => ['tenant-config', t()],
   users: () => ['users', t()],
   players: (clubId: string) => ['players', t(), clubId],
+  // One player's full record (GET /clubs/:id/players/:nk). Under the roster's key, so every
+  // invalidate(qk.players(clubId)) after a change refreshes an open detail too.
+  playerDetail: (clubId: string, naturalKey: string) => [
+    'players',
+    t(),
+    clubId,
+    'detail',
+    naturalKey,
+  ],
   // Prefix of every club's roster query — invalidates them all at once (tenant-wide erasure).
   playersAll: () => ['players', t()],
   clearances: (clubId: string) => ['clearances', t(), clubId],
@@ -95,6 +104,7 @@ export const qk = {
     time,
   ],
   signupLink: () => ['signup-link', t()],
+  clubSignups: () => ['club-signups', t()],
   // Audit trail (ADR 0023). The feed key carries its filters; every audit key shares the
   // ['audit', tenant] prefix, which main.tsx's withToast invalidates after every write so an
   // open Activity page or History refreshes. (Operator-portal audit keys are separate.)
@@ -154,3 +164,25 @@ export const qk = {
     tenant,
   ],
 };
+
+/**
+ * After a tenant-wide erasure: close the erased player's open detail (`closeDetail`), then cancel
+ * and REMOVE every detail query for them, at any club. Call it BEFORE invalidating
+ * qk.playersAll(): that prefix covers the detail keys too, so an invalidate first would refetch
+ * the erased player's detail (a 404 for a record that is gone).
+ */
+export function forgetErasedPlayer(
+  client: QueryClient,
+  naturalKey: string,
+  closeDetail?: () => void,
+): void {
+  closeDetail?.();
+  const [root, tenant] = qk.playersAll();
+  const predicate = (q: { queryKey: readonly unknown[] }) =>
+    q.queryKey[0] === root &&
+    q.queryKey[1] === tenant &&
+    q.queryKey[3] === 'detail' &&
+    q.queryKey[4] === naturalKey;
+  void client.cancelQueries({ predicate });
+  client.removeQueries({ predicate });
+}

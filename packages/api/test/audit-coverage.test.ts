@@ -26,6 +26,9 @@ const PII_GET_READS = [
   'GET /clubs',
   'GET /clubs/:id',
   'GET /clubs/:id/players',
+  // One player's full record (ID number, dob, contacts, guardian) and the admin player export.
+  'GET /clubs/:id/players/:nk',
+  'GET /admin/clubs/:id/players/export',
   'GET /clubs/:id/clearances',
   'GET /clubs/:id/veterans-candidates',
   'GET /clubs/:id/veterans-requests',
@@ -38,6 +41,7 @@ const PII_GET_READS = [
   'GET /admin/users',
   'GET /admin/doc-requests',
   'GET /admin/veterans-requests',
+  'GET /admin/club-signups',
   'GET /admin/postponements',
   'GET /admin/result-posts',
   'GET /admin/result-posts/alerts',

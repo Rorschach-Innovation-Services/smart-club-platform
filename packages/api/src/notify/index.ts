@@ -604,8 +604,8 @@ export async function sendClearanceReopenedNotice(args: {
  */
 export async function sendClearanceDestNotice(args: {
   chair: { name?: string; email?: string; cell?: string };
-  fromClubName: string;
-  playerName: string;
+  fromClubName?: string;
+  playerName?: string;
   toClubName: string;
   /** Deep link to the clearance in the destination club's portal; optional. */
   portalLink?: string;
@@ -628,8 +628,8 @@ export async function sendClearanceDestNotice(args: {
     const { messageId } = await sendClearanceOpenedDestEmail({
       to: email,
       chairName: (chair.name ?? '').trim(),
-      fromClubName,
-      playerName,
+      ...(fromClubName ? { fromClubName } : {}),
+      ...(playerName ? { playerName } : {}),
       toClubName,
       ...(portalLink ? { portalLink } : {}),
     });

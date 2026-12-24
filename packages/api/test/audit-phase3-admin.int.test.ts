@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { AuditChange, AuditDetail, AuditEntry, Club } from '../src/types.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { approvePendingSignup } from './signup-approval-helper.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -686,8 +687,12 @@ describe('committee members are never stored (review C1)', () => {
         ...rep,
       }),
     });
-    const created = await json<{ clubId: string }>(res, 201);
-    const create = latest(await opHistory('club', created.clubId), 'club.signup');
+    const created = await json<{ clubId: string }>(res, 202);
+    // The signup itself names the proposed club only; the approval creates it.
+    const filed = latest(await opHistory('club', created.clubId), 'club.signup');
+    assert.deepEqual(changesOf((await opEntryOf(filed)).detail, 'club', created.clubId), []);
+    await approvePendingSignup(app, TENANT, ADMIN_A, created.clubId);
+    const create = latest(await opHistory('club', created.clubId), 'club.signup-approve');
     const changes = changesOf((await opEntryOf(create)).detail, 'club', created.clubId);
     assert.deepEqual(change(changes, 'name'), { field: 'name', to: 'Signup Sharks CC' });
     assert.deepEqual(change(changes, 'chair'), { field: 'chair', masked: true });

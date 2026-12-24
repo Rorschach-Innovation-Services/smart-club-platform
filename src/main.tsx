@@ -23,7 +23,7 @@ import {
   useParams,
 } from 'react-router-dom';
 import { QueryClientProvider, useQuery, useQueries } from '@tanstack/react-query';
-import { queryClient, qk } from './query';
+import { forgetErasedPlayer, queryClient, qk } from './query';
 import { refreshSeasonSetup } from './season-setup-refresh';
 import { clubPlaysVeterans } from '../packages/engine/src/leagues';
 import { allocateVenues, buildLedger } from '../packages/engine/src/venues';
@@ -132,6 +132,7 @@ import { AdminCaptainsReportsView } from './AdminCaptainsReports';
 import { SquadSelectionLinkPage } from './SquadSelection';
 import { DocRequestLinkPage } from './DocRequestLinkPage';
 import { AdminSquadRequestsView } from './AdminSquadRequests';
+import { AdminClubSignupsView } from './AdminClubSignups';
 import { AdminResultPostsView, RESULT_POSTS_VIEW, useResultPostsNav } from './AdminResultPosts';
 import { AdminMedicoachSyncView } from './AdminMedicoachSync';
 import { erasureSummary } from './PlayerDetailModal';
@@ -624,8 +625,10 @@ function AuthedApp({ tenantConfig, tenantConfigError, onRetryTenantConfig }) {
           </h1>
           <p className="ps-desc">
             Your account isn&apos;t linked to{' '}
-            {tenantConfig?.branding?.name ?? `this ${authedTerms.union}`}. Ask an administrator to
-            invite you, or sign out and try another account.
+            {tenantConfig?.branding?.name ?? `this ${authedTerms.union}`}. If you registered a{' '}
+            {authedTerms.club} through the signup link, the {authedTerms.union} office still has to
+            approve it: you&apos;ll see your {authedTerms.club} the next time you sign in after
+            that. Otherwise ask an administrator to invite you, or sign out and try another account.
           </p>
           <Btn tone="ink" size="sm" onClick={signOutUser}>
             Sign out
@@ -1496,6 +1499,12 @@ function Shell({
   const signupLinkQuery = useQuery({
     queryKey: qk.signupLink(),
     queryFn: api.getClubSignupLink,
+    enabled: role === 'admin',
+  });
+  // Club signups waiting for approval (security plan Task 1.2): drives the nav badge.
+  const clubSignupsQuery = useQuery({
+    queryKey: qk.clubSignups(),
+    queryFn: api.listClubSignups,
     enabled: role === 'admin',
   });
   // Every registration review in the tenant (admin console): off-system alerts.
@@ -2688,9 +2697,12 @@ function Shell({
   // clearances, reviews and veterans requests may all have changed, so refetch every roster, the
   // club list (playerCount), demographics and every clearance/review/request list. Resolves on
   // success (the modal closes); rejects after withToast has toasted the failure (it stays open).
-  function erasePlayerEverywhere(naturalKey, playerName) {
+  // `closeDetail` closes the open player modal; it and the erased player's detail queries go
+  // BEFORE the roster refetch, so nothing asks for the erased record again.
+  function erasePlayerEverywhere(naturalKey, playerName, closeDetail = undefined) {
     return withToast(() => api.adminErasePlayer(naturalKey), 'Could not erase player').then(
       (res) => {
+        forgetErasedPlayer(queryClient, naturalKey, closeDetail);
         invalidate(qk.playersAll());
         invalidate(qk.clubs());
         invalidate(qk.demographics());
@@ -2763,6 +2775,7 @@ function Shell({
     role === 'club' && veteransOn && clubPlaysVeterans(activeClub, allLeagues);
   // Registration-review badge: admin sees every open review (off-system alerts) cohort-wide.
   const adminOpenReviews = allReviews.filter((r) => r.status === 'open').length;
+  const adminClubSignups = (clubSignupsQuery.data ?? []).length;
   const adminPendingVetRequests = allVeteransRequests.filter((r) => r.status === 'pending').length;
   // Postponements: the admin badge counts open negotiations; the club badge counts requests
   // awaiting this club's answer plus union rulings it hasn't acknowledged.
@@ -2893,6 +2906,13 @@ function Shell({
           },
         ]
       : []),
+    {
+      v: 'club_signups',
+      label: `${terms.Club} signups`,
+      icon: Icon.Bell,
+      num: adminClubSignups || undefined,
+      dot: adminClubSignups ? 'gold' : 'teal',
+    },
     { v: 'team', label: 'Team & Access', icon: Icon.Users, num: users.length || undefined },
     // Audit trail (ADR 0023): who changed what. Admins only; no module gate.
     { v: 'activity', label: 'Activity', icon: Icon.Clock },
@@ -3308,6 +3328,7 @@ function Shell({
           />
         );
       if (view === 'squad_requests' && squadLinksOn) return <AdminSquadRequestsView />;
+      if (view === 'club_signups') return <AdminClubSignupsView />;
       if (view === RESULT_POSTS_VIEW && resultPostsOn)
         return (
           <AdminResultPostsView
