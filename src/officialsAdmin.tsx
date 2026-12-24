@@ -748,7 +748,10 @@ export function DeleteOfficialDialog({
 /* ─── Self-registration link ─── */
 
 export interface SignupLinkHandlers {
-  load: () => Promise<{ url: string | null; createdAt?: string }>;
+  /** Whether a link is live, and since when. Never the URL. */
+  load: () => Promise<{ active: boolean; createdAt?: string }>;
+  /** The live URL, fetched at click time (each call is audited as a link copy). */
+  copy: () => Promise<{ url: string; createdAt: string }>;
   create: () => Promise<{ url: string; createdAt: string }>;
   revoke: () => Promise<unknown>;
 }
@@ -763,7 +766,11 @@ export function SignupLinkModal({
   link: SignupLinkHandlers;
   onClose: () => void;
 }) {
-  const [link, setLink] = useState<{ url: string | null; createdAt?: string } | null>(null);
+  // `url` is known only straight after a create / replace (the mint returns it); a link loaded
+  // on open is presence only, and Copy fetches the URL from the audited copy route.
+  const [link, setLink] = useState<{ active: boolean; createdAt?: string; url?: string } | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<'create' | 'replace' | 'revoke' | null>(null);
   const [confirm, setConfirm] = useState<'replace' | 'revoke' | null>(null);
@@ -780,8 +787,7 @@ export function SignupLinkModal({
     // Load once on open; the handlers object is rebuilt on every parent render.
   }, []);
   const { copy, busyId, node } = useCopyLink(
-    async () =>
-      link?.url ? { url: link.url } : handlers.load().then((r) => ({ url: r.url ?? '' })),
+    () => handlers.copy().then((r) => ({ url: r.url })),
     'Anyone with the link can register until you replace it or turn it off.',
   );
   const people = role === 'umpire' ? 'umpires' : 'scorers';
@@ -791,11 +797,11 @@ export function SignupLinkModal({
     try {
       if (kind === 'revoke') {
         await handlers.revoke();
-        setLink({ url: null });
+        setLink({ active: false });
         setNote('Link turned off. Nobody can register with it any more.');
       } else {
         const r = await handlers.create();
-        setLink(r);
+        setLink({ active: true, createdAt: r.createdAt, url: r.url });
         setNote(
           kind === 'replace'
             ? 'New link created. The previous link no longer works.'
@@ -809,7 +815,7 @@ export function SignupLinkModal({
       setBusy(null);
     }
   }
-  const has = !!link?.url;
+  const has = !!link?.active;
   let body: ReactNode;
   if (!link && !error) body = <p className="ph-desc">Loading…</p>;
   else if (link && !has)
@@ -838,19 +844,21 @@ export function SignupLinkModal({
           Link active since {formatStampDay(link.createdAt)}. Registrations wait on the Pending tab
           until you approve them.
         </p>
-        <input
-          className="input"
-          readOnly
-          value={link.url ?? ''}
-          aria-label="Link to share"
-          data-testid="signup-link-url"
-          style={{
-            ...DIALOG_INPUT,
-            margin: '10px 0 0',
-            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-          }}
-          onFocus={(e) => e.currentTarget.select()}
-        />
+        {link.url && (
+          <input
+            className="input"
+            readOnly
+            value={link.url}
+            aria-label="Link to share"
+            data-testid="signup-link-url"
+            style={{
+              ...DIALOG_INPUT,
+              margin: '10px 0 0',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            }}
+            onFocus={(e) => e.currentTarget.select()}
+          />
+        )}
         {confirm === null ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
             <Btn

@@ -337,7 +337,7 @@ describe('route-built links follow the address change (label cache)', () => {
 
     // Without clearPublicAddressCache on the change, both of these would still see "linkx".
     const after = await json<{ url: string }>(
-      asAdmin('linknewx', 'GET', '/admin/official-signup-link/umpire'),
+      asAdmin('linknewx', 'POST', '/admin/official-signup-link/umpire/copy'),
     );
     assert.equal(new URL(after.url).host, 'linknewx.club.example.test');
 

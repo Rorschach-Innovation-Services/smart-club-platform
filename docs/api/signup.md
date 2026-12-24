@@ -14,13 +14,27 @@ One token is active per tenant at a time; its pointer lives in
 
 ## Admin link management (admin-only)
 
-### `GET /admin/club-signup-link`
+### `GET /admin/club-signup-link` — is a link active?
 
 ```
-200 → { clubSignupLink: { token, createdAt } | null }
+200 → { clubSignupLink: { createdAt } | null }
 ```
 
-The SPA builds the shareable URL client-side: `https://<tenant-host>/signup?t=<token>`.
+Presence and creation time only, **never the token** (`Cache-Control: no-store`). The SPA reads
+this on every admin load, so it is not audited.
+
+### `POST /admin/club-signup-link/copy` — copy the link
+
+```
+200 → { clubSignupLink: { token, createdAt } }
+404 → no active link
+```
+
+The only read that returns the live token. The SPA calls it when the admin clicks Copy link,
+Email or WhatsApp, and builds the shareable URL client-side:
+`https://<tenant-host>/signup?t=<token>`. Each call is audited once as `link.copy` (target
+`signup-link` / `club`); the token is never written to the audit entry or the request log.
+Admin-only like the rest of `/admin/*`; `Cache-Control: no-store`.
 
 ### `POST /admin/club-signup-link` — generate / rotate
 

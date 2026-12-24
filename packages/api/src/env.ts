@@ -129,6 +129,25 @@ export function captainsReportLinkSecret(): string {
 }
 
 /**
+ * The HMAC key for canary (decoy player) key tags (canary.ts). The canary config row never holds a
+ * natural key: it holds `HMAC(secret, naturalKey)`, because a plain hash of an RSA ID number can be
+ * brute-forced (13 digits, most of them a date and a check digit). Lambda: CANARY_KEY_SECRET from
+ * the `CanaryKeySecret` secret; CLI under `sst shell`: the linked secret.
+ *
+ * Unlike the other HMAC keys this one does NOT throw when unset: an empty secret leaves canaries
+ * DARK (nothing can be seeded, nothing is matched), so a stage deploys and runs without it. A
+ * config row that lists tags while the secret is missing is reported loudly by canary.ts. Only
+ * the offline/local stack (LOCAL_AUTH=1, never set in AWS) gets a fixed dev constant. Set with:
+ *   sst secret set CanaryKeySecret $(openssl rand -hex 32) --stage <stage>
+ */
+export function canaryKeySecret(): string | null {
+  const v = process.env.CANARY_KEY_SECRET ?? fromSstResource('CanaryKeySecret', 'value');
+  if (v) return v;
+  if (process.env.LOCAL_AUTH === '1') return 'local-dev-canary-key-secret';
+  return null;
+}
+
+/**
  * Where a captain's-report link points: `${base}/r/<token>`. The page is tenant-independent
  * (the token names the tenant), so prod uses the PLATFORM host — the same one the WhatsApp
  * template's URL button is registered with — and other stages their own web URL.

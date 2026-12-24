@@ -228,7 +228,11 @@ describe('AdminScorersView — erase, pending and the registration link', () => 
         counts: { today: 0, upcoming: 1, played: 1 },
       }),
       signupLink: {
-        load: vi.fn().mockResolvedValue({ url: null }),
+        load: vi.fn().mockResolvedValue({ active: false }),
+        copy: vi.fn().mockResolvedValue({
+          url: 'https://app.example/officials/register?t=s1',
+          createdAt: '2026-11-10T08:00:00Z',
+        }),
         create: vi.fn().mockResolvedValue({
           url: 'https://app.example/officials/register?t=s1',
           createdAt: '2026-11-10T08:00:00Z',

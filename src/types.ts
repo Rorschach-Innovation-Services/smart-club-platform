@@ -906,7 +906,11 @@ export interface Club {
   commLog?: ClubCommEvent[];
   /** Chair's reminders choice. Absent counts as opted in; only `false` stops fixture reminders. */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /**
+   * Whether the club has a live player registration link, and since when. Never the token:
+   * the share dialog fetches it from the audited copy route at click time.
+   */
+  playerRegLink?: { createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI. */
   demo?: boolean;
   onboardedAt?: string;
@@ -946,7 +950,8 @@ export interface ClubCommEvent {
   error?: string;
   at: string;
   by: string;
-  idempotencyKey: string;
+  /** Server bookkeeping: never returned on a club read. */
+  idempotencyKey?: string;
   kind?:
     | 'invite'
     // Bulk staff invite recorded by the contact-import CLI (chair/coach/officer) — kept
@@ -1300,9 +1305,14 @@ export interface TenantUser {
   status: 'active' | 'pending';
 }
 
-/** The tenant-wide club self-registration link token. */
+/** The tenant-wide club self-registration link token (the copy route only). */
 export interface ClubSignupLink {
   token: string;
+  createdAt: string;
+}
+
+/** Whether the club signup link is active, and since when (GET /admin/club-signup-link). */
+export interface ClubSignupLinkState {
   createdAt: string;
 }
 
@@ -1903,6 +1913,8 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /** `read`: a person viewed personal information or signed in (absent on changes). */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

@@ -296,6 +296,30 @@ describe('admin send route', () => {
     );
   });
 
+  // Review of #40: an unreadable canary config is not a missing player. The request is refused
+  // before anything is claimed or sent, so a retry sends normally.
+  test('an unreadable canary config refuses the send (503), never "not found"', async () => {
+    const canary = await import('../src/canary.js');
+    canary.setCanaryLoaderForTests(async () => {
+      throw new Error('ddb down');
+    });
+    try {
+      const res = await sendRequest([reachable], 'idem-key-canary-1');
+      assert.equal(res.status, 503);
+      assert.equal(
+        await repo.claimDocRequestNotify(
+          TENANT,
+          (await repo.getDocRequest(TENANT, reachable.naturalKey, 'idDoc'))!.requestId,
+          'idem-key-canary-1',
+        ),
+        true,
+        'nothing was claimed under that key',
+      );
+    } finally {
+      canary.setCanaryLoaderForTests(null);
+    }
+  });
+
   test('the indicator list serves pending requests', async () => {
     const res = await app.request('/admin/doc-requests', { headers: headers(ADMIN) });
     const list = (await res.json()) as Array<{ naturalKey: string; status: string }>;

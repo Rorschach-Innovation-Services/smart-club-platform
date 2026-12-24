@@ -615,21 +615,111 @@ describe('PATCH /clubs/:id — chair onboarding on affiliation complete', () => 
       body: JSON.stringify({ affiliation: 'complete', version: 1 }),
     });
     assert.equal(res.status, 200);
-    const body = (await res.json()) as WithLink;
-    const token = body.playerRegLink?.token;
-    assert.ok(token, 'a player-registration link was minted');
-
+    const body = (await res.json()) as { playerRegLink?: { createdAt: string } };
     // Comm events are appended after the affiliation write returns, so read them back.
     const stored = await repo.getClub('dolphins', 'onboardme');
+    const token = (stored as WithLink | null)?.playerRegLink?.token;
+    assert.ok(token, 'a player-registration link was minted');
+    // The club read hands back the link's presence only, never its token.
+    assert.deepEqual(body.playerRegLink, { createdAt: stored!.playerRegLink!.createdAt });
+    assert.ok(!JSON.stringify(body).includes(token), 'the PATCH response carries no token');
+
     assert.equal(stored?.commLog?.length, 2, 'one event per channel');
     assert.ok(stored?.commLog?.every((e) => e.kind === 'reglink'));
     const email = stored?.commLog?.find((e) => e.channel === 'email');
     const wa = stored?.commLog?.find((e) => e.channel === 'whatsapp');
+    // The send's idempotency key is built from a digest of the token, never the token.
+    const { createHash } = await import('node:crypto');
+    const digest = createHash('sha256').update(token).digest('hex');
     assert.equal(email?.status, 'sent');
-    assert.equal(email?.idempotencyKey, `reglink-${token}-email`);
+    assert.equal(email?.idempotencyKey, `reglink-${digest}-email`);
     assert.equal(wa?.status, 'sent');
     assert.equal(wa?.to, '27831112222', 'cell normalized to E.164 for WhatsApp');
-    assert.equal(wa?.idempotencyKey, `reglink-${token}-whatsapp`);
+    assert.equal(wa?.idempotencyKey, `reglink-${digest}-whatsapp`);
+    assert.ok(!JSON.stringify(stored?.commLog).includes(token), 'no stored event holds the token');
+
+    // No club read carries the token anywhere (the link, the comm log, any field).
+    for (const p of ['/clubs/onboardme', '/clubs']) {
+      const read = await app.request(p, { headers: headers(ADMIN) });
+      assert.equal(read.status, 200);
+      const text = await read.text();
+      assert.ok(!text.includes(token), `${p} carries the token`);
+      assert.ok(!text.includes('idempotencyKey'), `${p} carries comm-log keys`);
+    }
+  });
+
+  test('a stored reg-link event keyed on the raw token never leaves the server', async () => {
+    // Rows written before the key was hashed embed the live token in it.
+    await repo.createClub(
+      'dolphins',
+      mkClub('legacykey', {
+        playerRegLink: { token: 'legacy-live-token', createdAt: '2026-06-01T00:00:00.000Z' },
+        commLog: [
+          {
+            id: 'ev1',
+            channel: 'email',
+            status: 'sent',
+            at: '2026-06-01T00:00:00.000Z',
+            by: 'system',
+            kind: 'reglink',
+            idempotencyKey: 'reglink-legacy-live-token-email',
+          },
+        ],
+      }),
+    );
+    for (const p of ['/clubs/legacykey', '/clubs']) {
+      const text = await (await app.request(p, { headers: headers(ADMIN) })).text();
+      assert.ok(!text.includes('legacy-live-token'), `${p} carries the token`);
+    }
+    const one = (await (
+      await app.request('/clubs/legacykey', { headers: headers(ADMIN) })
+    ).json()) as {
+      commLog: Array<Record<string, unknown>>;
+    };
+    assert.equal(one.commLog.length, 1, 'the event itself is still shown');
+    assert.equal(one.commLog[0].kind, 'reglink');
+  });
+
+  test('PATCHing a club with its own read cannot overwrite the link or defeat a regenerate', async () => {
+    await repo.createClub('dolphins', mkClub('roundtrip'));
+    const mint = async () =>
+      (
+        (await (
+          await app.request('/clubs/roundtrip/reg-link', {
+            method: 'POST',
+            headers: headers(ADMIN),
+          })
+        ).json()) as { playerRegLink: { token: string } }
+      ).playerRegLink.token;
+    const opens = async (token: string) =>
+      (await app.request(`/register/roundtrip?t=${encodeURIComponent(token)}`)).status;
+    const oldToken = await mint();
+    // A client sends back what it read: the link's presence object and keyless comm events…
+    const read = (await (
+      await app.request('/clubs/roundtrip', { headers: headers(ADMIN) })
+    ).json()) as Record<string, unknown>;
+    const patched = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify(read),
+    });
+    assert.equal(patched.status, 200, await patched.clone().text());
+    const stored = await repo.getClub('dolphins', 'roundtrip');
+    assert.equal(stored?.playerRegLink?.token, oldToken, 'the stored link survives the PATCH');
+    // …and an old cached full object tries to put the old token back after a regenerate.
+    const newToken = await mint();
+    const stale = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify({
+        playerRegLink: { token: oldToken, createdAt: '2026-01-01T00:00:00.000Z' },
+        version: (await repo.getClub('dolphins', 'roundtrip'))!.version,
+      }),
+    });
+    assert.equal(stale.status, 200, await stale.clone().text());
+    assert.equal((await repo.getClub('dolphins', 'roundtrip'))?.playerRegLink?.token, newToken);
+    assert.equal(await opens(oldToken), 404, 'the old token is dead');
+    assert.equal(await opens(newToken), 200, 'the new token works');
   });
 
   test('whatsapp is skipped (not failed) when the chair has no cell on file', async () => {
@@ -5175,10 +5265,15 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     app.request('/admin/club-signup-link', { method: 'POST', headers: lHeaders(auth) });
   const adminDelete = (auth = LADMIN) =>
     app.request('/admin/club-signup-link', { method: 'DELETE', headers: lHeaders(auth) });
+  // The only read that returns the token (the GET says presence + createdAt only).
+  const adminCopy = (auth = LADMIN) =>
+    app.request('/admin/club-signup-link/copy', { method: 'POST', headers: lHeaders(auth) });
   // Public endpoint: no auth headers at all (the token self-describes the tenant).
   const publicGet = (token: string) => app.request(`/club-signup?t=${token}`);
 
   type LinkBody = { clubSignupLink: { token: string; createdAt: string } | null };
+  /** The GET: presence and creation time only. */
+  type LinkState = { clubSignupLink: { createdAt: string } | null };
 
   before(async () => {
     await repo.putTenantConfig({
@@ -5196,22 +5291,28 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.deepEqual(await res.json(), { clubSignupLink: null });
   });
 
-  test('POST mints a link; GET returns it and the TOKEN# resolves on the public endpoint', async () => {
+  test('POST mints a link; GET says it is active, the copy returns it, the TOKEN# resolves', async () => {
     const res = await adminPost();
     assert.equal(res.status, 200);
     const { clubSignupLink } = (await res.json()) as LinkBody;
     assert.ok(clubSignupLink?.token, 'a token was minted');
     assert.ok(clubSignupLink?.createdAt, 'createdAt is stamped');
 
-    const got = (await (await adminGet()).json()) as LinkBody;
-    assert.deepEqual(got.clubSignupLink, clubSignupLink, 'GET round-trips the stored pointer');
+    const got = (await (await adminGet()).json()) as LinkState;
+    assert.deepEqual(
+      got.clubSignupLink,
+      { createdAt: clubSignupLink!.createdAt },
+      'GET says only that a link is active, and since when',
+    );
+    const copied = (await (await adminCopy()).json()) as LinkBody;
+    assert.deepEqual(copied.clubSignupLink, clubSignupLink, 'the copy round-trips the pointer');
 
     const pub = await publicGet(clubSignupLink!.token);
     assert.equal(pub.status, 200, 'the public signup endpoint resolves the token');
   });
 
   test('rotation: a second POST issues a new token and the old one stops working', async () => {
-    const oldToken = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const oldToken = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminPost();
     assert.equal(res.status, 200);
     const next = ((await res.json()) as LinkBody).clubSignupLink!;
@@ -5223,7 +5324,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('PUT /tenant/config cannot clobber the server-owned pointer', async () => {
-    const stored = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!;
+    const stored = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!;
     const res = await app.request('/tenant/config', {
       method: 'PUT',
       headers: lHeaders(LADMIN),
@@ -5235,7 +5336,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     });
     assert.equal(res.status, 200);
     // The whole-config save landed, but the signup-link pointer was stripped from it.
-    const after = ((await (await adminGet()).json()) as LinkBody).clubSignupLink;
+    const after = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink;
     assert.deepEqual(after, stored, 'stored pointer survives a whole-config save');
     assert.equal((await publicGet('forged-token')).status, 404);
     const cfg = await repo.getTenantConfig(T);
@@ -5248,7 +5349,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('DELETE revokes the link (public 404, pointer cleared) and is idempotent', async () => {
-    const token = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const token = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminDelete();
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true });
@@ -5256,6 +5357,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.equal((await publicGet(token)).status, 404, 'revoked token no longer opens signup');
     assert.equal(await repo.getToken(token), null, 'TOKEN# item deleted');
     assert.deepEqual(await (await adminGet()).json(), { clubSignupLink: null });
+    assert.equal((await adminCopy()).status, 404, 'nothing to copy once revoked');
     assert.equal((await repo.getTenantConfig(T))?.clubSignupLink, undefined, 'pointer cleared');
 
     const again = await adminDelete();

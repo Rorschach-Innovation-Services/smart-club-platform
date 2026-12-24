@@ -913,6 +913,7 @@ export function Modal({
   closeLabel = 'Close',
   confirmClose = false,
   closeDisabled = false,
+  nested = false,
 }: {
   eyebrow?: ReactNode;
   title: ReactNode;
@@ -935,6 +936,11 @@ export function Modal({
    * the backdrop and a `ModalCancelBtn` do nothing, and the × is disabled.
    */
   closeDisabled?: boolean;
+  /**
+   * True ⇒ the dialog opens ABOVE another modal: Escape closes only this one (a capture-phase
+   * listener that stops the key, as {@link useNestedEscapeClose}), never the one beneath.
+   */
+  nested?: boolean;
 }) {
   const guardRef = useRef<(() => boolean) | null>(null);
   const [asking, setAsking] = useState(false);
@@ -963,7 +969,15 @@ export function Modal({
     () => ({ guardRef, requestClose: () => requestCloseRef.current() }),
     [],
   );
-  useEscapeClose(() => requestClose(true));
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (nested) e.stopImmediatePropagation();
+      requestCloseRef.current(true);
+    };
+    window.addEventListener('keydown', handler, nested);
+    return () => window.removeEventListener('keydown', handler, nested);
+  }, [nested]);
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
   useFocusTrap(dialogRef, true);
