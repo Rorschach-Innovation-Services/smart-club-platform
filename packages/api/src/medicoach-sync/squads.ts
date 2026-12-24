@@ -33,9 +33,10 @@ import {
   type FixtureSquadResponse,
 } from '../medicoach-sync-contract.js';
 import { parseSquadRequestId } from '../squad-requests.js';
+import { SYNC_REF_V2_KEY_PATTERN, syncRefV2OnlyRequested } from '../sync-ref-v2.js';
 import { tenantDate } from '../tenant-time.js';
 import { flushStopFor } from './explain.js';
-import type { PendingSquadSync, SquadRequest } from '../types.js';
+import type { PendingSquadSync, PlayerSyncRefV2Ack, SquadRequest } from '../types.js';
 
 type RepoModule = typeof import('../repo.js');
 
@@ -52,11 +53,29 @@ export interface SquadPushDeps {
   timeoutMs?: number;
 }
 
+/**
+ * The player ref a §8 squad carries for a natural key (contract §11.3: medicoach resolves a v2
+ * squad ref through the same alias as a push). v2 ONLY for a person whose dual-write medicoach
+ * acknowledged, on a v2-only tenant; anyone else keeps the v1 ref, which medicoach resolves
+ * directly (no smart club person is ever known to medicoach by the v2 ref alone).
+ */
+export function squadPlayerRef(
+  tenant: string,
+  v2Only: boolean,
+  acks: ReadonlyMap<string, Pick<PlayerSyncRefV2Ack, 'syncRefV2Key'>>,
+): (naturalKey: string) => string {
+  return (nk) => {
+    const key = v2Only ? acks.get(nk)?.syncRefV2Key : undefined;
+    return refs.player(tenant, key && SYNC_REF_V2_KEY_PATTERN.test(key) ? key : nk);
+  };
+}
+
 /** The §8 body for a request (upsert from its selection; void carries no names). */
 export function fixtureSquadBody(
   tenant: string,
   req: SquadRequest,
   row: Pick<PendingSquadSync, 'op' | 'submittedAt'>,
+  playerRef: (naturalKey: string) => string = (nk) => refs.player(tenant, nk),
 ): FixtureSquadPush {
   const base = {
     version: MEDICOACH_SYNC_VERSION as 1,
@@ -73,9 +92,9 @@ export function fixtureSquadBody(
   return {
     ...base,
     op: 'upsert',
-    players: sel.players.map((p) => ({ ref: refs.player(tenant, p.key), name: p.name })),
+    players: sel.players.map((p) => ({ ref: playerRef(p.key), name: p.name })),
     guests: sel.guests.map((g) => ({ name: g.name })),
-    ...(sel.captainKey ? { captainRef: refs.player(tenant, sel.captainKey) } : {}),
+    ...(sel.captainKey ? { captainRef: playerRef(sel.captainKey) } : {}),
   };
 }
 
@@ -180,6 +199,13 @@ export async function flushSquadOutbox(
   }
   out.status = 'ok';
   const today = tenantDate(now());
+  // Contract §11: on a v2-only tenant, acknowledged people go out by their v2 ref.
+  const v2Only = syncRefV2OnlyRequested(await repo.getTenantConfig(tenant));
+  const playerRef = squadPlayerRef(
+    tenant,
+    v2Only,
+    v2Only ? await repo.listPlayerSyncRefV2Acks(tenant) : new Map(),
+  );
   // A key refusal (401, wrong tenant, missing `push` scope) that every later squad would meet
   // too: the rest of the flush is not sent, and those rows stay queued with the reason (§10.3).
   let refused: string | null = null;
@@ -217,7 +243,7 @@ export async function flushSquadOutbox(
     let res: FixtureSquadResponse;
     try {
       out.sent++;
-      res = await postFixtureSquad(fixtureSquadBody(tenant, req, row), deps);
+      res = await postFixtureSquad(fixtureSquadBody(tenant, req, row, playerRef), deps);
     } catch (err) {
       out.errors++;
       const message = err instanceof Error ? err.message : 'push failed';

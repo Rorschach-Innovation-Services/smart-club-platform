@@ -1143,6 +1143,80 @@ older medicoach only on the legacy path (an older medicoach ignores `X-Sync-Key-
 the v1 string, so a keyed request would 401): configure `MedicoachSyncKeys` only AFTER medicoach's
 API carrying §10 is live on that stage.
 
+## 11. Player ref v2 — keyed ID-number refs (contract v1.11, 2026-12-20)
+
+Security programme plan 3.2. The v1 player ref's natural key is `sha256("sa-id-<id>")`, an
+UNKEYED hash of a 13-digit SA ID number. The space is small enough to enumerate, so a leaked
+ref reveals the ID number. v2 keys that hash with a secret pepper that both systems hold.
+
+### 11.1 Form
+```
+smartclub:<tenant>:player:v2.<pepperKid>.<hex64>
+hex64 = HMAC-SHA256(pepper[pepperKid], lowercase("sa-id-" + idNumber))
+```
+- `idNumber` is normalised like v1: the trimmed form, then the compact form (all whitespace
+  removed). Smart Club emits the compact form; Medicoach accepts either when it checks an
+  `idNumber`.
+- The pepper is the cross-system secret `SyncRefPepper`, written as `kid:secret[,kid:secret]`
+  (current first, next second, for rotation). The kid is `[a-z0-9-]{1,32}`, and Medicoach drops a
+  secret shorter than 32 characters (fail closed). The secret is a separate secret from the
+  `idNumberIdx` pepper. Merging the two later is a re-key migration of every v2 ref, so they are
+  kept apart until a deliberate decision is made.
+- Known answer (both repos pin it): pepper secret `pepper-secret`, ID `0001015009087`, gives hex
+  `499af34a38aae02d77359f3d96105a89af55ceb19fe12ccf0564e223d08a5812`, so with tenant `t1` and
+  kid `p1` the ref is
+  `smartclub:t1:player:v2.p1.499af34a38aae02d77359f3d96105a89af55ceb19fe12ccf0564e223d08a5812`.
+  The vector uses a short secret on purpose. A real pepper must be at least 32 characters.
+
+### 11.2 Dual-write: `refV2` on a §4 push entry
+A §4 entry may carry `refV2` (optional; the schema is strict, so Medicoach deploys first) next to
+its v1 `ref`.
+- The `refV2` must be a v2 player ref of the push's tenant. Otherwise that entry is `error`.
+- On an applied real run (`created`, `linked`, `updated`, `unchanged`, `removed`, `erased`,
+  `stale`), Medicoach records an alias `refV2 → ref`. The alias is keyed by
+  `sha256(refV2)`, so no ref sits in a key. Dry runs and `needs-review` record nothing.
+- One athlete keeps ONE canonical ref. An alias never creates a second forward ref, so
+  erase-on-last-ref and the erase tombstone work exactly as in §4.
+- An alias is never repointed. If `refV2` already names a different canonical ref, the old alias
+  stays, and Medicoach sends a Sentry warning `smartclub-ref-alias-conflict`. The push result is
+  unchanged.
+- An erase keeps the alias. A late upsert under the v2 ref therefore reaches the v1 tombstone and
+  answers `stale`; it never recreates the player.
+
+### 11.3 v2-only refs
+When an entry's `ref` is itself a v2 ref, Medicoach resolves it through the alias to the
+canonical ref, processes the entry under that ref, and echoes the SENT ref in the result.
+- If the alias read fails, that entry is `error`, "could not apply; retry later". Medicoach never
+  guesses.
+- With no alias, the v2 ref is a new ref. The tiered matcher still links it, and the v2 key
+  corroborates an `idNumber` when the pepper kid is known. If the pepper kid is unknown, nothing
+  corroborates (never a false match), and Medicoach reports `smartclub_sync_ref_pepper_missing`
+  once per container.
+- §8 squad `players[].ref` and `captainRef` resolve v2 refs through the same alias.
+
+### 11.4 Rollout (each step only after the previous one is live)
+1. This contract section, in both repos.
+2. Medicoach API accepts both forms (`sst secret set SyncRefPepper '<kid>:<secret>'`; the
+   alias table starts empty).
+3. Smart Club dual-writes (`ref` = v1, `refV2`), using the same pepper. The owner runs Smart
+   Club's backfill (`scripts/backfill-sync-ref-v2.ts`: dry run, `APPLY=1`, `--verify`) and
+   then re-pushes every player, so every existing athlete gets an alias.
+4. Smart Club emits v2 only, per tenant (`features.syncRefV2Only`), and only once
+   step 3's re-push has finished for that tenant.
+5. Medicoach drops v1, in a later contract version.
+
+Known gaps, recorded:
+- A v2-only ref that arrives with no alias, for an athlete Medicoach already holds under v1,
+  links through the matcher and leaves that player with two refs. Step 3's re-push closes this
+  before step 4.
+- The §7 live refs, the bundle `externalRef` and the captains-report refs stay v1 until a later
+  version.
+
+### 11.5 Versioning
+This is contract v1.11. It is additive: `refV2` is optional, and v1 refs keep their meaning.
+An older Medicoach rejects `refV2` under the strict schema, so Medicoach must deploy before
+Smart Club sends it.
+
 ## WhatsApp status forwarding (medicoach → smart club)
 
 Smart club sends its WhatsApp notices through medicoach's Meta app/WABA, and a Meta app

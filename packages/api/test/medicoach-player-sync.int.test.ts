@@ -1001,6 +1001,247 @@ describe('sync key refusals (contract §10)', () => {
   });
 });
 
+describe('sync ref v2: acknowledged dual-write gates v2-only (contract §11)', () => {
+  const PEPPER = { kid: 'p1', secret: 'pepper-secret-0123456789abcdef-xyz' };
+  let v2: typeof import('../src/sync-ref-v2.js');
+  let identity: typeof import('../src/player-identity.js');
+  // The deployed pepper too, so player writes stamp `syncRefV2Key` (and an erase tombstone
+  // keeps it), as on a stage. Restored after this block: later tests expect v1-only entries.
+  const prevPepper = process.env.SYNC_REF_PEPPER;
+  before(async () => {
+    v2 = await import('../src/sync-ref-v2.js');
+    identity = await import('../src/player-identity.js');
+    process.env.SYNC_REF_PEPPER = `${PEPPER.kid}:${PEPPER.secret}`;
+  });
+  after(() => {
+    if (prevPepper === undefined) delete process.env.SYNC_REF_PEPPER;
+    else process.env.SYNC_REF_PEPPER = prevPepper;
+  });
+  /** A player whose natural key really is the hash of its identity (a key is derivable). */
+  const mkReal = (over: Partial<PlayerRegistration> = {}): PlayerRegistration => {
+    const p = mkPlayer(over);
+    return { ...p, naturalKey: identity.playerNaturalKey(p) };
+  };
+  const keyOf = (p: PlayerRegistration) => v2.syncRefV2Key(identity.playerIdentity(p), PEPPER);
+  const v2Ref = (p: PlayerRegistration) => `smartclub:${T}:player:${keyOf(p)}`;
+  const v2OnlyConfig = (on: boolean) =>
+    repo.putTenantConfig(
+      config(true, { features: { medicoachSync: true, ...(on ? { syncRefV2Only: true } : {}) } }),
+    );
+  const cleanup = async () => {
+    for (const nk of (await repo.listPlayerSyncRefV2Acks(T)).keys())
+      await repo.deletePlayerSyncRefV2Ack(T, nk);
+    await clearPlayerSync();
+    await repo.putTenantConfig(config(true));
+  };
+  const lastEntry = () => pushes.at(-1)!.players[0];
+
+  test('v2-only: first push is dual-write; only an acknowledged person goes v2-only', async () => {
+    await v2OnlyConfig(true);
+    const p = mkReal();
+    const held = mkReal();
+    await repo.createPlayer(T, p);
+    await repo.createPlayer(T, held);
+    // Medicoach records no alias on needs-review: that person must keep getting both refs.
+    answer = (e) =>
+      e.ref === ref(held.naturalKey) || e.ref === v2Ref(held)
+        ? { status: 'needs-review', candidates: [] }
+        : { status: 'created' };
+    await flush({ pepper: PEPPER });
+    const first = new Map(pushes[0].players.map((e) => [e.ref, e]));
+    assert.equal(first.get(ref(p.naturalKey))?.refV2, v2Ref(p), 'dual-write despite v2-only');
+    assert.equal(first.get(ref(held.naturalKey))?.refV2, v2Ref(held));
+    const acks = await repo.listPlayerSyncRefV2Acks(T);
+    assert.equal(acks.get(p.naturalKey)?.syncRefV2Key, keyOf(p));
+    assert.equal(acks.has(held.naturalKey), false);
+
+    // Acknowledged ⇒ the v2 ref alone; never acknowledged ⇒ still both.
+    await repo.updatePlayer(T, p.clubId, p.naturalKey, { cell: '0827654321' }, undefined);
+    await repo.putPendingPlayerSync(T, held.naturalKey, later());
+    answer = () => ({ status: 'updated' });
+    await flush({ pepper: PEPPER });
+    const second = pushes.at(-1)!.players;
+    const pe = second.find((e) => e.ref === v2Ref(p));
+    assert.ok(pe, 'acknowledged person sent by the v2 ref');
+    assert.equal('refV2' in pe!, false);
+    const he = second.find((e) => e.ref === ref(held.naturalKey));
+    assert.equal(he?.refV2, v2Ref(held));
+    await cleanup();
+  });
+
+  test('v2-only with the pepper unset holds the push: nothing sent, loud, rows kept', async () => {
+    await v2OnlyConfig(true);
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    const prev = v2.setSyncRefProblemReporter(() => undefined);
+    try {
+      const sum = await flush({ pepper: null });
+      assert.equal(sum.status, 'held');
+      assert.equal(pushes.length, 0);
+      assert.ok(await rowOf(p.naturalKey), 'still queued');
+      const [log] = await repo.listSyncLogs(T, 1);
+      assert.equal(log.outcome, 'error');
+      assert.equal(log.error, players.SYNC_REF_V2_HELD_ERROR);
+      assert.match(log.message ?? '', /on hold.*SyncRefPepper/);
+    } finally {
+      v2.setSyncRefProblemReporter(prev);
+    }
+    await cleanup();
+  });
+
+  test('rollback: switched back to dual-write with no pepper, an acknowledged person keeps refV2', async () => {
+    await v2OnlyConfig(true);
+    const p = mkReal();
+    await repo.createPlayer(T, p);
+    await flush({ pepper: PEPPER });
+    assert.ok((await repo.listPlayerSyncRefV2Acks(T)).has(p.naturalKey));
+    await v2OnlyConfig(false);
+    await repo.putPendingPlayerSync(T, p.naturalKey, later());
+    answer = () => ({ status: 'unchanged' });
+    const prev = v2.setSyncRefProblemReporter(() => undefined);
+    try {
+      await flush({ pepper: null });
+    } finally {
+      v2.setSyncRefProblemReporter(prev);
+    }
+    assert.deepEqual([lastEntry().ref, lastEntry().refV2], [ref(p.naturalKey), v2Ref(p)]);
+    await cleanup();
+  });
+
+  test('erasure: acknowledged ⇒ v2-only erase, then the acknowledgement goes; unacknowledged ⇒ both', async () => {
+    await v2OnlyConfig(true);
+    const acked = mkReal();
+    await repo.createPlayer(T, acked);
+    await flush({ pepper: PEPPER });
+    const fresh = mkReal();
+    await repo.createPlayer(T, fresh);
+    await repo.deletePendingPlayerSync(T, fresh.naturalKey); // never pushed: no acknowledgement
+    await repo.erasePlayerData(T, acked.naturalKey, { by: 'admin@test' });
+    await repo.erasePlayerData(T, fresh.naturalKey, { by: 'admin@test' });
+    answer = () => ({ status: 'erased' });
+    await flush({ pepper: PEPPER });
+    const erases = pushes.at(-1)!.players;
+    assert.deepEqual(
+      erases.find((e) => e.ref === v2Ref(acked)),
+      {
+        ref: v2Ref(acked),
+        op: 'erase',
+        changedAt: erases.find((e) => e.ref === v2Ref(acked))!.changedAt,
+      },
+    );
+    assert.equal(erases.find((e) => e.ref === ref(fresh.naturalKey))?.refV2, v2Ref(fresh));
+    assert.equal((await repo.listPlayerSyncRefV2Acks(T)).size, 0, 'erased: acknowledgement gone');
+    await cleanup();
+  });
+
+  test('--all re-push covers removed people; --verify passes only once all are acknowledged', async () => {
+    await clearPlayerSync(); // only this test's people in the tenant
+    await v2OnlyConfig(false);
+    const active = mkReal();
+    const inactive = mkReal({ status: 'inactive' });
+    for (const p of [active, inactive]) {
+      await repo.createPlayer(T, p);
+      await repo.deletePendingPlayerSync(T, p.naturalKey);
+    }
+    const enqueue = await import('../src/medicoach-sync/enqueue-players.js');
+    const backfill = await import('../scripts/backfill-sync-ref-v2.js');
+    const snap = await players.loadPlayerSyncSnapshot(repo, T, {
+      config: (await repo.getTenantConfig(T))!,
+    });
+    const plan = enqueue.planBackfill(snap);
+    assert.ok(plan.everyone.includes(inactive.naturalKey), '--all includes the inactive person');
+    assert.equal(plan.eligible.includes(inactive.naturalKey), false);
+
+    // Stamp keys for real (conditional write), then verify: keys present, nobody acknowledged.
+    const lines: string[] = [];
+    const run = (apply: boolean, verify: boolean) =>
+      backfill.runSyncRefV2Backfill(
+        { stage: 'dev', tenant: T, verify },
+        {
+          repo,
+          pepper: { pepper: PEPPER, problem: null },
+          apply,
+          stage: 'dev',
+          log: (l) => lines.push(l),
+        },
+      );
+    assert.equal(await run(true, true), 1);
+    assert.match(lines.join('\n'), /medicoach has not acknowledged/);
+
+    await repo.recordPlayerSyncChange(T, plan.everyone, {
+      config: (await repo.getTenantConfig(T))!,
+    });
+    answer = (e) => ({ status: e.op === 'remove' ? 'removed' : 'created' });
+    await flush({ pepper: PEPPER });
+    const sentInactive = pushes
+      .flatMap((p) => p.players)
+      .find((e) => e.ref === ref(inactive.naturalKey));
+    assert.equal(sentInactive?.op, 'remove');
+    assert.equal(sentInactive?.refV2, v2Ref(inactive));
+    lines.length = 0;
+    assert.equal(await run(false, true), 0, lines.join('\n'));
+    await cleanup();
+  });
+
+  test('the backfill write is conditional on the real table', async () => {
+    const p = mkReal();
+    delete process.env.SYNC_REF_PEPPER; // a row written before the pepper: no key yet
+    await repo.createPlayer(T, p);
+    process.env.SYNC_REF_PEPPER = `${PEPPER.kid}:${PEPPER.secret}`;
+    const key = keyOf(p);
+    assert.equal(await repo.setPlayerSyncRefV2KeyIfAbsent(T, p.clubId, p.naturalKey, key), true);
+    assert.equal(
+      await repo.setPlayerSyncRefV2KeyIfAbsent(
+        T,
+        p.clubId,
+        p.naturalKey,
+        'v2.p9.' + 'a'.repeat(64),
+      ),
+      false,
+      'a row that has a key is never overwritten',
+    );
+    assert.equal(
+      (await repo.listPlayers(T, p.clubId)).find((r) => r.naturalKey === p.naturalKey)
+        ?.syncRefV2Key,
+      key,
+    );
+    assert.equal(
+      await repo.setPlayerSyncRefV2KeyIfAbsent(T, p.clubId, 'f'.repeat(64), key),
+      false,
+      'a missing row is not created',
+    );
+    await cleanup();
+  });
+
+  test('squads go v2 only for acknowledged people; a v2 captainRef maps back', async () => {
+    const squads = await import('../src/medicoach-sync/squads.js');
+    const captains = await import('../src/captains-reports.js');
+    const p = mkReal();
+    await repo.putPlayerSyncRefV2Ack(T, {
+      naturalKey: p.naturalKey,
+      syncRefV2Key: keyOf(p),
+      ackedAt: new Date().toISOString(),
+    });
+    const acks = await repo.listPlayerSyncRefV2Acks(T);
+    const on = squads.squadPlayerRef(T, true, acks);
+    assert.equal(on(p.naturalKey), v2Ref(p));
+    assert.equal(on('f'.repeat(64)), ref('f'.repeat(64)), 'unacknowledged ⇒ v1');
+    assert.equal(squads.squadPlayerRef(T, false, acks)(p.naturalKey), ref(p.naturalKey));
+
+    assert.equal(await captains.captainRefNaturalKey(repo, ref(p.naturalKey), T), p.naturalKey);
+    assert.equal(await captains.captainRefNaturalKey(repo, v2Ref(p), T), p.naturalKey);
+    assert.equal(
+      await captains.captainRefNaturalKey(repo, `smartclub:${T}:player:v2.p1.${'0'.repeat(64)}`, T),
+      null,
+    );
+    assert.equal(
+      await captains.captainRefNaturalKey(repo, `smartclub:other:player:${p.naturalKey}`, T),
+      null,
+    );
+    await cleanup();
+  });
+});
+
 describe('admin + operator surface', () => {
   test('Sync now flushes the player outbox after the schedule outbox', async () => {
     const p = mkPlayer();

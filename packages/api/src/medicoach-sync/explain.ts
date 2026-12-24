@@ -86,6 +86,8 @@ export function explainSyncError(technical: string | null | undefined): string {
     return "This change can't be sent: its schedule doesn't fit the sync format. Edit the fixture to correct it, or drop the change.";
   if (t === 'medicoach reported an error')
     return `medicoach couldn't apply this change and didn't say why. ${RETRY}`;
+  if (t === 'player push held: v2-only is on but SyncRefPepper is unset')
+    return "Player changes are on hold: this union sends v2 player refs only, but this stage's SyncRefPepper is unset or malformed. Set SyncRefPepper (the same value medicoach holds) and deploy; nothing is lost, the changes are sent once it is back.";
   if (t === 'push failed') return `The change couldn't be sent to medicoach. ${RETRY}`;
   return `medicoach couldn't apply this change: ${t.replace(/\.$/, '')}. ${RETRY}`;
 }
