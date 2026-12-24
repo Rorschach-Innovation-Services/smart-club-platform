@@ -817,11 +817,12 @@ describe('document requests', () => {
     );
     const token = new URL(copy.url).pathname.split('/d/').at(-1)!;
     const name = `player-id-${randomUUID()}.pdf`;
-    await mkdir(path.join(UPLOADS, T, 'umzinto'), { recursive: true });
-    await writeFile(path.join(UPLOADS, T, 'umzinto', name), '%PDF-1.4 test');
+    // Public link uploads are staged; complete copies them to the final key.
+    await mkdir(path.join(UPLOADS, 'staging', T, 'umzinto'), { recursive: true });
+    await writeFile(path.join(UPLOADS, 'staging', T, 'umzinto', name), '%PDF-1.4 test');
     await json(
       publicCall('POST', `/doc-request-link/${token}/complete`, {
-        objectKey: `local/${T}/umzinto/${name}`,
+        objectKey: `local/staging/${T}/umzinto/${name}`,
       }),
     );
     const done = latest(await history('doc-request', req.id), 'doc-request.complete');

@@ -940,6 +940,14 @@ export interface DocRequest {
   lastSentAt?: string;
   /** Per-channel outcome of the last send (no addresses stored). */
   lastSendResults?: SendResult[];
+  /**
+   * The link upload that claimed this request (conditional write, repo.claimDocRequestUpload):
+   * the FIRST complete to claim wins and a second upload is refused with 409
+   * DOC_REQUEST_ALREADY_COMPLETED. Internal: never returned by a route.
+   */
+  uploadClaimKey?: string;
+  /** ISO — when {@link uploadClaimKey} was claimed (a claim older than 2 minutes may be taken over). */
+  uploadClaimAt?: string;
 }
 
 /** The token-pointer row (`DOCREQLINK#<requestId>`). Holds the minimum to find the request. */

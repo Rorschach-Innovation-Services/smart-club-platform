@@ -15265,6 +15265,66 @@ export async function completeDocRequest(
   }
 }
 
+/**
+ * Claim a pending request for one link upload (race-safe first-wins). Conditional write: the
+ * request is still pending with this requestId, and no OTHER upload holds a live claim (an
+ * absent claim, the same object key — a client retry — or a claim taken before `staleBefore`,
+ * a Lambda that died mid-complete). True when this upload holds the claim.
+ */
+export async function claimDocRequestUpload(
+  tenant: string,
+  naturalKey: string,
+  docKey: string,
+  claim: { requestId: string; objectKey: string; at: string; staleBefore: string },
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: docRequestKey(tenant, naturalKey, docKey),
+        UpdateExpression: 'SET uploadClaimKey = :k, uploadClaimAt = :at',
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND requestId = :r AND ' +
+          '(attribute_not_exists(uploadClaimKey) OR uploadClaimKey = :k OR uploadClaimAt < :stale)',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: {
+          ':k': claim.objectKey,
+          ':at': claim.at,
+          ':pending': 'pending',
+          ':r': claim.requestId,
+          ':stale': claim.staleBefore,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** Drop this upload's claim (its complete failed), so the next upload need not wait it out. */
+export async function releaseDocRequestUploadClaim(
+  tenant: string,
+  naturalKey: string,
+  docKey: string,
+  objectKey: string,
+): Promise<void> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: docRequestKey(tenant, naturalKey, docKey),
+        UpdateExpression: 'REMOVE uploadClaimKey, uploadClaimAt',
+        ConditionExpression: 'uploadClaimKey = :k',
+        ExpressionAttributeValues: { ':k': objectKey },
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+}
+
 /** Every request in the tenant (one partition Query; pointer + ledger rows excluded). */
 export async function listDocRequests(tenant: string): Promise<DocRequest[]> {
   const items = await queryAll({

@@ -129,7 +129,7 @@ export default $config({
     // TutorialAssets, not this bucket.
     //
     // CORS: GET (inline document rendering), PUT (signed-in presigned-PUT uploads) and POST
-    // (the size-bound presigned POST on the public registration link's ID document).
+    // (the size-bound presigned POSTs on the public registration and document-request links).
     // The rule and its history live in infra/uploads.ts, pinned by src/uploadsBucket.test.ts:
     // every method the SPA sends to a presigned Uploads URL must be listed there.
     //

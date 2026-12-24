@@ -1803,8 +1803,11 @@ export const getDocRequests = () => request<DocRequestSummary[]>('/admin/doc-req
 const docLinkPath = (token: string) => `/doc-request-link/${encodeURIComponent(token)}`;
 export const getLinkedDocRequest = (token: string) =>
   request<LinkedDocRequest>(docLinkPath(token), { auth: false });
+// Token-scoped presigned POST for the requested document (no auth). Submit the file via
+// uploadPresignedPost (S3 refuses one over the size cap or of another type), then complete with
+// the objectKey; the server HEADs the stored object before it accepts it.
 export const getDocRequestUploadUrl = (token: string, contentType: string) =>
-  request<{ uploadUrl: string; objectKey: string; contentType: string }>(
+  request<{ objectKey: string; contentType: string; post: PresignedPost }>(
     `${docLinkPath(token)}/upload-url`,
     { method: 'POST', body: { contentType }, auth: false },
   );
