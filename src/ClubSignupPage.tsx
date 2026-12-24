@@ -1,18 +1,23 @@
 /**
  * Public club self-registration page — the target of the tenant-wide signup link
  * the admin shares (`/signup?t=<token>`). No auth. Validates the token, then one
- * submit creates the club AND the rep's passwordless account server-side. The
+ * submit files a PENDING signup and the rep's passwordless login server-side: the club
+ * and the rep's access exist only once the office approves it, and the office can approve
+ * only after the rep has signed in once with the emailed code (that proves the email).
+ * The token is taken off the URL on load and sent in the POST body (linkToken.ts). The
  * same link doubles as the way back in: "Already registered? Sign in" routes to
  * the normal OTP login with the email pre-filled (Login.jsx reads ?email=).
  */
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode, ChangeEventHandler } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { qk } from './query';
 import { getClubSignup, submitClubSignup, getTenant, normalizeZaCell, ApiError } from './api';
 import { useAuth, membershipFor } from './auth';
 import { useSeasonLabel, useVertical } from './branding';
+import { useLinkToken } from './linkToken';
+import { TurnstileWidget, botCheckMessage, turnstileEnabled } from './TurnstileWidget';
 
 /**
  * Which CTA the done view shows for an already-signed-in visitor:
@@ -29,9 +34,8 @@ export function signupDoneCta(membership, clubId) {
 }
 
 export function ClubSignupPage() {
-  const [params] = useSearchParams();
   const navigate = useNavigate();
-  const token = params.get('t');
+  const token = useLinkToken();
 
   // Branding for the header/footer — same cached query the app shell uses.
   const tenantQuery = useQuery({ queryKey: qk.tenant(), queryFn: getTenant, retry: 0 });
@@ -46,7 +50,7 @@ export function ClubSignupPage() {
   const t = useVertical().terms;
   const seasonLabel = useSeasonLabel();
 
-  const [state, setState] = useState('loading'); // loading | ready | invalid | done
+  const [state, setState] = useState('loading'); // loading | ready | invalid | expired | done
   const [orgName, setOrgName] = useState('');
   // The link's tenant (from the GET) — the done view only offers signed-in CTAs
   // when it matches the host's active tenant (a multi-union user signed into
@@ -60,11 +64,14 @@ export function ClubSignupPage() {
     clubName: '',
     district: '',
   });
-  const [done, setDone] = useState(null); // { clubId, clubName, email, replayed }
+  const [done, setDone] = useState(null); // { clubId, clubName, email, replayed, status }
   const [error, setError] = useState('');
   const [nameError, setNameError] = useState('');
   const [cellError, setCellError] = useState('');
   const [busy, setBusy] = useState(false);
+  // The Turnstile answer (null until solved); `botKey` remounts the widget for a fresh one.
+  const [botToken, setBotToken] = useState(null);
+  const [botKey, setBotKey] = useState(0);
 
   useEffect(() => {
     let live = true;
@@ -80,8 +87,8 @@ export function ClubSignupPage() {
         setTenant(r.tenant || '');
         setDistricts(r.districts || []);
         setState('ready');
-      } catch {
-        if (live) setState('invalid');
+      } catch (err) {
+        if (live) setState(err instanceof ApiError && err.status === 410 ? 'expired' : 'invalid');
       }
     })();
     return () => {
@@ -127,31 +134,44 @@ export function ClubSignupPage() {
     }
     setBusy(true);
     try {
-      const res = await submitClubSignup(token, {
-        clubName: form.clubName.trim(),
-        district: form.district,
-        repName: form.repName.trim(),
-        repEmail: email,
-        repCell: cell,
-      });
-      // Already signed in (e.g. a rep adding a second club): force a token
-      // re-mint so the new membership lands without a sign-out — PreTokenGen
-      // re-reads memberships on the forced mint. Failure just leaves the
-      // sign-in fallback CTA; never block the success screen on it.
+      const res = await submitClubSignup(
+        token,
+        {
+          clubName: form.clubName.trim(),
+          district: form.district,
+          repName: form.repName.trim(),
+          repEmail: email,
+          repCell: cell,
+        },
+        botToken ?? undefined,
+      );
+      // Already signed in (e.g. a rep adding a second club): force a token re-mint. If this
+      // is the same person as the signup's email, that mint confirms the email for the
+      // office's approval (PreTokenGen). Failure is harmless; never block the done screen.
       if (auth.status === 'signedIn') {
         await auth.refreshSession?.().catch(() => false);
       }
-      // 201 echoes { clubId, clubName, email }; a 200 replay carries only { clubId, replayed }.
+      // 202 { clubId, clubName, email, status: 'pending' }; a 200 replay { clubId, replayed,
+      // status } where 'active' means the club was already approved.
       setDone({
         clubId: res?.clubId ?? null,
         clubName: res?.clubName ?? form.clubName.trim(),
         email: res?.email ?? email,
         replayed: !!res?.replayed,
+        status: res?.status === 'active' ? 'active' : 'pending',
       });
       setState('done');
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      if (status === 409 && err.code === 'name_taken') {
+      const bot = botCheckMessage(err instanceof ApiError ? err.code : undefined);
+      // A Turnstile token is single-use: any refused submit needs a fresh one.
+      setBotToken(null);
+      setBotKey((k) => k + 1);
+      if (bot) {
+        setError(bot);
+      } else if (status === 410) {
+        setState('expired');
+      } else if (status === 409 && err.code === 'name_taken') {
         // A different club owns this name; never route to sign-in here.
         setNameError(`A ${t.club} with that name is already registered — choose a different name.`);
       } else if (status === 429) {
@@ -169,6 +189,20 @@ export function ClubSignupPage() {
 
   if (state === 'loading') {
     return <Frame branding={branding}>Checking your signup link…</Frame>;
+  }
+
+  if (state === 'expired') {
+    return (
+      <Frame branding={branding}>
+        <h1 className="ps-title" style={{ fontSize: 22 }}>
+          Link expired
+        </h1>
+        <p className="ps-desc">
+          Signup links work for 30 days. Ask the {t.union} office for a new signup link.
+        </p>
+        <SignInLink onClick={() => gotoSignIn(form.repEmail.trim())} />
+      </Frame>
+    );
   }
 
   if (state === 'invalid') {
@@ -196,16 +230,23 @@ export function ClubSignupPage() {
         ? membershipFor(auth.memberships, tenant)
         : null;
     const cta = signupDoneCta(membership, done.clubId);
+    const pending = done.status === 'pending';
+    const office = `the ${orgName || t.union} office`;
     return (
       <Frame branding={branding}>
         <h1 className="ps-title" style={{ fontSize: 22 }}>
-          {done.replayed ? 'Already registered' : `${t.Club} registered`}
+          {pending
+            ? done.replayed
+              ? 'Already waiting for approval'
+              : 'Signup received'
+            : 'Already registered'}
         </h1>
         <p className="ps-desc">
-          {done.replayed
-            ? `${done.clubName} was already registered with this email — you're all set to sign in.`
-            : `${done.clubName} is registered with ${orgName || `the ${t.union}`}.`}{' '}
+          {pending
+            ? `${done.clubName} is waiting for ${office} to approve it. Sign in once now with ${done.email}: we email you a one-time code, and entering it confirms the address is yours. The office can approve your ${t.club} only after that. You'll see your ${t.club} when you sign in after the approval.`
+            : `${done.clubName} was already registered with this email — you're all set to sign in.`}{' '}
           {cta === null &&
+            !pending &&
             "Sign-in is passwordless: enter your email and we'll email you a one-time code."}
         </p>
         {cta === 'admin' && (
@@ -258,7 +299,9 @@ export function ClubSignupPage() {
                 lineHeight: 1.5,
               }}
             >
-              Already signed in on this device? Sign out and back in to see your new {t.club}.
+              {pending
+                ? `Already signed in on this device? Once the office approves, sign out and back in to see your new ${t.club}.`
+                : `Already signed in on this device? Sign out and back in to see your new ${t.club}.`}
             </p>
           </>
         )}
@@ -334,11 +377,12 @@ export function ClubSignupPage() {
             districts. Contact the {t.union} office.
           </div>
         )}
+        <TurnstileWidget key={botKey} action="club-signup" onToken={setBotToken} />
         {error && <div style={{ color: 'var(--danger-on-dark)', fontSize: 12.5 }}>{error}</div>}
         <button
           className="btn btn-teal"
           type="submit"
-          disabled={busy || districts.length === 0}
+          disabled={busy || districts.length === 0 || (turnstileEnabled() && !botToken)}
           style={{ width: '100%', marginTop: 4 }}
         >
           {busy ? 'Registering…' : `Register ${t.club}`}

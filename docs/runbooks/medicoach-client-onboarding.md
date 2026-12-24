@@ -12,6 +12,9 @@ So Medicoach must hold a league's teams **before** Smart Club classifies that le
 
 ## Onboarding sequence
 
+0. **Sync key** (both teams): give the tenant its own sync key before its first sync call. See
+   [medicoach-sync-keys.md](medicoach-sync-keys.md). Once Medicoach refuses legacy calls, a tenant
+   without a key gets 401 on everything. Grant `erase` with the other scopes.
 1. **Bundle export** (Smart Club): `export-medicoach --tenant <t>` dry run, read the summary, then
    `--confirm`. See [medicoach-migration-cutover.md](medicoach-migration-cutover.md).
 2. **Medicoach import** (Medicoach repo, `scripts/league-migration/`): teams + leagues + fixtures,

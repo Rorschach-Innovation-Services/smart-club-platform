@@ -65,6 +65,12 @@ url:               https://xxxx.cloudfront.net
 >   --stage dev --tenant dolphins [--ref smartclub:dolphins:fixture:<seriesId>:<fixtureId>]
 > ```
 >
+> For a tenant with its own sync key (contract §10) add `--expect-key <kid>`: a stage that would
+> sign legacy v1 or with another key then exits 1 before any request. `signed-ok` proves read
+> access (`read-live`) only, not the `push` scope a correction submission needs: confirm the
+> key's scopes with medicoach ([medicoach-sync-keys.md](../runbooks/medicoach-sync-keys.md))
+> before relying on corrections.
+>
 > `signed-ok` (exit 0) is a 2xx that passes the contract (a §1 page must echo the tenant), or one
 > of §9's own refusals such as `NO_MC_TEAM` or `CORRECTION_WINDOW_CLOSED` (medicoach verified the
 > signature before refusing); any other coded answer is `inconclusive`. `auth-failed` (exit 1, a
@@ -274,6 +280,24 @@ Set it on **dev** before the portal end-to-end test and on **prod** before the p
 Rotating it invalidates outstanding finder handles (a new search re-issues them); stored
 requests are unaffected. `LOCAL_AUTH=1` (the offline stack) uses a fixed dev fallback and needs
 no secret.
+
+## Security alarm email — set on EVERY prod deploy (required)
+
+Every security alarm (canary touches, read breadth, signup bursts, Turnstile, erasure version
+purges and the rest in `infra/alarms.ts`) publishes to the `SecurityAlarms` SNS topic. Its email
+subscription exists only while `ALARM_EMAIL` is set in the deploying shell, so a prod deploy
+without it is refused (`infra/alarms.ts`): dropping it would delete the subscription and every
+alarm would go to nobody. The address is the one Medicoach's security alerts use:
+
+```bash
+ALARM_EMAIL=devops@medicoach.co.za npm run deploy
+```
+
+**After the first deploy with it, confirm the subscription:** AWS sends a confirmation email to
+devops@medicoach.co.za, and no alarm arrives until its link is clicked. Check with
+`aws sns list-subscriptions-by-topic` (the subscription must not read `PendingConfirmation`).
+Other stages may deploy without it (a warning, no subscription); set the same address on a
+stage whose alarms someone should see.
 
 ## 7. Tear down dev
 

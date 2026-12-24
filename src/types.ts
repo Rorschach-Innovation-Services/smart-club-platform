@@ -906,7 +906,12 @@ export interface Club {
   commLog?: ClubCommEvent[];
   /** Chair's reminders choice. Absent counts as opted in; only `false` stops fixture reminders. */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /**
+   * Whether the club has a player registration link, since when, and (on links minted since
+   * the security plan's Task 4.3) when it stops working. Never the token: the share dialog
+   * fetches it from the audited copy route at click time.
+   */
+  playerRegLink?: { createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI. */
   demo?: boolean;
   onboardedAt?: string;
@@ -946,7 +951,8 @@ export interface ClubCommEvent {
   error?: string;
   at: string;
   by: string;
-  idempotencyKey: string;
+  /** Server bookkeeping: never returned on a club read. */
+  idempotencyKey?: string;
   kind?:
     | 'invite'
     // Bulk staff invite recorded by the contact-import CLI (chair/coach/officer) — kept
@@ -1085,6 +1091,43 @@ export interface PlayerRegistration {
   registeredVia?: 'link' | 'portal';
   version?: number;
 }
+
+/**
+ * One row of `GET /clubs/:id/players` (security plan Task 2.2): the LIST projection. It never
+ * carries the ID number, date of birth, contacts, address, guardian, race, ID-document keys or the
+ * previous club; open the player (`getPlayer`) for those. `hasIdDoc` and `hasContact` stand in for
+ * what the list used to infer from them. Keep in step with packages/api/src/player-projection.ts.
+ */
+export type PlayerListRow = Pick<
+  PlayerRegistration,
+  | 'naturalKey'
+  | 'clubId'
+  | 'firstName'
+  | 'lastName'
+  | 'team'
+  | 'status'
+  | 'gender'
+  | 'district'
+  | 'nationality'
+  | 'isMinor'
+  | 'battingHand'
+  | 'bowlingHand'
+  | 'battingType'
+  | 'bowlerType'
+  | 'isAllRounder'
+  | 'isWk'
+  | 'position'
+  | 'veteransClub'
+  | 'veteransClubId'
+  | 'registeredVia'
+  | 'createdAt'
+  | 'version'
+> & {
+  hasIdDoc: boolean;
+  hasContact: boolean;
+  /** A minimal source-club stand-in row (see the API's PlayerRegistration.placeholder). */
+  placeholder?: true;
+};
 
 /**
  * A veterans second-club affiliation record (stored under the veterans club). Written only
@@ -1279,6 +1322,28 @@ export interface PlayerClearance {
   version: number;
 }
 
+/**
+ * A destination club's view of a clearance it is waiting on (`outbound` of
+ * `GET /clubs/:id/clearances`, rep callers). Until the source club or the union office accepts,
+ * it carries none of the source roster's details (security plan Task 2.2): no ID number or team;
+ * no name for a rep-initiated request (`idNumberTail` instead); no source club for a
+ * registration-origin one. `redacted` marks a row cut down this way. Accepted rows are whole.
+ */
+/**
+ * A clearance in a club's `outbound` list (it is the destination). Until the source club accepts,
+ * the API sends an allowlisted view (`redacted: true`): the request, the destination, dates,
+ * status, origin and reject outcome, plus the typed name (registration-origin) or the chosen source
+ * club and the ID's last four digits (rep-initiated). Notes and reasons arrive once accepted.
+ */
+export type OutboundClearance = Partial<PlayerClearance> &
+  Pick<
+    PlayerClearance,
+    'id' | 'playerNaturalKey' | 'toClubId' | 'toClubName' | 'requestedAt' | 'status'
+  > & {
+    redacted?: true;
+    idNumberTail?: string;
+  };
+
 export interface ClearanceCertificateMeta {
   serial: string;
   objectKey: string;
@@ -1300,10 +1365,33 @@ export interface TenantUser {
   status: 'active' | 'pending';
 }
 
-/** The tenant-wide club self-registration link token. */
+/** The tenant-wide club self-registration link token (the copy route only). */
 export interface ClubSignupLink {
   token: string;
   createdAt: string;
+  /** When the link stops working (30 days after it was made). */
+  expiresAt?: string;
+}
+
+/** GET /admin/club-signups: one signup waiting for the office to approve or reject it. */
+export interface PendingClubSignup {
+  clubId: string;
+  clubName: string;
+  district: string;
+  repName: string;
+  repEmail: string;
+  repCell: string;
+  submittedAt: string;
+  /** The rep has signed in once with the emailed code (Approve needs this). */
+  emailConfirmed: boolean;
+  status: 'pending' | 'approved';
+}
+
+/** Whether the club signup link is active, since when and until when (GET /admin/club-signup-link). */
+export interface ClubSignupLinkState {
+  createdAt: string;
+  /** When the link stops working (derived for a link made before link expiry). */
+  expiresAt?: string;
 }
 
 /** GET /club-signup — the tenant a signup token opens. */
@@ -1313,12 +1401,16 @@ export interface ClubSignupInfo {
   districts: string[];
 }
 
-/** POST /club-signup — 201 { clubId, clubName, email }; a 200 replay { clubId, replayed }. */
+/**
+ * POST /club-signup — 202 { clubId, clubName, email, status: 'pending' }; a 200 replay
+ * { clubId, replayed, status } ('active' when the club already exists).
+ */
 export interface ClubSignupResult {
   clubId: string;
   clubName?: string;
   email?: string;
   replayed?: boolean;
+  status?: 'pending' | 'active';
 }
 
 /** GET /verify/:serial — public certificate check. Revoked certificates are status-only. */
@@ -1903,6 +1995,8 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /** `read`: a person viewed personal information or signed in (absent on changes). */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

@@ -39,10 +39,23 @@ const MIN = 60_000;
 const admin = () => apiHeaders(adminAuthHeader());
 const operator = () => apiHeaders(operatorAuth());
 
-/* ── The day's fixtures, placed around now (SAST) ── */
+/* ── The day's fixtures, placed around the spec's clock (SAST) ── */
 const SAST = 2 * 60 * MIN;
-const NOW = Date.now();
-const TODAY = new Date(NOW + SAST).toISOString().slice(0, 10);
+/**
+ * The spec runs on its OWN clock: today's SAST date at a fixed time of day (CLOCK_SAST),
+ * flowing from when the spec loads. Real time used to be the anchor, which broke shortly
+ * after midnight: a game meant to start 4 hours ago (or 40 minutes ago) could not be placed
+ * on today, so `todayAt` clamped it to 00:05 and "Awaiting start" read "Upcoming" (and the
+ * late / started-late flags went with it). The browser gets the same clock (`page.clock`,
+ * see openMonitor) and the stub stamps its live state from it; the API only uses real time
+ * for its caches and passes the page's `date` through, so nothing else needs it.
+ */
+const CLOCK_SAST = '12:00';
+const REAL_T0 = Date.now();
+const TODAY = new Date(REAL_T0 + SAST).toISOString().slice(0, 10);
+const NOW = Date.parse(`${TODAY}T${CLOCK_SAST}:00+02:00`);
+/** The spec's clock now: NOW plus the real time elapsed since the spec loaded. */
+const clockNow = () => NOW + (Date.now() - REAL_T0);
 const shiftDay = (date: string, days: number) =>
   new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
 const YESTERDAY = shiftDay(TODAY, -1);
@@ -226,7 +239,7 @@ function startStub(): Promise<void> {
       res.writeHead(404, { 'content-type': 'application/json' }).end('{"error":"not found"}');
       return;
     }
-    const now = Date.now();
+    const now = clockNow();
     const matches = FIXTURES.filter((f) => f.date === date).map((f) => liveFor(f, now));
     res
       .writeHead(200, { 'content-type': 'application/json' })
@@ -360,6 +373,8 @@ async function seedSeries(request: APIRequestContext) {
 
 /* ── Page helpers ── */
 async function openMonitor(page: Page, tab: 'Action board' | 'Every game') {
+  // The page on the spec's clock (timers still run in real time from there).
+  await page.clock.install({ time: clockNow() });
   await signInAsAdmin(page);
   await page.locator('aside.nav .nav-item', { hasText: 'Medicoach sync' }).click();
   await page.getByRole('tab', { name: new RegExp(`^${tab}`) }).click();

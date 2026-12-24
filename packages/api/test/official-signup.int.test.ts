@@ -7,7 +7,7 @@ import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 import type { Scorer, Series, TenantConfig, Umpire } from '../src/types.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -144,10 +144,16 @@ after(() => new Promise<void>((resolve) => ddbServer.close(() => resolve())));
 describe('admin links', () => {
   test('mint, read, rotate (old token dies), revoke; non-admin 403', async () => {
     const empty = await call('GET', '/admin/official-signup-link/umpire');
-    assert.deepEqual(await json(empty), { url: null });
+    assert.deepEqual(await json(empty), { active: false });
     const t1 = await mint('umpire');
-    const got = await json<{ url: string }>(
+    const state = await json<{ active: boolean; createdAt?: string; url?: string }>(
       await call('GET', '/admin/official-signup-link/umpire'),
+    );
+    assert.equal(state.active, true);
+    assert.equal(typeof state.createdAt, 'string');
+    assert.equal(state.url, undefined, 'the GET never returns the URL');
+    const got = await json<{ url: string }>(
+      await call('POST', '/admin/official-signup-link/umpire/copy'),
     );
     assert.equal(tokenOf(got.url), t1);
     const pub = await call('GET', `/official-signup?t=${t1}`, undefined, null);
@@ -170,8 +176,9 @@ describe('admin links', () => {
     assert.equal((await call('GET', `/official-signup?t=${t2}`, undefined, null)).status, 404);
     assert.equal((await call('POST', `/official-signup?t=${t2}`, person(), null)).status, 404);
     assert.deepEqual(await json(await call('GET', '/admin/official-signup-link/umpire')), {
-      url: null,
+      active: false,
     });
+    assert.equal((await call('POST', '/admin/official-signup-link/umpire/copy')).status, 404);
     assert.equal(
       (await call('DELETE', '/admin/official-signup-link/umpire')).status,
       200,
@@ -179,6 +186,10 @@ describe('admin links', () => {
     );
     assert.equal(
       (await call('POST', '/admin/official-signup-link/umpire', undefined, REP)).status,
+      403,
+    );
+    assert.equal(
+      (await call('POST', '/admin/official-signup-link/umpire/copy', undefined, REP)).status,
       403,
     );
     assert.equal((await call('GET', '/admin/official-signup-link/referee')).status, 404);
@@ -783,11 +794,61 @@ describe('review guards and limits', () => {
   });
 });
 
+describe('link lifetime and the token in the body (security plan Task 1.2)', () => {
+  const DAY = 24 * 3600 * 1000;
+
+  test('a minted link expires in 30 days; the GET shows it', async () => {
+    const res = await call('POST', '/admin/official-signup-link/umpire');
+    const body = await json<{ createdAt: string; expiresAt: string }>(res);
+    assert.equal(Date.parse(body.expiresAt) - Date.parse(body.createdAt), 30 * DAY);
+    const got = await json<{ expiresAt?: string }>(
+      await call('GET', '/admin/official-signup-link/umpire'),
+    );
+    assert.equal(got.expiresAt, body.expiresAt);
+  });
+
+  test('the token in the POST body files the registration', async () => {
+    const tok = await mint('umpire');
+    const res = await app.request('/official-signup', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ...person({ phone: '0827776655' }), token: tok }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    assert.ok((await pendingUmpires()).some((u) => u.phone === '0827776655'));
+  });
+
+  test('an expired link, and a legacy one older than 30 days, answer 410', async () => {
+    for (const [tok, createdAt, expiresAt] of [
+      ['ump-expired', new Date(Date.now() - DAY).toISOString(), Math.floor(Date.now() / 1000) - 60],
+      ['ump-legacy-old', new Date(Date.now() - 31 * DAY).toISOString(), undefined],
+    ] as const) {
+      await repo.putOfficialSignupToken(tok, TENANT, 'umpire', createdAt, expiresAt);
+      await repo.updateOfficialSignupLink(TENANT, 'umpire', { token: tok, createdAt });
+      const get = await call('GET', `/official-signup?t=${tok}`, undefined, null);
+      assert.equal(get.status, 410, tok);
+      assert.equal((await json<{ code: string }>(get)).code, 'link_expired');
+      assert.equal((await submit(tok, person({ phone: '0821110000' }))).status, 410, tok);
+    }
+    assert.ok(!(await pendingUmpires()).some((u) => u.phone === '0821110000'));
+  });
+
+  test('a legacy link younger than 30 days still works', async () => {
+    const createdAt = new Date(Date.now() - 3 * DAY).toISOString();
+    await repo.putOfficialSignupToken('ump-legacy-new', TENANT, 'umpire', createdAt);
+    await repo.updateOfficialSignupLink(TENANT, 'umpire', { token: 'ump-legacy-new', createdAt });
+    assert.equal(
+      (await call('GET', '/official-signup?t=ump-legacy-new', undefined, null)).status,
+      200,
+    );
+  });
+});
+
 describe('tenant erasure', () => {
   test('removes the official signup tokens', async () => {
     const u = await mint('umpire');
     const s = await mint('scorer');
-    await repo.eraseTenantData(TENANT);
+    await withLocalUploads(() => repo.eraseTenantData(TENANT));
     assert.equal(await repo.getToken(u), null);
     assert.equal(await repo.getToken(s), null);
   });

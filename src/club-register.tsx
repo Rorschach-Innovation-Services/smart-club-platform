@@ -155,14 +155,24 @@ const EMPTY_PLAYER = {
 /** The toast line for a successful single registration — one per server outcome. */
 export function registerOutcomeMessage(res: RegisterPlayerResponse, previousClub?: string): string {
   const base = registerOutcomeBase(res, previousClub);
-  return res.possibleExistingAt?.length
+  return hasPossibleExisting(res)
     ? `${base} ${possibleExistingText(res.possibleExistingAt)}`
     : base;
 }
 
-/** The soft duplicate warning: same name + date of birth under another ID elsewhere. */
-export function possibleExistingText(clubs: string[]): string {
-  return `Possible existing registration at ${clubs.join(', ')} — check it isn’t the same person under another ID.`;
+/** The soft duplicate warning applies: club names for an admin, a bare flag for a rep. */
+export function hasPossibleExisting(r: {
+  possibleExistingAt?: string[];
+  possibleExisting?: true;
+}): boolean {
+  return !!(r.possibleExisting || r.possibleExistingAt?.length);
+}
+
+/** The soft duplicate warning: same name + date of birth under another ID elsewhere. A rep is
+ *  not told which club (the API sends no names), so the copy says "another club". */
+export function possibleExistingText(clubs: string[] = []): string {
+  const where = clubs.length ? clubs.join(', ') : 'another club';
+  return `Possible existing registration at ${where} — check it isn’t the same person under another ID.`;
 }
 
 function registerOutcomeBase(res: RegisterPlayerResponse, previousClub?: string): string {
@@ -339,7 +349,7 @@ export function RegisterPlayerForm({
     if (idFile) {
       try {
         const ct = idFile.type || 'application/pdf';
-        const grant = await getPlayerIdDocUploadUrl(club.id, res.naturalKey, ct);
+        const grant = await getPlayerIdDocUploadUrl(club.id, res.naturalKey, ct, idFile.size);
         await uploadToPresigned(grant.uploadUrl, idFile, grant.contentType);
         await markPlayerIdDoc(club.id, res.naturalKey, {
           objectKey: grant.objectKey,
@@ -352,8 +362,7 @@ export function RegisterPlayerForm({
     }
     invalidate();
     setBusy(false);
-    if (res.possibleExistingAt?.length)
-      toast?.(registerOutcomeMessage(res, previousClubName), 'warn');
+    if (hasPossibleExisting(res)) toast?.(registerOutcomeMessage(res, previousClubName), 'warn');
     else toast?.(registerOutcomeMessage(res, previousClubName));
     if (docFailed)
       toast?.(
@@ -787,7 +796,7 @@ export function RegisterPlayerForm({
 
 export function BulkOutcomePill({ result }: { result: ChairBulkResult }) {
   const pill = <OutcomePill result={result} />;
-  if (!result.possibleExistingAt?.length) return pill;
+  if (!hasPossibleExisting(result)) return pill;
   return (
     <>
       {pill}
@@ -1186,12 +1195,12 @@ export function conflictLabel(row: ChairRosterParseRow): ReactNode {
   if (c.status === 'clearance-pending')
     return (
       <Pill tone="gold" dot>
-        Transfer already in progress ({c.clubName})
+        Transfer already in progress{c.clubName ? ` (${c.clubName})` : ''}
       </Pill>
     );
   return (
     <Pill tone="gold" dot>
-      Will open a clearance from {c.clubName}
+      Will open a clearance from {c.clubName || 'their current club'}
     </Pill>
   );
 }
@@ -1370,9 +1379,7 @@ export function ClubRosterUpload({
     const errors = results.filter((r) => r.outcome === 'error');
     const clearances = results.filter((r) => r.outcome === 'clearance-opened');
     // Registered fine, but someone with the same name + dob is on the system under another ID.
-    const warned = results.filter(
-      (r) => r.outcome === 'created' && (r.possibleExistingAt?.length ?? 0) > 0,
-    );
+    const warned = results.filter((r) => r.outcome === 'created' && hasPossibleExisting(r));
     return (
       <div className="rp-form">
         {!finished && (

@@ -110,7 +110,7 @@ describe('AuditActivityView', () => {
     // A link actor, and a failed change.
     expect(within(third).getByText("Captain via captain's report link")).toBeTruthy();
     expect(within(third).getByText('Failed')).toBeTruthy();
-    expect(api.getAuditFeed).toHaveBeenCalledWith({});
+    expect(api.getAuditFeed).toHaveBeenCalledWith({ kind: 'change' });
     expect(screen.getByText(/Automated jobs, the Match Centre sync and scripts/)).toBeTruthy();
   });
 
@@ -120,12 +120,18 @@ describe('AuditActivityView', () => {
     await waitFor(() => expect(rows()).toHaveLength(1));
 
     await user.selectOptions(screen.getByLabelText('Record'), 'umpire');
-    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({ type: 'umpire' }));
+    await waitFor(() =>
+      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change', type: 'umpire' }),
+    );
 
     // Picking a team member filters by their user id, not their email.
     await user.type(screen.getByLabelText('Changed by'), 'bob@kzncu.org');
     await waitFor(() =>
-      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ type: 'umpire', actor: 'sub-bob' }),
+      expect(api.getAuditFeed).toHaveBeenLastCalledWith({
+        kind: 'change',
+        type: 'umpire',
+        actor: 'sub-bob',
+      }),
     );
 
     // Dates are the viewer's local days ("when" renders local), sent as instants.
@@ -134,6 +140,7 @@ describe('AuditActivityView', () => {
     await user.tab();
     await waitFor(() =>
       expect(api.getAuditFeed).toHaveBeenLastCalledWith({
+        kind: 'change',
         type: 'umpire',
         actor: 'sub-bob',
         from: new Date(2026, 10, 1).toISOString(),
@@ -142,7 +149,7 @@ describe('AuditActivityView', () => {
     );
 
     await user.click(screen.getAllByRole('button', { name: 'Clear filters' })[0]);
-    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({}));
+    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change' }));
   });
 
   it('filters by someone seen in the feed who is not on the team, by their key', async () => {
@@ -152,9 +159,14 @@ describe('AuditActivityView', () => {
     const user = renderActivity();
     await waitFor(() => expect(rows()).toHaveLength(2));
     await user.type(screen.getByLabelText('Changed by'), 'op@medicoach.co.za{Enter}');
-    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({ actor: 'sub-op' }));
+    await waitFor(() =>
+      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change', actor: 'sub-op' }),
+    );
     // The empty filtered page must not turn the picked person back into raw text.
-    expect(api.getAuditFeed).not.toHaveBeenCalledWith({ actor: 'op@medicoach.co.za' });
+    expect(api.getAuditFeed).not.toHaveBeenCalledWith({
+      kind: 'change',
+      actor: 'op@medicoach.co.za',
+    });
   });
 
   it('sends a typed email nobody in the list matches as-is, for the API to resolve', async () => {
@@ -170,7 +182,10 @@ describe('AuditActivityView', () => {
     await waitFor(() => expect(rows()).toHaveLength(1));
     await user.type(screen.getByLabelText('Changed by'), ' Gone@KZNCU.org {Enter}');
     await waitFor(() =>
-      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ actor: 'Gone@KZNCU.org' }),
+      expect(api.getAuditFeed).toHaveBeenLastCalledWith({
+        kind: 'change',
+        actor: 'Gone@KZNCU.org',
+      }),
     );
     expect(await screen.findByText('gone@kzncu.org')).toBeTruthy();
     // Leaving the box (e.g. to open a row) keeps the filter as applied: the person the results
@@ -178,7 +193,7 @@ describe('AuditActivityView', () => {
     const calls = vi.mocked(api.getAuditFeed).mock.calls.length;
     await user.click(screen.getByRole('button', { name: /Show changes/ }));
     expect(api.getAuditFeed).toHaveBeenCalledTimes(calls);
-    expect(api.getAuditFeed).not.toHaveBeenCalledWith({ actor: 'sub-gone' });
+    expect(api.getAuditFeed).not.toHaveBeenCalledWith({ kind: 'change', actor: 'sub-gone' });
     expect(screen.getByRole('button', { name: /Hide changes/ })).toBeTruthy();
   });
 
@@ -274,7 +289,7 @@ describe('AuditActivityView', () => {
     await waitFor(() => expect(rows()).toHaveLength(1));
     await user.click(screen.getByRole('button', { name: 'Load more' }));
     await waitFor(() => expect(rows()).toHaveLength(2));
-    expect(api.getAuditFeed).toHaveBeenLastCalledWith({ cursor: 'c-1' });
+    expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change', cursor: 'c-1' });
     expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
   });
 
@@ -313,7 +328,7 @@ describe('AuditActivityView', () => {
     });
     renderWithProviders(<AuditActivityView source={{ kind: 'tenant', slug: 'titans' }} />);
     await waitFor(() => expect(rows()).toHaveLength(1));
-    expect(api.platformGetAuditFeed).toHaveBeenCalledWith('titans', {});
+    expect(api.platformGetAuditFeed).toHaveBeenCalledWith('titans', { kind: 'change' });
     expect(api.getAuditFeed).not.toHaveBeenCalled();
     expect(screen.getByText('Operators only')).toBeTruthy();
     expect(screen.getByText('Operator portal')).toBeTruthy();
@@ -377,7 +392,7 @@ describe('AuditActivityView', () => {
     // Two accounts behind one email: the email itself goes to the API, not one of the keys.
     await user.type(screen.getByLabelText('Changed by'), 'ann@kzncu.org{Enter}');
     await waitFor(() =>
-      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ actor: 'ann@kzncu.org' }),
+      expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change', actor: 'ann@kzncu.org' }),
     );
   });
 
@@ -472,6 +487,20 @@ describe('AuditActivityView', () => {
     expect(screen.getByRole('button', { name: 'Load more' })).toBeTruthy();
   });
 
+  // Review of #40, item 8: views of personal information would bury the changes.
+  it('lists changes by default and shows views only when asked', async () => {
+    vi.mocked(api.getAuditFeed).mockResolvedValue({ items: [edit] });
+    const user = renderActivity();
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change' });
+    await user.selectOptions(screen.getByLabelText('Show'), 'read');
+    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'read' }));
+    await user.selectOptions(screen.getByLabelText('Show'), 'all');
+    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({}));
+    await user.click(screen.getAllByRole('button', { name: 'Clear filters' })[0]);
+    await waitFor(() => expect(api.getAuditFeed).toHaveBeenLastCalledWith({ kind: 'change' }));
+  });
+
   it('applies a date once it is chosen, not on every keystroke', async () => {
     vi.mocked(api.getAuditFeed).mockResolvedValue({ items: [edit] });
     const user = renderActivity();
@@ -481,6 +510,7 @@ describe('AuditActivityView', () => {
     await user.tab();
     await waitFor(() =>
       expect(api.getAuditFeed).toHaveBeenLastCalledWith({
+        kind: 'change',
         from: new Date(2026, 10, 1).toISOString(),
       }),
     );
@@ -496,13 +526,25 @@ describe('HistoryButton', () => {
     expect(api.getAuditEntity).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'History: Jooma' }));
     const dialog = await screen.findByRole('dialog');
-    expect(api.getAuditEntity).toHaveBeenCalledWith('umpire', 'u1', {});
+    expect(api.getAuditEntity).toHaveBeenCalledWith('umpire', 'u1', { kind: 'change' });
     await waitFor(() => expect(within(dialog).getByText('Edited umpire')).toBeTruthy());
     expect(within(dialog).getByText('ann@kzncu.org')).toBeTruthy();
     // The record is the dialog's subject, so there is no Record column.
     expect(within(dialog).queryByRole('columnheader', { name: 'Record' })).toBeNull();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('adds the views of personal information to a history on request', async () => {
+    vi.mocked(api.getAuditEntity).mockResolvedValue({ items: [edit] });
+    renderWithProviders(<HistoryButton type="club" id="c1" title="Crusaders" />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'History: Crusaders' }));
+    await waitFor(() =>
+      expect(api.getAuditEntity).toHaveBeenLastCalledWith('club', 'c1', { kind: 'change' }),
+    );
+    await user.click(screen.getByLabelText('Include views of personal information'));
+    await waitFor(() => expect(api.getAuditEntity).toHaveBeenLastCalledWith('club', 'c1', {}));
   });
 
   it('says when a record has no history yet', async () => {

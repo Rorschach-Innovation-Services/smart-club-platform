@@ -24,6 +24,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { readdir, rm } from 'node:fs/promises';
+import { countObjectVersions, purgeObjectVersions } from './upload-versions.js';
 import path from 'node:path';
 import {
   clubKey,
@@ -65,8 +66,18 @@ import {
   registrationReviewGsi1,
   registrationReviewsListGsi1pk,
   tokenKey,
+  pendingSignupKey,
+  pendingSignupsListKey,
+  signupSubKey,
+  signupSubPk,
   certKey,
   tenantConfigKey,
+  canaryConfigKey,
+  userRateKey,
+  readBreadthKey,
+  readBreadthConfigKey,
+  linkLegacyConfigKey,
+  tenantErasingKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
   tenantPublicAddressKey,
@@ -125,6 +136,10 @@ import {
   playerDistinctListKey,
   playerSyncOptOutKey,
   playerSyncOptOutListKey,
+  playerSyncRefV2AckKey,
+  playerSyncRefV2AckListKey,
+  playerSyncV2OnlyMarkKey,
+  playerSyncV2OnlyMarkListKey,
   reportOpenKey,
   reportOpenListKey,
   umpireKey,
@@ -153,6 +168,8 @@ import {
   captainsReportPartitionPk,
   broadcastPartitionPk,
   broadcastDeliveryKey,
+  broadcastRunsPk,
+  broadcastRunPointerKey,
   docRequestPartitionPk,
   docRequestKey,
   docRequestLinkKey,
@@ -189,6 +206,8 @@ import type {
   AuditVisibility,
   Club,
   ClubCommEvent,
+  PendingClubSignup,
+  SignupLinkPointer,
   ExportLogEntry,
   PlayerEraseLogEntry,
   OfficialEraseLogEntry,
@@ -231,6 +250,9 @@ import type {
   PendingPlayerSync,
   PlayerSyncResolution,
   PlayerSyncOptOut,
+  PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
+  PlayerParkReason,
   PlayerSyncReview,
   ReportOpenMarker,
   Umpire,
@@ -252,11 +274,18 @@ import type {
   DocRequestLink,
 } from './types.js';
 
-import { tableName } from './env.js';
+import { fromSstResource, tableName } from './env.js';
+import { RESERVED_TENANT_SLUGS, TENANT_SLUG_RE } from './tenant-validation.js';
 import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
+import {
+  personSyncRefV2Key,
+  SYNC_REF_V1_OFF_FEATURE,
+  SYNC_REF_V2_ONLY_FEATURE,
+  withSyncRefV2Key,
+} from './sync-ref-v2.js';
 import { clearPublicAddressCache } from './public-address.js';
 import {
   SCOUT_FILE_KINDS,
@@ -296,37 +325,140 @@ const ddb = DynamoDBDocumentClient.from(
 );
 
 const s3 = new S3Client({});
-const UPLOADS_BUCKET = process.env.UPLOADS_BUCKET;
+/**
+ * The uploads bucket, resolved like env.ts uploadsBucket(): the Lambda's env var, or the
+ * `Uploads` resource SST injects under `sst shell` (erase-tenant runs there). Read per call, not
+ * once at import, and `undefined` when neither is set: best-effort callers then skip S3, while a
+ * strict caller (tenant erasure) treats it as a failure — never as "nothing to delete".
+ */
+const uploadsBucketName = (): string | undefined =>
+  process.env.UPLOADS_BUCKET || fromSstResource('Uploads', 'name') || undefined;
 /** Charset screen for a `local/` key before it is joined onto LOCAL_UPLOADS_DIR. */
 const LOCAL_KEY_RE = /^[A-Za-z0-9._/-]+$/;
 
 /**
  * Best-effort delete of stored upload objects (compliance PDFs, player ID docs) during
  * tenant/cohort erasure — so a POPIA "right to erasure" actually removes the files, not
- * just the DynamoDB rows. Never throws: a failed object delete is logged (recoverable via a
- * bucket lifecycle rule) and must not abort the erase. `local/` keys are the no-S3 dev
+ * just the DynamoDB rows. Best-effort by default: a failed object delete is logged (recoverable
+ * via a bucket lifecycle rule) and does not abort the erase. `strict` (tenant erasure) throws
+ * {@link UploadDeleteError} instead when any key failed, was refused by validation, or had no
+ * bucket to be deleted from. `local/` keys are the no-S3 dev
  * sentinel: skipped, except under dev:local / tests (STAGE=local + LOCAL_UPLOADS_DIR), which
  * remove the on-disk twin — like deleteUploadPrefixes.
  */
-export async function deleteUploadObjects(objectKeys: string[]): Promise<void> {
+export async function deleteUploadObjects(
+  objectKeys: string[],
+  opts: { strict?: boolean } = {},
+): Promise<void> {
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
+  const failed: string[] = [];
   for (const key of objectKeys) {
     if (!key) continue;
     if (key.startsWith('local/')) {
       const rel = key.slice('local/'.length);
-      if (!localDir || rel.includes('..') || !LOCAL_KEY_RE.test(rel)) continue;
+      // No LOCAL_UPLOADS_DIR: the no-S3 sentinel, nothing stored anywhere.
+      if (!localDir) continue;
+      if (rel.includes('..') || !LOCAL_KEY_RE.test(rel)) {
+        // Refused by validation: the file (if any) was not removed.
+        console.warn(`erase: refusing malformed local upload key ${key}`);
+        failed.push(key);
+        continue;
+      }
       await rm(path.join(localDir, rel), { force: true }).catch((err: unknown) => {
         console.warn(`erase: failed to delete local upload ${key}`, err);
+        failed.push(key);
       });
       continue;
     }
-    if (!UPLOADS_BUCKET) continue;
+    const bucket = uploadsBucketName();
+    if (!bucket) {
+      // Nowhere to delete it from: a strict caller must not take that for success.
+      failed.push(key);
+      continue;
+    }
     try {
-      await s3.send(new DeleteObjectCommand({ Bucket: UPLOADS_BUCKET, Key: key }));
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     } catch (err) {
       console.warn(`erase: failed to delete upload object ${key}`, err);
+      failed.push(key);
     }
   }
+  if (opts.strict && failed.length) throw new UploadDeleteError(failed.length);
+}
+
+/**
+ * A strict upload delete (tenant erasure) left objects behind. The rows that name them were
+ * not deleted yet, so re-running the erasure finds and retries them. PII-free (a count).
+ */
+export class UploadDeleteError extends Error {
+  constructor(
+    public count: number,
+    reason?: string,
+  ) {
+    super(
+      `${count} upload object(s) or prefix(es) could not be deleted${reason ? ` (${reason})` : ''}`,
+    );
+    this.name = 'UploadDeleteError';
+  }
+}
+
+type UploadVersionPurge = (
+  objectKeys: string[],
+  prefixes: string[],
+  opts: { strict?: boolean },
+) => Promise<unknown>;
+let uploadVersionPurgeOverride: UploadVersionPurge | null = null;
+
+/** Tests only: record the erasure's version purge instead of calling S3. Null restores it. */
+export function setUploadVersionPurgeForTests(fn: UploadVersionPurge | null): void {
+  uploadVersionPurgeOverride = fn;
+}
+
+/**
+ * Delete every version and delete marker of these upload keys and prefixes (POPIA erasure on the
+ * versioned bucket, upload-versions.ts). Skipped under dev:local (the disk sink has no
+ * versions). Best-effort by default (person erasure: never throws, a failure is counted and
+ * alarmed). `strict` (tenant erasure) throws {@link UploadDeleteError} when any purge failed or
+ * there is no bucket, before a row that names the object is deleted, so a re-run retries it.
+ */
+export async function purgeUploadVersions(
+  objectKeys: string[],
+  prefixes: string[] = [],
+  opts: { strict?: boolean } = {},
+): Promise<void> {
+  if (uploadVersionPurgeOverride) {
+    await uploadVersionPurgeOverride(objectKeys, prefixes, opts);
+    return;
+  }
+  if (process.env.STAGE === 'local' && process.env.LOCAL_UPLOADS_DIR) return;
+  const bucket = uploadsBucketName();
+  if (!bucket) {
+    if (opts.strict) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+    return;
+  }
+  const r = await purgeObjectVersions(s3, bucket, objectKeys, prefixes);
+  console.log(
+    JSON.stringify({
+      msg: 'erase: upload versions purged',
+      versions: r.versions,
+      deleteMarkers: r.deleteMarkers,
+      failures: r.failures,
+    }),
+  );
+  if (opts.strict && r.failures) throw new UploadDeleteError(r.failures, 'old versions');
+}
+
+/**
+ * How many noncurrent versions and delete markers remain under `prefix` (tenant erasure's final
+ * check, next to {@link countUploadPrefix}). 0 under dev:local (no versions on disk). Strict:
+ * a prefix that cannot be checked, or no bucket, throws or counts as data left, never as none.
+ */
+export async function countUploadPrefixVersions(prefix: string): Promise<number> {
+  if (!isUploadPrefix(prefix)) return 1;
+  if (process.env.STAGE === 'local' && process.env.LOCAL_UPLOADS_DIR) return 0;
+  const bucket = uploadsBucketName();
+  if (!bucket) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+  return countObjectVersions(s3, bucket, prefix);
 }
 
 /** The S3 prefix every artifact of one clearance lives under (its certificate PDFs). */
@@ -341,8 +473,12 @@ const isUploadPrefix = (prefix: string) => PREFIX_RE.test(prefix) && !prefix.inc
  * validation and the same dev:local twin): erasure's dry run. Read-only; 0 for a refused
  * prefix or when there is no bucket, like the delete.
  */
-export async function countUploadPrefix(prefix: string): Promise<number> {
-  if (!isUploadPrefix(prefix)) return 0;
+export async function countUploadPrefix(
+  prefix: string,
+  opts: { strict?: boolean } = {},
+): Promise<number> {
+  // Strict (erasure's final check): a prefix that cannot be checked counts as data left.
+  if (!isUploadPrefix(prefix)) return opts.strict ? 1 : 0;
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
   if (localDir) {
     try {
@@ -356,13 +492,17 @@ export async function countUploadPrefix(prefix: string): Promise<number> {
       throw err;
     }
   }
-  if (!UPLOADS_BUCKET) return 0;
+  const bucket = uploadsBucketName();
+  if (!bucket) {
+    if (opts.strict) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+    return 0;
+  }
   let count = 0;
   let token: string | undefined;
   do {
     const page = await s3.send(
       new ListObjectsV2Command({
-        Bucket: UPLOADS_BUCKET,
+        Bucket: bucket,
         Prefix: prefix,
         ContinuationToken: token,
       }),
@@ -377,13 +517,19 @@ export async function countUploadPrefix(prefix: string): Promise<number> {
  * Best-effort delete of EVERY object under each prefix — erasure's backstop for a
  * certificate PDF orphaned between its S3 put and the pointer write (no row names it).
  * dev:local / tests (STAGE=local + LOCAL_UPLOADS_DIR) remove the on-disk twin instead.
- * Never throws, like deleteUploadObjects.
+ * Best-effort unless `strict`, like deleteUploadObjects (a refused prefix, a missing bucket or
+ * a DeleteObjects `Errors` entry all count as failures).
  */
-export async function deleteUploadPrefixes(prefixes: string[]): Promise<void> {
+export async function deleteUploadPrefixes(
+  prefixes: string[],
+  opts: { strict?: boolean } = {},
+): Promise<void> {
+  let failed = 0;
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
   for (const prefix of new Set(prefixes)) {
     if (!isUploadPrefix(prefix)) {
       console.warn(`erase: refusing malformed upload prefix ${prefix}`);
+      failed += 1;
       continue;
     }
     try {
@@ -391,31 +537,42 @@ export async function deleteUploadPrefixes(prefixes: string[]): Promise<void> {
         await rm(path.join(localDir, prefix), { recursive: true, force: true });
         continue;
       }
-      if (!UPLOADS_BUCKET) continue;
+      const bucket = uploadsBucketName();
+      if (!bucket) {
+        failed += 1;
+        continue;
+      }
       let token: string | undefined;
       do {
         const page = await s3.send(
           new ListObjectsV2Command({
-            Bucket: UPLOADS_BUCKET,
+            Bucket: bucket,
             Prefix: prefix,
             ContinuationToken: token,
           }),
         );
         const objects = (page.Contents ?? []).flatMap((o) => (o.Key ? [{ Key: o.Key }] : []));
         if (objects.length) {
-          await s3.send(
+          // DeleteObjects answers 200 even when some objects failed: they come back in Errors.
+          const out = await s3.send(
             new DeleteObjectsCommand({
-              Bucket: UPLOADS_BUCKET,
+              Bucket: bucket,
               Delete: { Objects: objects, Quiet: true },
             }),
           );
+          if (out.Errors?.length) {
+            console.warn(`erase: ${out.Errors.length} object(s) under ${prefix} not deleted`);
+            failed += out.Errors.length;
+          }
         }
         token = page.IsTruncated ? page.NextContinuationToken : undefined;
       } while (token);
     } catch (err) {
       console.warn(`erase: failed to purge upload prefix ${prefix}`, err);
+      failed += 1;
     }
   }
+  if (opts.strict && failed) throw new UploadDeleteError(failed);
 }
 
 /**
@@ -503,9 +660,242 @@ export async function queryAll(input: QueryCommandInput): Promise<Record<string,
 
 // ── Tenant config ──
 
-export async function getTenantConfig(tenant: string): Promise<TenantConfig | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: tenantConfigKey(tenant) }));
+export async function getTenantConfig(
+  tenant: string,
+  opts: { consistent?: boolean } = {},
+): Promise<TenantConfig | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantConfigKey(tenant),
+      ...(opts?.consistent === true ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<TenantConfig>(res.Item);
+}
+
+/** The canary config row (canary.ts), written only by the seeding CLI. */
+export interface CanaryConfig {
+  /**
+   * `HMAC-SHA256(CanaryKeySecret, naturalKey)` of each canary player (canary.ts canaryKeyTag).
+   * Never a natural key and never an ID number: a plain hash of an RSA ID can be brute-forced.
+   */
+  keyTags: string[];
+  /**
+   * The decoy tenants canaries may live in (owner decision, Dec 2026: a DECOY tenant only, never
+   * a real tenant's club). Exclusion runs in these tenants only; the seeding CLI refuses others.
+   */
+  decoyTenants: string[];
+  /** Optimistic-concurrency counter: {@link putCanaryConfig} writes only over the one it read. */
+  version: number;
+  /** When the newest tags were published (the CLI writes their players CANARY_ACTIVATION_MS later). */
+  publishedAt?: string;
+  updatedAt: string;
+}
+
+/**
+ * Read the canary config row. Strongly consistent: a just-seeded canary must not be missed by a
+ * lookup that reads a stale replica. Absent row → null (no canaries). `abortSignal` cancels the
+ * request (canary.ts bounds every read).
+ */
+export async function getCanaryConfig(
+  opts: { abortSignal?: AbortSignal } = {},
+): Promise<CanaryConfig | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: canaryConfigKey(), ConsistentRead: true }),
+    opts.abortSignal ? { abortSignal: opts.abortSignal } : {},
+  );
+  return stripKeys<CanaryConfig>(res.Item);
+}
+
+/** Another writer changed the canary config since it was read: re-read and retry. */
+export class CanaryConfigConflictError extends Error {
+  constructor() {
+    super('canary config changed since it was read');
+    this.name = 'CanaryConfigConflictError';
+  }
+}
+
+/**
+ * Write the canary config row (the seeding CLI only), over the version that was read:
+ * `expectedVersion` 0 means "no row, or a row without a version". `config.version` must be
+ * `expectedVersion + 1`. A lost race throws {@link CanaryConfigConflictError}, so two seeding runs
+ * can never drop each other's tags.
+ */
+export async function putCanaryConfig(
+  config: CanaryConfig,
+  expectedVersion: number,
+): Promise<void> {
+  if (config.version !== expectedVersion + 1)
+    throw new Error('canary config version must be the expected version + 1');
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...canaryConfigKey(), rowType: 'canary-config', ...config },
+        ConditionExpression: expectedVersion === 0 ? 'attribute_not_exists(#v)' : '#v = :v',
+        ExpressionAttributeNames: { '#v': 'version' },
+        ...(expectedVersion === 0 ? {} : { ExpressionAttributeValues: { ':v': expectedVersion } }),
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) throw new CanaryConfigConflictError();
+    throw err;
+  }
+}
+
+// ── Per-user counters and the read-breadth meter (security plan Task 2.2) ──
+
+/**
+ * Count one request against a per-user bucket, refusing past `limit`. ONE conditional UpdateItem
+ * and no read: `ADD n 1` under `n < limit` (or no `n` yet), with `expiresAt` set on the bucket's
+ * first write so TTL removes it once the window is long closed. Returns false when the bucket is
+ * already at the limit (the caller answers 429). Other errors propagate; callers fail open.
+ */
+export async function bumpUserCounter(
+  sub: string,
+  bucket: string,
+  limit: number,
+  expiresAtSec: number,
+  amount = 1,
+): Promise<boolean> {
+  // `amount` units at once (a metered batch): refused whole when they would pass the limit.
+  if (amount > limit) return false;
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: userRateKey(sub, bucket),
+        UpdateExpression: 'SET expiresAt = if_not_exists(expiresAt, :exp) ADD #n :amt',
+        ConditionExpression: 'attribute_not_exists(#n) OR #n <= :max',
+        ExpressionAttributeNames: { '#n': 'n' },
+        ExpressionAttributeValues: { ':amt': amount, ':max': limit - amount, ':exp': expiresAtSec },
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Add to a read-breadth counter item (one UpdateItem ADD, several attributes at once) and return
+ * the new totals of the attributes it touched. `adds` maps attribute name → amount; names are
+ * built by read-breadth.ts from fixed prefixes and bucket numbers, never from input.
+ */
+export async function addReadBreadthCounts(
+  tenant: string,
+  sub: string,
+  sk: string,
+  adds: Record<string, number>,
+  expiresAtSec: number,
+): Promise<Record<string, number>> {
+  const entries = Object.entries(adds).filter(([, v]) => v > 0);
+  if (!entries.length) return {};
+  const names: Record<string, string> = {};
+  const values: Record<string, number> = { ':exp': expiresAtSec };
+  const parts = entries.map(([attr, v], i) => {
+    names[`#a${i}`] = attr;
+    values[`:v${i}`] = v;
+    return `#a${i} :v${i}`;
+  });
+  const res = await ddb.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: readBreadthKey(tenant, sub, sk),
+      UpdateExpression: `SET expiresAt = if_not_exists(expiresAt, :exp) ADD ${parts.join(', ')}`,
+      ExpressionAttributeNames: names,
+      ExpressionAttributeValues: values,
+      ReturnValues: 'UPDATED_NEW',
+    }),
+  );
+  const out: Record<string, number> = {};
+  for (const [attr] of entries) {
+    const v = res.Attributes?.[attr];
+    if (typeof v === 'number') out[attr] = v;
+  }
+  return out;
+}
+
+/**
+ * Admit one distinct read-breadth marker: a conditional Put that succeeds only the first time this
+ * (person, window bucket, player) is seen. Returns true when the marker is new.
+ */
+export async function admitReadBreadthMarker(
+  tenant: string,
+  sub: string,
+  sk: string,
+  expiresAtSec: number,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...readBreadthKey(tenant, sub, sk), expiresAt: expiresAtSec },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * The read-breadth config row, or null when none is stored (the meter then runs in shadow).
+ * `consistent` is for the operator script's read-back (scripts/set-read-breadth-mode.ts).
+ */
+export async function getReadBreadthConfig(
+  opts: { consistent?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: readBreadthConfigKey(),
+      ...(opts.consistent ? { ConsistentRead: true } : {}),
+    }),
+  );
+  return stripKeys<Record<string, unknown>>(res.Item);
+}
+
+/**
+ * Write the read-breadth config row: the whole row, so pass every field to keep. Operators change
+ * it only through scripts/set-read-breadth-mode.ts (guarded, audited); tests use it directly.
+ */
+export async function putReadBreadthConfig(config: Record<string, unknown>): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...readBreadthConfigKey(), rowType: 'read-breadth-config', ...config },
+    }),
+  );
+}
+
+/** The stored legacy-link cutoff row (link-legacy.ts), or null when none is stored (off). */
+export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: linkLegacyConfigKey(), ConsistentRead: true }),
+  );
+  return stripKeys<Record<string, unknown>>(res.Item);
+}
+
+/** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
+export async function putLinkLegacyConfig(config: {
+  refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  /** Per UUID-token link kind: when links with no expiry of their own stop (link-legacy.ts). */
+  refuseUnexpiringAfter?: Partial<
+    Record<'registration' | 'official-signup' | 'club-signup', string>
+  >;
+  updatedAt: string;
+}): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...linkLegacyConfigKey(), rowType: 'link-legacy-config', ...config },
+    }),
+  );
 }
 
 /**
@@ -539,15 +929,112 @@ export class TenantCreateConflictError extends Error {
 }
 
 /**
+ * Thrown by createTenantConfig and putTenantConfig while the slug carries an erasure fence
+ * (markTenantErasing): an erasure of it started and has not run to completion, so rows of the
+ * old tenant may still be stored under the slug. Only a finished erasure lifts the fence (its
+ * last step), so the way out is to re-run erase-tenant. Nothing was written.
+ */
+export class TenantErasureUnfinishedError extends Error {
+  constructor(public tenant: string) {
+    super(
+      `the erasure of client ID "${tenant}" has not finished: re-run erase-tenant for it before creating or changing it`,
+    );
+    this.name = 'TenantErasureUnfinishedError';
+  }
+}
+
+// ── The erasure fence guard (one guard for every grant) ──
+//
+// While a tenant's erasure fence is up (markTenantErasing), nothing may CREATE or GRANT in it:
+// no CONFIG create or save, no new membership or wider role/clubs, no new signup link. Removing
+// access always still works (a revoke, a demotion, an offboard). Every repo function that writes
+// a tenant's CONFIG row or a USER# META record either calls assertTenantsNotFenced /
+// guardMembershipWrite, or carries a `// fence:` comment saying why it needs no guard; the
+// fence-guard test (test/erasure-fence-guard.test.ts) fails for a writer that does neither.
+// Inside a transaction use fenceConditionCheck instead, so the check is atomic with the write.
+
+/** Strongly consistent: is the slug's erasure fence up? */
+/** Whether `tenant` is fenced for erasure (strongly consistent): API write paths refuse then. */
+export const isTenantErasing = (tenant: string): Promise<boolean> => tenantFenced(tenant);
+
+async function tenantFenced(tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantErasingKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk',
+    }),
+  );
+  return !!res.Item;
+}
+
+/** Refuse (TenantErasureUnfinishedError) when any of these tenants is fenced. */
+export async function assertTenantsNotFenced(tenants: Iterable<string>): Promise<void> {
+  for (const t of new Set(tenants)) {
+    if (t === PLATFORM_TENANT) continue;
+    if (await tenantFenced(t)) throw new TenantErasureUnfinishedError(t);
+  }
+}
+
+/** The transaction item that fails when `tenant` is fenced (the guard, atomically). */
+function fenceConditionCheck(tenant: string) {
+  return {
+    ConditionCheck: {
+      TableName: TABLE,
+      Key: tenantErasingKey(tenant),
+      ConditionExpression: 'attribute_not_exists(pk)',
+    },
+  };
+}
+
+/**
+ * The tenants in which `next` grants more than `prev` held: a new membership, a role other than
+ * a demotion from admin, or a club the rep was not scoped to. A change that only removes or
+ * narrows access grants nothing, so it is never refused by the fence.
+ */
+export function grantedTenants(prev: UserProfile | null, next: UserProfile): string[] {
+  const before = new Map((prev?.memberships ?? []).map((m) => [m.tenantId, m]));
+  const out: string[] = [];
+  for (const m of next.memberships ?? []) {
+    const was = before.get(m.tenantId);
+    const grants = !was
+      ? true
+      : was.role === m.role
+        ? m.role !== 'admin' && (m.clubIds ?? []).some((c) => !(was.clubIds ?? []).includes(c))
+        : was.role !== 'admin';
+    if (grants) out.push(m.tenantId);
+  }
+  return out;
+}
+
+/**
+ * The membership guard for a whole-item META write: read the stored profile (strongly) and
+ * refuse when the write grants anything in a fenced tenant. Returns the stored profile.
+ */
+async function guardMembershipWrite(next: UserProfile): Promise<UserProfile | null> {
+  const prev = await getUser(next.sub, { consistent: true });
+  await assertTenantsNotFenced(grantedTenants(prev, next));
+  return prev;
+}
+
+/**
  * Create a tenant config; fails if the slug is already taken (collision guard) or if a public
  * label record exists for it (a label in use or retired, ADR 0024 — this also blocks reusing an
  * erased renamed tenant's slug). One transaction: the CONFIG Put plus a ConditionCheck on
  * `PUBLICADDR#<slug>`. The dynalite (offline/test) path has no TransactWriteItems → reads then a
  * conditional Put, throwing the same TenantSlugUnavailableError shapes in the same precedence.
  * A `TransactionConflict` cancellation (a race; checked after both conditions) throws
- * TenantCreateConflictError.
+ * TenantCreateConflictError. A third ConditionCheck refuses a slug whose erasure fence is up
+ * (TenantErasureUnfinishedError): left rows of an unfinished erasure must never become the new
+ * tenant's. The create never lifts the fence.
  */
 export async function createTenantConfig(config: TenantConfig): Promise<void> {
+  // A new tenant has nothing acknowledged, so neither sync ref switch can start on: they change
+  // only through setSyncRefFeature, behind its gates.
+  for (const k of GUARDED_SYNC_REF_FEATURES)
+    if ((config.features as Record<string, unknown> | undefined)?.[k] !== undefined)
+      throw new SyncRefFeatureGuardedError(config.tenant, k);
   // gsi1 (the platform tenant registry) is derived HERE, at the write choke
   // point: stripKeys removes gsi attrs on read, so a caller round-tripping a
   // read config could never carry them back. Derived keys spread LAST so a
@@ -557,6 +1044,7 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
     if (await getTenantConfig(config.tenant)) throw new TenantSlugUnavailableError('exists');
     if (await getPublicLabelRecord(config.tenant))
       throw new TenantSlugUnavailableError('address-in-use');
+    await assertTenantsNotFenced([config.tenant]);
     try {
       await ddb.send(
         new PutCommand({
@@ -588,6 +1076,7 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
                 ConditionExpression: 'attribute_not_exists(pk)',
               },
             },
+            fenceConditionCheck(config.tenant),
           ],
         }),
       );
@@ -596,6 +1085,8 @@ export async function createTenantConfig(config: TenantConfig): Promise<void> {
       if (reasons?.[0] === 'ConditionalCheckFailed') throw new TenantSlugUnavailableError('exists');
       if (reasons?.[1] === 'ConditionalCheckFailed')
         throw new TenantSlugUnavailableError('address-in-use');
+      if (reasons?.[2] === 'ConditionalCheckFailed')
+        throw new TenantErasureUnfinishedError(config.tenant);
       if (reasons?.some((code) => code === 'TransactionConflict'))
         throw new TenantCreateConflictError();
       throw err;
@@ -615,17 +1106,247 @@ function cancellationCodes(err: unknown): Array<string | undefined> | null {
   return (reasons ?? []).map((r) => r?.Code);
 }
 
+/**
+ * Fence a tenant for erasure: put its fence item (keys.tenantErasingKey, a separate item, so
+ * no config save can overwrite it). Signup approval refuses a fenced or missing tenant (see
+ * tenantAcceptsApprovals); the erase-tenant CLI then waits out every request already past that
+ * check before it lists anything. Idempotent, so a re-run after a failed erasure fences again.
+ * eraseTenantData deletes it as its LAST step; a failed run leaves it up (the tenant is half
+ * erased, so approvals stay refused until a re-run finishes).
+ */
+export async function markTenantErasing(tenant: string, at: string): Promise<string> {
+  // A re-run keeps the FIRST fence time: erasure's upload wait counts from it
+  // (tenant-erasure.ts erasureUploadDeadline), so resuming never restarts the wait.
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...tenantErasingKey(tenant), tenant, at },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return at;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+    return (await tenantErasingAt(tenant)) ?? at;
+  }
+}
+
+/** When the stored erasure fence went up (strongly consistent), or null with no fence. */
+export async function tenantErasingAt(tenant: string): Promise<string | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: tenantErasingKey(tenant), ConsistentRead: true }),
+  );
+  return typeof res.Item?.at === 'string' ? res.Item.at : null;
+}
+
+/** Lift the erasure fence: eraseTenantData's last step, and nothing else's. */
+export async function clearTenantErasing(tenant: string): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: tenantErasingKey(tenant) }));
+}
+
+/**
+ * Whether a tenant may still take a signup approval: its CONFIG row exists and it has no
+ * erasure fence (markTenantErasing). Both reads are strongly consistent.
+ */
+export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
+  const [config, fence] = await Promise.all([
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+    ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantErasingKey(tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'pk',
+      }),
+    ),
+  ]);
+  return !!config.Item && !fence.Item;
+}
+
+/**
+ * The sync ref switches (contract §11, §11.6) a CONFIG write may never change: only
+ * {@link setSyncRefFeature} does, behind its gates (scripts/set-sync-ref-flags.ts). Switching
+ * `syncRefV1Off` on writes system marks that keep people v2-only even after it goes off, so a
+ * casual save must not be able to flip it, and a stale whole-row save must not wipe it.
+ */
+export const GUARDED_SYNC_REF_FEATURES = [
+  SYNC_REF_V2_ONLY_FEATURE,
+  SYNC_REF_V1_OFF_FEATURE,
+] as const;
+export type GuardedSyncRefFeature = (typeof GUARDED_SYNC_REF_FEATURES)[number];
+
+/** A CONFIG write tried to change a guarded sync ref switch outside its gated path. */
+export class SyncRefFeatureGuardedError extends Error {
+  constructor(
+    public tenant: string,
+    public feature: GuardedSyncRefFeature,
+  ) {
+    super(
+      `features.${feature} changes only through scripts/set-sync-ref-flags.ts, which checks its gate`,
+    );
+    this.name = 'SyncRefFeatureGuardedError';
+  }
+}
+
+/** The stored value of each guarded switch (undefined = absent). */
+function guardedSyncRefValues(
+  config: Pick<TenantConfig, 'features'> | null | undefined,
+): Record<GuardedSyncRefFeature, boolean | undefined> {
+  const f = (config?.features ?? {}) as Record<string, unknown>;
+  const pick = (k: GuardedSyncRefFeature) =>
+    typeof f[k] === 'boolean' ? (f[k] as boolean) : undefined;
+  return { syncRefV2Only: pick('syncRefV2Only'), syncRefV1Off: pick('syncRefV1Off') };
+}
+
+/**
+ * Whole-item write of a tenant's CONFIG row. Refused while the slug's erasure fence is up
+ * (TenantErasureUnfinishedError), so no save, seed (`--force`) or import can restore a CONFIG
+ * row an erasure is removing. A request-scoped save that passed this check finishes within the
+ * API Lambda timeout, which the erasure's drain (ERASURE_FENCE_DRAIN_MS) outlasts.
+ *
+ * The guarded sync ref switches ({@link GUARDED_SYNC_REF_FEATURES}) are carried from the stored
+ * row, never from `config`: a save that leaves them out keeps them, and a save that sets a
+ * different value is refused ({@link SyncRefFeatureGuardedError}). The Put is conditional on the
+ * stored values still being the ones read, so a switch changed meanwhile is never reverted (the
+ * save retries on a fresh read).
+ */
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
-  await ddb.send(
-    new PutCommand({
+  await assertTenantsNotFenced([config.tenant]);
+  for (let attempt = 0; ; attempt++) {
+    const storedRes = await ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(config.tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'features',
+      }),
+    );
+    const stored = guardedSyncRefValues(storedRes.Item as Pick<TenantConfig, 'features'>);
+    const given = guardedSyncRefValues(config);
+    const givenRaw = (config.features ?? {}) as Record<string, unknown>;
+    for (const k of GUARDED_SYNC_REF_FEATURES)
+      if (k in givenRaw && given[k] !== stored[k])
+        throw new SyncRefFeatureGuardedError(config.tenant, k);
+    const features: Record<string, unknown> = { ...givenRaw };
+    for (const k of GUARDED_SYNC_REF_FEATURES) {
+      if (stored[k] === undefined) delete features[k];
+      else features[k] = stored[k];
+    }
+    const names: Record<string, string> = { '#f': 'features' };
+    const values: Record<string, unknown> = {};
+    const conds = GUARDED_SYNC_REF_FEATURES.map((k, i) => {
+      names[`#g${i}`] = k;
+      if (stored[k] === undefined) return `attribute_not_exists(#f.#g${i})`;
+      values[`:g${i}`] = stored[k];
+      return `#f.#g${i} = :g${i}`;
+    });
+    const hasFeatures = config.features !== undefined || Object.keys(features).length > 0;
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          // Whole-item Put: re-derive gsi1 so a config save can't delist the tenant
+          // from the platform registry (see createTenantConfig). Derived keys spread
+          // LAST so a config that smuggles pk/sk/gsi1* can never override them.
+          Item: {
+            ...config,
+            ...(hasFeatures ? { features } : {}),
+            ...tenantConfigKey(config.tenant),
+            ...tenantConfigGsi1(config.tenant),
+          },
+          ConditionExpression: conds.join(' AND '),
+          ExpressionAttributeNames: names,
+          ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+        }),
+      );
+      break;
+    } catch (err) {
+      // A guarded switch changed between the read and the Put: read again, never revert it.
+      if (isCcf(err) && attempt < 2) continue;
+      throw err;
+    }
+  }
+  invalidatePlayerSyncFlag(config.tenant);
+}
+
+/**
+ * Set one guarded sync ref switch, and nothing else on the row (scripts/set-sync-ref-flags.ts,
+ * which runs the gates first). Conditional, so the write lands only when:
+ *  - the row exists and the switch still holds `expect` (what the script read and checked);
+ *  - `syncRefV1Off` goes on only while `syncRefV2Only` is on;
+ *  - `syncRefV2Only` goes off only while `syncRefV1Off` is off.
+ * Refused while the erasure fence is up. Returns false when a condition failed (nothing written).
+ */
+export async function setSyncRefFeature(
+  tenant: string,
+  feature: GuardedSyncRefFeature,
+  value: boolean,
+  expect: boolean | undefined,
+): Promise<boolean> {
+  await assertTenantsNotFenced([tenant]);
+  const current = await ddb.send(
+    new GetCommand({
       TableName: TABLE,
-      // Whole-item Put: re-derive gsi1 so a config save can't delist the tenant
-      // from the platform registry (see createTenantConfig). Derived keys spread
-      // LAST so a config that smuggles pk/sk/gsi1* can never override them.
-      Item: { ...config, ...tenantConfigKey(config.tenant), ...tenantConfigGsi1(config.tenant) },
+      Key: tenantConfigKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk, features',
     }),
   );
-  invalidatePlayerSyncFlag(config.tenant);
+  if (!current.Item) return false;
+  const hasMap = !!current.Item.features && typeof current.Item.features === 'object';
+  const names: Record<string, string> = { '#f': 'features', '#k': feature };
+  const values: Record<string, unknown> = {};
+  const conds = ['attribute_exists(pk)'];
+  if (expect === undefined) conds.push('attribute_not_exists(#f.#k)');
+  else {
+    conds.push('#f.#k = :expect');
+    values[':expect'] = expect;
+  }
+  if (feature === SYNC_REF_V1_OFF_FEATURE && value) {
+    names['#v2'] = SYNC_REF_V2_ONLY_FEATURE;
+    values[':true'] = true;
+    conds.push('#f.#v2 = :true');
+  }
+  if (feature === SYNC_REF_V2_ONLY_FEATURE && !value) {
+    names['#v1'] = SYNC_REF_V1_OFF_FEATURE;
+    values[':false'] = false;
+    conds.push('(attribute_not_exists(#f.#v1) OR #f.#v1 = :false)');
+  }
+  let update: string;
+  if (hasMap) {
+    update = 'SET #f.#k = :v';
+    values[':v'] = value;
+    conds.push('attribute_exists(#f)');
+  } else {
+    update = 'SET #f = :m';
+    values[':m'] = { [feature]: value };
+    conds.push('attribute_not_exists(#f)');
+  }
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        UpdateExpression: update,
+        ConditionExpression: conds.join(' AND '),
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  invalidatePlayerSyncFlag(tenant);
+  return true;
 }
 
 /**
@@ -750,6 +1471,7 @@ export async function setTenantPublicSlug(
   next: string,
   expectedCurrent: string,
 ): Promise<TenantPublicAddress> {
+  await assertTenantsNotFenced([tenant]);
   const existing = await getTenantPublicAddress(tenant);
   const current = existing?.publicSlug ?? tenant;
   if (current !== expectedCurrent) throw staleAddressError();
@@ -866,6 +1588,7 @@ async function retireTenantLabels(tenant: string, address: TenantPublicAddress):
  * read first, so that only fires on a delete race).
  */
 export async function ensureTenantConfigGsi(tenant: string): Promise<void> {
+  // fence: index repair only (attribute_exists, sets the registry keys of an existing row).
   const gsi = tenantConfigGsi1(tenant);
   await ddb.send(
     new UpdateCommand({
@@ -892,6 +1615,7 @@ export async function ensureTenantConfigGsi(tenant: string): Promise<void> {
  * would surface as a ValidationException → unmapped 500 rather than the 404.
  */
 export async function updateSupportCopy(tenant: string, support: string): Promise<void> {
+  await assertTenantsNotFenced([tenant]);
   await ddb.send(
     new UpdateCommand({
       TableName: TABLE,
@@ -918,6 +1642,7 @@ export async function backfillLeagues(
   leagues: League[],
   force = false,
 ): Promise<boolean> {
+  await assertTenantsNotFenced([tenant]);
   const guard = force
     ? 'attribute_exists(pk)'
     : 'attribute_exists(pk) AND (attribute_not_exists(#l) OR size(#l) = :zero)';
@@ -951,6 +1676,7 @@ export async function mergeLeagues(
   leagues: League[],
   expectedCount: number,
 ): Promise<boolean> {
+  await assertTenantsNotFenced([tenant]);
   try {
     await ddb.send(
       new UpdateCommand({
@@ -992,6 +1718,7 @@ export interface BrandingMergePatch {
  * this only fires on a delete race).
  */
 export async function mergeBrandingPatch(tenant: string, patch: BrandingMergePatch): Promise<void> {
+  await assertTenantsNotFenced([tenant]);
   const sets: string[] = [];
   const names: Record<string, string> = { '#b': 'branding' };
   const values: Record<string, unknown> = {};
@@ -3141,6 +3868,18 @@ export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
  */
 export const scoutPendingPrefix = (tenant: string) => `scouting-pending/${tenant}/`;
 
+/** Every Uploads object of a tenant that is not in a top-level folder sits under this. */
+export const tenantUploadPrefix = (tenant: string) => `${tenant}/`;
+
+/**
+ * Pre-write backups of a tenant's fixture amendments (index.ts planFixtureAmendmentsUpload).
+ * The leading underscore keeps it out of reach of every tenant route (a slug starts with a
+ * letter), and puts it outside `<tenant>/`, so erasure lists it by name.
+ */
+export const FIXTURE_AMENDMENTS_BACKUP_PREFIX = '_backups/fixture-amendments';
+export const fixtureAmendmentsBackupPrefix = (tenant: string) =>
+  `${FIXTURE_AMENDMENTS_BACKUP_PREFIX}/${tenant}/`;
+
 // ── Results posts: download watch (RESULTPOSTS#<from>) ──
 
 /** Most downloaders one weekend remembers (the newest are kept). */
@@ -4033,7 +4772,21 @@ export async function resetPendingSyncAttempts(
 // whole partition) remove them. Natural keys are hashed ID numbers: never log one.
 
 /** Fields a fresh change clears from a row (a parked / failed / tombstoned row starts over). */
-const PLAYER_ROW_RESET = 'parked, parkedAt, missingTeamRefs, lastError, lastAttemptAt';
+const PLAYER_ROW_RESET =
+  'parked, parkedAt, parkedReason, refusedRefV2Key, missingTeamRefs, lastError, lastAttemptAt, ' +
+  'changedWhileParkedAt';
+
+/**
+ * A row parked for a §11.2 alias refusal (`ref-alias-refused`): a new change never releases it.
+ * Only an admin does: the bulk Retry (a conflict, after medicoach's repoint script ran) or "Send
+ * with v2 ref only" (own-row). The newer change is recorded on the row and goes out then.
+ */
+const ALIAS_HELD = '(parked = :held AND parkedReason = :rar)';
+const ALIAS_HELD_VALUES = { ':held': true, ':rar': 'ref-alias-refused' };
+
+/** True when the stored row is parked for a §11.2 alias refusal (see {@link ALIAS_HELD}). */
+const isAliasHeld = (r: Record<string, unknown> | undefined) =>
+  r?.parked === true && r.parkedReason === 'ref-alias-refused';
 
 /**
  * Enqueue (or collapse onto) a person's outbox row: "this player changed at `changedAt`".
@@ -4069,9 +4822,14 @@ export async function putPendingPlayerSync(
         UpdateExpression:
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero, ` +
           `eraseFirst = :t${resolutionSet} REMOVE #op, ${PLAYER_ROW_RESET}${resolutionRemove}`,
-        ConditionExpression: '#op = :erase AND changedAt < :c',
+        ConditionExpression: `#op = :erase AND changedAt < :c AND NOT ${ALIAS_HELD}`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':t': true, ':erase': 'erase' },
+        ExpressionAttributeValues: {
+          ...values,
+          ...ALIAS_HELD_VALUES,
+          ':t': true,
+          ':erase': 'erase',
+        },
       }),
     );
     return;
@@ -4087,12 +4845,65 @@ export async function putPendingPlayerSync(
           `SET naturalKey = :nk, changedAt = :c, enqueuedAt = :c, attempts = :zero` +
           `${resolutionSet} REMOVE ${PLAYER_ROW_RESET}${resolutionRemove}`,
         ConditionExpression:
-          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR #op <> :erase))',
+          'attribute_not_exists(pk) OR (changedAt < :c AND (attribute_not_exists(#op) OR ' +
+          `#op <> :erase) AND NOT ${ALIAS_HELD})`,
         ExpressionAttributeNames: { '#op': 'op' },
-        ExpressionAttributeValues: { ...values, ':erase': 'erase' },
+        ExpressionAttributeValues: { ...values, ...ALIAS_HELD_VALUES, ':erase': 'erase' },
+      }),
+    );
+    return;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+  // Neither applied: an equal / older change (a no-op), or a row held for a §11.2 alias refusal.
+  // One read tells them apart, so the extra cost falls on those rows only.
+  const held = (
+    await ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        ConsistentRead: true,
+        ProjectionExpression: 'parked, parkedReason, changedAt, #op',
+        ExpressionAttributeNames: { '#op': 'op' },
+      }),
+    )
+  ).Item;
+  if (!isAliasHeld(held) || !(String(held?.changedAt ?? '') < c)) return;
+  // Still parked, never resent by itself: the row takes the newer `changedAt` (the flush rebuilds
+  // the latest state when an admin releases it) and records that a change is waiting. A held
+  // erase tombstone a re-registration replaces still sends the erase first. No `requeuedAt`: the
+  // row is not queued.
+  const erase = held?.op === 'erase';
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingPlayerSyncKey(tenant, naturalKey),
+        UpdateExpression:
+          'SET changedAt = :c, enqueuedAt = :c, attempts = :zero, changedWhileParkedAt = :c' +
+          (erase ? ', eraseFirst = :t' : '') +
+          (opts.resolution ? ', resolution = :r' : '') +
+          (erase || opts.resolution === null
+            ? ` REMOVE ${[erase ? '#op' : '', opts.resolution === null ? 'resolution' : '']
+                .filter(Boolean)
+                .join(', ')}`
+            : ''),
+        ConditionExpression:
+          `${ALIAS_HELD} AND changedAt < :c AND ` +
+          (erase ? '#op = :erase' : '(attribute_not_exists(#op) OR #op <> :erase)'),
+        ExpressionAttributeNames: { '#op': 'op' },
+        ExpressionAttributeValues: {
+          ':c': c,
+          ':zero': 0,
+          ':erase': 'erase',
+          ...ALIAS_HELD_VALUES,
+          ...(erase ? { ':t': true } : {}),
+          ...(opts.resolution ? { ':r': opts.resolution } : {}),
+        },
       }),
     );
   } catch (err) {
+    // Released or replaced since the read: that writer's state stands (as for any lost race).
     if (!isCcf(err)) throw err;
   }
 }
@@ -4105,21 +4916,61 @@ export async function putPlayerSyncTombstone(
   tenant: string,
   naturalKey: string,
   changedAt: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   const c = isoInstant(changedAt);
+  const key = pendingPlayerSyncKey(tenant, naturalKey);
   const row: PendingPlayerSync = {
     naturalKey,
     changedAt: c,
     enqueuedAt: c,
     attempts: 0,
     op: 'erase',
+    // Contract §11: the rows that carry the v2 key are gone; the erase still sends it.
+    ...(opts.syncRefV2Key ? { syncRefV2Key: opts.syncRefV2Key } : {}),
   };
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: { ...row, ...pendingPlayerSyncKey(tenant, naturalKey) },
-    }),
-  );
+  // A row held for a §11.2 alias refusal stays held: the erase is recorded but waits for the
+  // admin (Send with v2 ref only for own-row; Retry after medicoach's fix for a conflict). The
+  // condition keeps the read and the write together; a lost race is retried once.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const prev = (
+      await ddb.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }))
+    ).Item as (PendingPlayerSync & Record<string, unknown>) | undefined;
+    const held = isAliasHeld(prev);
+    // A row released for a dual-write resend (an alias Retry, §11.2) keeps that stamp through
+    // the erase: under features.syncRefV1Off it is what stops the erase going out under a key
+    // medicoach holds no alias for (or the alias of someone else). The condition below pins it.
+    const resend = !held && prev?.resendDualWrite === true;
+    const keep: Partial<PendingPlayerSync> = resend
+      ? { resendDualWrite: true }
+      : held
+        ? {
+            parked: true,
+            parkedReason: 'ref-alias-refused',
+            changedWhileParkedAt: c,
+            ...(prev?.parkedAt ? { parkedAt: prev.parkedAt } : {}),
+            ...(prev?.refusedRefV2Key ? { refusedRefV2Key: prev.refusedRefV2Key } : {}),
+            ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+            ...(prev?.lastAttemptAt ? { lastAttemptAt: prev.lastAttemptAt } : {}),
+          }
+        : {};
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          Item: { ...row, ...keep, ...key },
+          ConditionExpression: held
+            ? ALIAS_HELD
+            : `(attribute_not_exists(pk) OR NOT ${ALIAS_HELD}) AND ` +
+              (resend ? 'resendDualWrite = :held' : 'attribute_not_exists(resendDualWrite)'),
+          ExpressionAttributeValues: ALIAS_HELD_VALUES,
+        }),
+      );
+      return;
+    } catch (err) {
+      if (!isCcf(err) || attempt === 1) throw err;
+    }
+  }
 }
 
 export async function listPendingPlayerSync(tenant: string): Promise<PendingPlayerSync[]> {
@@ -4219,8 +5070,11 @@ export async function markPendingPlayerSyncFailed(
 }
 
 /**
- * Park THIS change: medicoach lacks one of the player's teams, so resending every run only
- * repeats the personal data. Retried by the admin's retry or after a bundle top-up.
+ * Park THIS change: resending every run would only repeat the personal data. By default
+ * medicoach lacks one of the player's teams (retried by the admin's retry or after a bundle
+ * top-up); `opts.reason` names an operator refusal instead (contract §10 sync key, §11.2 ref
+ * alias), with its technical message (codes and statuses only — never a value) as `lastError`.
+ * A new change to the person un-parks the row (`PLAYER_ROW_RESET`).
  */
 export async function parkPendingPlayerSync(
   tenant: string,
@@ -4228,13 +5082,52 @@ export async function parkPendingPlayerSync(
   changedAt: string,
   missingTeamRefs: string[],
   at: string,
+  opts: { reason?: PlayerParkReason; error?: string; refusedRefV2Key?: string | null } = {},
 ): Promise<void> {
+  const reason = opts.reason ?? 'unmapped-team';
+  // The refused v2 key only rides on a §11.2 alias refusal; any other park clears it.
+  const key = reason === 'ref-alias-refused' ? opts.refusedRefV2Key : null;
   await updatePlayerRowIf(
     tenant,
     naturalKey,
     changedAt,
-    'SET parked = :t, parkedAt = :at, missingTeamRefs = :m, lastAttemptAt = :at REMOVE requeuedAt',
-    { ':t': true, ':at': at, ':m': missingTeamRefs.slice(0, 20) },
+    'SET parked = :t, parkedAt = :at, parkedReason = :r, missingTeamRefs = :m, lastAttemptAt = :at' +
+      (opts.error ? ', lastError = :e' : '') +
+      (key ? ', refusedRefV2Key = :k' : '') +
+      ' REMOVE requeuedAt, changedWhileParkedAt, resendDualWrite' +
+      (key ? '' : ', refusedRefV2Key'),
+    {
+      ':t': true,
+      ':at': at,
+      ':r': reason,
+      ':m': missingTeamRefs.slice(0, 20),
+      ...(opts.error ? { ':e': opts.error.slice(0, 300) } : {}),
+      ...(key ? { ':k': key } : {}),
+    },
+  );
+}
+
+/**
+ * Contract §11.6: a row the flush held unsent (features.syncRefV1Off) records why, for the admin
+ * page, without counting an attempt or touching its dual-write stamp. Only while the row is
+ * unchanged.
+ */
+export async function notePendingPlayerSyncHeld(
+  tenant: string,
+  naturalKey: string,
+  changedAt: string,
+  error: string,
+  at: string,
+): Promise<boolean> {
+  return updatePlayerRowIf(
+    tenant,
+    naturalKey,
+    changedAt,
+    'SET lastError = :e, lastAttemptAt = :at',
+    {
+      ':e': error.slice(0, 300),
+      ':at': at,
+    },
   );
 }
 
@@ -4251,15 +5144,27 @@ export async function clearPendingPlayerSyncEraseFirst(
  * Un-park and restart a row (the admin's Retry): it goes out on the next flush with the same
  * `changedAt` (medicoach never applied it). Returns false when there is no such row.
  */
-export async function retryPendingPlayerSync(tenant: string, naturalKey: string): Promise<boolean> {
+export async function retryPendingPlayerSync(
+  tenant: string,
+  naturalKey: string,
+  opts: { dualWrite?: boolean } = {},
+): Promise<boolean> {
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: pendingPlayerSyncKey(tenant, naturalKey),
-        UpdateExpression: `SET attempts = :zero, requeuedAt = :at REMOVE ${PLAYER_ROW_RESET}`,
+        // `dualWrite`: a row released from a §11.2 alias refusal goes out dual-write next.
+        UpdateExpression:
+          'SET attempts = :zero, requeuedAt = :at' +
+          (opts.dualWrite ? ', resendDualWrite = :t' : '') +
+          ` REMOVE ${PLAYER_ROW_RESET}`,
         ConditionExpression: 'attribute_exists(pk)',
-        ExpressionAttributeValues: { ':zero': 0, ':at': new Date().toISOString() },
+        ExpressionAttributeValues: {
+          ':zero': 0,
+          ':at': new Date().toISOString(),
+          ...(opts.dualWrite ? { ':t': true } : {}),
+        },
       }),
     );
     return true;
@@ -4380,6 +5285,90 @@ export async function listPlayerSyncOptOuts(tenant: string): Promise<Set<string>
     ProjectionExpression: 'sk',
   });
   return new Set(items.map((i) => String(i.sk).slice(skPrefix.length)));
+}
+
+/**
+ * Record that medicoach acknowledged this person's dual-write under `syncRefV2Key` (contract
+ * §11). Unconditional: the newest acknowledgement wins (a re-key after a pepper rotation).
+ */
+export async function putPlayerSyncRefV2Ack(
+  tenant: string,
+  ack: PlayerSyncRefV2Ack,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...ack, ...playerSyncRefV2AckKey(tenant, ack.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncRefV2Ack(tenant: string, naturalKey: string): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncRefV2AckKey(tenant, naturalKey) }),
+  );
+}
+
+/**
+ * Record an admin's "Send with v2 ref only" for a person (contract §11.2 `own-row`), or the
+ * flush's own mark for a person first sent v2-only under `features.syncRefV1Off` (§11.6).
+ * Unconditional: the newest choice wins.
+ */
+export async function putPlayerSyncV2OnlyMark(
+  tenant: string,
+  mark: PlayerSyncV2OnlyMark,
+): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...mark, ...playerSyncV2OnlyMarkKey(tenant, mark.naturalKey) },
+    }),
+  );
+}
+
+export async function deletePlayerSyncV2OnlyMark(
+  tenant: string,
+  naturalKey: string,
+): Promise<void> {
+  await ddb.send(
+    new DeleteCommand({ TableName: TABLE, Key: playerSyncV2OnlyMarkKey(tenant, naturalKey) }),
+  );
+}
+
+/** Every person an admin chose v2-only for: natural key → mark. One SYNC-partition Query. */
+export async function listPlayerSyncV2OnlyMarks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncV2OnlyMark>> {
+  const { pk, skPrefix } = playerSyncV2OnlyMarkListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncV2OnlyMark>();
+  for (const i of items) {
+    const mark = stripKeys<PlayerSyncV2OnlyMark>(i);
+    if (mark?.naturalKey && mark.syncRefV2Key) out.set(mark.naturalKey, mark);
+  }
+  return out;
+}
+
+/** Every acknowledged person, natural key → acknowledgement. One Query of the SYNC partition. */
+export async function listPlayerSyncRefV2Acks(
+  tenant: string,
+): Promise<Map<string, PlayerSyncRefV2Ack>> {
+  const { pk, skPrefix } = playerSyncRefV2AckListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+  });
+  const out = new Map<string, PlayerSyncRefV2Ack>();
+  for (const i of items) {
+    const ack = stripKeys<PlayerSyncRefV2Ack>(i);
+    if (ack?.naturalKey && ack.syncRefV2Key) out.set(ack.naturalKey, ack);
+  }
+  return out;
 }
 
 /** Every opt-out record (reason, note, who, when) — the admin page lists them. */
@@ -4602,6 +5591,7 @@ export async function recordPlayerSyncErase(
   tenant: string,
   naturalKey: string,
   at: string,
+  opts: { syncRefV2Key?: string | null } = {},
 ): Promise<void> {
   await deletePlayerReview(tenant, naturalKey);
   await deletePlayerSyncOptOut(tenant, naturalKey);
@@ -4627,8 +5617,13 @@ export async function recordPlayerSyncErase(
       await ddb.send(new DeleteCommand({ TableName: TABLE, Key: { pk: m.pk, sk: m.sk } }));
   }
   if (playerSyncEnabled(await getTenantConfig(tenant)))
-    await putPlayerSyncTombstone(tenant, naturalKey, at);
-  else await deletePendingPlayerSync(tenant, naturalKey);
+    await putPlayerSyncTombstone(tenant, naturalKey, at, opts);
+  else {
+    await deletePendingPlayerSync(tenant, naturalKey);
+    // No erase goes out to clear it, and it names the person (a hash of the ID number).
+    await deletePlayerSyncRefV2Ack(tenant, naturalKey);
+    await deletePlayerSyncV2OnlyMark(tenant, naturalKey);
+  }
 }
 
 export async function putReportOpenMarker(tenant: string, marker: ReportOpenMarker): Promise<void> {
@@ -5759,33 +6754,49 @@ export interface BroadcastDelivery {
 }
 
 /**
- * Record a broadcast WhatsApp send: the delivery row plus the `WAMSG#<wamid>` lookup (kind
- * 'broadcast') the status webhook resolves it through.
+ * Record a broadcast WhatsApp send: the run pointer, the delivery row and the `WAMSG#<wamid>`
+ * lookup (kind 'broadcast') the status webhook resolves it through, in ONE transaction with the
+ * erasure fence check. So a delivery row never exists without its pointer (tenant erasure,
+ * {@link listBroadcastErasureKeys}, always reaches it), and nothing is written once the tenant is
+ * fenced for erasure ({@link TenantErasureUnfinishedError}). The pointer's expiry is renewed on
+ * each write, so it outlives every row of its run.
  */
 export async function putBroadcastDelivery(tenant: string, d: BroadcastDelivery): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...broadcastDeliveryKey(tenant, d.runId, d.wamid),
-        ...d,
-        expiresAt: now + BROADCAST_DELIVERY_TTL_SECONDS,
-      },
-    }),
-  );
-  await ddb.send(
-    new PutCommand({
-      TableName: TABLE,
-      Item: {
-        ...whatsappMessageKey(d.wamid),
-        kind: 'broadcast',
-        tenant,
-        runId: d.runId,
-        expiresAt: now + WHATSAPP_MESSAGE_TTL_SECONDS,
-      },
-    }),
-  );
+  const expiresAt = now + BROADCAST_DELIVERY_TTL_SECONDS;
+  const pointer = {
+    ...broadcastRunPointerKey(tenant, d.runId),
+    runId: d.runId,
+    lastWrittenAt: new Date(now * 1000).toISOString(),
+    expiresAt,
+  };
+  const row = { ...broadcastDeliveryKey(tenant, d.runId, d.wamid), ...d, expiresAt };
+  const lookup = {
+    ...whatsappMessageKey(d.wamid),
+    kind: 'broadcast',
+    tenant,
+    runId: d.runId,
+    expiresAt: now + WHATSAPP_MESSAGE_TTL_SECONDS,
+  };
+  if (localEndpoint) {
+    // dynalite has no TransactWriteItems: the same guard, then the pointer before the row.
+    await assertTenantsNotFenced([tenant]);
+    for (const Item of [pointer, row, lookup])
+      await ddb.send(new PutCommand({ TableName: TABLE, Item }));
+    return;
+  }
+  const put = (Item: Record<string, unknown>) => ({ Put: { TableName: TABLE, Item } });
+  try {
+    await ddb.send(
+      new TransactWriteCommand({
+        TransactItems: [fenceConditionCheck(tenant), put(pointer), put(row), put(lookup)],
+      }),
+    );
+  } catch (err) {
+    if (cancellationCodes(err)?.[0] === 'ConditionalCheckFailed')
+      throw new TenantErasureUnfinishedError(tenant);
+    throw err;
+  }
 }
 
 export async function getBroadcastDelivery(
@@ -5797,6 +6808,69 @@ export async function getBroadcastDelivery(
     new GetCommand({ TableName: TABLE, Key: broadcastDeliveryKey(tenant, runId, wamid) }),
   );
   return res.Item ? (stripKeys<BroadcastDelivery>(res.Item) as BroadcastDelivery) : null;
+}
+
+/**
+ * When broadcast run pointers started being written. Delivery rows written before then have no
+ * pointer: tenant erasure cannot list them, and they self-expire 180 days after they were sent.
+ */
+export const BROADCAST_RUN_POINTERS_SINCE = '2026-12-24';
+
+/**
+ * What tenant erasure cannot reach among broadcast deliveries, said plainly, or null once every
+ * row older than the pointers has expired (180 days after {@link BROADCAST_RUN_POINTERS_SINCE}).
+ */
+export function broadcastResidueNote(now: Date = new Date()): string | null {
+  const allExpiredAt = new Date(
+    Date.parse(`${BROADCAST_RUN_POINTERS_SINCE}T00:00:00Z`) + BROADCAST_DELIVERY_TTL_SECONDS * 1000,
+  );
+  if (now >= allExpiredAt) return null;
+  return (
+    `note: broadcast delivery rows written before ${BROADCAST_RUN_POINTERS_SINCE} have no run ` +
+    `pointer, so this erasure cannot list them. They hold a recipient's name and number and ` +
+    `expire on their own within 180 days of sending (all gone by ` +
+    `${allExpiredAt.toISOString().slice(0, 10)}).`
+  );
+}
+
+/**
+ * Every broadcast key of a tenant, for tenant erasure: each run pointer and every row of the run
+ * it names. One Query of the pointer partition, then one per run; no scan. Both reads are strongly
+ * consistent, so a pointer or row written just before is listed. Deletion order is erasureTiers'
+ * job, not this list's: one BatchWrite deletes its keys in no set order, so the delivery rows go
+ * in an earlier tier than their pointers ({@link isBroadcastDeliveryKey}).
+ */
+async function listBroadcastErasureKeys(
+  tenant: string,
+): Promise<Array<{ pk: string; sk: string }>> {
+  const pointers = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': broadcastRunsPk(tenant), ':s': 'RUN#' },
+    ProjectionExpression: 'pk, sk, runId',
+    ConsistentRead: true,
+  });
+  const keys: Array<{ pk: string; sk: string }> = [];
+  for (const p of pointers) {
+    const rows = await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p',
+      ExpressionAttributeValues: { ':p': broadcastPartitionPk(tenant, String(p.runId)) },
+      ProjectionExpression: 'pk, sk',
+      ConsistentRead: true,
+    });
+    for (const r of rows) keys.push({ pk: r.pk as string, sk: r.sk as string });
+    keys.push({ pk: p.pk as string, sk: p.sk as string });
+  }
+  return keys;
+}
+
+/**
+ * Whether `key` is one of the tenant's broadcast delivery rows (`<t>#BCAST#<runId>`), never its
+ * `<t>#BCASTRUNS` pointers: the prefix ends in `#BCAST#`, which `#BCASTRUNS` does not match.
+ */
+function isBroadcastDeliveryKey(tenant: string, key: { pk: string }): boolean {
+  return key.pk.startsWith(broadcastPartitionPk(tenant, ''));
 }
 
 /** Every delivery row of one broadcast run. */
@@ -6474,6 +7548,33 @@ export async function listVenues(tenant: string): Promise<Venue[]> {
   return items.map((i) => stripKeys<Venue>(i)!);
 }
 
+/**
+ * The Connection Console rows at pk `TENANT#<t>` (ADR 0020): MCAWAIT# per series, the last
+ * reconciliation and its lease. Above the tenant partitions, with no gsi1/META listing, so
+ * erasure enumerates them like the venues and export logs beside them.
+ */
+async function listMcConsoleKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const { pk, skPrefix } = mcAwaitListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+    ProjectionExpression: 'pk, sk',
+  });
+  // The two fixed rows are deleted by key whether or not they are stored (harmless if absent),
+  // but only stored ones are counted, so the dry run and the final check stay truthful.
+  const fixed = [mcReconKey(tenant), mcReconLockKey(tenant)];
+  const stored = await Promise.all(
+    fixed.map((Key) =>
+      ddb.send(new GetCommand({ TableName: TABLE, Key, ProjectionExpression: 'pk' })),
+    ),
+  );
+  return [
+    ...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })),
+    ...fixed.filter((_, i) => !!stored[i].Item),
+  ];
+}
+
 /** pk/sk pairs for a tenant's venues — the erasure sweep needs keys, not records. */
 async function listVenueKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
   const { pk, skPrefix } = venuesListKey(tenant);
@@ -6847,7 +7948,7 @@ async function createPlayerUnsynced(tenant: string, player: PlayerRegistration):
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...player },
+      Item: { ...playerKey(tenant, player.clubId, player.naturalKey), ...withSyncRefV2Key(player) },
       ConditionExpression: 'attribute_not_exists(sk)',
     }),
   );
@@ -6897,6 +7998,36 @@ async function setPlayerTeamIfAbsentUnsynced(
         ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#t)',
         ExpressionAttributeNames: { '#t': 'team' },
         ExpressionAttributeValues: { ':t': team },
+      }),
+    );
+    return true;
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') return false;
+    throw err;
+  }
+}
+
+/**
+ * Backfill (contract §11, scripts/backfill-sync-ref-v2.ts): store a player row's v2 key when it
+ * has none. Conditional — the row must exist and still lack the key, so a re-run (or a row that
+ * gained one on a write meanwhile) writes nothing. No sync hook: the push derives the same key
+ * from the row either way, so what medicoach is sent does not change. False when it lost.
+ */
+export async function setPlayerSyncRefV2KeyIfAbsent(
+  tenant: string,
+  clubId: string,
+  naturalKey: string,
+  syncRefV2Key: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: playerKey(tenant, clubId, naturalKey),
+        UpdateExpression: 'SET #k = :k',
+        ConditionExpression: 'attribute_exists(pk) AND attribute_not_exists(#k)',
+        ExpressionAttributeNames: { '#k': 'syncRefV2Key' },
+        ExpressionAttributeValues: { ':k': syncRefV2Key },
       }),
     );
     return true;
@@ -7058,7 +8189,7 @@ async function updatePlayerUnsynced(
     await ddb.send(
       new PutCommand({
         TableName: TABLE,
-        Item: { ...playerKey(tenant, clubId, naturalKey), ...next },
+        Item: { ...playerKey(tenant, clubId, naturalKey), ...withSyncRefV2Key(next) },
         ConditionExpression:
           'attribute_exists(sk) AND (version = :v OR attribute_not_exists(version))',
         ExpressionAttributeValues: { ':v': expectedVersion },
@@ -8326,7 +9457,7 @@ async function createPlayerWithClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -8469,7 +9600,7 @@ async function createPlayerWithSourcelessClearanceUnsynced(
   const { canonical, mirror } = clearanceItems(tenant, c);
   const destPlayerPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...player },
+    Item: { ...playerKey(tenant, c.toClubId, player.naturalKey), ...withSyncRefV2Key(player) },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const canonicalPut = {
@@ -9049,7 +10180,10 @@ async function resolveClearanceUnsynced(
 
   const destPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, current.toClubId, current.playerNaturalKey), ...movedPlayer },
+    Item: {
+      ...playerKey(tenant, current.toClubId, current.playerNaturalKey),
+      ...(movedPlayer ? withSyncRefV2Key(movedPlayer) : movedPlayer),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const sourceDelete = {
@@ -10423,7 +11557,10 @@ async function reassignClearanceSourceUnsynced(
   const mirrorPut = { TableName: TABLE, Item: mirror };
   const placeholderPut = {
     TableName: TABLE,
-    Item: { ...playerKey(tenant, newFromClub.id, destRow.naturalKey), ...placeholder },
+    Item: {
+      ...playerKey(tenant, newFromClub.id, destRow.naturalKey),
+      ...withSyncRefV2Key(placeholder),
+    },
     ConditionExpression: 'attribute_not_exists(sk)',
   };
   const destUpdate = {
@@ -10674,35 +11811,64 @@ export async function getToken(token: string): Promise<{
   /** Official-signup tokens only: the register the link files into. */
   role?: 'umpire' | 'scorer';
   createdAt: string;
+  /**
+   * Club / official signup tokens minted since the security plan's Task 1.2, and player
+   * registration tokens minted since Task 4.3 (reg-links.ts): epoch seconds.
+   * It is also the table's TTL attribute, so DynamoDB deletes the expired item some time later;
+   * the routes enforce the time themselves (see signup-links.ts).
+   */
+  expiresAt?: number;
 } | null> {
   const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: tokenKey(token) }));
   return stripKeys(res.Item);
 }
 
+/**
+ * Store a player registration token. `expiresAt` is epoch seconds (also the table TTL; see
+ * reg-links.ts); omitted only by tests and scripts that need a legacy (never-expiring) item.
+ */
 export async function putToken(
   token: string,
   tenant: string,
   clubId: string,
   createdAt: string,
+  expiresAt?: number,
 ): Promise<void> {
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...tokenKey(token), tenant, clubId, createdAt },
+      Item: {
+        ...tokenKey(token),
+        tenant,
+        clubId,
+        createdAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      },
     }),
   );
 }
 
-/** Store a tenant-wide club self-signup token (kind-tagged, no clubId). */
+/**
+ * Store a tenant-wide club self-signup token (kind-tagged, no clubId). `expiresAt` is epoch
+ * seconds (also the table TTL); omitted only by tests that need a pre-expiry (legacy) item.
+ */
 export async function putSignupToken(
   token: string,
   tenant: string,
   createdAt: string,
+  expiresAt?: number,
 ): Promise<void> {
+  await assertTenantsNotFenced([tenant]);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...tokenKey(token), tenant, kind: 'club-signup', createdAt },
+      Item: {
+        ...tokenKey(token),
+        tenant,
+        kind: 'club-signup',
+        createdAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      },
     }),
   );
 }
@@ -10713,11 +11879,20 @@ export async function putOfficialSignupToken(
   tenant: string,
   role: 'umpire' | 'scorer',
   createdAt: string,
+  expiresAt?: number,
 ): Promise<void> {
+  await assertTenantsNotFenced([tenant]);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...tokenKey(token), tenant, kind: 'official-signup', role, createdAt },
+      Item: {
+        ...tokenKey(token),
+        tenant,
+        kind: 'official-signup',
+        role,
+        createdAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      },
     }),
   );
 }
@@ -10725,6 +11900,342 @@ export async function putOfficialSignupToken(
 /** Revoke a token so a regenerated reg-link invalidates the previous one. */
 export async function deleteToken(token: string): Promise<void> {
   await ddb.send(new DeleteCommand({ TableName: TABLE, Key: tokenKey(token) }));
+}
+
+// ── Pending club signups (security plan Task 1.2) ──
+
+/** A pending signup already holds this club id (another submit won the race). */
+export class PendingSignupExistsError extends Error {
+  constructor() {
+    super('a signup for this club is already pending');
+    this.name = 'PendingSignupExistsError';
+  }
+}
+
+/** The signup row could not be written and did not land; its pointer was taken back. */
+export class PendingSignupWriteFailedError extends Error {
+  constructor(cause: unknown) {
+    super('the signup could not be saved', { cause });
+    this.name = 'PendingSignupWriteFailedError';
+  }
+}
+
+/** How long a decided signup's tombstone is kept (it answers repeated Approve / Reject). */
+const SIGNUP_TOMBSTONE_SECONDS = 30 * 24 * 60 * 60;
+
+/**
+ * How long a signup may wait for its rep to prove the email. After this an unproven signup is
+ * expired: out of the queue, no longer provable, and removed by the next signup or queue read
+ * (index.ts sweepExpiredSignups), which also deletes the login it created.
+ */
+export const SIGNUP_UNPROVEN_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * The DynamoDB TTL on an unproven signup row and its pointer: the 72 h expiry plus a week's
+ * grace. The TTL is the backstop for a tenant nobody visits; it sits later than the expiry so
+ * the lazy sweep, which deletes the login, normally gets to the row first. TTL deletion knows
+ * nothing about Cognito.
+ */
+const SIGNUP_UNPROVEN_TTL_SECONDS = SIGNUP_UNPROVEN_MS / 1000 + 7 * 24 * 60 * 60;
+
+/** The TTL an unproven signup filed at `submittedAt` carries (epoch seconds). */
+function unprovenSignupTtl(submittedAt: string): number {
+  return Math.floor(Date.parse(submittedAt) / 1000) + SIGNUP_UNPROVEN_TTL_SECONDS;
+}
+
+/**
+ * File a pending signup and its per-login pointer. The pointer goes first (a pointer to no row
+ * is inert: nothing stamps or keeps anything through it), then the row by a conditional put
+ * that may replace only a REJECTED tombstone for the same id (a club refused once may sign up
+ * again). Anything else under that id is {@link PendingSignupExistsError}, and the pointer is
+ * removed again unless the row there is this same login's.
+ * No transaction: dynalite (the offline stack and the tests) has no TransactWriteItems.
+ */
+export async function createPendingSignup(rec: PendingClubSignup): Promise<void> {
+  const pointer = signupSubKey(rec.sub, rec.tenant, rec.clubId);
+  // Unproven: both rows carry the backstop TTL until markSignupEmailProven removes it.
+  const ttl = rec.emailProvenAt ? {} : { expiresAt: unprovenSignupTtl(rec.submittedAt) };
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: {
+        ...pointer,
+        tenant: rec.tenant,
+        clubId: rec.clubId,
+        createdAt: rec.submittedAt,
+        ...ttl,
+      },
+    }),
+  );
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...pendingSignupKey(rec.tenant, rec.clubId), ...rec, ...ttl },
+        ConditionExpression: 'attribute_not_exists(pk) OR #s = :rejected',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':rejected': 'rejected' },
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) {
+      // The row write failed for another reason (throttled, a timeout). It may still have
+      // landed: then this is a success. Otherwise take the pointer back (best-effort) and
+      // throw: the caller removes the login, which needs the pointer gone first. A re-read
+      // that fails too leaves both; the pointer's TTL is the backstop.
+      let there: PendingClubSignup | null;
+      try {
+        there = await getPendingSignup(rec.tenant, rec.clubId);
+      } catch {
+        throw err;
+      }
+      if (there?.sub === rec.sub && there.submittedAt === rec.submittedAt) return;
+      await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer })).catch(() => {});
+      throw new PendingSignupWriteFailedError(err);
+    }
+    const there = await getPendingSignup(rec.tenant, rec.clubId);
+    if (there?.sub !== rec.sub)
+      await ddb.send(new DeleteCommand({ TableName: TABLE, Key: pointer }));
+    throw new PendingSignupExistsError();
+  }
+}
+
+/** One pending-signup row (strongly consistent), or null. */
+export async function getPendingSignup(
+  tenant: string,
+  clubId: string,
+): Promise<PendingClubSignup | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: pendingSignupKey(tenant, clubId),
+      ConsistentRead: true,
+    }),
+  );
+  return stripKeys<PendingClubSignup>(res.Item);
+}
+
+/** Every pending-signup row in a tenant (tombstones included; callers filter on status). */
+export async function listPendingSignups(tenant: string): Promise<PendingClubSignup[]> {
+  const { pk, skPrefix } = pendingSignupsListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+    ConsistentRead: true,
+  });
+  return items.map((i) => stripKeys<PendingClubSignup>(i)!);
+}
+
+/**
+ * Decide a pending signup: `pending` → `approved` | `rejected`, by a conditional update, so
+ * exactly one of two racing requests wins. The update is bound to the submission the admin
+ * checked (`expected`: its login and submit time): a rejected id can be filed again, and a
+ * decision read against one submission must never land on the one that replaced it. True for
+ * the winner; false when the row is missing, already decided, or another submission (the
+ * caller re-reads it to answer).
+ */
+export async function claimPendingSignup(
+  tenant: string,
+  clubId: string,
+  decision: 'approved' | 'rejected',
+  by: string,
+  at: string,
+  expected: Pick<PendingClubSignup, 'sub' | 'submittedAt'>,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingSignupKey(tenant, clubId),
+        UpdateExpression: 'SET #s = :d, decidedAt = :at, decidedBy = :by',
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND submittedAt = :submittedAt',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: {
+          ':d': decision,
+          ':at': at,
+          ':by': by,
+          ':pending': 'pending',
+          ':sub': expected.sub,
+          ':submittedAt': expected.submittedAt,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** Put an approved-but-not-yet-materialised signup back in the queue (an approve refused). */
+export async function reopenPendingSignup(tenant: string, clubId: string): Promise<void> {
+  await swallowCcf(() =>
+    ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingSignupKey(tenant, clubId),
+        UpdateExpression: 'SET #s = :pending REMOVE decidedAt, decidedBy',
+        ConditionExpression: 'attribute_exists(pk) AND #s = :approved AND attribute_exists(sub)',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: { ':pending': 'pending', ':approved': 'approved' },
+      }),
+    ),
+  );
+}
+
+/** Remove one signup's per-login pointer. Idempotent. */
+export async function deleteSignupPointer(
+  tenant: string,
+  clubId: string,
+  sub: string,
+): Promise<void> {
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+}
+
+/**
+ * Close a decided signup: the per-login pointer goes, then the row becomes a tombstone (status,
+ * club id and name, decision and the submit time kept; the rep's name, email, cell, district
+ * and login removed) that expires after 30 days. Idempotent. The pointer goes FIRST: until the
+ * row is closed it still names the login, so a decision cut short here is finished by the next
+ * request (the routes resume a decided row that still has its `sub`).
+ */
+export async function closePendingSignup(
+  tenant: string,
+  clubId: string,
+  sub: string,
+  nowMs = Date.now(),
+): Promise<void> {
+  await deleteSignupPointer(tenant, clubId, sub);
+  await swallowCcf(() =>
+    ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: pendingSignupKey(tenant, clubId),
+        UpdateExpression:
+          'SET expiresAt = :exp REMOVE repName, repEmail, repCell, district, emailProvenAt, createdBySignup, #sub',
+        ConditionExpression: 'attribute_exists(pk) AND #s <> :pending',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: {
+          ':exp': Math.floor(nowMs / 1000) + SIGNUP_TOMBSTONE_SECONDS,
+          ':pending': 'pending',
+        },
+      }),
+    ),
+  );
+}
+
+/**
+ * Delete an EXPIRED signup: still pending, never proven, filed at or before `cutoffIso`, and
+ * still this login's. Conditional, so a rep who proves the email in the same moment keeps the
+ * signup. True when this call removed the row (its pointer then goes too).
+ */
+export async function deleteExpiredPendingSignup(
+  tenant: string,
+  clubId: string,
+  sub: string,
+  cutoffIso: string,
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new DeleteCommand({
+        TableName: TABLE,
+        Key: pendingSignupKey(tenant, clubId),
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND attribute_not_exists(emailProvenAt) AND submittedAt <= :cutoff',
+        ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+        ExpressionAttributeValues: { ':pending': 'pending', ':sub': sub, ':cutoff': cutoffIso },
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  await ddb.send(new DeleteCommand({ TableName: TABLE, Key: signupSubKey(sub, tenant, clubId) }));
+  return true;
+}
+
+/** Delete a pending signup outright (a signup undone because its link died mid-request). */
+export async function deletePendingSignup(
+  tenant: string,
+  clubId: string,
+  sub: string,
+): Promise<void> {
+  await batchDelete([pendingSignupKey(tenant, clubId), signupSubKey(sub, tenant, clubId)]);
+}
+
+/** The undecided signups a login has filed, across tenants (pointer rows only). */
+export async function listSignupPointers(
+  sub: string,
+): Promise<Array<{ tenant: string; clubId: string }>> {
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p',
+    ExpressionAttributeValues: { ':p': signupSubPk(sub) },
+    ConsistentRead: true,
+  });
+  return items.map((i) => ({ tenant: i.tenant as string, clubId: i.clubId as string }));
+}
+
+/**
+ * Record that a login proved its email: stamp `emailProvenAt` on each of its undecided signups
+ * that has none, and drop the unproven TTL from the row and its pointer. A signup past the
+ * 72 h expiry ({@link SIGNUP_UNPROVEN_MS}) is not stamped: it is expired, and the rep files
+ * again. Called by the PreTokenGen trigger on every token mint, so it is one Query (empty for
+ * nearly everyone) plus one conditional update per undecided signup. Returns how many rows it
+ * stamped.
+ */
+export async function markSignupEmailProven(sub: string, at: string): Promise<number> {
+  const cutoff = new Date(Date.parse(at) - SIGNUP_UNPROVEN_MS).toISOString();
+  let stamped = 0;
+  for (const p of await listSignupPointers(sub)) {
+    try {
+      await ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: pendingSignupKey(p.tenant, p.clubId),
+          UpdateExpression: 'SET emailProvenAt = :at REMOVE expiresAt',
+          ConditionExpression:
+            'attribute_exists(pk) AND #s = :pending AND #sub = :sub AND attribute_not_exists(emailProvenAt) AND submittedAt > :cutoff',
+          ExpressionAttributeNames: { '#s': 'status', '#sub': 'sub' },
+          ExpressionAttributeValues: {
+            ':at': at,
+            ':pending': 'pending',
+            ':sub': sub,
+            ':cutoff': cutoff,
+          },
+        }),
+      );
+      stamped++;
+    } catch (err) {
+      if (!isCcf(err)) throw err;
+      continue;
+    }
+    // The pointer must now outlive the TTL too: it is what keeps a proven login from being
+    // treated as unused.
+    await swallowCcf(() =>
+      ddb.send(
+        new UpdateCommand({
+          TableName: TABLE,
+          Key: signupSubKey(sub, p.tenant, p.clubId),
+          UpdateExpression: 'REMOVE expiresAt',
+          ConditionExpression: 'attribute_exists(pk)',
+        }),
+      ),
+    );
+  }
+  return stamped;
+}
+
+/** Erasure: every pending-signup row of a tenant, and the pointer row of each undecided one. */
+async function listPendingSignupKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const keys: Array<{ pk: string; sk: string }> = [];
+  for (const r of await listPendingSignups(tenant)) {
+    keys.push(pendingSignupKey(tenant, r.clubId));
+    if (r.sub) keys.push(signupSubKey(r.sub, tenant, r.clubId));
+  }
+  return keys;
 }
 
 const SIGNUP_WINDOW_MS = 60 * 60 * 1000;
@@ -10749,15 +12260,48 @@ export async function bumpSignupTokenCounter(
   nowIso: string,
   limit: number,
 ): Promise<boolean> {
-  const cutoff = new Date(new Date(nowIso).getTime() - SIGNUP_WINDOW_MS).toISOString();
+  return bumpTokenWindowCounter(token, nowIso, limit, SIGNUP_WINDOW_MS, {
+    start: 'signupWindowStart',
+    count: 'signupCount',
+  });
+}
+
+/**
+ * Daily cap on club signups through one link, on the TOKEN# item beside the hourly one. Unproven
+ * signups no longer count toward the queue cap, so this is what bounds how many junk signups
+ * (and unproven logins) one leaked link can file. Same two-step discipline as
+ * {@link bumpSignupTokenCounter}.
+ */
+export async function bumpSignupTokenDailyCounter(
+  token: string,
+  nowIso: string,
+  limit: number,
+): Promise<boolean> {
+  return bumpTokenWindowCounter(token, nowIso, limit, 24 * SIGNUP_WINDOW_MS, {
+    start: 'signupDayStart',
+    count: 'signupDayCount',
+  });
+}
+
+/** The window/increment steps shared by the signup-token caps (see bumpSignupTokenCounter). */
+async function bumpTokenWindowCounter(
+  token: string,
+  nowIso: string,
+  limit: number,
+  windowMs: number,
+  attrs: { start: string; count: string },
+): Promise<boolean> {
+  const cutoff = new Date(new Date(nowIso).getTime() - windowMs).toISOString();
+  const names = { '#start': attrs.start, '#count': attrs.count };
   try {
     await ddb.send(
       new UpdateCommand({
         TableName: TABLE,
         Key: tokenKey(token),
-        UpdateExpression: 'SET signupWindowStart = :now, signupCount = :one',
+        UpdateExpression: 'SET #start = :now, #count = :one',
         ConditionExpression:
-          'attribute_exists(pk) AND (attribute_not_exists(signupWindowStart) OR signupWindowStart < :cutoff)',
+          'attribute_exists(pk) AND (attribute_not_exists(#start) OR #start < :cutoff)',
+        ExpressionAttributeNames: names,
         ExpressionAttributeValues: { ':now': nowIso, ':one': 1, ':cutoff': cutoff },
       }),
     );
@@ -10770,8 +12314,9 @@ export async function bumpSignupTokenCounter(
       new UpdateCommand({
         TableName: TABLE,
         Key: tokenKey(token),
-        UpdateExpression: 'SET signupCount = signupCount + :one',
-        ConditionExpression: 'signupWindowStart >= :cutoff AND signupCount < :limit',
+        UpdateExpression: 'SET #count = #count + :one',
+        ConditionExpression: '#start >= :cutoff AND #count < :limit',
+        ExpressionAttributeNames: names,
         ExpressionAttributeValues: { ':one': 1, ':cutoff': cutoff, ':limit': limit },
       }),
     );
@@ -10912,8 +12457,10 @@ async function bumpClubWindowCounter(
  */
 export async function updateClubSignupLink(
   tenant: string,
-  link: { token: string; createdAt: string } | null,
+  link: SignupLinkPointer | null,
 ): Promise<void> {
+  // fence: turning a link off always works; storing one is a grant.
+  if (link) await assertTenantsNotFenced([tenant]);
   await ddb.send(
     new UpdateCommand({
       TableName: TABLE,
@@ -10937,8 +12484,10 @@ export async function updateClubSignupLink(
 export async function updateOfficialSignupLink(
   tenant: string,
   role: 'umpire' | 'scorer',
-  link: { token: string; createdAt: string } | null,
+  link: SignupLinkPointer | null,
 ): Promise<void> {
+  // fence: turning a link off always works; storing one is a grant.
+  if (link) await assertTenantsNotFenced([tenant]);
   const Key = tenantConfigKey(tenant);
   if (link) {
     await ddb
@@ -10983,8 +12532,17 @@ export async function updateOfficialSignupLink(
 
 // ── Users ──
 
-export async function getUser(sub: string): Promise<UserProfile | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: userKey(sub) }));
+export async function getUser(
+  sub: string,
+  opts: { consistent?: boolean } = {},
+): Promise<UserProfile | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: userKey(sub),
+      ...(opts.consistent ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<UserProfile>(res.Item);
 }
 
@@ -11034,6 +12592,8 @@ export async function getUserDisplays(subs: string[]): Promise<Map<string, { ema
  * `putUser` and the transactional admin-delta write so both keep markers in sync.
  */
 async function reconcileUserMarkers(user: UserProfile): Promise<void> {
+  // fence: markers mirror a profile its callers (putUser, writeUserWithAdminDelta,
+  // putUserIfMembershipsUnchanged, pruneAdminMembership) already passed through the guard.
   const existing = await ddb.send(
     new QueryCommand({
       TableName: TABLE,
@@ -11131,14 +12691,24 @@ export async function listOperators(): Promise<Array<{ sub: string; email: strin
  * `memberships`, adds markers for new ones.
  */
 export async function putUser(user: UserProfile): Promise<void> {
+  await guardMembershipWrite(user);
+  const next = withFreshMembershipsRev(user);
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
       // META item carries memberships; no gsi1 (markers do the indexing).
-      Item: { ...userKey(user.sub), ...user },
+      Item: { ...userKey(user.sub), ...next },
     }),
   );
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
+}
+
+/**
+ * The profile with a NEW membershipsRev. Every whole-item META write goes through this, so
+ * putUserIfMembershipsUnchanged notices any write since its read (types.UserProfile).
+ */
+function withFreshMembershipsRev(user: UserProfile): UserProfile {
+  return { ...user, membershipsRev: randomUUID() };
 }
 
 /**
@@ -11159,6 +12729,7 @@ export async function setUserDisplayName(
   displayName: string,
   createAs?: { email: string },
 ): Promise<boolean> {
+  // fence: the name only; a profile it creates holds no membership.
   const update = async () => {
     try {
       await ddb.send(
@@ -11208,6 +12779,7 @@ export async function setUserDisplayName(
  * failed write block token issuance / sign-in. Returns nothing.
  */
 export async function stampFirstLogin(sub: string): Promise<void> {
+  // fence: one non-membership field of an existing profile.
   try {
     await ddb.send(
       new UpdateCommand({
@@ -11238,6 +12810,7 @@ export async function stampFirstLogin(sub: string): Promise<void> {
  * so a concurrent membership edit is never overwritten. False when the profile doesn't exist.
  */
 export async function setUserName(sub: string, name: string | null): Promise<boolean> {
+  // fence: one non-membership field of an existing profile.
   try {
     await ddb.send(
       new UpdateCommand({
@@ -11270,6 +12843,7 @@ export async function mergeUserOnboardingSeen(
   sub: string,
   seen: Record<string, boolean>,
 ): Promise<UserProfile | null> {
+  // fence: one non-membership field of an existing profile.
   const existing = await getUser(sub);
   if (!existing) return null;
   const merged = { ...(existing.onboardingSeen ?? {}), ...seen };
@@ -11292,6 +12866,7 @@ export async function mergeUserOnboardingSeen(
 }
 
 export async function setUserCell(sub: string, cell: string | null): Promise<boolean> {
+  // fence: one non-membership field of an existing profile.
   try {
     await ddb.send(
       new UpdateCommand({
@@ -11322,13 +12897,18 @@ export async function recountAdmins(tenant: string): Promise<number> {
   const count = profiles.filter((p) =>
     p?.memberships.some((m) => m.tenantId === tenant && m.role === 'admin'),
   ).length;
-  await ddb.send(
-    new UpdateCommand({
-      TableName: TABLE,
-      Key: tenantConfigKey(tenant),
-      UpdateExpression: 'SET adminCount = :n',
-      ExpressionAttributeValues: { ':n': count },
-    }),
+  // fence: a count of existing admins grants nothing; attribute_exists so it never re-creates
+  // a CONFIG row an erasure removed.
+  await swallowCcf(() =>
+    ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        UpdateExpression: 'SET adminCount = :n',
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeValues: { ':n': count },
+      }),
+    ),
   );
   return count;
 }
@@ -11341,11 +12921,87 @@ export async function recountAdmins(tenant: string): Promise<number> {
  * Throws {@link LastAdminError} when it would remove the last admin.
  */
 export async function decrementAdminCount(tenant: string): Promise<void> {
-  await guardedConfigUpdate(tenant, {
-    UpdateExpression: 'ADD adminCount :neg',
-    ConditionExpression: 'adminCount > :one',
-    ExpressionAttributeValues: { ':neg': -1, ':one': 1 },
-  });
+  // fence: a removal. With the CONFIG row gone (an erasure) there is nothing to count.
+  try {
+    await guardedConfigUpdate(tenant, {
+      UpdateExpression: 'ADD adminCount :neg',
+      ConditionExpression: 'attribute_exists(pk) AND adminCount > :one',
+      ExpressionAttributeValues: { ':neg': -1, ':one': 1 },
+    });
+  } catch (err) {
+    if (err instanceof TenantConfigMissingError) return;
+    throw err;
+  }
+}
+
+/**
+ * An adminCount update found no CONFIG row (every such update is `attribute_exists(pk)`, so it
+ * never re-creates one an erasure removed). Removals carry on without the count; grants fail.
+ */
+export class TenantConfigMissingError extends Error {
+  constructor(public tenant: string) {
+    super(`tenant "${tenant}" has no config`);
+    this.name = 'TenantConfigMissingError';
+  }
+}
+
+async function configExists(tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantConfigKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk',
+    }),
+  );
+  return !!res.Item;
+}
+
+/** A grant that met no CONFIG row: an unfinished erasure (fenced), or a tenant that is gone. */
+async function grantWithoutConfig(tenant: string): Promise<never> {
+  if (await tenantFenced(tenant)) throw new TenantErasureUnfinishedError(tenant);
+  throw new TenantConfigMissingError(tenant);
+}
+
+/**
+ * Write a user's META item only if nobody has written its memberships since the caller read
+ * `prev` (null = there was no USER# record), then reconcile the markers. The guard is
+ * `membershipsRev`, which every whole-item META write replaces with a fresh token
+ * (withFreshMembershipsRev). False when another write got there first, or the profile was
+ * deleted: the caller re-reads (strongly) and tries again. Used by the signup approval, so a
+ * revoke or another approval landing in between is never overwritten.
+ */
+export async function putUserIfMembershipsUnchanged(
+  user: UserProfile,
+  prev: UserProfile | null,
+): Promise<boolean> {
+  await assertTenantsNotFenced(grantedTenants(prev, user));
+  const rev = prev?.membershipsRev;
+  const next = withFreshMembershipsRev(user);
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...userKey(user.sub), ...next },
+        ...(prev === null
+          ? { ConditionExpression: 'attribute_not_exists(pk)' }
+          : rev === undefined
+            ? {
+                ConditionExpression:
+                  'attribute_exists(pk) AND attribute_not_exists(membershipsRev)',
+              }
+            : {
+                ConditionExpression: 'membershipsRev = :rev',
+                ExpressionAttributeValues: { ':rev': rev },
+              }),
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  await reconcileUserMarkers(next);
+  return true;
 }
 
 /**
@@ -11372,16 +13028,20 @@ export async function writeUserWithAdminDelta(
     await putUser(user);
     return;
   }
+  // The membership guard (a grant in a fenced tenant is refused); +1 also checks the fence
+  // inside the transaction below, so the refusal is atomic with the write.
+  await guardMembershipWrite(user);
   const configUpdate: AdminCountUpdate =
     adminDelta === 1
       ? {
           UpdateExpression: 'ADD adminCount :one',
+          ConditionExpression: 'attribute_exists(pk)',
           ExpressionAttributeValues: { ':one': 1 },
         }
       : {
           // Decrement guarded: refuse to go below one admin (last-admin lockout).
           UpdateExpression: 'ADD adminCount :neg',
-          ConditionExpression: 'adminCount > :one',
+          ConditionExpression: 'attribute_exists(pk) AND adminCount > :one',
           ExpressionAttributeValues: { ':neg': -1, ':one': 1 },
         };
 
@@ -11391,11 +13051,18 @@ export async function writeUserWithAdminDelta(
     // on a decrement), then the user write. Not atomic — a crash between the two can
     // drift adminCount — but recountAdmins repairs it and this path is OFFLINE/TEST
     // only (production always has the real endpoint → the transaction below).
-    await guardedConfigUpdate(tenant, configUpdate);
+    try {
+      await guardedConfigUpdate(tenant, configUpdate);
+    } catch (err) {
+      if (!(err instanceof TenantConfigMissingError)) throw err;
+      // No CONFIG row: a demotion still lands (removal), a promotion does not.
+      if (adminDelta === 1) await grantWithoutConfig(tenant);
+    }
     await putUser(user);
     return;
   }
 
+  const next = withFreshMembershipsRev(user);
   try {
     await ddb.send(
       new TransactWriteCommand({
@@ -11403,7 +13070,7 @@ export async function writeUserWithAdminDelta(
           {
             Put: {
               TableName: TABLE,
-              Item: { ...userKey(user.sub), ...user },
+              Item: { ...userKey(user.sub), ...next },
             },
           },
           {
@@ -11413,19 +13080,29 @@ export async function writeUserWithAdminDelta(
               ...configUpdate,
             },
           },
+          ...(adminDelta === 1 ? [fenceConditionCheck(tenant)] : []),
         ],
       }),
     );
   } catch (err: unknown) {
     const name = (err as { name?: string }).name;
+    const reasons = cancellationCodes(err);
+    if (reasons?.[2] === 'ConditionalCheckFailed') throw new TenantErasureUnfinishedError(tenant);
     // A guarded decrement that hit the floor cancels the whole transaction (so the
-    // user write is rolled back too) — surface it as the typed last-admin error.
+    // user write is rolled back too) — surface it as the typed last-admin error. A missing
+    // CONFIG row fails the same condition: a demotion then lands without the count, a
+    // promotion is refused.
     if (name === 'ConditionalCheckFailedException' || name === 'TransactionCanceledException') {
+      if (!(await configExists(tenant))) {
+        if (adminDelta === 1) await grantWithoutConfig(tenant);
+        await putUser(user);
+        return;
+      }
       throw new LastAdminError();
     }
     throw err;
   }
-  await reconcileUserMarkers(user);
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -11440,12 +13117,15 @@ interface AdminCountUpdate {
 }
 
 async function guardedConfigUpdate(tenant: string, update: AdminCountUpdate): Promise<void> {
+  // fence: every caller is a removal or runs the grant guard itself; the update is always
+  // attribute_exists(pk), so a missing row surfaces as TenantConfigMissingError, not a create.
   try {
     await ddb.send(
       new UpdateCommand({ TableName: TABLE, Key: tenantConfigKey(tenant), ...update }),
     );
   } catch (err: unknown) {
     if ((err as { name?: string }).name === 'ConditionalCheckFailedException') {
+      if (!(await configExists(tenant))) throw new TenantConfigMissingError(tenant);
       throw new LastAdminError();
     }
     throw err;
@@ -11467,28 +13147,43 @@ async function guardedConfigUpdate(tenant: string, update: AdminCountUpdate): Pr
  * the reconcile CLI fully removes it.
  */
 export async function pruneAdminMembership(user: UserProfile, tenant: string): Promise<void> {
+  // A removal, so the fence never refuses it; guardMembershipWrite still refuses a `user`
+  // that grants something elsewhere.
+  await guardMembershipWrite(user);
   const decrement: AdminCountUpdate = {
     UpdateExpression: 'ADD adminCount :neg',
+    // Never re-create a CONFIG row an erasure removed: no row, no count to adjust.
+    ConditionExpression: 'attribute_exists(pk)',
     ExpressionAttributeValues: { ':neg': -1 },
   };
   if (localEndpoint) {
     // dynalite has no TransactWriteItems — same non-atomic offline fallback shape as
     // writeUserWithAdminDelta (test/offline only; production uses the transaction below).
-    await ddb.send(
-      new UpdateCommand({ TableName: TABLE, Key: tenantConfigKey(tenant), ...decrement }),
-    );
+    try {
+      await guardedConfigUpdate(tenant, decrement);
+    } catch (err) {
+      if (!(err instanceof TenantConfigMissingError)) throw err;
+    }
     await putUser(user);
     return;
   }
-  await ddb.send(
-    new TransactWriteCommand({
-      TransactItems: [
-        { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...user } } },
-        { Update: { TableName: TABLE, Key: tenantConfigKey(tenant), ...decrement } },
-      ],
-    }),
-  );
-  await reconcileUserMarkers(user);
+  const next = withFreshMembershipsRev(user);
+  try {
+    await ddb.send(
+      new TransactWriteCommand({
+        TransactItems: [
+          { Put: { TableName: TABLE, Item: { ...userKey(user.sub), ...next } } },
+          { Update: { TableName: TABLE, Key: tenantConfigKey(tenant), ...decrement } },
+        ],
+      }),
+    );
+  } catch (err) {
+    if (cancellationCodes(err)?.[1] !== 'ConditionalCheckFailed') throw err;
+    // No CONFIG row: the removal still lands, without a count.
+    await putUser(user);
+    return;
+  }
+  await reconcileUserMarkers(next);
 }
 
 /**
@@ -11597,7 +13292,19 @@ interface ErasureKey {
  * rehearsal cannot drift from the real thing. No table Scan: each known partition/index is
  * queried.
  */
-async function collectTenantErasure(tenant: string): Promise<{
+/**
+ * Club ids an erasure run has seen, carried from pass to pass (runTenantErasure). Rows keyed
+ * under a club (players, clearances, reviews…) are found by walking each club, and the club
+ * listing comes from gsi1: once a club row is deleted, a row written into its partition later
+ * (a request in flight when the fence went up) would never be listed again. So every club id
+ * seen in any pass is walked in every later pass, listed or not.
+ */
+export type ErasureClubIds = Set<string>;
+
+async function collectTenantErasure(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<{
   address: TenantPublicAddress | null;
   config: TenantConfig | null;
   /** Club / official signup tokens (global TOKEN# items) revoked before the config goes. */
@@ -11623,7 +13330,15 @@ async function collectTenantErasure(tenant: string): Promise<{
   /** CERT# registry items, collected by collectCertificateArtifacts. */
   const certs: Array<{ pk: string; sk: string }> = [];
 
-  const clubs = await listClubs(tenant);
+  const listed = await listClubs(tenant);
+  for (const club of listed) seenClubIds.add(club.id);
+  const listedIds = new Set(listed.map((c) => c.id));
+  const clubs: Club[] = [...listed];
+  for (const id of seenClubIds) {
+    if (listedIds.has(id)) continue;
+    // No longer listed (deleted, or the index lags): walk its partitions all the same.
+    clubs.push((await getClub(tenant, id)) ?? ({ id } as Club));
+  }
   for (const club of clubs) {
     add('clubs', clubKey(tenant, club.id));
     objectKeys.push(...clubDocObjectKeys(club));
@@ -11697,6 +13412,11 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('export / erasure logs', ...(await listPlayerEraseLogKeys(tenant)));
   add('export / erasure logs', ...(await listOfficialEraseLogKeys(tenant)));
   add('venues', ...(await listVenueKeys(tenant)));
+  // Medicoach Connection Console (ADR 0020): awaiting-carry rows, reconciliation and lease.
+  add('medicoach sync', ...(await listMcConsoleKeys(tenant)));
+  // Pending club signups (security plan Task 1.2) hold a rep's name and contact details, in
+  // their own partition with no gsi1/META listing; their per-login pointers are global rows.
+  add('pending club signups', ...(await listPendingSignupKeys(tenant)));
   // Medicoach sync (ADR 0016): results (may hold a captain's player ref — PII) and the
   // SYNC partition (cursor + audit rows) have no gsi1/META listing; enumerate them.
   add('fixture results', ...(await listFixtureResultKeys(tenant)));
@@ -11718,6 +13438,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   // Audit trail (TENANT#<t>#AUDIT#<yyyy-mm>): one partition per month, no gsi1/META listing —
   // enumerate every month from the feature's launch.
   add('audit trail', ...(await listAuditKeys(tenant)));
+  // Broadcast deliveries (`<t>#BCAST#<runId>`) hold a recipient's name and number; the runs are
+  // found through the tenant's BCASTRUNS pointers (rows older than the pointers self-expire).
+  add('broadcast deliveries', ...(await listBroadcastErasureKeys(tenant)));
   // Operator Scouting (ADR 0025): the uploaded-file manifest (+ SCOUTSHA# claims), the shared
   // lists (+ COUNT# rows) and the settings partitions, and the raw CSVs under `<t>/scouting/`
   // and any uncommitted upload under `scouting-pending/<t>/` (in dev:local the same prefixes
@@ -11727,6 +13450,21 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // The WHOLE tenant prefix, not only keys a row names: an upload through a URL signed before
+  // the fence (or a file orphaned between its PUT and its row write) has no row. Every Uploads
+  // key of a tenant sits under `<tenant>/`, except the top-level folders below (amendment
+  // backups, and `staging/` for public link uploads not yet submitted) and the dev-only
+  // `local/` twin (LOCAL_UPLOADS_DIR); the trailing slash keeps tenant "ab" off "abc".
+  // A slug that could name a top-level folder (reserved, or not slug-shaped) is refused before
+  // its whole prefix is purged: `scouting-pending/` belongs to every tenant.
+  if (!TENANT_SLUG_RE.test(tenant) || (RESERVED_TENANT_SLUGS as readonly string[]).includes(tenant))
+    throw new Error(
+      `refusing to erase "${tenant}": not a tenant slug, so its upload prefix is unsafe`,
+    );
+  prefixes.push(tenantUploadPrefix(tenant), fixtureAmendmentsBackupPrefix(tenant));
+  // Public link uploads not yet submitted (`staging/<t>/…`, register-player.ts): a staged ID
+  // document is referenced by no row, so only this prefix reaches it before the lifecycle does.
+  prefixes.push(`staging/${tenant}/`);
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {
@@ -11823,30 +13561,158 @@ export async function revokeSignupLinks(tenant: string): Promise<void> {
  * The erase-tenant CLI removes single-tenant users' accounts separately.
  * {@link planTenantErasure} counts the same list without deleting anything.
  */
-export async function eraseTenantData(tenant: string): Promise<number> {
+export async function eraseTenantData(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<number> {
   invalidatePlayerSyncFlag(tenant);
   // Revoke the signup links before listing anything (see above). The erase-tenant CLI has
   // already done this before its member step; repeating it is harmless.
   await revokeSignupLinks(tenant);
-  const e = await collectTenantErasure(tenant);
+  const e = await collectTenantErasure(tenant, seenClubIds);
   // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
-  // addresses are never reissued. The address record is deleted below with everything else,
-  // so a retry after a partial erase still finds it and re-retires (idempotently).
+  // addresses are never reissued. The address record is deleted in the last tier, so a retry
+  // after a partial erase still finds it and re-retires (idempotently).
   if (e.address) await retireTenantLabels(tenant, e.address);
   // Tokens named by a config written since the read above (normally none: already revoked).
   for (const token of e.tokens) await deleteToken(token);
-  const byKey = new Map<string, { pk: string; sk: string }>();
-  for (const key of [
-    ...e.keys.map((k) => k.key),
-    tenantConfigKey(tenant),
-    scoutSettingsKey(tenant),
-  ])
-    byKey.set(`${key.pk}\u0000${key.sk}`, key);
-  await batchDelete([...byKey.values()]);
-  await deleteUploadObjects(e.objectKeys);
-  await deleteUploadPrefixes(e.prefixes);
+  // RESUMABLE ORDER. Something found only through another row goes before that row, so a run
+  // that dies at any point leaves every remaining row and object findable by a re-run:
+  //   1. upload objects and prefixes (named by clubs, players, clearances, reviews), then every
+  //      old version and delete marker under them, strictly: a failure stops here, before any
+  //      row that names an object is gone;
+  //   2. rows found only through other rows: CERT# items (via clearances) and per-login
+  //      signup pointers (via the pending signup rows);
+  //   3. every other child row (club partitions, tenant partitions);
+  //   4. club rows (they lead to their partitions' rows);
+  //   5. CONFIG (leads to the signup tokens), the public address record, scouting settings.
+  // The fence is NOT lifted here: tenant-erasure.ts lifts it once a re-listing finds nothing.
+  await deleteUploadObjects(e.objectKeys, { strict: true });
+  await deleteUploadPrefixes(e.prefixes, { strict: true });
+  // The bucket is versioned (ADR 0029), so those deletes only add delete markers. Erasure also
+  // removes every noncurrent version and delete marker under every tenant prefix now, rather
+  // than after the 30-day noncurrent rule (owner decision 5, extended from person erasure to the
+  // whole union). Strict, like the deletes: a failure stops here, before any row goes.
+  await purgeUploadVersions(e.objectKeys, e.prefixes, { strict: true });
+  const tiers = erasureTiers(tenant, e.keys);
+  for (const tier of tiers) await batchDelete(tier);
   clearPublicAddressCache();
   return e.keys.length;
+}
+
+/** The delete tiers of {@link eraseTenantData}, in order (see its RESUMABLE ORDER note). */
+function erasureTiers(
+  tenant: string,
+  keys: ErasureKey[],
+): Array<Array<{ pk: string; sk: string }>> {
+  const root = [tenantConfigKey(tenant), tenantPublicAddressKey(tenant), scoutSettingsKey(tenant)];
+  const id = (k: { pk: string; sk: string }) => `${k.pk}\u0000${k.sk}`;
+  const rootIds = new Set(root.map(id));
+  const leaf: Array<{ pk: string; sk: string }> = [];
+  const child: Array<{ pk: string; sk: string }> = [];
+  const parent: Array<{ pk: string; sk: string }> = [];
+  for (const { group, key } of keys) {
+    if (rootIds.has(id(key))) continue;
+    // Member markers are the member step's (tenant-erasure.ts): it fixes the USER# record and
+    // its markers together. Deleting a marker here would hide a membership granted in the race
+    // from the re-listing while the record still holds it.
+    if (group === MEMBER_STEP_GROUP) continue;
+    if (group === 'clubs') parent.push(key);
+    // Rows found only through a row in a later tier go first: certificates (found through their
+    // clearance), signup pointers (through the pending signup) and broadcast delivery rows
+    // (through the run pointer). batchDelete throws before the next tier starts, so the row that
+    // finds them goes only once they are all gone, and a rerun still lists what is left.
+    else if (
+      group === 'clearance certificates' ||
+      key.pk.startsWith('SIGNUPSUB#') ||
+      isBroadcastDeliveryKey(tenant, key)
+    )
+      leaf.push(key);
+    else child.push(key);
+  }
+  return [uniqueKeys(leaf), uniqueKeys(child), uniqueKeys(parent), root];
+}
+
+/** The given keys that are stored now (strongly consistent BatchGet, 100 per call). */
+async function storedKeys(keys: Array<{ pk: string; sk: string }>): Promise<Set<string>> {
+  const found = new Set<string>();
+  const all = uniqueKeys(keys);
+  for (let i = 0; i < all.length; i += 100) {
+    let pending: Array<Record<string, unknown>> = all.slice(i, i + 100);
+    for (let attempt = 0; pending.length > 0; attempt++) {
+      const res = await ddb.send(
+        new BatchGetCommand({
+          RequestItems: {
+            [TABLE]: { Keys: pending, ConsistentRead: true, ProjectionExpression: 'pk, sk' },
+          },
+        }),
+      );
+      for (const item of res.Responses?.[TABLE] ?? []) found.add(`${item.pk}\u0000${item.sk}`);
+      pending = (res.UnprocessedKeys?.[TABLE]?.Keys ?? []) as Array<Record<string, unknown>>;
+      if (pending.length && attempt >= BATCH_DELETE_RETRIES)
+        throw new Error(`storedKeys: ${pending.length} keys still unprocessed`);
+      if (pending.length) await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+    }
+  }
+  return found;
+}
+
+/** Whether this tenant's marker row for `sub` is stored (strongly consistent). */
+export async function userTenantMarkerStored(sub: string, tenant: string): Promise<boolean> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: userTenantMarkerKey(sub, tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk',
+    }),
+  );
+  return !!res.Item;
+}
+
+/** What a re-listing still finds for an erased tenant: the erasure is done only at all zeros. */
+export interface TenantErasureLeftovers {
+  /** Table items still listed, member markers excluded. */
+  items: number;
+  /** This tenant's user markers still listed (the member step removes them). */
+  userMarkers: number;
+  /** Upload objects still under the erased prefixes. */
+  objects: number;
+  /** Noncurrent versions and delete markers still under the erased prefixes (versioned bucket). */
+  versions: number;
+  /** CONFIG or the public address record still stored. */
+  root: boolean;
+}
+
+/**
+ * Re-list a tenant after {@link eraseTenantData}: the same collector (no table Scan), plus a
+ * strongly consistent read of the root rows and a count of every erased prefix. The listings
+ * that come from gsi1 (clubs, series, users, umpires…) cannot be read strongly; the caller
+ * re-checks a few times before it gives up or lifts the fence.
+ */
+export async function tenantErasureLeftovers(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<TenantErasureLeftovers> {
+  const e = await collectTenantErasure(tenant, seenClubIds);
+  // A gsi1 listing can still show a row deleted a moment ago: count only keys a strongly
+  // consistent read finds stored.
+  const stored = await storedKeys(e.keys.map((k) => k.key));
+  const live = e.keys.filter((k) => stored.has(`${k.key.pk}\u0000${k.key.sk}`));
+  const items = live.filter((k) => k.group !== MEMBER_STEP_GROUP).length;
+  const userMarkers = live.length - items;
+  let objects = 0;
+  let versions = 0;
+  for (const prefix of new Set(e.prefixes)) {
+    objects += await countUploadPrefix(prefix, { strict: true });
+    versions += await countUploadPrefixVersions(prefix);
+  }
+  const rootRead = await Promise.all(
+    [tenantConfigKey(tenant), tenantPublicAddressKey(tenant)].map((Key) =>
+      ddb.send(new GetCommand({ TableName: TABLE, Key, ConsistentRead: true })),
+    ),
+  );
+  return { items, userMarkers, objects, versions, root: rootRead.some((r) => !!r.Item) };
 }
 
 /**
@@ -12755,6 +14621,13 @@ export async function erasePlayerData(
   // ── S3 (artifacts named only by the rows about to go) ──
   await deleteUploadObjects(uniqueObjects);
   await deleteUploadPrefixes(prefixes);
+  // The bucket is versioned, so the deletes above (and deletePlayer's for the row docs) only add
+  // delete markers. Owner decision (Dec 2026): erasure also removes EVERY old version and delete
+  // marker of the person's documents now, rather than after the 30-day noncurrent rule
+  // (upload-versions.ts). The row docs are included here, before their rows go, so a re-run
+  // still finds them; deletePlayer's later DeleteObject then leaves only an empty marker, which
+  // the remove-expired-delete-markers rule tidies. Never throws (counted when it fails).
+  await purgeUploadVersions([...new Set([...uniqueObjects, ...rowDocs])], prefixes);
 
   // ── Clearance / review / request rows ──
   const unique = uniqueKeys(keys);
@@ -12848,10 +14721,12 @@ export async function erasePlayerData(
   const auditEntries = new Set([...audit.entryKeys, ...scoutLists.auditEntryKeys]).size;
 
   // ── PLAYER# rows last (the re-run anchor) ──
+  // Contract §11: the person's v2 key, read before the rows that carry it go.
+  const syncRefV2Key = personSyncRefV2Key(rows);
   for (const p of rows) await deletePlayer(tenant, p);
   // Medicoach player sync (ADR 0019): an `erase` tombstone (after the row deletes, whose own
   // change hooks it replaces) and the person's PLAYERREVIEW#/PLAYERDISTINCT# rows.
-  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString());
+  await recordPlayerSyncErase(tenant, naturalKey, new Date().toISOString(), { syncRefV2Key });
 
   const counts: PlayerErasureCounts = {
     playerRows: rows.length,
@@ -12890,6 +14765,28 @@ export async function erasePlayerData(
 // medicoach player outbox from routes AND import CLIs alike (`recordPlayerSyncChange` is a
 // no-op unless the tenant has the player sync on, and never fails the write). The wrapped
 // implementations (`…Unsynced`) carry the full contracts in their own docs above.
+
+/**
+ * A canary player (canary.ts, seeding CLI only): {@link createPlayerUnsynced} WITHOUT the
+ * player-sync hook, so a canary is never queued for the Medicoach push.
+ */
+export async function createCanaryPlayer(
+  tenant: string,
+  player: PlayerRegistration,
+): Promise<void> {
+  await createPlayerUnsynced(tenant, player);
+}
+
+/**
+ * Retire a canary (scripts/seed-canaries.ts `--retire`): delete its row WITHOUT the player-sync
+ * hook, as {@link createCanaryPlayer} wrote it without one.
+ */
+export async function deleteCanaryPlayer(
+  tenant: string,
+  player: PlayerRegistration,
+): Promise<void> {
+  await deletePlayerUnsynced(tenant, player);
+}
 
 /** {@link createPlayerUnsynced} + the player-sync hook. */
 export async function createPlayer(tenant: string, player: PlayerRegistration): Promise<void> {
@@ -14020,6 +15917,66 @@ export async function completeDocRequest(
   }
 }
 
+/**
+ * Claim a pending request for one link upload (race-safe first-wins). Conditional write: the
+ * request is still pending with this requestId, and no OTHER upload holds a live claim (an
+ * absent claim, the same object key — a client retry — or a claim taken before `staleBefore`,
+ * a Lambda that died mid-complete). True when this upload holds the claim.
+ */
+export async function claimDocRequestUpload(
+  tenant: string,
+  naturalKey: string,
+  docKey: string,
+  claim: { requestId: string; objectKey: string; at: string; staleBefore: string },
+): Promise<boolean> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: docRequestKey(tenant, naturalKey, docKey),
+        UpdateExpression: 'SET uploadClaimKey = :k, uploadClaimAt = :at',
+        ConditionExpression:
+          'attribute_exists(pk) AND #s = :pending AND requestId = :r AND ' +
+          '(attribute_not_exists(uploadClaimKey) OR uploadClaimKey = :k OR uploadClaimAt < :stale)',
+        ExpressionAttributeNames: { '#s': 'status' },
+        ExpressionAttributeValues: {
+          ':k': claim.objectKey,
+          ':at': claim.at,
+          ':pending': 'pending',
+          ':r': claim.requestId,
+          ':stale': claim.staleBefore,
+        },
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+}
+
+/** Drop this upload's claim (its complete failed), so the next upload need not wait it out. */
+export async function releaseDocRequestUploadClaim(
+  tenant: string,
+  naturalKey: string,
+  docKey: string,
+  objectKey: string,
+): Promise<void> {
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: docRequestKey(tenant, naturalKey, docKey),
+        UpdateExpression: 'REMOVE uploadClaimKey, uploadClaimAt',
+        ConditionExpression: 'uploadClaimKey = :k',
+        ExpressionAttributeValues: { ':k': objectKey },
+      }),
+    );
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+  }
+}
+
 /** Every request in the tenant (one partition Query; pointer + ledger rows excluded). */
 export async function listDocRequests(tenant: string): Promise<DocRequest[]> {
   const items = await queryAll({
@@ -14215,6 +16172,12 @@ export interface AuditPage {
   cursor?: string;
 }
 
+export type AuditKindFilter = 'read' | 'change';
+
+/** Whether an entry passes a kind filter. */
+export const auditKindMatches = (e: AuditEntry, kind?: AuditKindFilter) =>
+  !kind || (kind === 'read') === (e.kind === 'read');
+
 export interface AuditListOptions {
   cursor?: string;
   /**
@@ -14222,6 +16185,12 @@ export interface AuditListOptions {
    * read budget runs out (listAuditFeed).
    */
   limit?: number;
+  /**
+   * `read` keeps only read entries (`kind: 'read'`), `change` only the rest. Omitted: both. On a
+   * record's history the filter runs after the page is read, so a page can come back short (or
+   * empty) while a cursor remains.
+   */
+  kind?: AuditKindFilter;
   /** Clock override (tests). */
   now?: Date;
 }
@@ -14484,8 +16453,9 @@ export async function listAuditFeed(
   const vis = opts.visibility && new Set([opts.visibility].flat());
   // The actor path reads pointers across whole months, so from/to filter after the read too.
   const actorBounds = !!opts.actor && !!(opts.from || opts.to);
-  const filtered = !!(email || vis || opts.type || actorBounds);
+  const filtered = !!(email || vis || opts.type || actorBounds || opts.kind);
   const matches = (e: AuditEntry) =>
+    auditKindMatches(e, opts.kind) &&
     (!actorBounds ||
       ((!opts.from || e.at >= opts.from) && (!opts.to || e.at <= `${opts.to}\uffff`))) &&
     (!email || e.actor.email?.toLowerCase() === email) &&
@@ -14544,7 +16514,9 @@ export async function listAuditForEntity(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditEntityPointerPrefix(type, id) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -14556,7 +16528,9 @@ export async function listAuditForClub(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditClubPointerPrefix(clubId) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 
@@ -14568,7 +16542,9 @@ export async function listAuditForActor(
 ): Promise<AuditPage> {
   const nowSec = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   const page = await walkAuditMonths(tenant, { prefix: auditActorPointerPrefix(actorKey) }, opts);
-  const items = await auditHeadlinesFor(tenant, page.rows, nowSec);
+  const items = (await auditHeadlinesFor(tenant, page.rows, nowSec)).filter((e) =>
+    auditKindMatches(e, opts.kind),
+  );
   return { items, ...(page.cursor ? { cursor: page.cursor } : {}) };
 }
 

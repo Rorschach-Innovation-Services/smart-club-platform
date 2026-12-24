@@ -3,7 +3,8 @@
  *
  * One key per route registered in `index.ts`, `'METHOD /pattern'` exactly as Hono stores it.
  * Every mutating route (POST / PUT / PATCH / DELETE) MUST appear, either audited or with an
- * explicit `skip` reason; GET routes appear only when they are audited (link copies).
+ * explicit `skip` reason. Every GET appears too: audited when it returns personal information
+ * (a `read`), or skipped with the reason it returns none.
  * `test/audit-coverage.test.ts` walks `app.routes` and fails on a missing or stale key, so a
  * new route cannot ship unaudited.
  *
@@ -79,6 +80,14 @@ export interface AuditedRouteSpec {
   redactParams?: readonly string[];
   /** `operator` hides the entry from tenant admins (the operator portal's settings). */
   visibility?: 'operator';
+  /**
+   * A READ of personal information (ADR 0023, read audit): the entry is marked `kind: 'read'`.
+   * Only PII-bearing routes are listed (a club's players, the club list, clearances, reviews,
+   * users, document views, the roster parse). The entry carries counts and the default target
+   * only, never a value from the response. A refused read (403 / 404 from a signed-in member) is
+   * recorded too, with its status, so a sweep of other clubs' rosters leaves a trace.
+   */
+  read?: true;
 }
 
 export interface SkippedRouteSpec {
@@ -90,20 +99,23 @@ export type AuditRouteSpec = AuditedRouteSpec | SkippedRouteSpec;
 export const isSkipped = (s: AuditRouteSpec): s is SkippedRouteSpec => 'skip' in s;
 
 const PRESIGN = 'presigns an upload; the commit that uses it is audited';
-const VIEW = 'presigns a view of a stored document (document views are out of scope)';
 const PARSE = 'parses or previews; writes nothing';
 const HINTS = 'computes clash hints; writes nothing';
-const CERT_VIEW = `${VIEW}; a lazy first issue records clearance.certificate.issue itself`;
 
 const club = (param = 'id'): AuditEntitySpec => ({ type: 'club', param });
 const player: AuditEntitySpec = { type: 'player', param: 'nk' };
 const token = { tenant: 'handler', redactParams: ['token'] } as const;
 const platform = { tenant: 'param:slug', visibility: 'operator' } as const;
+/** A read of personal information (ADR 0023, read audit). */
+const read = { read: true } as const;
+/** A read of the audit trail itself: counts only, never a target (see the audit routes). */
+const auditRead = { action: 'audit.read', read: true } as const;
 
 /** `'METHOD /pattern'` → spec. Keep grouped as in index.ts. */
 export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   // ── Local dev + public ──
   'PUT /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
+  'POST /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
   'POST /register/:clubId': { action: 'player.register', club: 'clubId', tenant: 'handler' },
   'POST /register/:clubId/id-doc/upload-url': { skip: PRESIGN },
   'POST /official-signup': { action: 'official.signup', tenant: 'handler' },
@@ -114,11 +126,65 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'PUT /me/name': { action: 'user.name.update' },
 
   // ── Clubs, players, rosters ──
+  // Reads of personal information (ADR 0023, read audit). A certificate view that lazily
+  // issues the certificate records clearance.certificate.issue itself (a change, not a read).
+  'GET /clubs': { action: 'clubs.read', ...read },
+  'GET /clubs/:id/players': { action: 'club.players.read', entity: club(), ...read },
+  'GET /clubs/:id/players/:nk': {
+    action: 'player.read',
+    entity: player,
+    club: 'id',
+    ...read,
+  },
+  // Bulk reads that return raw ID numbers or other personal information (review of #40, item 3).
+  'GET /clubs/:id/clearances': { action: 'club.clearances.read', entity: club(), ...read },
+  'GET /clubs/:id/veterans-candidates': {
+    action: 'club.veterans-candidates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /clubs/:id/veterans-requests': {
+    action: 'club.veterans-requests.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /clubs/:id/veterans-affiliates': {
+    action: 'club.veterans-affiliates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /admin/veterans-requests': { action: 'veterans-requests.read', ...read },
+  // Pending club signups carry the applicant's name, email and cell.
+  'GET /admin/club-signups': { action: 'club-signups.read', ...read },
+  'GET /platform/tenants/:slug/reps': { action: 'reps.read', ...platform, ...read },
+  'GET /admin/clearances': { action: 'clearances.read', ...read },
+  'GET /admin/registration-reviews': { action: 'registration-reviews.read', ...read },
+  'GET /admin/users': { action: 'users.read', ...read },
+  'GET /admin/doc-requests': { action: 'doc-requests.read', ...read },
+  'GET /integrations/medicoach/player-reviews': {
+    action: 'medicoach.player-reviews.read',
+    ...read,
+  },
+  'GET /integrations/medicoach/player-opt-outs': {
+    action: 'medicoach.player-opt-outs.read',
+    ...read,
+  },
+  'GET /integrations/medicoach/players/alias-refused': {
+    action: 'medicoach.players.alias-refused.read',
+    ...read,
+  },
   'PATCH /clubs/:id': { action: 'club.update', entity: club() },
   'DELETE /clubs/:id': { action: 'club.delete', entity: club(), bulk: true, erases: 'club' },
   'POST /clubs/:id/players': { action: 'player.create', entity: club() },
   'POST /clubs/:id/players/batch': { action: 'player.batch-create', entity: club(), bulk: true },
-  'POST /clubs/:id/roster/parse': { skip: PARSE },
+  // A parse writes nothing, but it is a bulk identity lookup: every row is checked against every
+  // club's roster and the response names the club an ID number is registered at. Audited as a read
+  // (counts only), metered (RosterParseRows) and canary-checked in the handler.
+  'POST /clubs/:id/roster/parse': {
+    action: 'club.roster.parse.read',
+    entity: club(),
+    ...read,
+  },
   'POST /clubs/:id/roster/commit': { action: 'roster.commit', entity: club(), bulk: true },
   'POST /clubs/:id/players/:nk/id-doc/upload-url': { skip: PRESIGN },
   'PATCH /clubs/:id/players/:nk/id-doc': {
@@ -126,7 +192,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: player,
     club: 'id',
   },
-  'POST /clubs/:id/players/:nk/id-doc/view-url': { skip: VIEW },
+  'POST /clubs/:id/players/:nk/id-doc/view-url': {
+    action: 'player.id-doc.view',
+    entity: player,
+    club: 'id',
+    ...read,
+  },
   'DELETE /clubs/:id/players/:nk': { action: 'player.remove', entity: player, club: 'id' },
   'PUT /clubs/:id/players/:nk/veterans-club': {
     action: 'veterans-affiliation.set',
@@ -160,13 +231,21 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: { type: 'clearance', param: 'cid' },
     club: 'id',
   },
-  'POST /clubs/:id/clearances/:cid/certificate/view-url': { skip: CERT_VIEW },
+  'POST /clubs/:id/clearances/:cid/certificate/view-url': {
+    action: 'clearance.certificate.view',
+    entity: { type: 'clearance', param: 'cid' },
+    club: 'id',
+    ...read,
+  },
   'POST /clubs/:id/exco': { action: 'club.exco.update', entity: club() },
   'POST /clubs/:id/docs/:key/upload-url': { skip: PRESIGN },
   'PATCH /clubs/:id/docs/:key': { action: 'club.doc.update', entity: club() },
   'DELETE /clubs/:id/docs/:key/file': { action: 'club.doc.delete-file', entity: club() },
-  'POST /clubs/:id/docs/:key/view-url': { skip: VIEW },
+  'POST /clubs/:id/docs/:key/view-url': { action: 'club.doc.view', entity: club(), ...read },
   'POST /clubs/:id/reg-link': { action: 'link.mint', entity: club() },
+  // The only read of the live token (club reads carry its presence alone): a copy, recorded
+  // once per click, never with the token.
+  'POST /clubs/:id/reg-link/copy': { action: 'link.copy', entity: club() },
   'POST /clubs/:id/notes': { action: 'club.note.add', entity: club() },
   'POST /clubs/:id/send-fixtures': { action: 'message.send-fixtures', entity: club() },
   'PUT /clubs/:id/teams/:teamId/captain': { action: 'club.team-captain.set', entity: club() },
@@ -286,6 +365,10 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /integrations/medicoach/outbox/retry': { action: 'medicoach.outbox.retry' },
   'POST /integrations/medicoach/outbox/drop': { action: 'medicoach.outbox.drop' },
   'POST /integrations/medicoach/players/retry': { action: 'medicoach.players.retry' },
+  'POST /integrations/medicoach/players/:nk/send-v2-only': {
+    action: 'medicoach.player.send-new-ref-only',
+    entity: player,
+  },
   'POST /integrations/medicoach/player-reviews/:nk/resolve': {
     action: 'medicoach.player-review.resolve',
     entity: player,
@@ -450,7 +533,12 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   'POST /platform/tenants/:slug/clubs/:clubId/committee-extract': {
     skip: 'extracts invite candidates from a stored document; writes nothing',
   },
-  'POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url': { skip: VIEW },
+  'POST /platform/tenants/:slug/clubs/:clubId/docs/:key/view-url': {
+    action: 'club.doc.view',
+    entity: club('clubId'),
+    ...platform,
+    ...read,
+  },
   'POST /platform/tenants/:slug/clubs': { action: 'club.create', ...platform },
   'POST /platform/tenants/:slug/setup-complete': {
     action: 'tenant.setup-complete',
@@ -483,6 +571,18 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
   },
 
   // ── Signup links ──
+  // The GETs say only whether a link is active and since when (listed with the skipped GETs
+  // below). The live token comes from the `/copy` POSTs alone: a copy, like the captain's-report
+  // and squad link copies, recorded once per click. The token itself is never recorded (no
+  // response value is) and never logged (it is not a path param).
+  'POST /admin/club-signup-link/copy': {
+    action: 'link.copy',
+    entity: { type: 'signup-link', id: 'club' },
+  },
+  'POST /admin/official-signup-link/:role/copy': {
+    action: 'link.copy',
+    entity: { type: 'signup-link', param: 'role' },
+  },
   'POST /admin/club-signup-link': {
     action: 'link.mint',
     entity: { type: 'signup-link', id: 'club' },
@@ -500,8 +600,23 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     entity: { type: 'signup-link', param: 'role' },
   },
 
+  // ── Pending club signups (security plan Task 1.2) ──
+  'POST /admin/club-signups/:clubId/approve': {
+    action: 'club.signup-approve',
+    entity: club('clubId'),
+  },
+  'POST /admin/club-signups/:clubId/reject': {
+    action: 'club.signup-reject',
+    entity: club('clubId'),
+  },
+
   // ── Admin: exports, erasure, clearances, doc requests, reviews, veterans ──
   'POST /admin/export-log': { skip: 'exports are out of scope (EXPORT# rows record them)' },
+  'GET /admin/clubs/:id/players/export': {
+    action: 'club.players.export.read',
+    entity: club(),
+    ...read,
+  },
   'DELETE /admin/players/:nk': {
     action: 'player.erase',
     bulk: true,
@@ -512,7 +627,11 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'clearance.override',
     entity: { type: 'clearance', param: 'cid' },
   },
-  'POST /admin/clearances/:cid/certificate/view-url': { skip: CERT_VIEW },
+  'POST /admin/clearances/:cid/certificate/view-url': {
+    action: 'clearance.certificate.view',
+    entity: { type: 'clearance', param: 'cid' },
+    ...read,
+  },
   'POST /admin/clearances/:cid/certificate/revoke': {
     action: 'clearance.certificate.revoke',
     entity: { type: 'clearance', param: 'cid' },
@@ -547,6 +666,164 @@ export const AUDIT_ROUTES: Record<string, AuditRouteSpec> = {
     action: 'veterans-request.decline',
     entity: { type: 'veterans-request', param: 'rid' },
   },
+
+  // ── Every other GET: an explicit decision (audit-coverage.test.ts). A GET that returns
+  // anyone's personal information (names, contacts, ID-derived data) is an audited read; only a
+  // GET that returns none is skipped, with the reason. Never give a read an entity param that
+  // can hold a natural key (the audit entity routes take one).
+  'GET /local-uploads/local/*': { skip: 'dev-only local upload sink (404 outside dev:local)' },
+  'GET /tenant': { skip: 'public branding and catalogues; no personal data' },
+  'GET /verify-keys': { skip: 'public certificate signing keys; no personal data' },
+  'GET /register/:clubId': { skip: 'link check: club and league names only' },
+  'GET /official-signup': { skip: 'link check: the register and the organisation name only' },
+  'GET /club-signup': { skip: 'link check: the organisation name and districts only' },
+  'GET /me': { skip: "the caller's own profile and memberships; no one else's data" },
+  'GET /clubs/directory': { skip: 'club ids and names only' },
+  'GET /integrations/medicoach/status': { skip: 'sync health, counts and fixture refs only' },
+  'GET /integrations/medicoach/conflicts': { skip: 'schedule conflicts: fixture refs and dates' },
+  'GET /competitions/:id/standings': { skip: 'league tables: team names and points only' },
+  'GET /captains-reports/contact-gaps': { skip: 'club ids and names only' },
+  'GET /venues': { skip: 'venue names and grounds; no personal data' },
+  'GET /tenant/config': { skip: 'allowlisted tenant config; holds back the operator email' },
+  'GET /platform/tenants': { skip: 'tenant names and counts only' },
+  'GET /platform/tenants/:slug/medicoach/connection': {
+    skip: 'connection health, counts and fixture refs only',
+  },
+  'GET /platform/medicoach/overview': { skip: 'one connection row per tenant; counts only' },
+  'GET /platform/tenants/:slug/scouting/settings': { skip: 'scouting settings; no personal data' },
+  'GET /admin/insights/demographics': { skip: 'histogram buckets only; no player rows' },
+  'GET /admin/club-signup-link': { skip: 'link presence and creation time; never the token' },
+  'GET /admin/official-signup-link/:role': {
+    skip: 'link presence and creation time; never the token',
+  },
+
+  'GET /verify/:serial': { action: 'certificate.verify.read', tenant: 'handler', ...read },
+  // Review of #40: an official's id is a slug of their name (`u-jane-smith`).
+  'GET /series/:id/officials/notify-status': {
+    action: 'series.officials-notify.read',
+    entity: { type: 'series', param: 'id' },
+    ...read,
+  },
+  // A stored run keeps `createdBy`, the creating admin's email.
+  'GET /season-runs': { action: 'season-runs.read', ...read },
+  'GET /season-runs/:id': {
+    action: 'season-run.read',
+    entity: { type: 'season-run', param: 'id' },
+    ...read,
+  },
+  'GET /clubs/:id': { action: 'club.read', entity: club(), ...read },
+  'GET /series': { action: 'series.read', ...read },
+  'GET /integrations/medicoach/live': { action: 'medicoach.live.read', ...read },
+  'GET /clubs/:id/postponements': { action: 'club.postponements.read', entity: club(), ...read },
+  'GET /admin/postponements': { action: 'postponements.read', ...read },
+  'GET /scorers': { action: 'scorers.read', ...read },
+  'GET /umpires': { action: 'umpires.read', ...read },
+  'GET /scorers/:id/erase-preview': {
+    action: 'scorer.erase-preview.read',
+    entity: { type: 'scorer', param: 'id' },
+    ...read,
+  },
+  'GET /umpires/:id/erase-preview': {
+    action: 'umpire.erase-preview.read',
+    entity: { type: 'umpire', param: 'id' },
+    ...read,
+  },
+  'GET /series/:id/fixtures/:fixtureId/result': {
+    action: 'fixture.result.read',
+    entity: { type: 'fixture', param: ['id', 'fixtureId'] },
+    ...read,
+  },
+  'GET /series/:id/fixtures/:fixtureId/result/correction': {
+    action: 'fixture.result-correction.read',
+    entity: { type: 'fixture', param: ['id', 'fixtureId'] },
+    ...read,
+  },
+  'GET /club/captains-reports': { action: 'club.captains-reports.read', ...read },
+  'GET /club/captains-reports/:id': {
+    action: 'captains-report.read',
+    entity: { type: 'captains-report', param: 'id' },
+    ...read,
+  },
+  'GET /club/captains-reports/:id/forward-candidates': {
+    action: 'captains-report.forward-candidates.read',
+    entity: { type: 'captains-report', param: 'id' },
+    ...read,
+  },
+  'GET /captains-reports': { action: 'captains-reports.read', ...read },
+  'GET /captains-report-link/:token': { action: 'captains-report.link.read', ...token, ...read },
+  'GET /captains-report-link/:token/forward-candidates': {
+    action: 'captains-report.link.forward-candidates.read',
+    ...token,
+    ...read,
+  },
+  'GET /squad-link/:token': { action: 'squad-request.link.read', ...token, ...read },
+  'GET /squad-link/:token/forward-candidates': {
+    action: 'squad-request.link.forward-candidates.read',
+    ...token,
+    ...read,
+  },
+  'GET /doc-request-link/:token': { action: 'doc-request.link.read', ...token, ...read },
+  'GET /clubs/:id/teams/:teamId/captain-candidates': {
+    action: 'club.captain-candidates.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /clubs/:id/teams/:teamId/captain': {
+    action: 'club.team-captain.read',
+    entity: club(),
+    ...read,
+  },
+  'GET /admin/result-posts': { action: 'result-posts.read', ...read },
+  'GET /admin/result-posts/alerts': { action: 'result-posts.alerts.read', ...read },
+  'GET /admin/squad-requests': { action: 'squad-requests.read', ...read },
+  // Each club's chair name, email and cell, and its team roster names (toInsightsClub).
+  'GET /platform/tenants/:slug/overview': {
+    action: 'tenant.overview.read',
+    entity: { type: 'tenant', param: 'slug' },
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug': {
+    action: 'tenant.config.read',
+    entity: { type: 'tenant', param: 'slug' },
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/files': {
+    action: 'scouting.files.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/lists': {
+    action: 'scouting.lists.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/tenants/:slug/scouting/source': {
+    action: 'scouting.source.read',
+    ...platform,
+    ...read,
+  },
+  'GET /platform/captains-report-scorecards': {
+    action: 'captains-report.scorecards.read',
+    visibility: 'operator',
+    ...read,
+  },
+  // The audit trail's own reads (ADR 0023): `audit.read`, COUNTS ONLY. The entry carries the
+  // route pattern and how many entries were returned, never an entry's contents and never a
+  // target: the entity routes' :id is caller input (a player natural key), so no route here
+  // has an entity, and the request log drops that id too (request-log.ts). The entry is written
+  // after the response is built, so a read never shows its own entry; the console's default
+  // feed (kind=change) hides read entries, so viewing the feed does not fill it.
+  'GET /admin/audit': auditRead,
+  'GET /admin/audit/entity/:type/:id': auditRead,
+  'GET /admin/audit/entry/:at/:id': auditRead,
+  'GET /platform/tenants/:slug/audit': { ...auditRead, ...platform },
+  'GET /platform/tenants/:slug/audit/entity/:type/:id': { ...auditRead, ...platform },
+  'GET /platform/tenants/:slug/audit/entry/:at/:id': { ...auditRead, ...platform },
+  // The platform partition (no tenant): operator-only like every platform entry.
+  'GET /platform/audit': { ...auditRead, visibility: 'operator' },
+  'GET /platform/audit/entry/:at/:id': { ...auditRead, visibility: 'operator' },
 };
 
 export const MUTATING_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);

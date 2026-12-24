@@ -283,6 +283,9 @@ before(async () => {
   app = (await import('../src/index.js')).app;
   repo = await import('../src/repo.js');
   keys = await import('../src/keys.js');
+  // The scouting GETs are audited reads: one entry write per request, the audit's own cost
+  // (pinned by the audit tests). Stubbed here so these numbers stay the route's own reads.
+  (await import('../src/audit-middleware.js')).setAuditWriterForTests(async () => {});
   const raw = rawClient();
 
   await repo.putTenantConfig({

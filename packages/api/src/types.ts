@@ -106,6 +106,15 @@ export interface UserProfile {
   memberships: Membership[];
   onboardingSeen: Record<string, boolean>;
   /**
+   * A fresh random token stamped by EVERY whole-item write of the USER# META record (putUser,
+   * writeUserWithAdminDelta, pruneAdminMembership, putUserIfMembershipsUnchanged). The signup
+   * approval's write is conditional on the token it read, so any membership change landing in
+   * between (a revoke, another approval) makes it re-read instead of restoring stale access.
+   * A token, not a counter: two stale writers could otherwise land the same number (ABA).
+   * Absent on rows not written since this field existed.
+   */
+  membershipsRev?: string;
+  /**
    * First-ever sign-in timestamp (ISO), stamped once per user lifetime by the
    * PreTokenGen trigger. Absent ⇒ the user has been invited but never signed in
    * (status 'pending'). Drives the Team & Access "Active / Not signed in" pill.
@@ -314,15 +323,15 @@ export interface TenantConfig {
    * repo.updateClubSignupLink (targeted update) — PUT /tenant/config strips it from patches
    * so a concurrent Settings save can't resurrect a revoked link.
    */
-  clubSignupLink?: { token: string; createdAt: string };
+  clubSignupLink?: SignupLinkPointer;
   /**
    * Pointers to the official self-registration links (TOKEN# items, kind 'official-signup'),
    * one live link per role. Same rules as clubSignupLink: written ONLY via
    * repo.updateOfficialSignupLink, stripped from Settings saves, never in a public payload.
    */
   officialSignupLinks?: {
-    umpire?: { token: string; createdAt: string };
-    scorer?: { token: string; createdAt: string };
+    umpire?: SignupLinkPointer;
+    scorer?: SignupLinkPointer;
   };
   /** Admin-managed league catalogue clubs opt into. Empty for a fresh tenant. */
   leagues?: League[];
@@ -594,7 +603,11 @@ export interface Club {
    * is the master switch).
    */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /**
+   * The live player registration link. `expiresAt` (ISO) is set on links minted since the
+   * security plan's Task 4.3; an older link has none and does not expire (reg-links.ts).
+   */
+  playerRegLink?: { token: string; createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI (e.g. seeded comm-log events). */
   demo?: boolean;
   onboardedAt?: string;
@@ -602,10 +615,66 @@ export interface Club {
   onboardedVia?: 'self-signup';
   /** When the rep submitted the self-signup (implied POPIA consent, ISO). Only on self-signups. */
   signupConsentAt?: string;
+  /** Self-signups only: when a tenant admin approved the pending signup (ISO), and who. */
+  signupApprovedAt?: string;
+  signupApprovedBy?: string;
   /** Optimistic-concurrency version + audit trail. */
   version: number;
   changedBy?: string;
   changedAt?: string;
+}
+
+/**
+ * The CONFIG pointer to a club or official signup link (TOKEN# item). `expiresAt` (ISO) is set
+ * on links minted since the security plan's Task 1.2; an older pointer has only `createdAt`,
+ * and the link then expires 30 days after it (see signup-links.ts).
+ */
+export interface SignupLinkPointer {
+  token: string;
+  createdAt: string;
+  expiresAt?: string;
+}
+
+/**
+ * A club self-signup waiting for a tenant admin (security plan Task 1.2). The club itself is
+ * not written until an admin approves: this row holds what the form sent. `status` moves
+ * pending → approved | rejected once, by a conditional update, so a double click has one
+ * effect. A decided row is kept as a tombstone with the contact fields removed and a TTL
+ * (`expiresAt`, epoch seconds), so a repeated Approve or Reject answers as a replay.
+ */
+export interface PendingClubSignup {
+  tenant: string;
+  clubId: string;
+  status: 'pending' | 'approved' | 'rejected';
+  /** The Cognito sub of the rep's login (provisioned at signup, with no membership). */
+  sub: string;
+  clubName?: string;
+  district?: string;
+  repName?: string;
+  repEmail?: string;
+  /** Normalised 0XXXXXXXXX, when given. */
+  repCell?: string;
+  /** Submit time: also the club's implied POPIA consent time (`signupConsentAt`). */
+  submittedAt: string;
+  /**
+   * When the rep first signed in after submitting (email OTP), stamped by the PreTokenGen
+   * trigger. That sign-in is the proof the address is theirs; Approve refuses without it.
+   */
+  emailProvenAt?: string;
+  decidedAt?: string;
+  /** The deciding admin's email. */
+  decidedBy?: string;
+  /**
+   * Whether this signup CREATED the rep's Cognito login (false: the address already had one).
+   * Only a login the signup created may be deleted when the signup goes (reject, expiry,
+   * erasure); a row without the field never deletes one.
+   */
+  createdBySignup?: boolean;
+  /**
+   * DynamoDB TTL, epoch seconds: on a tombstone (30 days), and on an unproven signup (the 72 h
+   * expiry plus a week's grace; removed when the email is proven).
+   */
+  expiresAt?: number;
 }
 
 /** Outbound invite channels. */
@@ -871,6 +940,14 @@ export interface DocRequest {
   lastSentAt?: string;
   /** Per-channel outcome of the last send (no addresses stored). */
   lastSendResults?: SendResult[];
+  /**
+   * The link upload that claimed this request (conditional write, repo.claimDocRequestUpload):
+   * the FIRST complete to claim wins and a second upload is refused with 409
+   * DOC_REQUEST_ALREADY_COMPLETED. Internal: never returned by a route.
+   */
+  uploadClaimKey?: string;
+  /** ISO — when {@link uploadClaimKey} was claimed (a claim older than 2 minutes may be taken over). */
+  uploadClaimAt?: string;
 }
 
 /** The token-pointer row (`DOCREQLINK#<requestId>`). Holds the minimum to find the request. */
@@ -894,6 +971,12 @@ export type PlayerStatus = 'active' | 'clearance-pending' | 'inactive' | 'cleara
 
 export interface PlayerRegistration {
   naturalKey: string;
+  /**
+   * Sync ref v2 key (contract §11): `v2.<pepperKid>.<hex HMAC(pepper, identity)>`, stamped on
+   * write when the `SyncRefPepper` is set (`sync-ref-v2.ts`) and by the backfill. A hash of the
+   * ID number: never log it. Absent on rows written before the pepper or without one.
+   */
+  syncRefV2Key?: string;
   clubId: string;
   firstName: string;
   lastName: string;
@@ -1997,6 +2080,47 @@ export type PlayerSyncResolution =
  * resets the attempts; the row is deleted only while it still holds the `changedAt` that was
  * sent. No personal data is stored — the payload is rebuilt at flush — except `op: 'erase'`.
  */
+/**
+ * Sync ref v2 (contract §11): medicoach answered (anything but `error`) a push that carried this
+ * person's `refV2`, so it holds the alias (§11.2). `syncRefV2Key` is the acknowledged key (never logged). See keys.ts
+ * `playerSyncRefV2AckKey`.
+ */
+export interface PlayerSyncRefV2Ack {
+  naturalKey: string;
+  syncRefV2Key: string;
+  ackedAt: string;
+}
+
+/**
+ * Sync ref v2 (contract §11.2 `own-row`): an admin chose "Send with v2 ref only" for a person
+ * medicoach refused the alias of because the v2 ref has its own medicoach mapping. Every op of
+ * that person (upsert, remove, erase) then goes out with the v2 ref as `ref` and no `refV2`,
+ * while their v2 key is still `syncRefV2Key` (never logged). Never written automatically.
+ * Deleted once an erase is applied. See keys.ts `playerSyncV2OnlyMarkKey`.
+ */
+export interface PlayerSyncV2OnlyMark {
+  naturalKey: string;
+  syncRefV2Key: string;
+  /**
+   * Who chose it (the admin's email) and when. `system:sync-ref-v1-off` = written by the flush
+   * when a person was first sent v2-only under `features.syncRefV1Off` (contract §11.6).
+   */
+  by: string;
+  at: string;
+}
+
+/** Why a player-outbox row is parked (see `PendingPlayerSync.parkedReason`). */
+/**
+ * `erase-unaliased` (contract §11.6): with `features.syncRefV1Off` on, an erase for a person
+ * medicoach holds no v2 alias for (never sent, or answered REF_V2_UNALIASED). Switching v1 back
+ * on for the tenant and Retry sends it with the v1 ref.
+ */
+export type PlayerParkReason =
+  | 'unmapped-team'
+  | 'sync-key-forbidden'
+  | 'ref-alias-refused'
+  | 'erase-unaliased';
+
 export interface PendingPlayerSync {
   naturalKey: string;
   /** When the latest smart-club change happened (the push's `changedAt`). */
@@ -2008,6 +2132,11 @@ export interface PendingPlayerSync {
   /** POPIA erasure tombstone (erasePlayerData only): push `erase`, never rebuild. */
   op?: 'erase';
   /**
+   * Sync ref v2 (contract §11): the erased person's v2 key, kept on the tombstone because their
+   * player rows (which carry it) are gone by the time the `erase` is pushed.
+   */
+  syncRefV2Key?: string;
+  /**
    * The person was erased and has registered again before the erase went out: push the
    * `erase` first (anonymising the old medicoach player), then the upsert creates a new one.
    */
@@ -2015,6 +2144,35 @@ export interface PendingPlayerSync {
   /** Medicoach lacks one of the player's teams: not resent every run (admin retry / top-up). */
   parked?: boolean;
   parkedAt?: string;
+  /**
+   * Why the row is parked; absent = `unmapped-team` (rows parked before this field existed).
+   * The other two need an operator, and the row is never resent until the admin's Retry or a
+   * new change to the person:
+   * - `sync-key-forbidden`: medicoach refused this union's sync key for this op (contract §10,
+   *   `SYNC_KEY_SCOPE_FORBIDDEN` / `SYNC_KEY_TENANT_FORBIDDEN`);
+   * - `ref-alias-refused`: medicoach refused the person's `refV2 → ref` alias (§11.2,
+   *   `REF_ALIAS_REFUSED`). A new change (an erase included) does NOT release it: only the
+   *   admin's Retry (a conflict, after medicoach's repoint) or "Send with v2 ref only"
+   *   (own-row) does; the change is recorded (`changedWhileParkedAt`).
+   */
+  parkedReason?: PlayerParkReason;
+  /**
+   * `ref-alias-refused` only: the v2 key the refused entry carried as `refV2` (a hash of the ID
+   * number, never logged), so the admin's "Send with v2 ref only" marks exactly that key.
+   */
+  refusedRefV2Key?: string;
+  /**
+   * `ref-alias-refused` only: a newer change to the person arrived while the row was held (a
+   * new change never releases it; `changedAt` moved to that change, which goes out once an
+   * admin releases the row). Cleared on release or a new park.
+   */
+  changedWhileParkedAt?: string;
+  /**
+   * Released by the admin's Retry from a §11.2 alias refusal (a conflict after medicoach's
+   * repoint, a ref-not-v1 after the Smart Club fix): the next send is dual-write (`ref` = v1,
+   * `refV2`), never v2-only. Kept through a newer change; cleared when the row parks again.
+   */
+  resendDualWrite?: boolean;
   /** The team refs medicoach did not know (team refs carry no personal data). */
   missingTeamRefs?: string[];
   /** An admin review resolution riding on the next push. */
@@ -2086,6 +2244,17 @@ export interface PlayerPushCounts {
   unreached?: number;
   /** Queued changes dropped unsent because the person opted out. Absent on older rows. */
   optedOut?: number;
+  /** Canary rows dropped from the outbox (security plan 0.2): never pushed to Medicoach. */
+  canary?: number;
+  /**
+   * Players parked for an operator: medicoach refused the sync key for their op (§10) or their
+   * ref alias (§11.2). Never resent by themselves. Absent on older rows.
+   */
+  blocked?: number;
+  /** v2-only entries medicoach answered `REF_V2_UNALIASED`, resent in dual-write form (§11.3). */
+  resentDualWrite?: number;
+  /** Entries sent v2-only because an admin chose "Send with v2 ref only" (§11.2 `own-row`). */
+  v2OnlyByAdmin?: number;
 }
 
 /** Who changed a fixture's schedule. `medicoach` = the Slice 3 inbound apply (never echoed). */
@@ -2545,6 +2714,11 @@ export interface AuditEntry {
   requestId?: string;
   actor: AuditActor;
   action: string;
+  /**
+   * `read` marks a read entry (ADR 0023, read audit): a person viewed personal information (a
+   * club's player list, the club list, a document) or signed in. Absent on change entries.
+   */
+  kind?: 'read';
   route?: { method: string; pattern: string };
   status: number;
   outcome: AuditOutcome;

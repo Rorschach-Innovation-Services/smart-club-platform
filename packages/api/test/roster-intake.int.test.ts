@@ -284,6 +284,22 @@ before(async () => {
       },
     }),
   );
+  // 501 data rows: one over the per-request parse cap.
+  const bigFile = await writeXlsx('big/roster.xlsx', (wb) => {
+    const ws = wb.addWorksheet('Seniors');
+    ws.addRow(['First Name', 'Last Name', 'Date of Birth', 'Gender']);
+    for (let i = 0; i < 501; i++) ws.addRow([`P${i}`, 'Many', '1995-06-01', 'Male']);
+  });
+  await repo.createClub(
+    TENANT,
+    baseClub('clubbig', {
+      'member-db': {
+        objectKey: bigFile.objectKey,
+        size: bigFile.size,
+        contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      },
+    }),
+  );
   await repo.createClub(TENANT, baseClub('clubnofile'));
   await repo.createClub(
     TENANT,
@@ -540,6 +556,30 @@ describe('POST /platform/tenants/:slug/roster-intake/parse', () => {
     assert.equal(sheet.exceptions[0].reason, 'bad-id-checksum');
     assert.ok(sheet.exceptions[0].maskedId, 'exception id is masked, never raw');
     assert.ok(!/\d/.test(sheet.exceptions[0].maskedId!), 'masked id carries no real digits');
+  });
+
+  test('more than 500 data rows → 200 {parseable:false} with the typed row-cap code', async () => {
+    const res = await app.request(`/platform/tenants/${TENANT}/roster-intake/parse`, {
+      method: 'POST',
+      headers: platformHeaders(OPERATOR),
+      body: JSON.stringify({ clubId: 'clubbig', allowMissingId: true }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store');
+    const body = (await res.json()) as {
+      parseable: boolean;
+      reason: string;
+      code?: string;
+      rows?: number;
+      maxRows?: number;
+      sheets?: unknown;
+    };
+    assert.equal(body.parseable, false);
+    assert.equal(body.code, 'ROSTER_TOO_MANY_ROWS');
+    assert.equal(body.rows, 501);
+    assert.equal(body.maxRows, 500);
+    assert.match(body.reason, /501 player rows; upload at most 500/);
+    assert.equal(body.sheets, undefined, 'no row (PII) is returned past the cap');
   });
 
   test('DOB-variant club: allowMissingId=false excludes dob-only rows as bad-id exceptions', async () => {
@@ -942,6 +982,53 @@ describe('POST /platform/tenants/:slug/roster-intake/commit', () => {
     // The rest of the batch (Frank) still commits — a conflict never aborts the request.
     assert.equal(body.created, 1);
     assert.equal(body.playerCount.clubcommitb, 1);
+  });
+
+  test('the commit is metered per operator per day: every row counted, a full day refused', async () => {
+    const limiter = await import('../src/user-rate-limit.js');
+    const seen: Array<{ sub: string; bucket: string; limit: number; amount?: number }> = [];
+    const item = {
+      clubId: 'clubcommit',
+      rowNumber: 1,
+      firstName: 'Mo',
+      lastName: 'Metered',
+      dob: '1998-03-14',
+      idNumber: ids().idAlice,
+    };
+    const commit = () =>
+      app.request(`/platform/tenants/${TENANT}/roster-intake/commit`, {
+        method: 'POST',
+        headers: platformHeaders(OPERATOR),
+        body: JSON.stringify({ items: [item, { ...item, rowNumber: 2 }] }),
+      });
+    try {
+      limiter.setUserRateLimitForTests({
+        bump: async (sub, bucket, limit, _exp, amount) => {
+          seen.push({ sub, bucket, limit, amount });
+          return false; // the day's allowance is used up
+        },
+      });
+      const refused = await commit();
+      assert.equal(refused.status, 429);
+      assert.equal(((await refused.json()) as { code?: string }).code, 'roster-intake-daily-cap');
+      assert.equal(seen.length, 1);
+      assert.equal(seen[0].sub, 'op-1');
+      assert.match(seen[0].bucket, /^ROSTER_INTAKE#\d+$/);
+      assert.equal(seen[0].limit, 10_000);
+      assert.equal(seen[0].amount, 2, 'every row of the batch is metered');
+    } finally {
+      limiter.setUserRateLimitForTests();
+    }
+  });
+
+  test('the daily counter takes a batch whole or not at all (real counter)', async () => {
+    const sub = `meter-${Date.now()}`;
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    assert.equal(await repo.bumpUserCounter(sub, 'B', 5, exp, 3), true); // 3 of 5
+    assert.equal(await repo.bumpUserCounter(sub, 'B', 5, exp, 3), false, '6 would pass 5');
+    assert.equal(await repo.bumpUserCounter(sub, 'B', 5, exp, 2), true); // exactly 5
+    assert.equal(await repo.bumpUserCounter(sub, 'B', 5, exp), false);
+    assert.equal(await repo.bumpUserCounter(sub, 'C', 5, exp, 6), false, 'over the limit alone');
   });
 
   test('404 for an unknown tenant', async () => {

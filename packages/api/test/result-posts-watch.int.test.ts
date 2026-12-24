@@ -22,7 +22,13 @@ import {
   POSTS_FINGERPRINT_LIMITS,
   type PostChange,
 } from '../../engine/src/resultPostsDiff.js';
-import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
+import {
+  dynaliteEnv,
+  freePort,
+  startDynalite,
+  stopDynalite,
+  withLocalUploads,
+} from './dynalite-harness.js';
 
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
 const TABLE = 'SmartClubResultPostsWatch';
@@ -434,7 +440,7 @@ describe('results posts change tracking: isolation and gates', () => {
   test('tenant erasure removes the download watches', async () => {
     await download(FROM, TO, OTHER_ADMIN, OTHER);
     assert.ok(await repo.getResultPostsWatch(OTHER, FROM));
-    await repo.eraseTenantData(OTHER);
+    await withLocalUploads(() => repo.eraseTenantData(OTHER));
     assert.equal(await repo.getResultPostsWatch(OTHER, FROM), null);
   });
 });

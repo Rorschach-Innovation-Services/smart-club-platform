@@ -40,36 +40,61 @@ function localSub(email: string): string {
 /**
  * Ensure a CONFIRMED Cognito user exists for `email`; returns their sub.
  * Idempotent: reuses an existing account (multi-union invite) and re-confirms.
+ *
+ * `emailVerified` (default true) is what a NEW account's `email_verified` starts as. An admin
+ * invite vouches for the address, so it stays true there. A public self-signup passes false:
+ * nobody has proved the address yet. Cognito marks it verified itself when the person signs
+ * in with the emailed one-time code, and the club signup waits for that sign-in before an
+ * admin can approve it (security plan Task 1.2). An EXISTING account is never changed.
  */
 export async function ensurePasswordlessUser(
   cognito: CognitoIdentityProviderClient,
   userPoolId: string,
   email: string,
+  opts: { emailVerified?: boolean } = {},
 ): Promise<string> {
+  return (await ensurePasswordlessUserDetailed(cognito, userPoolId, email, opts)).sub;
+}
+
+/**
+ * {@link ensurePasswordlessUser}, also saying whether THIS call created the account.
+ * `created` is false when the address already had a login (UsernameExistsException). The
+ * club signup records it so a reject or erasure never deletes a login it did not make: an
+ * attacker can file a signup with somebody else's address. Offline (LOCAL) there is no pool
+ * to ask, so it reports `created: true`; every Cognito delete is a no-op there anyway.
+ */
+export async function ensurePasswordlessUserDetailed(
+  cognito: CognitoIdentityProviderClient,
+  userPoolId: string,
+  email: string,
+  opts: { emailVerified?: boolean } = {},
+): Promise<{ sub: string; created: boolean }> {
   // Offline: no Cognito — return a stable, email-derived sub (idempotent like the real
   // pool) so the offline invite/bootstrap flows and tests work without AWS.
-  if (LOCAL) return localSub(email);
+  if (LOCAL) return { sub: localSub(email), created: true };
 
   // Normalize the Cognito username so it matches what cognitoUserExists later looks up
   // (and what the invite path stores) — a casing drift would make the orphan reconciler
   // see a real account as missing if the pool were ever set to case-sensitive usernames.
   const username = email.trim().toLowerCase();
   let sub: string | undefined;
+  let created = true;
   try {
-    const created = await cognito.send(
+    const made = await cognito.send(
       new AdminCreateUserCommand({
         UserPoolId: userPoolId,
         Username: username,
         UserAttributes: [
           { Name: 'email', Value: username },
-          { Name: 'email_verified', Value: 'true' },
+          ...(opts.emailVerified === false ? [] : [{ Name: 'email_verified', Value: 'true' }]),
         ],
         MessageAction: 'SUPPRESS', // no invite email; the user signs in via OTP
       }),
     );
-    sub = created.User?.Attributes?.find((a) => a.Name === 'sub')?.Value;
+    sub = made.User?.Attributes?.find((a) => a.Name === 'sub')?.Value;
   } catch (err: unknown) {
     if ((err as { name?: string }).name !== 'UsernameExistsException') throw err;
+    created = false;
     const got = await cognito.send(
       new AdminGetUserCommand({ UserPoolId: userPoolId, Username: username }),
     );
@@ -86,7 +111,7 @@ export async function ensurePasswordlessUser(
       Permanent: true,
     }),
   );
-  return sub;
+  return { sub, created };
 }
 
 /**
@@ -203,6 +228,34 @@ export async function cognitoUserExists(
 }
 
 /**
+ * Has anybody proved `email`'s login? True when the Cognito user's `email_verified` is
+ * `true`, which Cognito sets itself after an emailed one-time-code sign-in. The club signup
+ * deletes a login it created only while this is false.
+ *
+ * FAIL-SAFE the other way from {@link cognitoUserExists}: it answers `false` only when
+ * Cognito says so (the attribute is absent or not `true`) or the user is gone. ANY other
+ * error answers `true`, so an outage never lets a proven login be deleted. Offline (LOCAL)
+ * there is no pool: `false`.
+ */
+export async function cognitoEmailVerified(
+  cognito: CognitoIdentityProviderClient,
+  userPoolId: string,
+  email: string,
+): Promise<boolean> {
+  if (LOCAL) return false;
+  try {
+    const got = await cognito.send(
+      new AdminGetUserCommand({ UserPoolId: userPoolId, Username: email.trim().toLowerCase() }),
+    );
+    return got.UserAttributes?.find((a) => a.Name === 'email_verified')?.Value === 'true';
+  } catch (err) {
+    if ((err as { name?: string }).name === 'UserNotFoundException') return false;
+    console.warn(`cognitoEmailVerified check failed for ${email}:`, (err as Error).message);
+    return true;
+  }
+}
+
+/**
  * Revoke a user's refresh tokens (Cognito AdminUserGlobalSignOut). Used after a
  * demote or removal so no NEW elevated token can be minted — note this kills refresh
  * tokens only; an already-issued ID/access token stays valid until it expires
@@ -248,5 +301,28 @@ export async function adminDeleteCognitoUser(
     );
   } catch (err) {
     console.warn(`could not delete Cognito user ${email}:`, (err as Error).message);
+  }
+}
+
+/**
+ * Delete a login for tenant erasure (erase-tenant): STRICT, unlike
+ * {@link adminDeleteCognitoUser}. A UserNotFoundException is success (already gone: a re-run
+ * after a crash between this and the USER# delete). Any other error is thrown, so the erasure
+ * stops with its fence up and a re-run, which still finds the USER# record, retries the delete.
+ * No-op offline (LOCAL_AUTH=1).
+ */
+export async function eraseCognitoLogin(
+  cognito: CognitoIdentityProviderClient,
+  userPoolId: string,
+  email: string,
+): Promise<void> {
+  if (LOCAL) return;
+  try {
+    await cognito.send(
+      new AdminDeleteUserCommand({ UserPoolId: userPoolId, Username: email.trim().toLowerCase() }),
+    );
+  } catch (err) {
+    if ((err as { name?: string }).name === 'UserNotFoundException') return;
+    throw err;
   }
 }

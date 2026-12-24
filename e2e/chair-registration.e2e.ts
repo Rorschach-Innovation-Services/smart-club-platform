@@ -6,7 +6,6 @@ import {
   adminAuthHeader,
   apiHeaders,
   dismissOnboarding,
-  getClubName,
   listPlayers,
   signInAsRep,
 } from './helpers';
@@ -181,7 +180,6 @@ test('a spreadsheet from the template is reviewed with conflict notes, then comm
   request,
 }, testInfo) => {
   await seedActiveSaIdPlayer(request, OTHER_CLUB, ELSEWHERE);
-  const otherName = await getClubName(request, OTHER_CLUB);
 
   await openPlayers(page);
   await page.getByRole('button', { name: 'Upload spreadsheet' }).click();
@@ -240,8 +238,10 @@ test('a spreadsheet from the template is reviewed with conflict notes, then comm
     dialog.locator('tr', { hasText: `${p.first} ${p.last}` });
   await expect(reviewRow(UPLOAD_NEW).getByText('New registration')).toBeVisible();
   await expect(reviewRow(QUICK[0]).getByText('Already on your roster')).toBeVisible();
+  // A rep's preview never names the club that holds the ID (security plan Task 2.2: it would
+  // be an ID-number to club lookup); only an admin sees the name. Commit still opens it.
   await expect(
-    reviewRow(ELSEWHERE).getByText(`Will open a clearance from ${otherName}`),
+    reviewRow(ELSEWHERE).getByText('Will open a clearance from their current club'),
   ).toBeVisible();
   // The duplicate is left out by default.
   await expect(dialog.getByLabel(`Include ${QUICK[0].first} ${QUICK[0].last}`)).not.toBeChecked();

@@ -8,15 +8,16 @@ compliance. It is engineering guidance, not legal advice; confirm specifics with
 ## Data residency
 
 All persistent data lives in a single DynamoDB table in **af-south-1 (Cape Town)**, and all
-compute (Lambda) and storage (S3) run in the same region. Data does not leave South Africa.
-CloudFront (static assets) is the only global component and
-holds no personal information. Residency was the reason AWS af-south-1 was chosen — see
+compute (Lambda) and storage (S3) run in the same region. Stored data does not leave South
+Africa. CloudFront (static assets) is the only global component and holds no personal
+information. Two outbound flows are documented exceptions below: outbound messaging (SES
+eu-west-1 and WhatsApp) and error reports to Sentry (EU region). Residency was the reason AWS af-south-1 was chosen — see
 [ADR 0001](../architecture/0001-aws-native-dynamodb.md).
 
 ### Cross-border transfer (outbound messaging)
 
-One flow is a **deliberate, documented exception** to the residency rule: the **staff
-invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
+One flow is a **deliberate, documented exception** to the residency rule (error reports to
+Sentry are the other, see below): the **staff invite** to an admin or rep. When an admin sends it (`POST /admin/users` /
 `/admin/users/:sub/resend` with `channels`, `packages/api/src/notify/`), the invitee's
 **email (and cell, for WhatsApp)** is transmitted to:
 
@@ -95,9 +96,37 @@ Basis and controls:
   deleted by tenant/cohort erasure (`repo.eraseTenantData` enumerates the markers
   explicitly — they're not in the club listing index).
 - **Sub-processors:** AWS (SES, Ireland) and Meta Platforms (WhatsApp). Add both to the
-  processor register / DPA set.
+  processor register / DPA set, with Sentry (EU region, error monitoring — see below).
 - **Gate:** the path runs in dry-run until SES production access is granted and the secrets are
   set (`FROM_EMAIL`, `WHATSAPP_*`), so nothing leaves the region until this is signed off.
+
+### Cross-border transfer (error monitoring: Sentry, EU region)
+
+The API Lambdas and the SPA report errors to **Sentry** (Functional Software Inc.), project
+`medicoach-ap`, stored in Sentry's **EU region (Germany, `de.sentry.io`)**. An error event is a
+cross-border transfer under **POPIA s72**: it can carry a request method and URL, the browser
+page URL, an error message and a stack trace, and an error message can quote a value the
+request carried.
+
+Controls:
+
+- **`sendDefaultPii: false`** on both SDKs (`packages/api/src/instrument.ts`, `src/sentry.ts`):
+  Sentry attaches no IP address, cookies or user identity to events. That setting does not
+  remove a user an app sets itself, so neither app sets one: the SPA and the API send only tags
+  (the union and the role), never a user id or email, and both `beforeSend` hooks drop any
+  `user` an event carries (`minimiseEvent` in `src/sentry.ts`, `minimiseApiEvent` in
+  `packages/api/src/instrument.ts`). A canary alarm's Sentry event names the place and the
+  tenant only; who touched it is in the CloudWatch log, in the region.
+- **Link tokens are scrubbed** from every event and breadcrumb before it leaves (`scrubReportTokens`
+  in both files: `/r/`, `/sq/`, `/d/` and the other link paths, and `?t=` query values), and
+  the dev identity header is dropped. Request bodies are never captured.
+- **Errors only:** no performance tracing and no Session Replay.
+- An empty DSN makes both SDKs a no-op, so a stage sends nothing until a DSN is set.
+
+Basis: the legitimate interest in keeping the service working and secure (operational
+monitoring), with data minimisation as above; confirm the s72 ground with counsel together
+with the messaging flows. **Sub-processor:** add Sentry (EU region) to the processor register
+/ DPA set beside AWS SES and Meta.
 
 **Residency-improving follow-up:** a Dolphins-owned SES identity + WhatsApp Business account
 do not change the regions involved by themselves (WhatsApp is inherently global), but SES
@@ -140,6 +169,24 @@ redeemed against that club's rows. Access is gated on the requesting club being 
 released veterans series (not on the self-settable `club.leagues`), and every finder call is
 logged to CloudWatch (tenant, club, rep, query length, result count) as an enumeration-risk audit
 trail.
+
+## Roster list minimisation and read-breadth metering {#read-breadth}
+
+The roster list (`GET /clubs/:id/players`) carries name, team, status and the non-identifying
+fields the table needs; the ID number, date of birth, contact details, address, guardian and
+race are only on the single-player detail route, for a tenant admin or the owning club's rep
+(security plan Task 2.2; [clubs.md](../api/clubs.md)). The admin spreadsheet export has its own
+audited, daily-capped route. A clearance request answers only `{status:'requested'}`, and a
+registration that needs a clearance never names the previous club, so neither can be used to
+look up where an ID number is registered.
+
+The read-breadth meter ([security-read-breadth.md](security-read-breadth.md)) stores, per
+signed-in person and tenant, **counts** of players read per hour, day and week, and for reads of
+players at clubs the person does not represent, one marker per (window, player) holding the
+player's natural key (a hash, not the ID number). No names and no ID numbers are stored. Every
+counter and marker carries a DynamoDB TTL: it expires a week after its week ends (at most about
+two weeks). Markers are not removed by player or tenant erasure; the TTL bounds them instead,
+and a natural key of an erased player matches nothing once the player row is gone.
 
 ## Tenant isolation
 
@@ -205,6 +252,21 @@ The dry run runs the same reads as the erasure and changes nothing. It prints:
 - the upload objects named by a row, and the objects under each purged prefix (including
   `<tenant>/scouting/` and `scouting-pending/<tenant>/`);
 - the signup tokens it would revoke and whether public address labels would be retired.
+
+Broadcast delivery rows (`<tenant>#BCAST#<runId>`, written by the one-off WhatsApp broadcast
+scripts) hold a recipient's name and number. The run id is a timestamp the script picks, so
+erasure cannot work it out. Instead, every delivery write also writes a run pointer in the
+tenant's `BCASTRUNS` partition, and erasure walks the runs through it (group "broadcast
+deliveries"). Rows written before 2026-12-24 have no pointer and cannot be listed without a
+scan. They expire on their own within 180 days of sending, so all are gone by 2027-06-22. Until
+then, both the dry run and the `--confirm` run end with a note saying so.
+
+The `--confirm` run also deletes every old version and delete marker under each purged prefix
+(the Uploads bucket is versioned, ADR 0029), and its final check counts them: the erasure fence
+lifts only when no current object, old version or delete marker remains. The operator's
+credentials therefore need `s3:ListBucketVersions` and `s3:DeleteObjectVersion` on the Uploads
+bucket, besides the list, get and delete it already used. Without them the run stops with the
+rows and the fence in place; rerun it with the right role.
 
 The dry run and the erasure share one key list (`repo.planTenantErasure` and
 `repo.eraseTenantData` both read it from the same collector), so the `--confirm` run deletes
@@ -309,7 +371,8 @@ the server; the shared lists store only the names an operator chose to add.
   on an erase request.
 - **Uploads never committed.** A file uploaded but not committed (the tab closed mid-upload,
   or the commit refused it) sits under `scouting-pending/<slug>/` until a bucket lifecycle
-  rule deletes it, within a day. Nothing lists it and no one can download it in that time.
+  rule deletes it, within a day (its bytes then stay one more day as a noncurrent version, see
+  Retention). Nothing lists it and no one can download it in that time.
 
 ## Umpire and scorer registers {#officials}
 
@@ -372,6 +435,22 @@ Not automated in v1 — flagged as an operational follow-up.
 **Audit trail:** every audit row (headline, detail and pointers) expires **2 years (730 days)**
 after the change it records, through DynamoDB TTL; reads hide expired rows before TTL
 deletes them. Erasing a union deletes all of its audit rows at once.
+
+**Recovery copies (ADR 0029):** erased data does not vanish from the recovery layers at once.
+A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
+**30 days**, EXCEPT on erasure: erasing a person deletes every version and delete marker
+of their documents at once, and erasing a union deletes every version and delete marker under
+its prefixes before it reports done (owner decision, Dec 2026; `upload-versions.ts`); table rows stay in
+point-in-time recovery for **35 days**; on prod, the daily AWS Backup copy of the table and the
+Uploads bucket is kept **35 days**, under a governance-mode Vault Lock (deleted early only by
+removing the lock, which pages), and copied to the dedicated backup account for the same 35 days
+once that is set up. For an erased person's or union's files the bound is therefore
+**35 days** (the recovery points taken before the erasure). For other deletions and overwrites it is still about
+65 days (a recovery point taken up to 30 days later can hold the noncurrent version, and is kept
+35 days). A table row has no noncurrent copy for a later backup to
+capture, so its bound stays 35 days (PITR, and the backups taken before the erasure). None of these copies is served by the platform. A restore from any of
+them re-applies every erasure made after the recovery point before the data is used
+(`docs/runbooks/backups-and-recovery.md`).
 
 ### Retired document types
 

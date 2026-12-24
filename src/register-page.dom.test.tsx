@@ -14,7 +14,7 @@ vi.mock('./api', async (importActual) => {
     getRegistration: vi.fn(),
     submitRegistration: vi.fn(),
     getRegistrationIdDocUploadUrl: vi.fn(),
-    uploadToPresigned: vi.fn(),
+    uploadPresignedPost: vi.fn(),
   };
 });
 
@@ -23,7 +23,8 @@ import {
   getRegistration,
   submitRegistration,
   getRegistrationIdDocUploadUrl,
-  uploadToPresigned,
+  uploadPresignedPost,
+  ApiError,
 } from './api';
 import { qk } from './query';
 
@@ -72,11 +73,11 @@ describe('RegisterPage — cricket playing profile', () => {
     vi.mocked(getRegistrationIdDocUploadUrl)
       .mockReset()
       .mockResolvedValue({
-        uploadUrl: 'https://s3/put',
+        post: { url: 'https://s3/post', fields: { key: 'k' } },
         objectKey: 'k',
         contentType: 'application/pdf',
       } as never);
-    vi.mocked(uploadToPresigned)
+    vi.mocked(uploadPresignedPost)
       .mockReset()
       .mockResolvedValue(undefined as never);
     vi.mocked(submitRegistration)
@@ -111,5 +112,55 @@ describe('RegisterPage — cricket playing profile', () => {
     const body = vi.mocked(submitRegistration).mock.calls[0][2] as Record<string, unknown>;
     expect(body).toMatchObject({ battingHand: 'Left', battingType: 'Top Order' });
     expect(body.bowlingHand).toBeUndefined();
+  });
+});
+
+describe('RegisterPage — link token and ID upload (security plan Task 4.3)', () => {
+  beforeEach(() => {
+    vi.mocked(getRegistration)
+      .mockReset()
+      .mockResolvedValue({
+        clubName: 'Alpha CC',
+        leagues: [{ key: 'premier', label: 'Premier League', district: 'All districts' }],
+        districts: ['North', 'South'],
+        clubs: [],
+      } as never);
+    vi.mocked(getRegistrationIdDocUploadUrl)
+      .mockReset()
+      .mockResolvedValue({
+        post: { url: 'https://s3/post', fields: { key: 'k', Policy: 'p' } },
+        objectKey: 'k',
+        contentType: 'application/pdf',
+      } as never);
+    vi.mocked(uploadPresignedPost)
+      .mockReset()
+      .mockResolvedValue(undefined as never);
+    vi.mocked(submitRegistration)
+      .mockReset()
+      .mockResolvedValue({} as never);
+  });
+
+  it('uploads the ID document through the POST grant and passes the link token on', async () => {
+    const r = renderPage();
+    await fillRequired(r);
+    fireEvent.click(r.getByRole('button', { name: 'Register' }));
+    await waitFor(() => expect(submitRegistration).toHaveBeenCalled());
+    expect(vi.mocked(getRegistrationIdDocUploadUrl).mock.calls[0][1]).toBe('tok');
+    expect(uploadPresignedPost).toHaveBeenCalledWith(
+      { url: 'https://s3/post', fields: { key: 'k', Policy: 'p' } },
+      expect.any(File),
+    );
+    expect(vi.mocked(submitRegistration).mock.calls[0][1]).toBe('tok');
+    const body = vi.mocked(submitRegistration).mock.calls[0][2] as Record<string, unknown>;
+    expect(body.idDocMeta).toMatchObject({ objectKey: 'k', contentType: 'application/pdf' });
+  });
+
+  it('says the link expired when the server answers 410', async () => {
+    vi.mocked(getRegistration)
+      .mockReset()
+      .mockRejectedValue(new ApiError(410, 'this registration link has expired'));
+    const r = renderPage();
+    expect(await r.findByText('Link expired')).toBeInTheDocument();
+    expect(r.getByText(/work for 30 days/)).toBeInTheDocument();
   });
 });

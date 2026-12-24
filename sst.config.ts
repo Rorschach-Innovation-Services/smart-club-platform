@@ -50,6 +50,17 @@ export default $config({
       apiHostMap,
       webOriginMap,
     } = await import('./infra/tenants');
+    // CSP / HSTS / framing for the SPA and the API Gateway's CORS config (Task 6.2, ADR 0029).
+    const {
+      CSP_ENFORCE,
+      HSTS_MAX_AGE_SECONDS,
+      API_GATEWAY_CORS,
+      cspHeaderName,
+      inlineScriptHashes,
+      sentryCspReportUri,
+      spaApiOrigins,
+      spaCsp,
+    } = await import('./infra/security-headers');
     // First enabled entry is the PRIMARY tenant: it takes SST's built-in `domain:`
     // slot on the StaticSite and the ApiGatewayV2; the rest ride as CloudFront
     // aliases and raw API GW domain mappings (below).
@@ -106,6 +117,10 @@ export default $config({
       // watch window, see docs/architecture/data-model.md). Clubs/players/series
       // have no `expiresAt`, so TTL never touches them.
       ttl: 'expiresAt',
+      // Security plan Task 7.2: prod refuses DeleteTable at the AWS level too (console, CLI, a
+      // stray script), on top of Pulumi's `protect`. Off elsewhere so `deploy:remove` still works.
+      // PITR is already on (SST's default for every Dynamo table).
+      deletionProtection: isProd,
     });
 
     // ── Uploads: private compliance docs + registration ID documents (PII, presigned) ──
@@ -113,43 +128,21 @@ export default $config({
     // at registration. Branding/tenant logos do NOT live here: those are presigned-POSTed to
     // TutorialAssets, not this bucket.
     //
-    // CORS covers exactly two browser flows:
-    //  - GET: the SPA `fetch(presignedUrl)`s the bytes for inline Word/Excel rendering
-    //    (SheetJS / docx-preview parse in-browser). iframe/img embeds — PDFs, ID photos —
-    //    are not cross-origin XHR, so they need no CORS (which is why they never broke).
-    //  - PUT: the browser presigned-PUT uploads — registration ID docs (RegisterPage),
-    //    club-portal compliance docs, and operator doc/roster intake (all via
-    //    uploadToPresigned in src/api.ts). Every one sets an explicit content-type on the
-    //    fetch, so the browser always fires a CORS preflight — GET-only rejected them all.
-    //    maxAge caches that preflight for an hour so repeat uploads skip the extra OPTIONS.
+    // CORS: GET (inline document rendering), PUT (signed-in presigned-PUT uploads) and POST
+    // (the size-bound presigned POSTs on the public registration and document-request links).
+    // The rule and its history live in infra/uploads.ts, pinned by src/uploadsBucket.test.ts:
+    // every method the SPA sends to a presigned Uploads URL must be listed there.
     //
-    // History — do NOT re-tighten to GET-only: before commit 04e524a this bucket had NO
-    // explicit `cors` arg, and SST v3's default rule (see .sst/platform createCorsRule:
-    // GET/PUT/POST/DELETE/HEAD from '*') was silently carrying the upload path. 04e524a added
-    // an explicit GET-only rule, which broke every browser upload in prod on 20 Aug 2026.
-    //
-    // POST/DELETE/HEAD are deliberately absent: presigned POSTs and multipart part-PUT/ETag
-    // flows target TutorialAssets, and deletes happen server-side — none of them are browser
-    // calls against this bucket.
-    //
-    // NOT the TutorialAssets '*' allowOrigins — this bucket holds PII, so origins are the
-    // tenant web origins only:
-    //  - prod: the enumerated vanity/custom domains (allowedOrigins) + the wildcard club
-    //    suffix (S3 allows one '*' per origin entry) for `<slug>.club.medicoach.co.za`.
-    //  - non-prod: the raw CloudFront domain dev cloud stages serve the SPA from (domain is
-    //    undefined off-prod, matching the API's own originAllowed trust) + dev:local.
+    // Versioning (security plan Task 7.2): an overwrite or delete — a bug, a stolen key, a
+    // ransom-style wipe — leaves the previous version recoverable for UPLOADS_NONCURRENT_DAYS
+    // (UploadsLifecycle below), and AWS Backup (prod) needs it. POPIA cost: an erased ID document
+    // survives as a noncurrent version for that long. See ADR 0029 and
+    // docs/runbooks/backups-and-recovery.md. Once on, versioning can only be suspended, never
+    // removed.
+    const { uploadsBucketCors } = await import('./infra/uploads');
     const uploads = new sst.aws.Bucket('Uploads', {
-      cors: {
-        allowMethods: ['GET', 'PUT'],
-        allowHeaders: ['*'],
-        maxAge: '1 hour',
-        // Accepted trade-off: non-prod `https://*.cloudfront.net` admits ANY CloudFront
-        // origin, not just our dev stage's — fine off-prod because the capability still
-        // requires a valid presigned URL (the CORS grant alone opens nothing).
-        allowOrigins: isProd
-          ? [...allowedOrigins(VANITY), 'https://*.club.medicoach.co.za']
-          : ['https://*.cloudfront.net', 'http://localhost:3201'],
-      },
+      versioning: true,
+      cors: uploadsBucketCors(isProd, allowedOrigins(VANITY)),
     });
 
     // ── Tutorial videos: public how-to-use-the-app MP4s, served straight from S3 ──
@@ -197,20 +190,97 @@ export default $config({
     // commit refused) holds player names nobody can reach, so the rule expires it after a
     // day, for every tenant at once. Scoped to that prefix only: nothing else in this bucket
     // expires (`scouting-pending` is a reserved tenant slug, so no tenant's own prefix falls
-    // under it). This is the only lifecycle configuration on Uploads; a second rule must be
-    // added HERE, since the resource replaces the bucket's whole lifecycle configuration.
+    // under it). The public link uploads' `staging/` prefix expires after 2 days the same way
+    // (owner decision, Dec 2026). This is the only lifecycle configuration on Uploads; every
+    // rule lives in uploadsLifecycleRules() (infra/uploads.ts, pinned by
+    // src/uploadsBucket.test.ts), since the resource replaces the bucket's whole configuration.
+    // Versioning is on (above), so those rules also expire the noncurrent versions a delete leaves.
+    const { uploadsLifecycleRules } = await import('./infra/uploads');
     new aws.s3.BucketLifecycleConfigurationV2('UploadsLifecycle', {
       bucket: uploads.name,
-      rules: [
-        {
-          id: 'expire-scouting-pending',
-          status: 'Enabled',
-          filter: { prefix: 'scouting-pending/' },
-          expiration: { days: 1 },
-          abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
-        },
-      ],
+      rules: uploadsLifecycleRules(),
     });
+
+    // ── AWS Backup (prod only, security plan Task 7.2) ──
+    // A daily copy of the table and the Uploads bucket into a vault of its own, kept
+    // BACKUP_RETENTION_DAYS. A second line behind PITR (35 days, same table, same account) and
+    // S3 versioning: a backup survives the table or the bucket being deleted. Owner decision
+    // (Dec 2026, ADR 0029 decision 4): a Vault Lock in GOVERNANCE mode, 35/35 days, and a
+    // cross-account copy to the dedicated backup account Medicoach shares (a no-op until
+    // BACKUP_ACCOUNT_ID is filled in). Settings and rationale: infra/backups.ts. Before the first
+    // prod deploy, check that the af-south-1 Backup "S3" and "DynamoDB" resource types are
+    // opted in (docs/runbooks/backups-and-recovery.md).
+    const { BACKUP_RETENTION_DAYS, BACKUP_VAULT_LOCK, BACKUP_ACCOUNT_ID, backupCopyAction } =
+      await import('./infra/backups');
+    if (isProd) {
+      const backupVault = new aws.backup.Vault('BackupVault', {
+        name: `smart-club-${$app.stage}`,
+      });
+      // Governance mode: `changeableForDays` is deliberately absent (its presence would make the
+      // lock compliance mode, irreversible). A privileged role can remove the lock, which pages.
+      new aws.backup.VaultLockConfiguration('BackupVaultLock', {
+        backupVaultName: backupVault.name,
+        minRetentionDays: BACKUP_VAULT_LOCK.minRetentionDays,
+        maxRetentionDays: BACKUP_VAULT_LOCK.maxRetentionDays,
+      });
+      const copyAction = backupCopyAction();
+      if (!copyAction) {
+        console.warn(
+          'AWS Backup cross-account copy is OFF: BACKUP_ACCOUNT_ID in infra/backups.ts is the placeholder (docs/runbooks/backups-and-recovery.md)',
+        );
+      } else {
+        // The copy must leave this account: refuse the prod account's own id at deploy.
+        aws.getCallerIdentityOutput().accountId.apply((own) => {
+          if (own === BACKUP_ACCOUNT_ID)
+            throw new Error('BACKUP_ACCOUNT_ID is the prod account itself, not the backup account');
+        });
+      }
+      const backupRole = new aws.iam.Role('BackupRole', {
+        assumeRolePolicy: JSON.stringify({
+          Version: '2012-10-17',
+          Statement: [
+            {
+              Effect: 'Allow',
+              Principal: { Service: 'backup.amazonaws.com' },
+              Action: 'sts:AssumeRole',
+            },
+          ],
+        }),
+      });
+      const backupPolicies = [
+        'arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForBackup',
+        'arn:aws:iam::aws:policy/service-role/AWSBackupServiceRolePolicyForRestores',
+        'arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Backup',
+        'arn:aws:iam::aws:policy/AWSBackupServiceRolePolicyForS3Restore',
+      ];
+      backupPolicies.forEach((policyArn, i) => {
+        new aws.iam.RolePolicyAttachment(`BackupRolePolicy${i}`, {
+          role: backupRole.name,
+          policyArn,
+        });
+      });
+      const backupPlan = new aws.backup.Plan('BackupPlan', {
+        name: `smart-club-${$app.stage}-daily`,
+        rules: [
+          {
+            ruleName: 'daily',
+            targetVaultName: backupVault.name,
+            // 01:00 UTC = 03:00 SAST, outside match-day and office hours.
+            schedule: 'cron(0 1 * * ? *)',
+            startWindow: 60,
+            completionWindow: 240,
+            lifecycle: { deleteAfter: BACKUP_RETENTION_DAYS },
+            ...(copyAction ? { copyActions: [copyAction] } : {}),
+          },
+        ],
+      });
+      new aws.backup.Selection('BackupSelection', {
+        name: `smart-club-${$app.stage}-data`,
+        planId: backupPlan.id,
+        iamRoleArn: backupRole.arn,
+        resources: [table.arn, uploads.arn],
+      });
+    }
     // Virtual-hosted-style HTTPS endpoint (af-south-1). DEFAULT_TUTORIALS builds
     // `${TUTORIALS_BASE_URL}/tutorials/<file>` from this.
     const tutorialsBaseUrl = $interpolate`https://${tutorialAssets.name}.s3.af-south-1.amazonaws.com`;
@@ -297,11 +367,48 @@ export default $config({
     //   sst secret set MedicoachSyncSecret $(openssl rand -hex 32) --stage <stage>
     const medicoachSyncUrl = new sst.Secret('MedicoachSyncUrl', '');
     const medicoachSyncSecret = new sst.Secret('MedicoachSyncSecret', '');
+    // Per-tenant sync keys (sync auth v2, contract §10). JSON
+    // {"<tenant>": {"kid": "<kid>", "secret": "<hex>"}, ...}; each kid and secret is the one
+    // medicoach registered for that tenant. '' ⇒ every tenant signs legacy v1 with
+    // MedicoachSyncSecret (which stays the dry-run switch). A malformed value or entry is logged
+    // loudly and that tenant (or every tenant, for bad JSON) falls back to legacy v1:
+    //   sst secret set MedicoachSyncKeys '{"<tenant>":{"kid":"<kid>","secret":"<hex>"}}' --stage <stage>
+    // Each secret: ≥ 32 characters once trimmed, no comma (as medicoach requires). It reaches the
+    // API and the sync cron ONLY through the link (SST's encrypted link file, read by
+    // packages/api/src/env.ts `linkedSecret`), never as a plain env var: it grows with every
+    // tenant, the Lambda environment is capped at 4 KB, and a plain copy would hand every
+    // tenant's key to anyone who can read the function configuration. The same holds for the
+    // pepper and the three link key sets (src/lambdaEnv.test.ts pins it).
+    const medicoachSyncKeys = new sst.Secret('MedicoachSyncKeys', '');
+    // Player ref v2 pepper (contract §11): `<pepperKid>:<secret>`, the same value medicoach
+    // holds. Set ⇒ player rows get a peppered v2 ref key and every player push carries `refV2`
+    // next to the v1 ref (and `features.syncRefV2Only` can switch a tenant to v2 refs only).
+    // '' ⇒ no refV2 is sent; malformed ⇒ logged loudly and treated as unset:
+    //   sst secret set SyncRefPepper "<pepperKid>:$(openssl rand -hex 32)" --stage <stage>
+    const syncRefPepper = new sst.Secret('SyncRefPepper', '');
     // Captain's-report submit-once link HMAC key (ADR 0016, Slice 2). Defaulted to '' like
     // CandidateHandleSecret; env.ts:captainsReportLinkSecret() FAILS CLOSED on empty off-local,
     // so no link is minted (and no report notice sent) until it is set:
     //   sst secret set CaptainsReportLinkSecret $(openssl rand -hex 32) --stage <stage>
     const captainsReportLinkSecret = new sst.Secret('CaptainsReportLinkSecret', '');
+    // Canary (decoy player) key-tag HMAC key (packages/api/src/canary.ts). The canary config row
+    // stores HMAC(secret, naturalKey), never a natural key. Defaulted to '' and, unlike the keys
+    // above, an empty value does NOT fail: canaries stay DARK (the seeding CLI refuses, nothing
+    // matches). A config row with tags but no secret raises the CanaryConfigUnusable alarm. Set
+    // before seeding any decoy (docs/runbooks/canary-players.md):
+    //   sst secret set CanaryKeySecret $(openssl rand -hex 32) --stage <stage>
+    const canaryKeySecret = new sst.Secret('CanaryKeySecret', '');
+    // Per-kind signing keys for the public links (security plan Task 4.3, link-keys.ts):
+    // captain's report (/r/), squad selection (/sq/) and document request (/d/). Each value is
+    // `kid:secret[,kid:secret]`; the FIRST entry signs, every entry verifies. '' (the default)
+    // keeps signing legacy links with CaptainsReportLinkSecret, which also still verifies every
+    // link without a kid. Rotation: docs/runbooks/link-key-rotation.md.
+    //   sst secret set CaptainsReportLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    //   sst secret set SquadLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    //   sst secret set DocRequestLinkKeys "k1:$(openssl rand -hex 32)" --stage <stage>
+    const captainsReportLinkKeys = new sst.Secret('CaptainsReportLinkKeys', '');
+    const squadLinkKeys = new sst.Secret('SquadLinkKeys', '');
+    const docRequestLinkKeys = new sst.Secret('DocRequestLinkKeys', '');
     // Template NAMES/languages are NOT secrets — they live in the code registry
     // packages/api/src/notify/whatsapp-templates.ts. A template name only changes when
     // the template is created/renamed in Meta (a code change, since the sender's param
@@ -318,6 +425,17 @@ export default $config({
     //   sst secret set SentryDsnWeb <dolphins-web DSN>
     const sentryDsnApi = new sst.Secret('SentryDsnApi', '');
     const sentryDsnWeb = new sst.Secret('SentryDsnWeb', '');
+
+    // ── Bot check (Cloudflare Turnstile, security plan Task 1.2) ──
+    // The public club signup, official signup and player registration forms. Both default to
+    // '': with the SECRET empty the API skips the check, logs a warning and counts
+    // `TurnstileUnconfigured` (packages/api/src/turnstile.ts), so nothing breaks before the
+    // widget exists. With the SITE KEY empty the forms render no widget. Set both together:
+    //   sst secret set TurnstileSiteKey <site key> --stage <stage>
+    //   sst secret set TurnstileSecretKey <secret key> --stage <stage>
+    // The site key is public (it is baked into the SPA); only the secret is a secret.
+    const turnstileSiteKey = new sst.Secret('TurnstileSiteKey', '');
+    const turnstileSecretKey = new sst.Secret('TurnstileSecretKey', '');
     // Build-time only — @sentry/vite-plugin uses it to create the release + upload the
     // hidden source maps. NOT a VITE_ var, so it is never inlined into the bundle. Empty →
     // the plugin warns and skips upload (the old behaviour), so an unset secret never
@@ -357,12 +475,71 @@ export default $config({
     // ── API: one Hono Lambda behind a $default route ──
     // JWT is verified inside the app (aws-jwt-verify) so public routes (/tenant,
     // /register) and protected routes can coexist on one catch-all route.
+    //
+    // Throttle + concurrency ceiling (security plan Task 2.2). Change the numbers here only.
+    // Traffic shape they are sized against: tenants have tens of clubs (12-50), so the
+    // heaviest page, the admin register, fans out one roster read per club (~50 requests in a
+    // second or two), and a busy match day is a few dozen people clicking. 50 requests/second
+    // sustained with a 100-request burst is several times that peak, so real use never meets
+    // it, while a script hammering the API is capped at the gateway before it costs a Lambda
+    // run or a DynamoDB read. The per-user limiter in packages/api/src/user-rate-limit.ts is the
+    // finer, per-person cap behind this one.
+    //
+    // Reserved concurrency caps how many API Lambdas can run at once, so a flood cannot take
+    // the account's shared pool (this stack shares the AWS account with Medicoach). 50 runs
+    // at ~200 ms each is ~250 requests/second, well above the gateway rate. Other stages get
+    // 10, so dev and personal stages carve almost nothing out of that pool.
+    const API_THROTTLE_RATE_PER_SECOND = 50;
+    const API_THROTTLE_BURST = 100;
+    const API_RESERVED_CONCURRENCY = isProd ? 50 : 10;
     const api = new sst.aws.ApiGatewayV2('Api', {
+      // Gateway CORS OFF (owner decision, Dec 2026; ADR 0029 decision 3): every request,
+      // preflights included, reaches the Lambda, whose Hono CORS middleware
+      // (packages/api/src/origins.ts) is the single source. SST's default would be every
+      // origin, header and method, so `false` must stay explicit. See API_GATEWAY_CORS in
+      // infra/security-headers.ts for the trade-offs.
+      cors: API_GATEWAY_CORS,
       // Prod: dedicated regional custom domain so the Host header carries the tenant
       // (raw execute-api hosts resolve to null). dns:false — CNAME added manually at
       // the external DNS provider. With a domain set, `api.url` becomes the custom URL,
       // so VITE_API_URL + ALLOWED_ORIGINS below pick it up automatically.
       domain: isProd ? { name: primaryVanity.apiHost, dns: false, cert: API_CERT_ARN } : undefined,
+      // Access log (security plan Phase 0): SST's default format records `$context.path`, the
+      // raw request path, which carries link tokens (`/r/<token>`, `/sq/<token>`, `/d/<token>`,
+      // the id-doc `:nk` segments). This format is SST's minus the path: `routeKey` only (always
+      // `$default` here). The Lambda writes its own `request` line per request instead
+      // (packages/api/src/request-log.ts): the Hono route pattern, safe path params, status and
+      // the caller's sub, joined to this line by `requestId`.
+      // Query strings (`?t=`) are never in any `$context` field this format uses.
+      transform: {
+        stage: (args) => {
+          // Default-route throttle: covers the one `$default` route, so every request.
+          // Over the limit, API Gateway answers 429 itself (counted by the Api4xxSpike alarm).
+          args.defaultRouteSettings = {
+            throttlingRateLimit: API_THROTTLE_RATE_PER_SECOND,
+            throttlingBurstLimit: API_THROTTLE_BURST,
+          };
+          args.accessLogSettings = $output(args.accessLogSettings).apply((settings) => ({
+            destinationArn: settings!.destinationArn,
+            // Written as a literal (not JSON.stringify of quoted strings, as SST's default does)
+            // so each line is plain JSON: strings quoted once, status and latency as numbers.
+            format: [
+              '{"requestTime":"$context.requestTime"',
+              '"requestId":"$context.requestId"',
+              '"httpMethod":"$context.httpMethod"',
+              '"routeKey":"$context.routeKey"',
+              '"status":$context.status',
+              '"responseLatency":$context.responseLatency',
+              '"integrationRequestId":"$context.integration.requestId"',
+              '"integrationStatus":"$context.integration.status"',
+              '"integrationLatency":"$context.integration.latency"',
+              '"integrationServiceStatus":"$context.integration.integrationStatus"',
+              '"ip":"$context.identity.sourceIp"',
+              '"userAgent":"$context.identity.userAgent"}',
+            ].join(','),
+          }));
+        },
+      },
     });
     // Additional enabled vanity API hosts (beyond the primary that have their OWN
     // apiHost): SST's `domain:` takes one host, so the rest are raw API GW custom
@@ -408,6 +585,56 @@ export default $config({
       });
       sharedApiCnameTarget = sharedDn.domainNameConfiguration.targetDomainName;
     }
+    // ── Web: browser security headers (security plan Task 6.2, ADR 0029) ──
+    // One CloudFront response-headers policy on the SPA distribution: HSTS, nosniff, framing
+    // (X-Frame-Options SAMEORIGIN — see infra/security-headers.ts for why not DENY), a
+    // Referrer-Policy, and the CSP. The CSP goes out REPORT-ONLY (CSP_ENFORCE=false) until a
+    // clean report window; reports go to the web Sentry project when its DSN is set. The
+    // policy is built from index.html as committed: its one inline script is allowed by hash.
+    // NB: this account shares CloudFront quotas with Medicoach (20 custom response-headers
+    // policies by default) — check the count before the first deploy (runbook).
+    const { readFileSync } = await import('node:fs');
+    const indexHtmlScriptHashes = inlineScriptHashes(readFileSync('index.html', 'utf8'));
+    // S3 sources are the two buckets' own hosts (resolved at deploy), never a region wildcard.
+    const spaCspValue = $output([sentryDsnWeb.value, uploads.name, tutorialAssets.name]).apply(
+      ([dsn, uploadsBucket, tutorialsBucket]) =>
+        spaCsp({
+          apiOrigins: spaApiOrigins(
+            isProd,
+            enabledVanity.map((v) => v.apiHost),
+            SHARED_API_HOST,
+          ),
+          inlineScriptHashes: indexHtmlScriptHashes,
+          reportUri: sentryCspReportUri(dsn),
+          s3Buckets: [uploadsBucket, tutorialsBucket],
+        }),
+    );
+    const webSecurityHeaders = new aws.cloudfront.ResponseHeadersPolicy('WebSecurityHeaders', {
+      name: `smart-club-${$app.stage}-web-security`,
+      comment: `smart-club ${$app.stage} SPA security headers`,
+      securityHeadersConfig: {
+        strictTransportSecurity: {
+          accessControlMaxAgeSec: HSTS_MAX_AGE_SECONDS,
+          includeSubdomains: false,
+          preload: false,
+          override: true,
+        },
+        contentTypeOptions: { override: true },
+        frameOptions: { frameOption: 'SAMEORIGIN', override: true },
+        referrerPolicy: { referrerPolicy: 'strict-origin-when-cross-origin', override: true },
+        ...(CSP_ENFORCE
+          ? { contentSecurityPolicy: { contentSecurityPolicy: spaCspValue, override: true } }
+          : {}),
+      },
+      ...(CSP_ENFORCE
+        ? {}
+        : {
+            customHeadersConfig: {
+              items: [{ header: cspHeaderName(false), value: spaCspValue, override: true }],
+            },
+          }),
+    });
+
     // ── Web: existing StaticSite, now wired to the API + Cognito ──
     const web = new sst.aws.StaticSite('Web', {
       build: { command: 'npm run build', output: 'dist' },
@@ -461,6 +688,8 @@ export default $config({
         // import.meta.env) and @sentry/vite-plugin (reads process.env.VITE_SENTRY_RELEASE)
         // resolve the SAME release — events and uploaded source maps line up.
         VITE_SENTRY_DSN: sentryDsnWeb.value,
+        // Turnstile widget on the public forms (public value). Empty → no widget.
+        VITE_TURNSTILE_SITE_KEY: turnstileSiteKey.value,
         VITE_SENTRY_ENVIRONMENT: $app.stage,
         VITE_SENTRY_RELEASE: sentryRelease,
         // Build child process only (source-map upload); not VITE_-prefixed → not in the bundle.
@@ -476,6 +705,14 @@ export default $config({
             { errorCode: 403, responseCode: 200, responsePagePath: '/index.html' },
             { errorCode: 404, responseCode: 200, responsePagePath: '/index.html' },
           ];
+          // The security headers above, on every response the distribution serves.
+          args.defaultCacheBehavior = $resolve([
+            $output(args.defaultCacheBehavior),
+            webSecurityHeaders.id,
+          ] as const).apply(([behavior, responseHeadersPolicyId]) => ({
+            ...behavior,
+            responseHeadersPolicyId,
+          }));
         },
       },
 
@@ -525,11 +762,17 @@ export default $config({
           table,
           medicoachSyncUrl,
           medicoachSyncSecret,
+          medicoachSyncKeys,
+          syncRefPepper,
           fromEmail,
           whatsappAccessToken,
           whatsappPhoneNumberId,
           opsDigestCell,
           captainsReportLinkSecret,
+          canaryKeySecret,
+          captainsReportLinkKeys,
+          squadLinkKeys,
+          docRequestLinkKeys,
         ],
         // A stored result opens captain's reports and emails the link (SES, eu-west-1).
         permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
@@ -553,6 +796,8 @@ export default $config({
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
           CAPTAINS_REPORT_LINK_SECRET: captainsReportLinkSecret.value,
           CAPTAINS_REPORT_LINK_BASE_URL: captainsReportLinkBaseUrl,
+          // The player push leaves canaries out (canary.ts): '' ⇒ canaries dark.
+          CANARY_KEY_SECRET: canaryKeySecret.value,
         },
       },
     });
@@ -568,7 +813,7 @@ export default $config({
 
     // Declared AFTER the web StaticSite: non-prod VERIFY_BASE_URL is `web.url`. No cycle — the
     // site depends only on the gateway's url, never on this route's function.
-    api.route('$default', {
+    const apiRoute = api.route('$default', {
       handler: 'packages/api/src/index.handler',
       // Linking grants IAM + Resource access. userPool link lets the API call
       // AdminCreateUser for the invite flow.
@@ -589,7 +834,14 @@ export default $config({
         // POST /integrations/medicoach/sync-now runs the puller in the API Lambda.
         medicoachSyncUrl,
         medicoachSyncSecret,
+        medicoachSyncKeys,
+        syncRefPepper,
         captainsReportLinkSecret,
+        canaryKeySecret,
+        captainsReportLinkKeys,
+        squadLinkKeys,
+        docRequestLinkKeys,
+        turnstileSecretKey,
       ],
       // SES isn't covered by `link` (it's not an SST resource), so grant it directly.
       // SES authorizes by verified identity, not resource ARN, hence resources: ['*'].
@@ -607,6 +859,8 @@ export default $config({
       // Two external calls (SES + Meta), each with up to 3 backoff retries, can run long
       // on a bad day; give the handler headroom over the worst case.
       timeout: '30 seconds',
+      // See API_RESERVED_CONCURRENCY above.
+      concurrency: { reserved: API_RESERVED_CONCURRENCY },
       environment: {
         USER_POOL_ID: userPool.id,
         USER_POOL_CLIENT_ID: userPoolClient.id,
@@ -620,6 +874,8 @@ export default $config({
         // reused as the Sentry `environment`; SENTRY_RELEASE matches the web build.
         SENTRY_DSN: sentryDsnApi.value,
         SENTRY_RELEASE: sentryRelease,
+        // Turnstile bot check on the public forms. Empty → skipped with a warning (turnstile.ts).
+        TURNSTILE_SECRET_KEY: turnstileSecretKey.value,
         // Base URL (public S3) for the tutorial videos. DEFAULT_TUTORIALS builds
         // absolute `${TUTORIALS_BASE_URL}/tutorials/<file>` links from this.
         TUTORIALS_BASE_URL: tutorialsBaseUrl,
@@ -656,6 +912,8 @@ export default $config({
         FROM_EMAIL: fromEmail.value,
         // Veterans-candidate handle HMAC key (ADR 0013). Empty until set → fails closed off-local.
         CANDIDATE_HANDLE_SECRET: candidateHandleSecret.value,
+        // Canary key-tag HMAC key (canary.ts). Empty ⇒ canaries dark, never a failure.
+        CANARY_KEY_SECRET: canaryKeySecret.value,
         WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
         WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
         // Captain's-report ops digest recipient ("Sync now" runs the same sync) — '' ⇒ off.
@@ -734,7 +992,7 @@ export default $config({
       schedule: 'cron(0 5 * * ? *)',
       function: {
         handler: 'packages/api/src/crons/clearance-reminders.handler',
-        link: [table, fromEmail, whatsappAccessToken, whatsappPhoneNumberId],
+        link: [table, fromEmail, whatsappAccessToken, whatsappPhoneNumberId, canaryKeySecret],
         permissions: [{ actions: ['ses:SendEmail', 'ses:SendRawEmail'], resources: ['*'] }],
         timeout: '5 minutes',
         environment: {
@@ -751,6 +1009,8 @@ export default $config({
           WHATSAPP_ACCESS_TOKEN: whatsappAccessToken.value,
           WHATSAPP_PHONE_NUMBER_ID: whatsappPhoneNumberId.value,
           NOTIFY_DRY_RUN: process.env.NOTIFY_DRY_RUN ?? '',
+          // Reminders leave canaries out (canary.ts): '' ⇒ canaries dark.
+          CANARY_KEY_SECRET: canaryKeySecret.value,
         },
       },
     });
@@ -784,6 +1044,299 @@ export default $config({
       },
     });
 
+    // ── Security monitoring (security plan Phase 0, Task 0.3) ──
+    // One SNS topic for every alarm below. The email subscription comes from ALARM_EMAIL in the
+    // deploy env (never committed); AWS then emails a confirmation link that must be clicked
+    // before alarms are delivered:
+    //   ALARM_EMAIL=devops@medicoach.co.za npm run deploy
+    // (the address Medicoach's security alerts use; docs/guides/deploy-and-spike.md). Confirm
+    // the SNS subscription email after the first deploy, or no alarm arrives.
+    // A PROD deploy without it fails (infra/alarms.ts): dropping the variable would delete the
+    // subscription and every alarm would publish to nobody. Other stages only warn.
+    // Thresholds are starting points for a small union platform, not tuned values: expect to
+    // raise or lower them after the first weeks of real traffic.
+    const { alarmEmailFor, CUSTOM_METRIC_ALARMS, API_5XX_ALARM } = await import('./infra/alarms');
+    const alarmEmail = alarmEmailFor($app.stage, process.env);
+    const alarmTopic = new aws.sns.Topic('SecurityAlarms', {
+      name: `smart-club-${$app.stage}-security-alarms`,
+    });
+    if (alarmEmail) {
+      new aws.sns.TopicSubscription('SecurityAlarmsEmail', {
+        topic: alarmTopic.arn,
+        protocol: 'email',
+        endpoint: alarmEmail,
+      });
+    }
+    const alarmActions = [alarmTopic.arn];
+    // A metric with no data (a quiet night) is not an alarm.
+    const quiet = { treatMissingData: 'notBreaching', alarmActions, okActions: [] };
+    // Custom metrics (packages/api/src/metrics.ts): namespace SmartClub, dimension Stage.
+    const stageDims = { Stage: $app.stage };
+
+    // 4xx spike at the gateway (refused sign-ins, 403 sweeps, 404 walks, app 429s).
+    new aws.cloudwatch.MetricAlarm('Api4xxSpike', {
+      alarmDescription: 'API 4xx responses spiked (possible enumeration or scraping)',
+      namespace: 'AWS/ApiGateway',
+      metricName: '4xx',
+      dimensions: { ApiId: api.nodes.api.id },
+      statistic: 'Sum',
+      period: 300,
+      evaluationPeriods: 1,
+      threshold: 300,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+    // 429s specifically: HTTP APIs publish no per-status metric, so count them off the access
+    // log (status is a JSON number in the format above).
+    const api429Namespace = `SmartClub/AccessLog/${$app.stage}`;
+    new aws.cloudwatch.LogMetricFilter('Api429Filter', {
+      logGroupName: api.nodes.logGroup.name,
+      pattern: '{ $.status = 429 }',
+      metricTransformation: {
+        name: 'Api429',
+        namespace: api429Namespace,
+        value: '1',
+        defaultValue: '0',
+      },
+    });
+    new aws.cloudwatch.MetricAlarm('Api429Spike', {
+      alarmDescription: 'API 429 (rate-limited) responses spiked',
+      namespace: api429Namespace,
+      metricName: 'Api429',
+      statistic: 'Sum',
+      period: 300,
+      evaluationPeriods: 1,
+      threshold: 20,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // Handler 5xx at the gateway: onError turns a thrown error into a 500 RESPONSE, which the
+    // Lambda Errors metric below never counts.
+    new aws.cloudwatch.MetricAlarm(API_5XX_ALARM.name, {
+      alarmDescription: API_5XX_ALARM.description,
+      namespace: 'AWS/ApiGateway',
+      metricName: API_5XX_ALARM.metricName,
+      dimensions: { ApiId: api.nodes.api.id },
+      statistic: 'Sum',
+      period: API_5XX_ALARM.period,
+      evaluationPeriods: 1,
+      threshold: API_5XX_ALARM.threshold,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // API Lambda error rate (crashes, timeouts, out-of-memory): errors / invocations over 5
+    // minutes, ignoring near-idle periods.
+    const apiFunctionName = apiRoute.nodes.function.apply((fn) => fn.name);
+    new aws.cloudwatch.MetricAlarm('ApiLambdaErrorRate', {
+      alarmDescription: 'API Lambda error rate above 5% (min 20 invocations in 5 minutes)',
+      evaluationPeriods: 1,
+      threshold: 5,
+      comparisonOperator: 'GreaterThanThreshold',
+      metricQueries: [
+        {
+          id: 'errors',
+          metric: {
+            namespace: 'AWS/Lambda',
+            metricName: 'Errors',
+            dimensions: { FunctionName: apiFunctionName },
+            stat: 'Sum',
+            period: 300,
+          },
+        },
+        {
+          id: 'invocations',
+          metric: {
+            namespace: 'AWS/Lambda',
+            metricName: 'Invocations',
+            dimensions: { FunctionName: apiFunctionName },
+            stat: 'Sum',
+            period: 300,
+          },
+        },
+        {
+          id: 'rate',
+          expression: 'IF(invocations >= 20, 100 * errors / invocations, 0)',
+          label: 'Error rate (%)',
+          returnData: true,
+        },
+      ],
+      ...quiet,
+    });
+
+    // Sign-in (OTP) volume. Cognito publishes no "OTP sent" metric; SignInSuccesses'
+    // SampleCount counts every authentication request on the web client (each passwordless
+    // sign-in that sends a code is one), so it is the closest native signal for OTP-send abuse.
+    new aws.cloudwatch.MetricAlarm('CognitoSignInVolume', {
+      alarmDescription: 'Cognito sign-in (OTP) requests spiked (possible OTP-send abuse)',
+      namespace: 'AWS/Cognito',
+      metricName: 'SignInSuccesses',
+      dimensions: { UserPool: userPool.id, UserPoolClient: userPoolClient.id },
+      statistic: 'SampleCount',
+      period: 900,
+      evaluationPeriods: 1,
+      threshold: 100,
+      comparisonOperator: 'GreaterThanThreshold',
+      ...quiet,
+    });
+
+    // Alarms on the API's own metrics (infra/alarms.ts lists them with their thresholds).
+    for (const a of CUSTOM_METRIC_ALARMS) {
+      new aws.cloudwatch.MetricAlarm(a.name, {
+        alarmDescription: a.description,
+        namespace: 'SmartClub',
+        metricName: a.metricName,
+        dimensions: { ...stageDims, ...(a.dimensions ?? {}) },
+        statistic: 'Sum',
+        period: a.period,
+        evaluationPeriods: 1,
+        threshold: a.threshold,
+        comparisonOperator: 'GreaterThanThreshold',
+        ...quiet,
+      });
+    }
+
+    // ── Per-user limiter + read-breadth meter (security plan Task 2.2) ──
+    // Custom metrics from packages/api/src/{user-rate-limit,read-breadth}.ts, on the same topic.
+    const securityMetricAlarm = (
+      name: string,
+      metricName: string,
+      threshold: number,
+      period: number,
+      alarmDescription: string,
+    ) =>
+      new aws.cloudwatch.MetricAlarm(name, {
+        alarmDescription,
+        namespace: 'SmartClub',
+        metricName,
+        dimensions: stageDims,
+        statistic: 'Sum',
+        period,
+        evaluationPeriods: 1,
+        threshold,
+        comparisonOperator: 'GreaterThanOrEqualToThreshold',
+        ...quiet,
+      });
+    // Signed-in people refused by the per-user limiter or a per-person daily cap: real use never
+    // gets there, so a handful in 5 minutes is one account being scripted.
+    securityMetricAlarm(
+      'UserRateLimitedSpike',
+      'UserRateLimited',
+      20,
+      300,
+      'Twenty or more requests refused by the per-user limiter in 5 minutes (a scripted account)',
+    );
+    // The limiter cannot write its counter, so it is letting everything through (fails open).
+    securityMetricAlarm(
+      'UserRateLimitError',
+      'UserRateLimitError',
+      5,
+      300,
+      'The per-user limiter failed 5 or more times in 5 minutes and is letting requests through',
+    );
+    // Someone read more players than their roster makes plausible (shadow or enforce mode).
+    securityMetricAlarm(
+      'ReadBreadthExceeded',
+      'ReadBreadthExceeded',
+      1,
+      300,
+      'A signed-in person read more players than their threshold allows (possible scraping)',
+    );
+    // The meter cannot read its config or write a counter, so it is blind (fails open).
+    securityMetricAlarm(
+      'ReadBreadthError',
+      'ReadBreadthError',
+      5,
+      300,
+      'The read-breadth meter failed 5 or more times in 5 minutes and is not counting',
+    );
+
+    // POPIA erasure could not delete old S3 object versions (packages/api/src/upload-versions.ts):
+    // an erased person's documents, or a prefix of an erased tenant. The 30-day noncurrent rule
+    // still removes them, but the erasure was not complete, so one failure pages. (Tenant
+    // erasure also stops with its rows and fence in place until a re-run purges them.)
+    securityMetricAlarm(
+      'UploadVersionPurgeFailed',
+      'UploadVersionPurgeFailed',
+      1,
+      300,
+      'An erasure could not delete old document versions (S3); re-run it',
+    );
+
+    // ── Signup abuse alarms (security plan Task 1.2) ──
+    // Custom metrics from packages/api/src/{turnstile,signup-links}.ts and POST /club-signup
+    // (namespace SmartClub, dimension Stage; see packages/api/src/metrics.ts). They go to the
+    // shared `SecurityAlarms` topic above. Thresholds are starting points.
+    const signupAlarm = (
+      name: string,
+      metricName: string,
+      threshold: number,
+      period: number,
+      alarmDescription: string,
+      statistic: 'Sum' | 'Maximum' = 'Sum',
+    ) =>
+      new aws.cloudwatch.MetricAlarm(name, {
+        alarmDescription,
+        namespace: 'SmartClub',
+        metricName,
+        dimensions: { Stage: $app.stage },
+        statistic,
+        period,
+        evaluationPeriods: 1,
+        threshold,
+        comparisonOperator: 'GreaterThanOrEqualToThreshold',
+        // A quiet period (no data) is not an alarm.
+        treatMissingData: 'notBreaching',
+        alarmActions,
+      });
+    // Many club signups in an hour: a leaked link being farmed (the d6 front door).
+    signupAlarm(
+      'ClubSignupBurst',
+      'ClubSignupFiled',
+      10,
+      3600,
+      'Ten or more club signups filed in an hour (possible link farming)',
+    );
+    // Many failed bot checks: a scripted run at the public forms.
+    signupAlarm(
+      'TurnstileFailedSpike',
+      'TurnstileFailed',
+      25,
+      300,
+      'Turnstile refused 25 or more form submissions in 5 minutes (scripted traffic)',
+    );
+    // Cloudflare unreachable: the check FAILS OPEN (owner decision, Dec 2026), so the public
+    // forms are admitting submissions without a bot check. One is enough to page: the other
+    // guards (rate limits, the approval queue) still hold, but the outage must be seen.
+    signupAlarm(
+      'TurnstileFailedOpen',
+      'TurnstileFailedOpen',
+      1,
+      300,
+      'Cloudflare Turnstile unreachable: public forms are admitting submissions WITHOUT a bot check (fail open)',
+    );
+    // Cloudflare reachable but answering something that is not a verdict (misconfiguration):
+    // the check fails closed here, so the forms are refusing real people.
+    signupAlarm(
+      'TurnstileUnavailable',
+      'TurnstileUnavailable',
+      3,
+      300,
+      'Turnstile answered without a verdict: public forms are refusing submissions (fail closed)',
+    );
+    // A tenant's approval queue at 80% of MAX_PENDING_SIGNUPS (50, packages/api/src/index.ts):
+    // 40 or more email-proven signups waiting. The depth is reported on each signup and each
+    // queue read; at 50 new signups are refused.
+    signupAlarm(
+      'ClubSignupQueueNearCap',
+      'ClubSignupQueueDepth',
+      40,
+      3600,
+      'A club signup approval queue holds 40 or more email-proven signups (cap 50)',
+      'Maximum',
+    );
+
     return {
       url: web.url,
       api: api.url,
@@ -795,6 +1348,8 @@ export default $config({
       // Wildcard rollout (docs/runbooks/wildcard-domain-rollout.md): the shared API
       // host's CNAME target for the `api.club` record ('' until the wildcard is armed).
       sharedApiTarget: sharedApiCnameTarget,
+      // Security alarms topic (subscribe with ALARM_EMAIL at deploy, see above).
+      securityAlarmsTopic: alarmTopic.arn,
     };
   },
 });

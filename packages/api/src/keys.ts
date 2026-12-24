@@ -25,6 +25,16 @@ export type EntityType =
 
 const tenantPrefix = (tenant: string) => `TENANT#${tenant}`;
 
+/**
+ * The erasure fence (repo.markTenantErasing), in its OWN partition: no config save, cohort
+ * clear or tenant-partition query ever touches it, so a whole-row config Put from a stale read
+ * cannot wipe it while an erasure is running.
+ */
+export const tenantErasingKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#ERASING`,
+  sk: 'FENCE',
+});
+
 /** Tenant config item (branding, deadline, knownClubs, requiredDocs override). */
 export const tenantConfigKey = (tenant: string) => ({
   pk: tenantPrefix(tenant),
@@ -42,6 +52,40 @@ export const tenantConfigGsi1 = (slug: string) => ({
   gsi1pk: 'PLATFORM#TENANTS',
   gsi1sk: slug,
 });
+
+/**
+ * The canary config row (security plan Task 0.2): the platform-wide set of canary natural keys.
+ * Outside every tenant partition, so no tenant query, listing or erasure ever reaches it.
+ */
+export const canaryConfigKey = () => ({ pk: 'PLATFORM#CANARY', sk: 'CONFIG' });
+
+/**
+ * Per-user request counters (security plan Task 2.2): one item per (signed-in person, bucket),
+ * e.g. `W#<minute>` for the request limiter or `CLEARANCE#<day>` for the clearance cap. Keyed on
+ * the Cognito `sub`, outside every tenant partition (a person may belong to several unions).
+ * Every item carries `expiresAt`, so TTL clears it within hours of its window closing.
+ */
+export const userRateKey = (sub: string, bucket: string) => ({
+  pk: `RATE#USER#${sub}`,
+  sk: bucket,
+});
+
+/**
+ * The read-breadth meter (security plan Task 2.2): per (tenant, signed-in person), a counter item
+ * per week (`C#w<week>`, attributes per hour, day and week) and one marker item per player read
+ * OUTSIDE the caller's clubs, per window (`M#<window><bucket>#<naturalKey>`). TTL-bound like
+ * {@link userRateKey}; no tenant erasure needs to reach them.
+ */
+export const readBreadthKey = (tenant: string, sub: string, sk: string) => ({
+  pk: `BREADTH#${tenant}#${sub}`,
+  sk,
+});
+
+/** The read-breadth meter's config row: mode (shadow | enforce) and thresholds. Platform-wide. */
+export const readBreadthConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'READ_BREADTH' });
+
+/** The stored legacy-link cutoff row (link-legacy.ts): per link kind, when legacy links stop. */
+export const linkLegacyConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'LINK_LEGACY' });
 
 /** gsi1pk used to enumerate every tenant CONFIG row (platform registry). */
 export const tenantsListGsi1pk = () => 'PLATFORM#TENANTS';
@@ -472,6 +516,35 @@ export const tokenKey = (token: string) => ({
 });
 
 /**
+ * A pending club self-signup (security plan Task 1.2), one row per proposed club id, in its
+ * own tenant partition so the admin queue is one Query. Erasure enumerates it explicitly.
+ */
+export const pendingSignupKey = (tenant: string, clubId: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  sk: `CLUB#${clubId}`,
+});
+
+/** Query keys for every pending-signup row in a tenant. */
+export const pendingSignupsListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SIGNUP`,
+  skPrefix: 'CLUB#',
+});
+
+/**
+ * GLOBAL per-login pointer to an undecided club signup: `{ tenant, clubId }`, no contact
+ * details. The PreTokenGen trigger reads it (one Query by the signing-in sub) to stamp that
+ * the rep proved their email, and the cleanup paths read it to know whether a login without a
+ * USER# record still has another signup waiting before they delete the Cognito account.
+ */
+export const signupSubKey = (sub: string, tenant: string, clubId: string) => ({
+  pk: `SIGNUPSUB#${sub}`,
+  sk: `${tenant}#${clubId}`,
+});
+
+/** The pk holding every signup pointer for one login. */
+export const signupSubPk = (sub: string) => `SIGNUPSUB#${sub}`;
+
+/**
  * Clearance-certificate registry item. GLOBAL (not tenant-prefixed) like TOKEN#: the public
  * verify route resolves the tenant FROM the item, never from the request host. Not
  * tenant-enumerable, so erasure harvests serials from clearance rows' certificateMeta.
@@ -872,6 +945,38 @@ export const playerSyncOptOutListKey = (tenant: string) => ({
 });
 
 /**
+ * Sync ref v2 (contract §11): medicoach acknowledged this person's dual-write (an applied real
+ * answer to a push that carried `refV2`), so it holds the alias `refV2 → ref`. Only then may the
+ * person be sent v2-only. Per natural key; holds the acknowledged v2 key (a hash of the ID
+ * number). In the SYNC partition, so tenant erasure takes it; deleted once an erase is applied.
+ */
+export const playerSyncRefV2AckKey = (tenant: string, naturalKey: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  sk: `PLAYERSYNCV2ACK#${naturalKey}`,
+});
+
+export const playerSyncRefV2AckListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  skPrefix: 'PLAYERSYNCV2ACK#',
+});
+
+/**
+ * Sync ref v2 (contract §11.2 `own-row`): an admin chose "Send with v2 ref only" for this person,
+ * so every op goes out with the v2 ref as `ref` and no `refV2`. Per natural key; holds the v2
+ * key (a hash of the ID number) and who/when. In the SYNC partition, so tenant erasure takes it;
+ * deleted once an erase is applied.
+ */
+export const playerSyncV2OnlyMarkKey = (tenant: string, naturalKey: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  sk: `PLAYERSYNCV2ONLY#${naturalKey}`,
+});
+
+export const playerSyncV2OnlyMarkListKey = (tenant: string) => ({
+  pk: `${tenantPrefix(tenant)}#SYNC`,
+  skPrefix: 'PLAYERSYNCV2ONLY#',
+});
+
+/**
  * A stored result whose captain's reports still have to be opened + notified. Written in the
  * same step as the result and deleted once that succeeded, so a failure is retried by the
  * next run instead of being lost (the puller never re-fires the hook for a replay).
@@ -1047,11 +1152,22 @@ export const whatsappMessageKey = (wamid: string) => ({
 /**
  * One-off broadcast delivery records (send-dolphins-welcome-broadcast.ts): one partition per run
  * (`<tenant>#BCAST#<runId>`), one `WA#<wamid>` row per WhatsApp message sent, updated by the
- * status webhook via a `WAMSG#<wamid>` lookup of kind 'broadcast'. Tenant-prefixed, so tenant
- * erasure removes them; they also self-expire (`expiresAt`).
+ * status webhook via a `WAMSG#<wamid>` lookup of kind 'broadcast'. The run ids are chosen by the
+ * script (a timestamp), so they cannot be derived; every delivery write therefore also writes a
+ * run pointer in the tenant's `BCASTRUNS` partition ({@link broadcastRunPointerKey}), and tenant
+ * erasure walks the runs through it. Rows written before the pointer existed are not listed and
+ * self-expire (`expiresAt`, 180 days); erase-tenant says so.
  */
 export const broadcastPartitionPk = (tenant: string, runId: string) =>
   `${tenantPrefix(tenant)}#BCAST#${runId}`;
+
+/** The tenant's broadcast run pointers: one `RUN#<runId>` row per run, ids and times only. */
+export const broadcastRunsPk = (tenant: string) => `${tenantPrefix(tenant)}#BCASTRUNS`;
+
+export const broadcastRunPointerKey = (tenant: string, runId: string) => ({
+  pk: broadcastRunsPk(tenant),
+  sk: `RUN#${runId}`,
+});
 
 export const broadcastDeliveryKey = (tenant: string, runId: string, wamid: string) => ({
   pk: broadcastPartitionPk(tenant, runId),

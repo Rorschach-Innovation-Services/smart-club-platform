@@ -32,13 +32,24 @@ import type { PlayerRegistration } from './types.js';
  * plaintext idNumber lives only in the item's `idNumber` attribute (transfers match on it).
  */
 export function playerNaturalKey(body: Partial<PlayerRegistration>): string {
+  return createHash('sha256').update(playerIdentity(body)).digest('hex');
+}
+
+/**
+ * The (lowercased) identity string {@link playerNaturalKey} hashes: `sa-id-<id>`,
+ * `passport-<nationality>-<id>`, or the name-dob fallback. PERSONAL DATA (it holds the raw ID
+ * number): never log, store or send it. Shared with the sync ref v2 derivation (contract §11,
+ * `sync-ref-v2.ts`), which HMACs exactly this string with a pepper, so the two can never
+ * disagree on who a person is.
+ */
+export function playerIdentity(body: Partial<PlayerRegistration>): string {
   const id = normalizeId(body.idNumber);
   const identity = id
     ? (body.idType ?? 'sa-id') === 'passport'
       ? `passport-${normalizeId(body.nationality)}-${id}`
       : `sa-id-${id}`
     : `${body.firstName}-${body.lastName}-${body.dob}`;
-  return createHash('sha256').update(identity.toLowerCase()).digest('hex');
+  return identity.toLowerCase();
 }
 
 /**

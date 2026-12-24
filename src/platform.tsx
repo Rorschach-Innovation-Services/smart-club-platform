@@ -84,8 +84,16 @@ const ScoutingDataPage = lazy(() => import('./platform-scouting-data'));
 // rejects a bad label before the round-trip; the server remains authoritative (409/400
 // handled inline). Same rule for a new slug and a public address label (ADR 0024).
 const TENANT_SLUG_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
-// Mirrors the API's reserved slugs; 'scouting-pending' is the scouting uploads' staging prefix.
-const RESERVED_TENANT_SLUGS = ['www', 'api', 'platform', 'admin', 'scouting-pending', '*'];
+// Mirrors the API's reserved slugs; 'scouting-pending' and 'staging' are upload staging prefixes.
+const RESERVED_TENANT_SLUGS = [
+  'www',
+  'api',
+  'platform',
+  'admin',
+  'scouting-pending',
+  'staging',
+  '*',
+];
 function labelProblem(label: string, noun: 'slug' | 'address'): string | null {
   if (!TENANT_SLUG_RE.test(label))
     return `${noun} must be 2–32 chars: a lowercase letter, then lowercase letters, digits or hyphens, ending in a letter or digit`;
@@ -224,6 +232,29 @@ const KNOWN_FLAGS = [
     module: 'clearances',
   },
 ] satisfies { key: string; label: string; hint: string; def: boolean; module?: ModuleKey }[];
+
+/**
+ * The Medicoach sync ref switches: shown, never edited here. They change only through
+ * `packages/api/scripts/set-sync-ref-flags.ts`, which checks each gate (the API refuses any
+ * other change and keeps the stored value on every save).
+ */
+const LOCKED_FLAGS = [
+  {
+    key: 'syncRefV2Only',
+    label: 'Medicoach sync: v2 refs only',
+    hint: 'Contract §11 step 4. Switch with scripts/set-sync-ref-flags.ts (it runs the --verify gate).',
+  },
+  {
+    key: 'syncRefV1Off',
+    label: 'Medicoach sync: no v1 refs',
+    hint: 'Contract §11.6 Phase B. Switch with scripts/set-sync-ref-flags.ts (it runs the --phase-b gate).',
+  },
+] as const;
+
+/** Whether `key` is a locked switch, or a case-only near miss of one (a different, inert key). */
+export function isLockedFlagKey(key: string): boolean {
+  return LOCKED_FLAGS.some((f) => f.key.toLowerCase() === key.toLowerCase());
+}
 
 /** Effective default for a known flag — module flags follow the tenant's sport vertical. */
 function flagDefault(
@@ -2215,7 +2246,7 @@ function VerticalCard({
   );
 }
 
-function FeaturesCard({
+export function FeaturesCard({
   config,
   save,
   toast,
@@ -2229,13 +2260,19 @@ function FeaturesCard({
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const dirty = !sameFlags(flags, config.features ?? {});
-  const customKeys = Object.keys(flags).filter((k) => !KNOWN_FLAGS.some((f) => f.key === k));
+  const customKeys = Object.keys(flags).filter(
+    (k) => !KNOWN_FLAGS.some((f) => f.key === k) && !isLockedFlagKey(k),
+  );
 
   function addKey() {
     const k = newKey.trim();
     setErr('');
     if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(k)) {
       setErr('Keys start with a letter — letters, digits, - and _ only');
+      return;
+    }
+    if (isLockedFlagKey(k)) {
+      setErr(`"${k}" is a Medicoach sync switch: change it with scripts/set-sync-ref-flags.ts`);
       return;
     }
     if (k in flags || KNOWN_FLAGS.some((f) => f.key === k)) {
@@ -2294,6 +2331,20 @@ function FeaturesCard({
               setFlags(next);
             }}
           />
+        </div>
+      ))}
+      {LOCKED_FLAGS.map((f) => (
+        <div key={f.key} style={row}>
+          <div>
+            <div style={{ fontSize: 13, fontWeight: 600 }}>{f.label}</div>
+            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>{f.hint}</div>
+            <div style={{ ...MONO, fontSize: 11, color: 'var(--muted-2)', marginTop: 2 }}>
+              {f.key}
+            </div>
+          </div>
+          <span style={{ fontSize: 12, fontWeight: 700 }} aria-label={`${f.label}: read only`}>
+            {config.features?.[f.key] === true ? 'On' : 'Off'} · read only
+          </span>
         </div>
       ))}
       {customKeys.map((k) => (

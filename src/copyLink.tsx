@@ -93,6 +93,9 @@ export function useCopyLink(
           eyebrow="Copy link"
           title="Copy this link"
           maxWidth={560}
+          // Often opened from inside another modal (the share and registration-link dialogs):
+          // Escape closes only this fallback and returns to the dialog beneath.
+          nested
           onClose={() => setFallback(null)}
           footer={
             <>

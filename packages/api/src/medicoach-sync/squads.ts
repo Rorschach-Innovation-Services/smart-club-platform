@@ -27,13 +27,25 @@ import {
   FIXTURE_SQUAD_PATH,
   FixtureSquadResponseSchema,
   MEDICOACH_SYNC_VERSION,
+  medicoachHttpErrorMessage,
   signRequest,
   type FixtureSquadPush,
   type FixtureSquadResponse,
 } from '../medicoach-sync-contract.js';
 import { parseSquadRequestId } from '../squad-requests.js';
+import {
+  SYNC_REF_V2_KEY_PATTERN,
+  syncRefV1OffRequested,
+  syncRefV2OnlyRequested,
+} from '../sync-ref-v2.js';
 import { tenantDate } from '../tenant-time.js';
-import type { PendingSquadSync, SquadRequest } from '../types.js';
+import { flushStopFor } from './explain.js';
+import type {
+  PendingSquadSync,
+  PlayerSyncRefV2Ack,
+  PlayerSyncV2OnlyMark,
+  SquadRequest,
+} from '../types.js';
 
 type RepoModule = typeof import('../repo.js');
 
@@ -50,11 +62,40 @@ export interface SquadPushDeps {
   timeoutMs?: number;
 }
 
+/**
+ * The player ref a §8 squad carries for a natural key (contract §11.3: medicoach resolves a v2
+ * squad ref through the same alias as a push). v2 ONLY for a person whose dual-write medicoach
+ * acknowledged, on a v2-only tenant; anyone else keeps the v1 ref, which medicoach resolves
+ * directly (no smart club person is ever known to medicoach by the v2 ref alone).
+ *
+ * Phase B (`v1Off`, contract §11.6): never a v1 ref. The acknowledged key, else a v2-only mark's
+ * key; a person with neither yields null and is sent as a name-only guest (never the captain).
+ */
+export function squadPlayerRef(
+  tenant: string,
+  v2Only: boolean,
+  acks: ReadonlyMap<string, Pick<PlayerSyncRefV2Ack, 'syncRefV2Key'>>,
+  phaseB?: { marks: ReadonlyMap<string, Pick<PlayerSyncV2OnlyMark, 'syncRefV2Key'>> },
+): (naturalKey: string) => string | null {
+  const valid = (k: string | undefined) => (k && SYNC_REF_V2_KEY_PATTERN.test(k) ? k : null);
+  return (nk) => {
+    if (phaseB) {
+      const key = valid(acks.get(nk)?.syncRefV2Key) ?? valid(phaseB.marks.get(nk)?.syncRefV2Key);
+      return key ? refs.player(tenant, key) : null;
+    }
+    const key = v2Only ? valid(acks.get(nk)?.syncRefV2Key) : null;
+    return refs.player(tenant, key ?? nk);
+  };
+}
+
 /** The §8 body for a request (upsert from its selection; void carries no names). */
 export function fixtureSquadBody(
   tenant: string,
   req: SquadRequest,
   row: Pick<PendingSquadSync, 'op' | 'submittedAt'>,
+  playerRef: (naturalKey: string) => string | null = (nk) => refs.player(tenant, nk),
+  /** Phase B: called with the number of players sent as guests because they had no v2 ref. */
+  onNoRef?: (count: number) => void,
 ): FixtureSquadPush {
   const base = {
     version: MEDICOACH_SYNC_VERSION as 1,
@@ -68,12 +109,21 @@ export function fixtureSquadBody(
   };
   if (row.op === 'void') return { ...base, op: 'void', players: [], guests: [] };
   const sel = req.selection ?? { players: [], guests: [] };
+  const players: Array<{ ref: string; name: string }> = [];
+  const noRef: Array<{ name: string }> = [];
+  for (const p of sel.players) {
+    const ref = playerRef(p.key);
+    if (ref) players.push({ ref, name: p.name });
+    else noRef.push({ name: p.name });
+  }
+  if (noRef.length) onNoRef?.(noRef.length);
+  const captainRef = sel.captainKey ? playerRef(sel.captainKey) : null;
   return {
     ...base,
     op: 'upsert',
-    players: sel.players.map((p) => ({ ref: refs.player(tenant, p.key), name: p.name })),
-    guests: sel.guests.map((g) => ({ name: g.name })),
-    ...(sel.captainKey ? { captainRef: refs.player(tenant, sel.captainKey) } : {}),
+    players,
+    guests: [...noRef, ...sel.guests.map((g) => ({ name: g.name }))],
+    ...(captainRef ? { captainRef } : {}),
   };
 }
 
@@ -92,6 +142,7 @@ export async function postFixtureSquad(
         'content-type': 'application/json',
         ...signRequest({
           secret: deps.secret,
+          tenant: body.tenant,
           method: 'POST',
           pathAndQuery: FIXTURE_SQUAD_PATH,
           body: json,
@@ -103,7 +154,7 @@ export async function postFixtureSquad(
   } catch (err) {
     throw new Error(`medicoach unreachable: ${err instanceof Error ? err.name : 'request failed'}`);
   }
-  if (!res.ok) throw new Error(`medicoach answered HTTP ${res.status}`);
+  if (!res.ok) throw new Error(await medicoachHttpErrorMessage(res, body.tenant));
   let parsed: unknown;
   try {
     parsed = await res.json();
@@ -177,6 +228,21 @@ export async function flushSquadOutbox(
   }
   out.status = 'ok';
   const today = tenantDate(now());
+  // Contract §11: on a v2-only tenant, acknowledged people go out by their v2 ref. §11.6: with
+  // v1 off, nobody goes out by a v1 ref (a person with no v2 ref is a name-only guest).
+  const config = await repo.getTenantConfig(tenant);
+  const v2Only = syncRefV2OnlyRequested(config);
+  const v1Off = syncRefV1OffRequested(config);
+  const playerRef = squadPlayerRef(
+    tenant,
+    v2Only,
+    v2Only || v1Off ? await repo.listPlayerSyncRefV2Acks(tenant) : new Map(),
+    v1Off ? { marks: (await repo.listPlayerSyncV2OnlyMarks(tenant)) ?? new Map() } : undefined,
+  );
+  // A key refusal (401, wrong tenant, missing `push` scope) that every later squad would meet
+  // too: the rest of the flush is not sent, and those rows stay queued with the reason (§10.3).
+  let refused: string | null = null;
+  let noRefGuests = 0;
   for (const row of rows) {
     const key = parseSquadRequestId(row.requestId);
     const req = key
@@ -203,18 +269,26 @@ export async function flushSquadOutbox(
       continue;
     }
     const at = now().toISOString();
+    if (refused) {
+      out.errors++;
+      await repo.markPendingSquadSyncFailed(tenant, row.requestId, refused, at);
+      continue;
+    }
     let res: FixtureSquadResponse;
     try {
       out.sent++;
-      res = await postFixtureSquad(fixtureSquadBody(tenant, req, row), deps);
+      res = await postFixtureSquad(
+        fixtureSquadBody(tenant, req, row, playerRef, (n) => (noRefGuests += n)),
+        deps,
+      );
     } catch (err) {
       out.errors++;
-      await repo.markPendingSquadSyncFailed(
-        tenant,
-        row.requestId,
-        err instanceof Error ? err.message : 'push failed',
-        at,
-      );
+      const message = err instanceof Error ? err.message : 'push failed';
+      await repo.markPendingSquadSyncFailed(tenant, row.requestId, message, at);
+      if (flushStopFor(message)) {
+        refused = message;
+        log(`[squad-push] ${tenant}: stopped for this run — ${message}`);
+      }
       continue;
     }
     if (!res.applied && res.reason === 'fixture-unmapped') {
@@ -258,6 +332,14 @@ export async function flushSquadOutbox(
       guests: res.guests,
     });
     await repo.deletePendingSquadSyncIfUnchanged(tenant, row.requestId, row.submittedAt);
+  }
+  if (noRefGuests) {
+    // Counts only: never who. Loud: these players' stats will not reach their medicoach record.
+    const msg = `${noRefGuests} squad player(s) sent as name-only guests: features.syncRefV1Off is on and they have no acknowledged v2 ref`;
+    console.warn(`[squad-push] ${tenant}: ${msg}`);
+    const capture =
+      deps.captureException ?? (await import('../instrument.js')).Sentry.captureException;
+    capture(new Error(msg), { tags: { tenant, job: 'squad-push' }, extra: { noRefGuests } });
   }
   if (out.sent || out.dropped)
     log(

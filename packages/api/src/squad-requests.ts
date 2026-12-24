@@ -43,7 +43,15 @@
  * sync run and rows have no TTL — acceptable at current volumes, revisit if a tenant's season
  * exceeds a few thousand requests.
  */
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import {
+  linkKeyring,
+  verifyingKeyring,
+  signLinkPayload,
+  verifyLinkSignature,
+  type LinkKeyring,
+} from './link-keys.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import { isSlotRef } from '../../engine/src/formats.js';
 import { formatWeekdayDayYear } from '../../../src/dates.js';
 import { orgCopy } from './branding.js';
@@ -76,6 +84,7 @@ import { WHATSAPP_TEMPLATES } from './notify/whatsapp-templates.js';
 import { compareRunsNewestFirst } from './medicoach-export-build.js';
 import { isWithheld, projectSeriesForClub } from './series-projection.js';
 import { TENANT_UTC_OFFSET_MINUTES, tenantDate } from './tenant-time.js';
+import { rosterForCaller } from './canary.js';
 import type { CaptainLadderRung } from './types.js';
 import type {
   CaptainsReportDelivery,
@@ -168,14 +177,16 @@ export interface SquadLinkPayload {
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
 
-/** `squad-link.v1.` prefix: a captain's-report token (`capreport-link.v1.`) never verifies. */
-function mac(secret: string, payload: string): Buffer {
-  return createHmac('sha256', secret).update(`squad-link.v1.${payload}`).digest();
-}
-
-export function signSquadLinkToken(p: SquadLinkPayload, secret: string): string {
-  const payload = b64url(JSON.stringify(p));
-  return `${payload}.${b64url(mac(secret, payload))}`;
+/**
+ * Domain `squad-link`, so a captain's-report token never verifies here. Legacy v1 with `secret`
+ * until the SquadLinkKeys keyring is set, then `<kid>.<payload>.<sig>` (link-keys.ts).
+ */
+export function signSquadLinkToken(
+  p: SquadLinkPayload,
+  secret: string,
+  ring: LinkKeyring = linkKeyring('squad'),
+): string {
+  return signLinkPayload('squad-link', b64url(JSON.stringify(p)), secret, ring);
 }
 
 /** THE expiry comparator (token + resend): valid up to and including `e`, expired after. */
@@ -187,23 +198,19 @@ export type SquadTokenCheck =
   | { ok: true; payload: SquadLinkPayload }
   | { ok: false; reason: 'invalid' | 'expired' };
 
+/** Legacy tokens check against `secret`, keyed ones against their kid (link-keys.ts). */
 export function verifySquadLinkToken(
   token: string,
   secret: string,
   nowMs: number,
+  ring: LinkKeyring = verifyingKeyring('squad'),
+  legacyRefusedAfterMs?: number,
 ): SquadTokenCheck {
-  if (typeof token !== 'string' || token.length > 600) return { ok: false, reason: 'invalid' };
-  const [payload, sig, extra] = token.split('.');
-  if (!payload || !sig || extra !== undefined) return { ok: false, reason: 'invalid' };
-  const expected = mac(secret, payload);
-  let given: Buffer;
-  try {
-    given = Buffer.from(sig, 'base64url');
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected))
-    return { ok: false, reason: 'invalid' };
+  const payload = verifyLinkSignature('squad', 'squad-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
+  if (payload === null) return { ok: false, reason: 'invalid' };
   let p: SquadLinkPayload;
   try {
     p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
@@ -300,7 +307,9 @@ export async function squadRoster(
     const p = await repo.getPlayer(tenant, aff.primaryClubId, aff.naturalKey);
     if (p && (p.status ?? 'active') === 'active') rows.set(p.naturalKey, p);
   }
-  return [...rows.values()]
+  // Served to a link holder or a picker: through the one canary-safe roster read.
+  const served = await rosterForCaller('squad-roster', [...rows.values()], { tenant });
+  return served
     .map((row) => ({
       id: squadRosterId(secret, tenant, req.id, row.naturalKey),
       name: fullName(row),
@@ -1442,7 +1451,16 @@ export async function loadLinkedSquadRequest(
     }
   | { ok: false; status: 404 | 410; error: string; kind?: SquadLink410Kind }
 > {
-  const check = verifySquadLinkToken(token, secret, nowMs);
+  const check = verifySquadLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('squad'),
+    await legacyRefusedAfterMs(
+      'squad',
+      typeof repo.getLinkLegacyConfig === 'function' ? repo.getLinkLegacyConfig : undefined,
+    ),
+  );
   if (!check.ok)
     return check.reason === 'expired'
       ? { ok: false, status: 410, error: 'This squad link has expired.', kind: 'expired' }

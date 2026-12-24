@@ -293,7 +293,7 @@ describe('clearances', () => {
 
   test('opened: both clubs with refs, the note masked; in both clubs and the player history', async () => {
     nk = await addPlayer('club-a', lindiwe);
-    const opened = await json<{ id: string; version: number }>(
+    await json<{ status: string }>(
       call('POST', '/clubs/club-b/clearances', {
         fromClubId: 'club-a',
         playerNaturalKey: nk,
@@ -301,6 +301,10 @@ describe('clearances', () => {
       }),
       201,
     );
+    // The create response is `{status:'requested'}` only (security plan Task 2.2).
+    const opened = (await repo.listClearancesForSource(TENANT, 'club-a')).find(
+      (c) => c.playerNaturalKey === nk && c.status === 'pending',
+    )!;
     cid = opened.id;
     version = opened.version;
     const create = latest(await history('clearance', cid), 'clearance.create');

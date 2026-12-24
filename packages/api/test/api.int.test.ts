@@ -11,10 +11,13 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 // Pure module (no env reads at load) — safe to import before the env block below.
 import { DEFAULT_DISTRICTS } from '../src/catalogue.js';
-import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { freePort, noIdleTimeout, withLocalUploads } from './dynalite-harness.js';
+import { approvePendingSignup } from './signup-approval-helper.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -93,6 +96,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig('dolphins');
   ({ app, buildClubSchedule } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
 });
 
@@ -615,21 +620,114 @@ describe('PATCH /clubs/:id — chair onboarding on affiliation complete', () => 
       body: JSON.stringify({ affiliation: 'complete', version: 1 }),
     });
     assert.equal(res.status, 200);
-    const body = (await res.json()) as WithLink;
-    const token = body.playerRegLink?.token;
-    assert.ok(token, 'a player-registration link was minted');
-
+    const body = (await res.json()) as { playerRegLink?: { createdAt: string } };
     // Comm events are appended after the affiliation write returns, so read them back.
     const stored = await repo.getClub('dolphins', 'onboardme');
+    const token = (stored as WithLink | null)?.playerRegLink?.token;
+    assert.ok(token, 'a player-registration link was minted');
+    // The club read hands back the link's presence only, never its token.
+    assert.deepEqual(body.playerRegLink, {
+      createdAt: stored!.playerRegLink!.createdAt,
+      expiresAt: stored!.playerRegLink!.expiresAt,
+    });
+    assert.ok(!JSON.stringify(body).includes(token), 'the PATCH response carries no token');
+
     assert.equal(stored?.commLog?.length, 2, 'one event per channel');
     assert.ok(stored?.commLog?.every((e) => e.kind === 'reglink'));
     const email = stored?.commLog?.find((e) => e.channel === 'email');
     const wa = stored?.commLog?.find((e) => e.channel === 'whatsapp');
+    // The send's idempotency key is built from a digest of the token, never the token.
+    const { createHash } = await import('node:crypto');
+    const digest = createHash('sha256').update(token).digest('hex');
     assert.equal(email?.status, 'sent');
-    assert.equal(email?.idempotencyKey, `reglink-${token}-email`);
+    assert.equal(email?.idempotencyKey, `reglink-${digest}-email`);
     assert.equal(wa?.status, 'sent');
     assert.equal(wa?.to, '27831112222', 'cell normalized to E.164 for WhatsApp');
-    assert.equal(wa?.idempotencyKey, `reglink-${token}-whatsapp`);
+    assert.equal(wa?.idempotencyKey, `reglink-${digest}-whatsapp`);
+    assert.ok(!JSON.stringify(stored?.commLog).includes(token), 'no stored event holds the token');
+
+    // No club read carries the token anywhere (the link, the comm log, any field).
+    for (const p of ['/clubs/onboardme', '/clubs']) {
+      const read = await app.request(p, { headers: headers(ADMIN) });
+      assert.equal(read.status, 200);
+      const text = await read.text();
+      assert.ok(!text.includes(token), `${p} carries the token`);
+      assert.ok(!text.includes('idempotencyKey'), `${p} carries comm-log keys`);
+    }
+  });
+
+  test('a stored reg-link event keyed on the raw token never leaves the server', async () => {
+    // Rows written before the key was hashed embed the live token in it.
+    await repo.createClub(
+      'dolphins',
+      mkClub('legacykey', {
+        playerRegLink: { token: 'legacy-live-token', createdAt: '2026-06-01T00:00:00.000Z' },
+        commLog: [
+          {
+            id: 'ev1',
+            channel: 'email',
+            status: 'sent',
+            at: '2026-06-01T00:00:00.000Z',
+            by: 'system',
+            kind: 'reglink',
+            idempotencyKey: 'reglink-legacy-live-token-email',
+          },
+        ],
+      }),
+    );
+    for (const p of ['/clubs/legacykey', '/clubs']) {
+      const text = await (await app.request(p, { headers: headers(ADMIN) })).text();
+      assert.ok(!text.includes('legacy-live-token'), `${p} carries the token`);
+    }
+    const one = (await (
+      await app.request('/clubs/legacykey', { headers: headers(ADMIN) })
+    ).json()) as {
+      commLog: Array<Record<string, unknown>>;
+    };
+    assert.equal(one.commLog.length, 1, 'the event itself is still shown');
+    assert.equal(one.commLog[0].kind, 'reglink');
+  });
+
+  test('PATCHing a club with its own read cannot overwrite the link or defeat a regenerate', async () => {
+    await repo.createClub('dolphins', mkClub('roundtrip'));
+    const mint = async () =>
+      (
+        (await (
+          await app.request('/clubs/roundtrip/reg-link', {
+            method: 'POST',
+            headers: headers(ADMIN),
+          })
+        ).json()) as { playerRegLink: { token: string } }
+      ).playerRegLink.token;
+    const opens = async (token: string) =>
+      (await app.request(`/register/roundtrip?t=${encodeURIComponent(token)}`)).status;
+    const oldToken = await mint();
+    // A client sends back what it read: the link's presence object and keyless comm events…
+    const read = (await (
+      await app.request('/clubs/roundtrip', { headers: headers(ADMIN) })
+    ).json()) as Record<string, unknown>;
+    const patched = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify(read),
+    });
+    assert.equal(patched.status, 200, await patched.clone().text());
+    const stored = await repo.getClub('dolphins', 'roundtrip');
+    assert.equal(stored?.playerRegLink?.token, oldToken, 'the stored link survives the PATCH');
+    // …and an old cached full object tries to put the old token back after a regenerate.
+    const newToken = await mint();
+    const stale = await app.request('/clubs/roundtrip', {
+      method: 'PATCH',
+      headers: headers(ADMIN),
+      body: JSON.stringify({
+        playerRegLink: { token: oldToken, createdAt: '2026-01-01T00:00:00.000Z' },
+        version: (await repo.getClub('dolphins', 'roundtrip'))!.version,
+      }),
+    });
+    assert.equal(stale.status, 200, await stale.clone().text());
+    assert.equal((await repo.getClub('dolphins', 'roundtrip'))?.playerRegLink?.token, newToken);
+    assert.equal(await opens(oldToken), 404, 'the old token is dead');
+    assert.equal(await opens(newToken), 200, 'the new token works');
   });
 
   test('whatsapp is skipped (not failed) when the chair has no cell on file', async () => {
@@ -1072,7 +1170,7 @@ describe('eraseTenantData removes INVITE# idempotency markers', () => {
     const replay = await repo.claimInviteSend('erasetest', 'ec', 'kE', ['email']);
     assert.ok(replay, 'marker should exist before erasure (replay, not fresh claim)');
 
-    await repo.eraseTenantData('erasetest');
+    await withLocalUploads(() => repo.eraseTenantData('erasetest'));
 
     // After erasure the marker is gone, so the same key claims fresh (returns null).
     assert.equal(
@@ -1183,7 +1281,7 @@ describe('audit trail rows under tenant, club and cohort erasure', () => {
         }),
       );
     assert.ok((await auditRows(T)).length > 0, 'precondition');
-    await repo.eraseTenantData(T);
+    await withLocalUploads(() => repo.eraseTenantData(T));
     assert.deepEqual(await auditRows(T), []);
     assert.deepEqual(await repo.listAuditKeys(T), []);
   });
@@ -1447,6 +1545,7 @@ describe('compliance doc view-url + replace', () => {
       headers: headers(ADMIN),
       body: JSON.stringify({
         contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        size: 2048,
       }),
     });
     assert.equal(docx.status, 200);
@@ -1463,16 +1562,25 @@ describe('compliance doc view-url + replace', () => {
     const bogus = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
-      body: JSON.stringify({ contentType: 'application/zip' }),
+      body: JSON.stringify({ contentType: 'application/zip', size: 2048 }),
     });
     assert.equal(bogus.status, 400);
 
+    // No body at all: the size is required now (it is signed as the Content-Length).
     const noBody = await app.request('/clubs/docclub/docs/agm/upload-url', {
       method: 'POST',
       headers: headers(ADMIN),
     });
-    assert.equal(noBody.status, 200);
-    const noBodyRes = (await noBody.json()) as { objectKey: string; contentType: string };
+    assert.equal(noBody.status, 400);
+    assert.equal(((await noBody.json()) as { code?: string }).code, 'UPLOAD_SIZE_REQUIRED');
+
+    const noType = await app.request('/clubs/docclub/docs/agm/upload-url', {
+      method: 'POST',
+      headers: headers(ADMIN),
+      body: JSON.stringify({ size: 2048 }),
+    });
+    assert.equal(noType.status, 200);
+    const noBodyRes = (await noType.json()) as { objectKey: string; contentType: string };
     assert.ok(noBodyRes.objectKey.endsWith('.pdf'), 'missing type falls back to pdf');
     assert.equal(noBodyRes.contentType, 'application/pdf');
   });
@@ -1907,23 +2015,52 @@ describe('public registration ID-doc upload-url', () => {
   };
   before(async () => {
     await repo.createClub('dolphins', regClub);
-    await repo.putToken('reg-upload-token', 'dolphins', 'regclub', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'reg-upload-token', 'dolphins', 'regclub', '2026-06-01T00:00:00.000Z');
   });
 
-  test('mints a presigned PUT under the club prefix for a valid token', async () => {
-    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+  test('mints a size- and type-bound presigned POST under the club prefix', async () => {
+    // The token rides in the body (security plan Task 4.3); `?t=` is only an older page's way.
+    const res = await app.request('/register/regclub/id-doc/upload-url', {
       method: 'POST',
-      body: JSON.stringify({ contentType: 'image/jpeg' }),
+      body: JSON.stringify({ contentType: 'image/jpeg', token: 'reg-upload-token' }),
     });
     assert.equal(res.status, 200);
     const body = (await res.json()) as {
-      uploadUrl: string;
+      uploadUrl?: string;
       objectKey: string;
       contentType: string;
+      post: { url: string; fields: Record<string, string> };
     };
-    assert.ok(body.uploadUrl.startsWith('http'), 'returns a presigned URL');
-    assert.match(body.objectKey, /^dolphins\/regclub\/reg-.*-id\.jpg$/, 'own tenant/club prefix');
+    assert.equal(body.uploadUrl, undefined, 'no unbounded presigned PUT any more');
+    assert.ok(body.post.url.startsWith('http'), 'returns the POST target');
+    assert.match(
+      body.objectKey,
+      /^staging\/dolphins\/regclub\/reg-.*-id\.jpg$/,
+      'the staging prefix, then own tenant/club',
+    );
     assert.equal(body.contentType, 'image/jpeg');
+    assert.equal(body.post.fields.key, body.objectKey);
+    assert.equal(body.post.fields['Content-Type'], 'image/jpeg');
+    // S3 refuses an oversized or retyped upload because the signed policy says so.
+    const policy = JSON.parse(Buffer.from(body.post.fields.Policy, 'base64').toString('utf8')) as {
+      conditions: unknown[];
+    };
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[0] === 'content-length-range'),
+      ['content-length-range', 1, 5 * 1024 * 1024],
+    );
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[1] === '$Content-Type'),
+      ['eq', '$Content-Type', 'image/jpeg'],
+    );
+  });
+
+  test('still accepts the token from ?t= (a page loaded before this release)', async () => {
+    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+      method: 'POST',
+      body: JSON.stringify({ contentType: 'image/png' }),
+    });
+    assert.equal(res.status, 200);
   });
 
   test('rejects a missing token (400) and a foreign/invalid token (404)', async () => {
@@ -1950,7 +2087,7 @@ describe('public registration ID-doc upload-url', () => {
     assert.match(body.objectKey, /-id\.pdf$/);
   });
 
-  test('local uploads mode: a local/ key and a PUT to this server’s /local-uploads sink', async () => {
+  test('local uploads mode: a local/ key and a POST to this server’s /local-uploads sink', async () => {
     // dev:local has no S3 bucket — without this branch the public flow 500s at the presign.
     const prev = process.env.LOCAL_UPLOADS_DIR;
     process.env.LOCAL_UPLOADS_DIR = '/tmp/never-written-by-this-test';
@@ -1960,9 +2097,9 @@ describe('public registration ID-doc upload-url', () => {
         { method: 'POST', body: JSON.stringify({ contentType: 'image/png' }) },
       );
       assert.equal(res.status, 200);
-      const body = (await res.json()) as { uploadUrl: string; objectKey: string };
-      assert.match(body.objectKey, /^local\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
-      assert.equal(body.uploadUrl, `http://localhost/local-uploads/${body.objectKey}`);
+      const body = (await res.json()) as { objectKey: string; post: { url: string } };
+      assert.match(body.objectKey, /^local\/staging\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
+      assert.equal(body.post.url, `http://localhost/local-uploads/${body.objectKey}`);
     } finally {
       if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
       else process.env.LOCAL_UPLOADS_DIR = prev;
@@ -1996,7 +2133,7 @@ describe('POST /register/:clubId (public self-registration body)', () => {
 
   before(async () => {
     await repo.createClub('dolphins', regClub);
-    await repo.putToken('reg-body-token', 'dolphins', 'regbody', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'reg-body-token', 'dolphins', 'regbody', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     // Mint a real id-doc objectKey via the existing presign route (proven above).
@@ -2135,8 +2272,8 @@ describe('veterans second-club affiliations', () => {
     await repo.createClub('dolphins', mkClub('vt2', 'Vet Club Two CC'));
     await repo.createClub('dolphins', mkClub('vpr', 'Vet Previous CC'));
     await repo.createClub('dolphins', mkClub('vother', 'Vet Other CC'));
-    await repo.putToken('vp-token', 'dolphins', 'vp', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('vpr-token', 'dolphins', 'vpr', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'vp-token', 'dolphins', 'vp', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'vpr-token', 'dolphins', 'vpr', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     keyVp = await mintKey('vp', 'vp-token');
@@ -2209,7 +2346,7 @@ describe('veterans second-club affiliations', () => {
       veteransClubId: 'vt',
     });
     assert.equal(reg.status, 201);
-    assert.equal(((await reg.json()) as { clearance?: unknown }).clearance !== undefined, true);
+    assert.equal(((await reg.json()) as { clearanceRequired?: boolean }).clearanceRequired, true);
 
     const pending = (await repo.listPlayers('dolphins', 'vp')).find(
       (p) => p.idNumber === 'VET0002',
@@ -2613,7 +2750,7 @@ describe('veterans second-club affiliations', () => {
         source: 'registration',
       });
     }
-    await repo.eraseTenantData('vetten');
+    await withLocalUploads(() => repo.eraseTenantData('vetten'));
     assert.equal((await repo.listVeteransAffiliations('vetten', 'c1')).length, 0);
     await repo.clearCohort('vetcohort');
     assert.equal((await repo.listVeteransAffiliations('vetcohort', 'c1')).length, 0);
@@ -2647,8 +2784,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     await repo.createClub('dolphins', mkClub('rlink', 'Reg Link CC'));
     await repo.createClub('dolphins', mkClub('rdest', 'Reg Dest CC'));
     await repo.createClub('dolphins', mkClub('rprev', 'Reg Prev CC'));
-    await repo.putToken('rev-link-token', 'dolphins', 'rlink', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('rev-prev-token', 'dolphins', 'rprev', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rev-link-token', 'dolphins', 'rlink', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rev-prev-token', 'dolphins', 'rprev', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     const upLink = await app.request('/register/rlink/id-doc/upload-url?t=rev-link-token', {
       method: 'POST',
@@ -2684,11 +2821,9 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       body: JSON.stringify(body(linkKey, extra)),
     });
   const rosterIds = async (clubId: string) =>
-    (
-      (await (
-        await app.request(`/clubs/${clubId}/players`, { headers: headers(ADMIN) })
-      ).json()) as { idNumber?: string }[]
-    ).map((p) => p.idNumber);
+    ((await repo.listPlayers('dolphins', clubId)) as { idNumber?: string }[]).map(
+      (p) => p.idNumber,
+    );
   const reviewByName = async (name: string) =>
     (await repo.listAllReviews('dolphins')).find((r) => r.playerName === name);
 
@@ -2808,12 +2943,17 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClub: '  reg dest cc ',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'Reg Dest CC', 'clearance opened to the typed club');
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
+    const typed = (await repo.listAllClearances('dolphins')).find(
+      (c) => c.playerName === 'TypedExact Transfer',
+    );
+    assert.equal(typed?.fromClubName, 'Reg Dest CC', 'clearance opened to the typed club');
 
-    const row = (await (
-      await app.request('/clubs/rlink/players', { headers: headers(ADMIN) })
-    ).json()) as { idNumber?: string; status?: string; lastClub?: string }[];
+    const row = (await repo.listPlayers('dolphins', 'rlink')) as {
+      idNumber?: string;
+      status?: string;
+      lastClub?: string;
+    }[];
     const stored = row.find((p) => p.idNumber === 'RVTE1');
     assert.equal(stored?.status, 'clearance-pending', 'held pending like a dropdown transfer');
     assert.equal(stored?.lastClub, 'Reg Dest CC', 'canonical club name, not the typed variant');
@@ -2845,9 +2985,11 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     });
     assert.equal(res.status, 201);
     // Landed active on the link club's own roster, with the link club recorded as history.
-    const players = (await (
-      await app.request('/clubs/rlink/players', { headers: headers(ADMIN) })
-    ).json()) as { idNumber?: string; lastClub?: string; status?: string }[];
+    const players = (await repo.listPlayers('dolphins', 'rlink')) as {
+      idNumber?: string;
+      lastClub?: string;
+      status?: string;
+    }[];
     const stored = players.find((p) => p.idNumber === 'RVH');
     assert.equal(stored?.status ?? 'active', 'active');
     assert.equal(stored?.lastClub, 'Reg Link CC');
@@ -2879,7 +3021,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClubId: 'rprev',
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     assert.equal(await reviewByName('Trans Fer'), undefined, 'no registration review created');
 
     // A registration-origin clearance rprev → rdest exists; the dest row is clearance-pending.
@@ -2890,7 +3033,7 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     assert.equal(clr?.toClubId, 'rdest');
     assert.equal(clr?.origin, 'registration');
     const destRow = (
-      (await (await app.request('/clubs/rdest/players', { headers: headers(ADMIN) })).json()) as {
+      (await repo.listPlayers('dolphins', 'rdest')) as {
         idNumber?: string;
         status?: string;
       }[]
@@ -2918,7 +3061,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     });
     assert.equal(res.status, 201);
     // Routed to rprev (where they ACTUALLY are), NOT the named rlink.
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const clr = (await repo.listAllClearances('dolphins')).find(
       (c) => c.playerName === 'Miss Match',
     );
@@ -2928,7 +3072,7 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     assert.match(clr?.note ?? '', /Reg Prev CC/); // and where they actually are
     // Not double-rostered: the destination row is clearance-pending, not a second active row.
     const destRow = (
-      (await (await app.request('/clubs/rdest/players', { headers: headers(ADMIN) })).json()) as {
+      (await repo.listPlayers('dolphins', 'rdest')) as {
         idNumber?: string;
         status?: string;
       }[]
@@ -2946,7 +3090,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
       lastClub: 'Ghost CC', // off-system name
     });
     assert.equal(res.status, 201);
-    assert.deepEqual(await res.json(), { ok: true, clearance: { fromClubName: 'Reg Prev CC' } });
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     // A real transfer was detected, so NO off-system alert is raised.
     assert.equal(await reviewByName('Off Route'), undefined);
     const clr = (await repo.listAllClearances('dolphins')).find(
@@ -4157,8 +4302,10 @@ describe('Player clearances (inter-club transfer + move)', () => {
       body: JSON.stringify({ fromClubId: 'pp-src', idNumber: ' a1234567 ' }),
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { playerNaturalKey: string };
-    assert.equal(body.playerNaturalKey, 'passport-mover');
+    // The response names nothing (security plan Task 2.2); the stored row shows the match.
+    assert.deepEqual(await res.json(), { status: 'requested' });
+    const opened = await repo.listClearancesForSource('dolphins', 'pp-src');
+    assert.equal(opened[0]?.playerNaturalKey, 'passport-mover');
   });
 
   const create = (auth: string, body: unknown) =>
@@ -4416,8 +4563,8 @@ describe('registration-origin clearances (previous-club dropdown on the public f
   before(async () => {
     await repo.createClub('dolphins', mkClub('rc-a', 'RC Alpha CC'));
     await repo.createClub('dolphins', mkClub('rc-b', 'RC Beta CC'));
-    await repo.putToken('rc-a-token', 'dolphins', 'rc-a', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('rc-b-token', 'dolphins', 'rc-b', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-a-token', 'dolphins', 'rc-a', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-b-token', 'dolphins', 'rc-b', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     keyA = await mintKey('rc-a', 'rc-a-token');
@@ -4450,8 +4597,8 @@ describe('registration-origin clearances (previous-club dropdown on the public f
       lastClubId: 'rc-a',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { ok: boolean; clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'RC Alpha CC');
+    // The public response never names the previous club (security plan Task 2.2).
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
 
     const source = await repo.listPlayers('dolphins', 'rc-a');
     const srcRow = source.find((p) => p.idNumber === 'RC9001');
@@ -4484,6 +4631,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const clr = (await repo.listClearancesForSource('dolphins', 'rc-a')).find(
       (x) => x.idNumber === 'RC9001',
     )!;
+    // The submit promoted the upload to a key of its own; the row is where that key lives.
+    const sourceDocKey = (await repo.listPlayers('dolphins', 'rc-a')).find(
+      (p) => p.idNumber === 'RC9001',
+    )?.idDocMeta?.objectKey;
     const res = await app.request(`/clubs/rc-a/clearances/${clr.id}`, {
       method: 'PATCH',
       headers: headers(REP_RCA),
@@ -4498,9 +4649,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const dest = (await repo.listPlayers('dolphins', 'rc-b')).find((p) => p.idNumber === 'RC9001');
     assert.equal(dest?.status, 'active');
     assert.equal(dest?.cell, '0830000002', 'activated row is the registration, not a copy');
+    assert.ok(sourceDocKey);
     assert.equal(
       dest?.previousIdDocMeta?.objectKey,
-      keyA,
+      sourceDocKey,
       'source club’s vetted ID doc carried over as evidence',
     );
     const source = (await repo.listPlayers('dolphins', 'rc-a')).find(
@@ -4521,12 +4673,11 @@ describe('registration-origin clearances (previous-club dropdown on the public f
       lastClubId: 'rc-a',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(
-      body.clearance?.fromClubName,
-      'RC Alpha CC',
-      'clearance opened to the claimed club',
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
+    const claimedClr = (await repo.listClearancesForSource('dolphins', 'rc-a')).find(
+      (x) => x.idNumber === 'RC9002',
     );
+    assert.equal(claimedClr?.fromClubName, 'RC Alpha CC', 'clearance opened to the claimed club');
 
     const row = (await repo.listPlayers('dolphins', 'rc-b')).find((p) => p.idNumber === 'RC9002');
     assert.equal(row?.status, 'clearance-pending', 'destination row held pending');
@@ -5107,7 +5258,7 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     // third club naming rc-a: the atomic source guard rejects it, and the third club
     // must carry NO residue (no player row, no clearance items).
     await repo.createClub('dolphins', mkClub('rc-c', 'RC Gamma CC'));
-    await repo.putToken('rc-c-token', 'dolphins', 'rc-c', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-c-token', 'dolphins', 'rc-c', '2026-06-01T00:00:00.000Z');
     const keyC = await mintKey('rc-c', 'rc-c-token');
     await registerAt('rc-a', 'rc-a-token', {
       ...regBody({ idNumber: 'RC9005', cell: '0830000006' }),
@@ -5142,7 +5293,7 @@ describe('registration-origin clearances (previous-club dropdown on the public f
 
   test('the public submit endpoint is rate-limited per token (429)', async () => {
     await repo.createClub('dolphins', mkClub('rc-rl', 'RC RateLimit CC'));
-    await repo.putToken('rc-rl-token', 'dolphins', 'rc-rl', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-rl-token', 'dolphins', 'rc-rl', '2026-06-01T00:00:00.000Z');
     // Invalid bodies still consume quota (the cap runs before validation, like the
     // presign route) — so the loop is cheap 400s until the cap trips.
     let status = 0;
@@ -5175,10 +5326,17 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     app.request('/admin/club-signup-link', { method: 'POST', headers: lHeaders(auth) });
   const adminDelete = (auth = LADMIN) =>
     app.request('/admin/club-signup-link', { method: 'DELETE', headers: lHeaders(auth) });
+  // The only read that returns the token (the GET says presence + createdAt only).
+  const adminCopy = (auth = LADMIN) =>
+    app.request('/admin/club-signup-link/copy', { method: 'POST', headers: lHeaders(auth) });
   // Public endpoint: no auth headers at all (the token self-describes the tenant).
   const publicGet = (token: string) => app.request(`/club-signup?t=${token}`);
 
-  type LinkBody = { clubSignupLink: { token: string; createdAt: string } | null };
+  type LinkBody = {
+    clubSignupLink: { token: string; createdAt: string; expiresAt?: string } | null;
+  };
+  /** The GET: presence, creation time and expiry only. */
+  type LinkState = { clubSignupLink: { createdAt: string; expiresAt?: string } | null };
 
   before(async () => {
     await repo.putTenantConfig({
@@ -5196,22 +5354,28 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.deepEqual(await res.json(), { clubSignupLink: null });
   });
 
-  test('POST mints a link; GET returns it and the TOKEN# resolves on the public endpoint', async () => {
+  test('POST mints a link; GET says it is active, the copy returns it, the TOKEN# resolves', async () => {
     const res = await adminPost();
     assert.equal(res.status, 200);
     const { clubSignupLink } = (await res.json()) as LinkBody;
     assert.ok(clubSignupLink?.token, 'a token was minted');
     assert.ok(clubSignupLink?.createdAt, 'createdAt is stamped');
 
-    const got = (await (await adminGet()).json()) as LinkBody;
-    assert.deepEqual(got.clubSignupLink, clubSignupLink, 'GET round-trips the stored pointer');
+    const got = (await (await adminGet()).json()) as LinkState;
+    assert.deepEqual(
+      got.clubSignupLink,
+      { createdAt: clubSignupLink!.createdAt, expiresAt: clubSignupLink!.expiresAt },
+      'GET says only that a link is active, since when and until when',
+    );
+    const copied = (await (await adminCopy()).json()) as LinkBody;
+    assert.deepEqual(copied.clubSignupLink, clubSignupLink, 'the copy round-trips the pointer');
 
     const pub = await publicGet(clubSignupLink!.token);
     assert.equal(pub.status, 200, 'the public signup endpoint resolves the token');
   });
 
   test('rotation: a second POST issues a new token and the old one stops working', async () => {
-    const oldToken = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const oldToken = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminPost();
     assert.equal(res.status, 200);
     const next = ((await res.json()) as LinkBody).clubSignupLink!;
@@ -5223,7 +5387,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('PUT /tenant/config cannot clobber the server-owned pointer', async () => {
-    const stored = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!;
+    const stored = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!;
     const res = await app.request('/tenant/config', {
       method: 'PUT',
       headers: lHeaders(LADMIN),
@@ -5235,7 +5399,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     });
     assert.equal(res.status, 200);
     // The whole-config save landed, but the signup-link pointer was stripped from it.
-    const after = ((await (await adminGet()).json()) as LinkBody).clubSignupLink;
+    const after = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink;
     assert.deepEqual(after, stored, 'stored pointer survives a whole-config save');
     assert.equal((await publicGet('forged-token')).status, 404);
     const cfg = await repo.getTenantConfig(T);
@@ -5248,7 +5412,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
   });
 
   test('DELETE revokes the link (public 404, pointer cleared) and is idempotent', async () => {
-    const token = ((await (await adminGet()).json()) as LinkBody).clubSignupLink!.token;
+    const token = ((await (await adminCopy()).json()) as LinkBody).clubSignupLink!.token;
     const res = await adminDelete();
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { ok: true });
@@ -5256,6 +5420,7 @@ describe('/admin/club-signup-link (lifecycle)', () => {
     assert.equal((await publicGet(token)).status, 404, 'revoked token no longer opens signup');
     assert.equal(await repo.getToken(token), null, 'TOKEN# item deleted');
     assert.deepEqual(await (await adminGet()).json(), { clubSignupLink: null });
+    assert.equal((await adminCopy()).status, 404, 'nothing to copy once revoked');
     assert.equal((await repo.getTenantConfig(T))?.clubSignupLink, undefined, 'pointer cleared');
 
     const again = await adminDelete();
@@ -5406,13 +5571,27 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal((await signupPost(validBody(), 'player-reg-tok')).status, 404);
   });
 
-  test('happy path: creates the club with provenance and the rep login (201)', async () => {
+  /** Approve a pending signup as this suite's admin (signup-approval-helper.ts). */
+  const approve = (clubId: string, tenant = T, auth = SADMIN) =>
+    approvePendingSignup(app, tenant, auth, clubId);
+
+  test('happy path: files a pending signup; approval creates the club and the rep login', async () => {
     const res = await signupPost(validBody());
-    assert.equal(res.status, 201);
-    const body = (await res.json()) as { clubId: string; clubName: string; email: string };
+    assert.equal(res.status, 202);
+    const body = (await res.json()) as {
+      clubId: string;
+      clubName: string;
+      email: string;
+      status: string;
+    };
     assert.equal(body.clubId, 'sharks-cc');
     assert.equal(body.clubName, 'Sharks CC');
     assert.equal(body.email, 'robin@sharks.test');
+    assert.equal(body.status, 'pending');
+    assert.equal(await repo.getClub(T, 'sharks-cc'), null, 'no club before approval');
+    assert.equal(await repo.getUser(await subFor('robin@sharks.test')), null, 'no access yet');
+
+    await approve('sharks-cc');
 
     // Admin view: the club exists with chair contact + signup provenance.
     const clubRes = await app.request('/clubs/sharks-cc', { headers: sHeaders(SADMIN) });
@@ -5432,7 +5611,7 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(club.exco?.chair?.cell, '0835550001', 'cell stored normalized (spaces stripped)');
     assert.equal(club.onboardedVia, 'self-signup');
     assert.ok(club.signupConsentAt, 'implied POPIA consent timestamp stamped on submit');
-    assert.equal(club.changedBy, 'robin@sharks.test');
+    assert.equal(club.changedBy, 'signup-admin@su.test', 'the approving admin wrote the club');
 
     // The rep's USER# membership was created (deterministic LOCAL_AUTH sub).
     const user = await repo.getUser(await subFor('robin@sharks.test'));
@@ -5445,9 +5624,10 @@ describe('public club self-registration (/club-signup)', () => {
   test('replay (same club + same chair email) is a 200 with no duplicate membership', async () => {
     const res = await signupPost(validBody());
     assert.equal(res.status, 200);
-    const body = (await res.json()) as { clubId: string; replayed?: boolean };
+    const body = (await res.json()) as { clubId: string; replayed?: boolean; status?: string };
     assert.equal(body.clubId, 'sharks-cc');
     assert.equal(body.replayed, true);
+    assert.equal(body.status, 'active', 'the club was approved');
 
     const user = await repo.getUser(await subFor('robin@sharks.test'));
     const m = user?.memberships.find((mm) => mm.tenantId === T);
@@ -5467,7 +5647,7 @@ describe('public club self-registration (/club-signup)', () => {
     const first = await signupPost(
       validBody({ clubName: 'Kingsmead-CC', repEmail: 'kc1@kings.test' }),
     );
-    assert.equal(first.status, 201);
+    assert.equal(first.status, 202);
     assert.equal(((await first.json()) as { clubId: string }).clubId, 'kingsmead-cc');
 
     // "Kingsmead CC" differs as a name but slugs to the SAME id → name_taken, not a 500.
@@ -5478,8 +5658,9 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(((await second.json()) as { code?: string }).code, 'name_taken');
 
     assert.equal(await repo.getUser(await subFor('kc2@kings.test')), null, 'no orphan user');
-    const club = await repo.getClub(T, 'kingsmead-cc');
-    assert.equal(club?.name, 'Kingsmead-CC', 'the original club is untouched');
+    assert.deepEqual(await repo.listSignupPointers(await subFor('kc2@kings.test')), []);
+    const pending = await repo.getPendingSignup(T, 'kingsmead-cc');
+    assert.equal(pending?.clubName, 'Kingsmead-CC', 'the first signup is untouched');
   });
 
   test('invalid input is rejected (400) before any club or account is created', async () => {
@@ -5508,12 +5689,9 @@ describe('public club self-registration (/club-signup)', () => {
     ];
     for (const [cell, clubName, email] of variants) {
       const res = await signupPost(validBody({ clubName, repEmail: email, repCell: cell }));
-      assert.equal(res.status, 201, cell);
+      assert.equal(res.status, 202, cell);
       const { clubId } = (await res.json()) as { clubId: string };
-      const club = (await (
-        await app.request(`/clubs/${clubId}`, { headers: sHeaders(SADMIN) })
-      ).json()) as { exco?: { chair?: { cell?: string } } };
-      assert.equal(club.exco?.chair?.cell, '0835550001', cell);
+      assert.equal((await repo.getPendingSignup(T, clubId))?.repCell, '0835550001', cell);
     }
   });
 
@@ -5531,6 +5709,7 @@ describe('public club self-registration (/club-signup)', () => {
       assert.match(body.error ?? '', /South African cell/, cell);
       assert.equal(await repo.getUser(await subFor(email)), null, `${email} not minted`);
       assert.equal(await repo.getClub(T, slug), null, `${clubName} not created`);
+      assert.equal(await repo.getPendingSignup(T, slug), null, `${clubName} not filed`);
     }
   });
 
@@ -5538,7 +5717,8 @@ describe('public club self-registration (/club-signup)', () => {
     const res = await signupPost(
       validBody({ clubName: 'No Cell CC', repEmail: 'nocell@su.test', repCell: undefined }),
     );
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    await approve('no-cell-cc');
     const club = (await (
       await app.request('/clubs/no-cell-cc', { headers: sHeaders(SADMIN) })
     ).json()) as { exco?: { chair?: { cell?: string } } };
@@ -5559,7 +5739,13 @@ describe('public club self-registration (/club-signup)', () => {
     });
 
     const res = await signupPost(validBody({ clubName: 'Second CC', repEmail: email }));
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    assert.deepEqual(
+      (await repo.getUser(sub))?.memberships.find((mm) => mm.tenantId === T)?.clubIds,
+      ['old-club'],
+      'a pending signup grants nothing',
+    );
+    await approve('second-cc');
 
     const user = await repo.getUser(sub);
     const m = user?.memberships.find((mm) => mm.tenantId === T);
@@ -5592,7 +5778,8 @@ describe('public club self-registration (/club-signup)', () => {
     });
 
     const res = await signupPost(validBody({ clubName: 'Boss CC', repEmail: email }));
-    assert.equal(res.status, 201);
+    assert.equal(res.status, 202);
+    await approve('boss-cc');
     assert.ok(await repo.getClub(T, 'boss-cc'), 'the club was created');
 
     const user = await repo.getUser(sub);
@@ -5627,7 +5814,7 @@ describe('public club self-registration (/club-signup)', () => {
       validBody({ clubName: 'Last Within Cap CC', repEmail: 'cap30@rc.test' }),
       rcToken,
     );
-    assert.equal(within.status, 201, 'signup #30 is still within the cap');
+    assert.equal(within.status, 202, 'signup #30 is still within the cap');
 
     const over = await signupPost(
       validBody({ clubName: 'Over Cap CC', repEmail: 'cap31@rc.test' }),
@@ -5636,6 +5823,7 @@ describe('public club self-registration (/club-signup)', () => {
     assert.equal(over.status, 429, 'signup #31 hits the hourly cap');
     assert.equal(await repo.getUser(await subFor('cap31@rc.test')), null, 'no account minted');
     assert.equal(await repo.getClub(RT, 'over-cap-cc'), null, 'no club created');
+    assert.equal(await repo.getPendingSignup(RT, 'over-cap-cc'), null, 'no signup filed');
 
     // Window expiry: the counter takes nowIso, so age the window out and the same
     // token admits signups again without any admin action.
@@ -5662,7 +5850,7 @@ describe('public club self-registration (/club-signup)', () => {
     const etToken = await mintLink(ET, ETADMIN);
     assert.equal((await signupGet(etToken)).status, 200, 'link works before erasure');
 
-    await repo.eraseTenantData(ET);
+    await withLocalUploads(() => repo.eraseTenantData(ET));
 
     assert.equal((await signupGet(etToken)).status, 404);
     assert.equal((await signupPost(validBody({ repEmail: 'late@eu.test' }), etToken)).status, 404);
@@ -5775,7 +5963,7 @@ describe('DELETE /clubs/:id (admin club deletion)', () => {
         },
       }),
     );
-    await repo.putToken('del-reg-token', T, 'doomed', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'del-reg-token', T, 'doomed', '2026-06-01T00:00:00.000Z');
     await repo.createClub(T, mkClub('survivor', 'Survivor CC'));
 
     await repo.createPlayer(
@@ -5930,8 +6118,9 @@ describe('DELETE /clubs/:id (admin club deletion)', () => {
         repEmail: 'self-rep@seam.test',
       }),
     });
-    assert.equal(signup.status, 201);
+    assert.equal(signup.status, 202);
     const { clubId } = (await signup.json()) as { clubId: string };
+    await approvePendingSignup(app, T, DADMIN, clubId);
 
     // The signup created a CONFIRMED user with a deterministic offline sub.
     const { createHash } = await import('node:crypto');
@@ -6542,8 +6731,8 @@ describe('club directory (operator-entered previous clubs → real pending clear
     await repo.createClub('dolphins', mkClub('kd-dest', 'KD Dest CC'));
     await repo.createClub('dolphins', mkClub('kd-src', 'KD Source CC'));
     await repo.createClub('dolphins', mkClub('kd-shadow', 'Shadow CC'));
-    await repo.putToken('kd-dest-token', 'dolphins', 'kd-dest', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('kd-src-token', 'dolphins', 'kd-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'kd-dest-token', 'dolphins', 'kd-dest', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'kd-src-token', 'dolphins', 'kd-src', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     const up = await app.request('/register/kd-dest/id-doc/upload-url?t=kd-dest-token', {
@@ -6616,8 +6805,11 @@ describe('club directory (operator-entered previous clubs → real pending clear
       lastClubId: 'pinetown-cc',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'Pinetown CC', 'clearance success variant fires');
+    assert.deepEqual(
+      await res.json(),
+      { ok: true, clearanceRequired: true },
+      'clearance success variant fires',
+    );
 
     const dest = (await repo.listPlayers('dolphins', 'kd-dest')).find(
       (p) => p.idNumber === 'KD9001',
@@ -6666,11 +6858,11 @@ describe('club directory (operator-entered previous clubs → real pending clear
       lastClubId: 'pinetown-cc',
     });
     assert.equal(res.status, 201);
-    const body = (await res.json()) as { clearance?: { fromClubName: string } };
-    assert.equal(body.clearance?.fromClubName, 'KD Source CC', 'routed to the REAL club');
+    assert.deepEqual(await res.json(), { ok: true, clearanceRequired: true });
     const clr = (await repo.listClearancesForSource('dolphins', 'kd-src')).find(
       (x) => x.idNumber === 'KD9002',
     );
+    assert.equal(clr?.fromClubName, 'KD Source CC', 'routed to the REAL club');
     assert.equal(clr?.fromClubDirectory, undefined);
     assert.match(clr?.note ?? '', /Pinetown CC/, 'mismatch note names the directory entry');
     assert.equal(await directoryClearanceFor('pinetown-cc', 'KD9002'), undefined);
@@ -6857,15 +7049,12 @@ describe('club directory (operator-entered previous clubs → real pending clear
     // kloof-cc is a REAL club now, so the clearance opens against the club, not the shadowed
     // directory entry — worth asserting: the entry is shadowed server-side too.
     assert.equal(reg2.status, 201);
-    assert.equal(
-      ((await reg2.json()) as { clearance?: { fromClubName: string } }).clearance?.fromClubName,
-      'Kloof CC',
-      'a real club with the slug wins at POST time',
-    );
+    assert.deepEqual(await reg2.json(), { ok: true, clearanceRequired: true });
     const claimed = (await repo.listClearancesForSource('dolphins', 'kloof-cc')).find(
       (x) => x.idNumber === 'KD9006',
     );
     assert.equal(claimed?.status, 'pending');
+    assert.equal(claimed?.fromClubName, 'Kloof CC', 'a real club with the slug wins at POST time');
     assert.equal(
       claimed?.fromClubDirectory,
       undefined,
@@ -7136,7 +7325,10 @@ describe('Clearance chairman notice (comm log + channels)', () => {
       body: JSON.stringify({ fromClubId: 'ntc-src', playerNaturalKey: 'notice-mover' }),
     });
     assert.equal(res.status, 201);
-    const clearance = (await res.json()) as { id: string };
+    // The create response is `{status:'requested'}` only (security plan Task 2.2).
+    const clearance = (await repo.listClearancesForSource('dolphins', 'ntc-src')).find(
+      (c) => c.playerNaturalKey === 'notice-mover',
+    )!;
     const stored = await repo.getClub('dolphins', 'ntc-src');
     const events = (stored?.commLog ?? []).filter((e) => e.kind === 'clearance');
     assert.equal(events.length, 2, 'one comm event per channel');
@@ -7231,7 +7423,7 @@ describe('Clearance chairman notice (comm log + channels)', () => {
         exco: { chair: { name: 'Decla', email: 'chair@declared.test', cell: '0835558888' } },
       }),
     );
-    await repo.putToken('ntc-reg-token', 'dolphins', 'ntc-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'ntc-reg-token', 'dolphins', 'ntc-dst', '2026-06-01T00:00:00.000Z');
     const teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     const up = await app.request('/register/ntc-dst/id-doc/upload-url?t=ntc-reg-token', {
       method: 'POST',
@@ -7677,8 +7869,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-d-src', 'Res D Source CC', fullChair('crv-d-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-d-dst', 'Res D Dest CC', fullChair('crv-d-dst')));
-    await repo.putToken('crv-d-src-token', 'dolphins', 'crv-d-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-d-dst-token', 'dolphins', 'crv-d-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-d-src-token', 'dolphins', 'crv-d-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-d-dst-token', 'dolphins', 'crv-d-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-d-src', 'crv-d-src-token');
     const keyDst = await mintKey('crv-d-dst', 'crv-d-dst-token');
     const base = {
@@ -7763,8 +7955,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-e-src', 'Res E Source CC', fullChair('crv-e-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-e-dst', 'Res E Dest CC', fullChair('crv-e-dst')));
-    await repo.putToken('crv-e-src-token', 'dolphins', 'crv-e-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-e-dst-token', 'dolphins', 'crv-e-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-e-src-token', 'dolphins', 'crv-e-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-e-dst-token', 'dolphins', 'crv-e-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-e-src', 'crv-e-src-token');
     const keyDst = await mintKey('crv-e-dst', 'crv-e-dst-token');
     const base = {
@@ -7827,8 +8019,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-f-src', 'Res F Source CC', fullChair('crv-f-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-f-dst', 'Res F Dest CC', fullChair('crv-f-dst')));
-    await repo.putToken('crv-f-src-token', 'dolphins', 'crv-f-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-f-dst-token', 'dolphins', 'crv-f-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-f-src-token', 'dolphins', 'crv-f-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-f-dst-token', 'dolphins', 'crv-f-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-f-src', 'crv-f-src-token');
     const keyDst = await mintKey('crv-f-dst', 'crv-f-dst-token');
     const base = {
@@ -8305,7 +8497,7 @@ describe('fixtures-only leagues (League.fixturesOnly — a KO Cup on its own cal
       ],
     });
     await repo.createClub('dolphins', mkClub('kocup', []));
-    await repo.putToken('ko-reg-token', 'dolphins', 'kocup', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'ko-reg-token', 'dolphins', 'kocup', '2026-06-01T00:00:00.000Z');
   });
 
   after(async () => {

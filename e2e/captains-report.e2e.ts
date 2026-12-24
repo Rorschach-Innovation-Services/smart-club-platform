@@ -49,8 +49,11 @@ const MIN = String(parseInt(RUN.slice(-4), 36) % 60).padStart(2, '0');
 const UMP_A = `A.Ump${RUN}`;
 const UMP_B = `B.Ump${RUN}`;
 
+/** A calendar day in SAST (UTC+2), `offset` days from today: the union's day, not UTC's. A UTC
+ *  day put "yesterday" two SAST days back between 00:00 and 02:00, behind every other spec's
+ *  SAST-yesterday report for the same pairing. */
 const isoDay = (offset: number) =>
-  new Date(Date.now() + offset * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  new Date(Date.now() + 2 * 3600 * 1000 + offset * 24 * 3600 * 1000).toISOString().slice(0, 10);
 const MATCH_DATE = isoDay(-1);
 
 let stub: Server;
@@ -270,9 +273,10 @@ test('the home club files its report in the portal', async ({ page: browser }) =
   await signInAsRep(browser, HOME);
   await dismissOnboarding(browser);
   await browser.locator('aside.nav .nav-item', { hasText: "Captain's Report" }).click();
+  // THIS run's report, by its competition: admin-copy-link (and earlier runs on a reused stack)
+  // leave other pending "UKZN v Crusaders" reports, and `.first()` took whichever sorted first.
   await browser
-    .getByRole('button', { name: /UKZN v Crusaders/ })
-    .first()
+    .getByRole('button', { name: new RegExp(`UKZN v Crusaders.*Captain's report E2E ${RUN}`) })
     .click();
 
   // Two appointed → each card is a dropdown limited to the pair.

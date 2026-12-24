@@ -27,7 +27,15 @@
  * a roster row here and then dropped: it is never stored on the report, never put in a token
  * and never logged. Log lines carry report ids (series/fixture/club ids) and counts only.
  */
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
+import {
+  linkKeyring,
+  verifyingKeyring,
+  signLinkPayload,
+  verifyLinkSignature,
+  type LinkKeyring,
+} from './link-keys.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import {
   CONCERN_AREAS,
   RATING_CRITERIA,
@@ -49,8 +57,10 @@ import { hasFeature } from './features.js';
 import { toE164 } from './notify/e164.js';
 import { isWithheld, projectSeriesForClub } from './series-projection.js';
 import { playingVenue } from './venue-clash.js';
+import { SYNC_REF_V2_KEY_PATTERN } from './sync-ref-v2.js';
 import { TENANT_UTC_OFFSET_MINUTES, tenantDate } from './tenant-time.js';
 import { noticeWindowOverride, setNoticeWindowOverride } from './notice-window.js';
+import { rosterForCaller } from './canary.js';
 import type {
   CaptainsReport,
   CaptainsReportDelivery,
@@ -328,34 +338,38 @@ export interface ReportLinkPayload {
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
 
-function mac(secret: string, payload: string): Buffer {
-  return createHmac('sha256', secret).update(`capreport-link.v1.${payload}`).digest();
-}
-
-/** `<base64url(payload)>.<base64url(hmac)>` */
-export function signReportLinkToken(p: ReportLinkPayload, secret: string): string {
-  const payload = b64url(JSON.stringify(p));
-  return `${payload}.${b64url(mac(secret, payload))}`;
+/**
+ * `<base64url(payload)>.<base64url(hmac)>` (legacy), or `<kid>.<payload>.<hmac>` once the
+ * CaptainsReportLinkKeys keyring is set (link-keys.ts). `secret` is the legacy shared key.
+ */
+export function signReportLinkToken(
+  p: ReportLinkPayload,
+  secret: string,
+  ring: LinkKeyring = linkKeyring('capreport'),
+): string {
+  return signLinkPayload('capreport-link', b64url(JSON.stringify(p)), secret, ring);
 }
 
 export type TokenCheck =
   | { ok: true; payload: ReportLinkPayload }
   | { ok: false; reason: 'invalid' | 'expired' };
 
-/** Verify a link token's signature (constant-time) and expiry. */
-export function verifyReportLinkToken(token: string, secret: string, nowMs: number): TokenCheck {
-  if (typeof token !== 'string' || token.length > 600) return { ok: false, reason: 'invalid' };
-  const [payload, sig, extra] = token.split('.');
-  if (!payload || !sig || extra !== undefined) return { ok: false, reason: 'invalid' };
-  const expected = mac(secret, payload);
-  let given: Buffer;
-  try {
-    given = Buffer.from(sig, 'base64url');
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected))
-    return { ok: false, reason: 'invalid' };
+/**
+ * Verify a link token's signature (constant-time) and expiry. A legacy token (no kid) checks
+ * against `secret`; a keyed one against its kid in the keyring.
+ */
+export function verifyReportLinkToken(
+  token: string,
+  secret: string,
+  nowMs: number,
+  ring: LinkKeyring = verifyingKeyring('capreport'),
+  legacyRefusedAfterMs?: number,
+): TokenCheck {
+  const payload = verifyLinkSignature('capreport', 'capreport-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
+  if (payload === null) return { ok: false, reason: 'invalid' };
   let p: ReportLinkPayload;
   try {
     p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
@@ -769,6 +783,29 @@ function playerNaturalKey(ref: string | null | undefined, tenant: string): strin
   return /^[A-Za-z0-9_-]{1,128}$/.test(key) ? key : null;
 }
 
+/**
+ * The natural key behind medicoach's `captainRef` (contract §11.3). A v1 ref carries it; a v2 ref
+ * (`v2.<kid>.<hex>`) is mapped through the people whose dual-write medicoach acknowledged under
+ * that key. Medicoach's canonical ref for a smart club person is the v1 one (each person is first
+ * pushed with both refs), so a v2 captainRef is not expected; when one comes this keeps the
+ * captain rung working instead of skipping it. Null for anything else, or an unknown v2 key.
+ */
+export async function captainRefNaturalKey(
+  repo: Pick<RepoModule, 'listPlayerSyncRefV2Acks'>,
+  ref: string | null | undefined,
+  tenant: string,
+): Promise<string | null> {
+  const v1 = playerNaturalKey(ref, tenant);
+  if (v1) return v1;
+  const prefix = `smartclub:${tenant}:player:`;
+  if (!ref?.startsWith(prefix)) return null;
+  const key = ref.slice(prefix.length);
+  if (!SYNC_REF_V2_KEY_PATTERN.test(key)) return null;
+  for (const [nk, ack] of await repo.listPlayerSyncRefV2Acks(tenant))
+    if (ack.syncRefV2Key === key) return nk;
+  return null;
+}
+
 export const hasContact = (c: { email?: string; cell?: string }) =>
   (!!c.email && EMAIL_RE.test(c.email)) || !!toE164(c.cell);
 
@@ -803,7 +840,10 @@ export async function resolveCaptainLadder(
     const contact = await resolvePlayerContact(repo, tenant, club.id, naturalKey);
     return contact ? { kind: 'captain' as const, rung, contact, naturalKey } : null;
   };
-  const medicoach = await tryKey(playerNaturalKey(opts.captainRef, tenant), 'medicoach');
+  const medicoach = await tryKey(
+    await captainRefNaturalKey(repo, opts.captainRef, tenant),
+    'medicoach',
+  );
   if (medicoach) return medicoach;
   const squad = await tryKey(opts.squadCaptainKey, 'squad-link');
   if (squad) return squad;
@@ -1996,7 +2036,16 @@ export async function loadLinkedReport(
     }
   | { ok: false; status: 404 | 410; error: string }
 > {
-  const check = verifyReportLinkToken(token, secret, nowMs);
+  const check = verifyReportLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('capreport'),
+    await legacyRefusedAfterMs(
+      'capreport',
+      typeof repo.getLinkLegacyConfig === 'function' ? repo.getLinkLegacyConfig : undefined,
+    ),
+  );
   if (!check.ok)
     return check.reason === 'expired'
       ? {
@@ -2080,7 +2129,12 @@ async function forwardCandidatesWithKeys(
   report: CaptainsReport,
   secret: string,
 ): Promise<Array<ForwardCandidate & { naturalKey: string }>> {
-  const players = await repo.listPlayers(tenant, report.clubId);
+  // Served to the chair's link: through the one canary-safe roster read.
+  const players = await rosterForCaller(
+    'captains-report-forward',
+    await repo.listPlayers(tenant, report.clubId),
+    { tenant },
+  );
   return players
     .filter((p) => (p.status ?? 'active') === 'active' && !p.isMinor)
     .map((p) => {

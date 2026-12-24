@@ -132,7 +132,12 @@ async function openClearance(from: string, to: string, nk: string) {
     playerNaturalKey: nk,
   });
   assert.equal(res.status, 201);
-  return (await res.json()) as PlayerClearance;
+  // The create response is `{status:'requested'}` only (security plan Task 2.2): read the row back.
+  const row = (await repo.listClearancesForSource(TENANT, from)).find(
+    (c) => c.playerNaturalKey === nk && c.toClubId === to && c.status === 'pending',
+  );
+  assert.ok(row, 'the clearance was stored');
+  return row;
 }
 
 const playerCount = async (clubId: string): Promise<number> =>
@@ -342,8 +347,16 @@ describe('full erasure across every category', () => {
     before = { beta: await playerCount('beta'), gamma: await playerCount('gamma') };
   });
 
+  // The version purge (upload-versions.ts) the erasure asks for; S3 is external here.
+  const purges: Array<{ objectKeys: string[]; prefixes: string[] }> = [];
+
   test('DELETE erases and returns per-category counts', async () => {
-    const res = await erase(p.naturalKey);
+    repo.setUploadVersionPurgeForTests(async (objectKeys, prefixes) => {
+      purges.push({ objectKeys, prefixes });
+    });
+    const res = await Promise.resolve(erase(p.naturalKey)).finally(() =>
+      repo.setUploadVersionPurgeForTests(null),
+    );
     assert.equal(res.status, 200);
     ({ counts } = (await res.json()) as { counts: PlayerErasureCounts });
     assert.deepEqual(counts, {
@@ -362,6 +375,18 @@ describe('full erasure across every category', () => {
       // they were found).
       auditEntries: 2,
     });
+  });
+
+  test("every version of the person's documents is purged, row docs and certificate prefix too", () => {
+    assert.equal(purges.length, 1, 'one purge per erasure');
+    const [{ objectKeys, prefixes }] = purges;
+    // The same documents the count covers: certificate PDF, the held review doc, the gamma
+    // row doc (whose row deletePlayer removes after the purge).
+    assert.equal(objectKeys.length, counts.documents);
+    assert.ok(objectKeys.includes(approved.certificateMeta!.objectKey));
+    assert.ok(objectKeys.includes(`local/${TENANT}/gamma/${p.naturalKey}.png`));
+    assert.ok(prefixes.includes(repo.clearanceObjectPrefix(TENANT, 'alpha', approved.id)));
+    assert.ok(!objectKeys.some((k) => k.includes(bystander.naturalKey)), "nobody else's documents");
   });
 
   test('rows gone at every club; playerCount decremented', async () => {

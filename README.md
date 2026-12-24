@@ -83,8 +83,11 @@ passwordless **auth spike** to run first) is in
 
 ```bash
 npm run deploy:dev     # stage=dev, af-south-1, profile medicoach
-npm run deploy         # stage=prod
+ALARM_EMAIL=devops@medicoach.co.za npm run deploy   # stage=prod (refused without ALARM_EMAIL)
 ```
+
+After the first prod deploy, confirm the SNS subscription email sent to devops@medicoach.co.za,
+or no security alarm arrives (see the guide).
 
 After deploying, seed the dev tenants and bootstrap the first admin (dev stages; in prod,
 tenants and admins are created via the operator portal):

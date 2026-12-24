@@ -1,8 +1,21 @@
 /**
- * Resolve resource names in two contexts:
- * - Lambda: explicit env vars set in sst.config.ts (TABLE_NAME, USER_POOL_ID).
+ * Resolve resource names in three contexts:
+ * - Lambda: explicit env vars set in sst.config.ts (TABLE_NAME, USER_POOL_ID), and every LINKED
+ *   resource from SST's encrypted link file (`SST_KEY_FILE`, decrypted with `SST_KEY`). Secrets
+ *   that may grow (the sync and link key sets, the pepper) are read only from there: copying
+ *   them into the plain environment would break the 4 KB Lambda limit and expose them to
+ *   `lambda:GetFunctionConfiguration`.
  * - CLI under `sst shell`: SST injects `SST_RESOURCE_<Name>` as JSON.
+ * - Tests and the local stack: the plain env var named next to each reader overrides both.
  */
+import { readFileSync } from 'node:fs';
+import { createDecipheriv } from 'node:crypto';
+import { assertNoLocalAuthOutsideLocal } from './runtime-guard.js';
+
+// LOCAL_AUTH swaps the link and handle secrets below for fixed, public dev values, so every
+// process that loads this module (API, crons, scripts under `sst shell`) refuses to start with
+// it on prod or on a Lambda. See runtime-guard.ts.
+assertNoLocalAuthOutsideLocal();
 
 export function fromSstResource(
   name: string,
@@ -10,12 +23,92 @@ export function fromSstResource(
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   const raw = env[`SST_RESOURCE_${name}`];
-  if (!raw) return undefined;
-  try {
-    return JSON.parse(raw)[prop];
-  } catch {
-    return undefined;
+  if (raw) {
+    try {
+      return JSON.parse(raw)[prop];
+    } catch {
+      return undefined;
+    }
   }
+  const linked = linkedResources(env)?.[name];
+  const v =
+    linked && typeof linked === 'object' ? (linked as Record<string, unknown>)[prop] : undefined;
+  return typeof v === 'string' ? v : undefined;
+}
+
+/** SST's link file could not be read or decrypted: every linked secret is unknown. */
+export class LinkedResourceError extends Error {
+  constructor(reason: string) {
+    super(`SST link file unreadable (${reason}): linked secrets cannot be resolved`);
+    this.name = 'LinkedResourceError';
+  }
+}
+
+let linkedCache: { key: string; file: string; data: Record<string, unknown> } | undefined;
+
+/**
+ * The linked resources SST encrypted into the function bundle (the same format the `sst` SDK's
+ * `Resource` reads: AES-256-GCM, zero nonce, 16-byte tag at the end). null outside a deployed
+ * function (no `SST_KEY` / `SST_KEY_FILE`). A file that is present but cannot be decrypted
+ * THROWS: that is a broken deploy, never "no secrets".
+ */
+export function linkedResources(
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> | null {
+  const key = env.SST_KEY;
+  const file = env.SST_KEY_FILE;
+  if (!key || !file) return null;
+  if (linkedCache && linkedCache.key === key && linkedCache.file === file) return linkedCache.data;
+  let data: Record<string, unknown>;
+  try {
+    const bytes = readFileSync(file);
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      Buffer.from(key, 'base64'),
+      Buffer.alloc(12, 0),
+    );
+    decipher.setAuthTag(bytes.subarray(-16));
+    const plain = Buffer.concat([decipher.update(bytes.subarray(0, -16)), decipher.final()]);
+    data = JSON.parse(plain.toString('utf8')) as Record<string, unknown>;
+  } catch (err) {
+    const reason =
+      err instanceof Error ? ((err as NodeJS.ErrnoException).code ?? err.name) : 'error';
+    console.error(JSON.stringify({ msg: 'sst-link-file-unreadable', reason }));
+    throw new LinkedResourceError(reason);
+  }
+  linkedCache = { key, file, data };
+  return data;
+}
+
+const reportedUnlinked = new Set<string>();
+
+/**
+ * A secret that lives ONLY behind the SST link in a deployed function (never in its plain env).
+ * Order: the env var `envName` (tests, the local stack), then `SST_RESOURCE_<secret>` (`sst
+ * shell`), then the link file. '' when unset. In a deployed function a secret that is not linked
+ * at all is a wiring bug: logged once per cold start (`sst-secret-not-linked`), then ''.
+ */
+export function linkedSecret(
+  envName: string,
+  secret: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const direct = env[envName];
+  if (direct !== undefined) return direct;
+  const v = fromSstResource(secret, 'value', env);
+  if (v !== undefined) return v;
+  const linked = linkedResources(env);
+  if (linked && !(secret in linked) && !reportedUnlinked.has(secret)) {
+    reportedUnlinked.add(secret);
+    console.error(JSON.stringify({ msg: 'sst-secret-not-linked', secret }));
+  }
+  return '';
+}
+
+/** Tests only: forget the decrypted link file and the once-per-cold-start reports. */
+export function resetLinkedResourcesForTests(): void {
+  linkedCache = undefined;
+  reportedUnlinked.clear();
 }
 
 export function tableName(): string {
@@ -96,6 +189,26 @@ export function medicoachSyncSecret(): string {
   return process.env.MEDICOACH_SYNC_SECRET ?? fromSstResource('MedicoachSyncSecret', 'value') ?? '';
 }
 
+/**
+ * The per-tenant sync keyring (contract §10), raw: JSON
+ * `{"<tenant>": {"kid": "<kid>", "secret": "<hex>"}, ...}`, from the linked `MedicoachSyncKeys`
+ * secret ({@link linkedSecret}; MEDICOACH_SYNC_KEYS overrides it in tests and locally). '' ⇒ every tenant signs
+ * legacy v1 with MedicoachSyncSecret. Parsed (and a malformed value reported) by the contract
+ * module's `defaultSyncKeyring`; never logged.
+ */
+export function medicoachSyncKeysRaw(): string {
+  return linkedSecret('MEDICOACH_SYNC_KEYS', 'MedicoachSyncKeys');
+}
+
+/**
+ * The sync ref v2 pepper (contract §11), raw: `<pepperKid>:<secret>`, from the linked
+ * `SyncRefPepper` secret ({@link linkedSecret}; SYNC_REF_PEPPER overrides it in tests and locally). '' ⇒ no `refV2` is
+ * sent (refs stay v1). Parsed (and a malformed value reported) by `sync-ref-v2.ts`; never logged.
+ */
+export function syncRefPepperRaw(): string {
+  return linkedSecret('SYNC_REF_PEPPER', 'SyncRefPepper');
+}
+
 /** True while the sync URL or secret is empty: every medicoach call is a logged no-op. */
 export function medicoachSyncDryRun(): boolean {
   return !medicoachSyncUrl() || !medicoachSyncSecret();
@@ -129,6 +242,25 @@ export function captainsReportLinkSecret(): string {
 }
 
 /**
+ * The HMAC key for canary (decoy player) key tags (canary.ts). The canary config row never holds a
+ * natural key: it holds `HMAC(secret, naturalKey)`, because a plain hash of an RSA ID number can be
+ * brute-forced (13 digits, most of them a date and a check digit). Lambda: CANARY_KEY_SECRET from
+ * the `CanaryKeySecret` secret; CLI under `sst shell`: the linked secret.
+ *
+ * Unlike the other HMAC keys this one does NOT throw when unset: an empty secret leaves canaries
+ * DARK (nothing can be seeded, nothing is matched), so a stage deploys and runs without it. A
+ * config row that lists tags while the secret is missing is reported loudly by canary.ts. Only
+ * the offline/local stack (LOCAL_AUTH=1, never set in AWS) gets a fixed dev constant. Set with:
+ *   sst secret set CanaryKeySecret $(openssl rand -hex 32) --stage <stage>
+ */
+export function canaryKeySecret(): string | null {
+  const v = process.env.CANARY_KEY_SECRET ?? fromSstResource('CanaryKeySecret', 'value');
+  if (v) return v;
+  if (process.env.LOCAL_AUTH === '1') return 'local-dev-canary-key-secret';
+  return null;
+}
+
+/**
  * Where a captain's-report link points: `${base}/r/<token>`. The page is tenant-independent
  * (the token names the tenant), so prod uses the PLATFORM host — the same one the WhatsApp
  * template's URL button is registered with — and other stages their own web URL.
@@ -137,20 +269,8 @@ export function captainsReportLinkBase(): string {
   return (process.env.CAPTAINS_REPORT_LINK_BASE_URL || 'http://localhost:5173').replace(/\/+$/, '');
 }
 
-/**
- * The SST stage (`SST_STAGE`, else `SST_RESOURCE_App.stage` — what `sst shell` and deployed
- * functions carry), or null. The backfill/resend scripts' stage detection lives here so the
- * notice sender can apply the same rule.
- */
-export function sstStage(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env.SST_STAGE?.trim()) return env.SST_STAGE.trim();
-  try {
-    const app = env.SST_RESOURCE_App ? JSON.parse(env.SST_RESOURCE_App) : null;
-    return typeof app?.stage === 'string' ? app.stage : null;
-  } catch {
-    return null;
-  }
-}
+// sstStage lives in stage.ts so runtime-guard.ts (imported above) can use it without a cycle.
+export { sstStage } from './stage.js';
 
 /** A link host that is dead to every recipient (the local dev fallback). Pure. */
 export function isLoopbackLinkHost(url: string): boolean {

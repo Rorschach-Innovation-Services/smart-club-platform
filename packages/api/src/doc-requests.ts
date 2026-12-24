@@ -19,8 +19,16 @@
  * PII: the natural key never leaves the server (not in links, S3 keys, logs or responses); the
  * public page gets the first name and branding only. Stored send results drop addresses.
  */
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
+import {
+  linkKeyring,
+  verifyingKeyring,
+  signLinkPayload,
+  verifyLinkSignature,
+  type LinkKeyring,
+} from './link-keys.js';
 import { HttpError } from './auth.js';
+import { legacyRefusedAfterMs } from './link-legacy.js';
 import { orgCopy } from './branding.js';
 import type * as RepoNs from './repo.js';
 import type {
@@ -62,14 +70,16 @@ export interface DocRequestLinkPayload {
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString('base64url');
 
-/** `docreq-link.v1.` prefix: a squad or captain's-report token never verifies here. */
-function mac(secret: string, payload: string): Buffer {
-  return createHmac('sha256', secret).update(`docreq-link.v1.${payload}`).digest();
-}
-
-export function signDocRequestLinkToken(p: DocRequestLinkPayload, secret: string): string {
-  const payload = b64url(JSON.stringify(p));
-  return `${payload}.${b64url(mac(secret, payload))}`;
+/**
+ * Domain `docreq-link`, so a squad or captain's-report token never verifies here. Legacy v1
+ * with `secret` until the DocRequestLinkKeys keyring is set, then keyed (link-keys.ts).
+ */
+export function signDocRequestLinkToken(
+  p: DocRequestLinkPayload,
+  secret: string,
+  ring: LinkKeyring = linkKeyring('docreq'),
+): string {
+  return signLinkPayload('docreq-link', b64url(JSON.stringify(p)), secret, ring);
 }
 
 /** Valid up to and including `e`, expired after. */
@@ -81,23 +91,19 @@ export type DocRequestTokenCheck =
   | { ok: true; payload: DocRequestLinkPayload }
   | { ok: false; reason: 'invalid' | 'expired' };
 
+/** Legacy tokens check against `secret`, keyed ones against their kid (link-keys.ts). */
 export function verifyDocRequestLinkToken(
   token: string,
   secret: string,
   nowMs: number,
+  ring: LinkKeyring = verifyingKeyring('docreq'),
+  legacyRefusedAfterMs?: number,
 ): DocRequestTokenCheck {
-  if (typeof token !== 'string' || token.length > 600) return { ok: false, reason: 'invalid' };
-  const [payload, sig, extra] = token.split('.');
-  if (!payload || !sig || extra !== undefined) return { ok: false, reason: 'invalid' };
-  const expected = mac(secret, payload);
-  let given: Buffer;
-  try {
-    given = Buffer.from(sig, 'base64url');
-  } catch {
-    return { ok: false, reason: 'invalid' };
-  }
-  if (given.length !== expected.length || !timingSafeEqual(given, expected))
-    return { ok: false, reason: 'invalid' };
+  const payload = verifyLinkSignature('docreq', 'docreq-link', token, secret, ring, {
+    nowMs,
+    refusedAfterMs: legacyRefusedAfterMs,
+  });
+  if (payload === null) return { ok: false, reason: 'invalid' };
   let p: DocRequestLinkPayload;
   try {
     p = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
@@ -185,13 +191,20 @@ export type LinkedDocRequest = {
  * `completed`) so the page can say so; callers that write must check `request.status`.
  */
 export async function loadLinkedDocRequest(
-  repo: Pick<RepoModule, 'getDocRequestLink' | 'getDocRequest' | 'getPlayer'>,
+  repo: Pick<RepoModule, 'getDocRequestLink' | 'getDocRequest' | 'getPlayer'> &
+    Partial<Pick<RepoModule, 'getLinkLegacyConfig'>>,
   token: string,
   nowMs: number,
   secret: string,
 ): Promise<LinkedDocRequest> {
   const invalid = () => new HttpError(404, 'this link is not valid', { kind: 'invalid' });
-  const check = verifyDocRequestLinkToken(token, secret, nowMs);
+  const check = verifyDocRequestLinkToken(
+    token,
+    secret,
+    nowMs,
+    verifyingKeyring('docreq'),
+    await legacyRefusedAfterMs('docreq', repo.getLinkLegacyConfig),
+  );
   if (!check.ok) {
     if (check.reason === 'expired')
       throw new HttpError(410, 'this link has expired', { kind: 'expired' });
@@ -235,31 +248,92 @@ export function docRequestLinkPayload(
 // ───────────────────────── Public link: complete ─────────────────────────
 
 export interface DocRequestUploadDeps {
-  repo: Pick<RepoModule, 'getPlayer' | 'updatePlayer' | 'completeDocRequest'>;
+  repo: Pick<
+    RepoModule,
+    | 'getPlayer'
+    | 'updatePlayer'
+    | 'completeDocRequest'
+    | 'getDocRequest'
+    | 'claimDocRequestUpload'
+    | 'releaseDocRequestUploadClaim'
+  >;
   /** The stored object's REAL size + content type (S3 HEAD / local stat), or null if absent. */
-  headObject: (objectKey: string) => Promise<{ size: number; contentType: string } | null>;
+  headObject: (
+    objectKey: string,
+  ) => Promise<{ size: number; contentType: string; etag?: string } | null>;
+  /**
+   * Copy the staged upload to its final key (pinned to `etag` where S3 gives one) and delete the
+   * staged object. Throws an HttpError 400 when the staged bytes changed or vanished.
+   */
+  promoteObject: (stagedKey: string, finalKey: string, etag?: string) => Promise<void>;
   /** Best-effort object delete (S3 / local sink). */
   deleteObject: (objectKey: string) => Promise<void>;
   now: () => string;
   isVersionConflict: (err: unknown) => boolean;
 }
 
-/** The only object keys a link may record: this tenant + club's `player-id-` prefix. */
+/** The typed code of a second upload to a request that already has its document (409). */
+export const DOC_REQUEST_ALREADY_COMPLETED = 'DOC_REQUEST_ALREADY_COMPLETED';
+
+/** A claim older than this belongs to a complete that died: the next upload may take it over. */
+export const DOC_REQUEST_CLAIM_STALE_MS = 2 * 60 * 1000;
+
+/**
+ * Public (link) uploads land under `staging/` and are copied to the final key on complete
+ * (owner decision, Dec 2026; the registration upload does the same). The bucket's lifecycle
+ * rule expires `staging/` after 2 days, so an upload nobody completes never lingers.
+ */
+export const DOC_REQUEST_STAGING_PREFIX = 'staging/';
+
+/** The only object keys a link may complete: this tenant + club's STAGED `player-id-` key. */
 export function docRequestObjectKeyOk(tenant: string, clubId: string, objectKey: string): boolean {
   const re = /^player-id-[0-9a-f-]{36}\.(jpg|png|pdf)$/;
-  for (const prefix of [`${tenant}/${clubId}/`, `local/${tenant}/${clubId}/`]) {
+  for (const prefix of [
+    `${DOC_REQUEST_STAGING_PREFIX}${tenant}/${clubId}/`,
+    `local/${DOC_REQUEST_STAGING_PREFIX}${tenant}/${clubId}/`,
+  ]) {
     if (objectKey.startsWith(prefix) && re.test(objectKey.slice(prefix.length))) return true;
   }
   return false;
 }
 
 /**
+ * A NEW final key for one complete of a staged link upload:
+ * `<tenant>/<clubId>/player-id-<fresh uuid>.<ext>` (keeping a `local/` marker). Never derived
+ * from the staged name: two completes of one upload both hold its claim, and sharing a final
+ * object would let the refused one delete the document the player's row names. Call only with
+ * a key docRequestObjectKeyOk accepts.
+ */
+export function docRequestFinalKey(stagedKey: string): string {
+  const local = stagedKey.startsWith('local/') ? 'local/' : '';
+  const key = stagedKey.slice(local.length + DOC_REQUEST_STAGING_PREFIX.length);
+  return `${local}${key.slice(0, key.lastIndexOf('/'))}/player-id-${randomUUID()}${key.slice(key.lastIndexOf('.'))}`;
+}
+
+const alreadyCompleted = () =>
+  new HttpError(409, 'a document was already uploaded for this request', {
+    kind: 'completed',
+    code: DOC_REQUEST_ALREADY_COMPLETED,
+  });
+
+/**
  * Record an uploaded document on the player through a link. Anonymous route, so nothing the
- * client asserts is trusted: the key must be this club's `player-id-` key, and size + type come
- * from the stored object itself. Refuses (409 `on_file`) when a document arrived by another path
- * after the request was made — a live link never overwrites it — and completes the request.
- * The write is version-conditioned and retried once on a conflict (an anonymous page cannot ask
- * the player to refetch); the REPLACED object is deleted only AFTER the write succeeds.
+ * client asserts is trusted: the key must be this club's STAGED `player-id-` key, and size +
+ * type come from the stored object itself.
+ *
+ * First upload wins (owner decision, Dec 2026): before anything is written, the request row is
+ * CLAIMED for this object key by a conditional write. A second complete (a double tap, a second
+ * device, a replayed request) finds the claim held or the request completed and is refused with
+ * 409 `DOC_REQUEST_ALREADY_COMPLETED`; its upload is deleted and the first document is kept. A
+ * retry of the SAME key keeps the claim, and a claim older than {@link DOC_REQUEST_CLAIM_STALE_MS}
+ * (a complete that died) can be taken over.
+ *
+ * Then: the staged object is promoted to its final key, and the player write is
+ * version-conditioned and retried once on a conflict (an anonymous page cannot ask the player
+ * to refetch); the REPLACED object is deleted only AFTER the write succeeds. Refuses (409
+ * `on_file`) when a document arrived by another path after the request was made — a live link
+ * never overwrites it — and completes the request. Any failure after the claim releases it and
+ * deletes the promoted copy.
  */
 export async function completeDocRequestUpload(
   deps: DocRequestUploadDeps,
@@ -267,8 +341,7 @@ export async function completeDocRequestUpload(
   objectKey: unknown,
 ): Promise<PlayerRegistration> {
   const { tenant, request } = found;
-  if (request.status !== 'pending')
-    throw new HttpError(409, 'this request is already complete', { kind: 'completed' });
+  if (request.status !== 'pending') throw alreadyCompleted();
   if (typeof objectKey !== 'string' || !docRequestObjectKeyOk(tenant, request.clubId, objectKey))
     throw new HttpError(400, 'objectKey does not belong to this request');
   const head = await deps.headObject(objectKey);
@@ -278,54 +351,94 @@ export async function completeDocRequestUpload(
     throw new HttpError(400, 'file must be a non-empty image (JPG/PNG) or PDF under 5 MB');
   }
 
-  for (let attempt = 0; ; attempt++) {
-    const player = await deps.repo.getPlayer(tenant, request.clubId, request.naturalKey);
-    if (!player) {
-      await deps.deleteObject(objectKey);
-      throw new HttpError(404, 'this link is not valid', { kind: 'invalid' });
-    }
-    const current = player.idDocMeta;
-    // Staleness guard: a document that arrived (any path) after the request was made wins.
-    if (current?.uploadedAt && current.uploadedAt > request.createdAt) {
-      await deps.deleteObject(objectKey);
+  const claimedAt = deps.now();
+  const claimed = await deps.repo.claimDocRequestUpload(
+    tenant,
+    request.naturalKey,
+    request.docKey,
+    {
+      requestId: request.requestId,
+      objectKey,
+      at: claimedAt,
+      staleBefore: new Date(Date.parse(claimedAt) - DOC_REQUEST_CLAIM_STALE_MS).toISOString(),
+    },
+  );
+  if (!claimed) {
+    // Delete the refused upload, never the winner's: re-read who holds the claim first.
+    const current = await deps.repo.getDocRequest(tenant, request.naturalKey, request.docKey);
+    if (current?.uploadClaimKey !== objectKey) await deps.deleteObject(objectKey);
+    console.warn(
+      JSON.stringify({ msg: 'doc-request-second-upload-refused', requestId: request.requestId }),
+    );
+    throw alreadyCompleted();
+  }
+
+  const finalKey = docRequestFinalKey(objectKey);
+  const release = () =>
+    deps.repo
+      .releaseDocRequestUploadClaim(tenant, request.naturalKey, request.docKey, objectKey)
+      .catch((err) => console.warn('doc-request: failed to release the upload claim', err));
+  try {
+    await deps.promoteObject(objectKey, finalKey, head.etag);
+  } catch (err) {
+    await release();
+    throw err;
+  }
+
+  let written = false;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      const player = await deps.repo.getPlayer(tenant, request.clubId, request.naturalKey);
+      if (!player) throw new HttpError(404, 'this link is not valid', { kind: 'invalid' });
+      const current = player.idDocMeta;
+      // Staleness guard: a document that arrived (any path) after the request was made wins.
+      if (current?.uploadedAt && current.uploadedAt > request.createdAt) {
+        await deps.repo.completeDocRequest(tenant, request.naturalKey, request.docKey, {
+          at: deps.now(),
+          via: 'console',
+          requestId: request.requestId,
+        });
+        throw new HttpError(409, 'your document is already on file', { kind: 'on_file' });
+      }
+      let updated: PlayerRegistration;
+      try {
+        updated = await deps.repo.updatePlayer(tenant, request.clubId, request.naturalKey, {
+          idDocMeta: {
+            objectKey: finalKey,
+            size: head.size,
+            contentType: head.contentType,
+            uploadedAt: deps.now(),
+          },
+          version: player.version,
+        });
+      } catch (err) {
+        if (deps.isVersionConflict(err) && attempt === 0) continue;
+        if (deps.isVersionConflict(err))
+          throw new HttpError(409, 'your registration changed — please try again');
+        throw err;
+      }
+      written = true;
+      // Delete the replaced object only now the new pointer is durable (POPIA minimisation).
+      const prevKey = current?.objectKey;
+      if (prevKey && prevKey !== finalKey) {
+        try {
+          await deps.deleteObject(prevKey);
+        } catch (err) {
+          console.warn('doc-request: failed to delete the replaced ID document', err);
+        }
+      }
       await deps.repo.completeDocRequest(tenant, request.naturalKey, request.docKey, {
         at: deps.now(),
-        via: 'console',
+        via: 'link',
         requestId: request.requestId,
       });
-      throw new HttpError(409, 'your document is already on file', { kind: 'on_file' });
+      return updated;
     }
-    let updated: PlayerRegistration;
-    try {
-      updated = await deps.repo.updatePlayer(tenant, request.clubId, request.naturalKey, {
-        idDocMeta: {
-          objectKey,
-          size: head.size,
-          contentType: head.contentType,
-          uploadedAt: deps.now(),
-        },
-        version: player.version,
-      });
-    } catch (err) {
-      if (deps.isVersionConflict(err) && attempt === 0) continue;
-      if (deps.isVersionConflict(err))
-        throw new HttpError(409, 'your registration changed — please try again');
-      throw err;
+  } catch (err) {
+    if (!written) {
+      await deps.deleteObject(finalKey);
+      await release();
     }
-    // Delete the replaced object only now the new pointer is durable (POPIA minimisation).
-    const prevKey = current?.objectKey;
-    if (prevKey && prevKey !== objectKey) {
-      try {
-        await deps.deleteObject(prevKey);
-      } catch (err) {
-        console.warn('doc-request: failed to delete the replaced ID document', err);
-      }
-    }
-    await deps.repo.completeDocRequest(tenant, request.naturalKey, request.docKey, {
-      at: deps.now(),
-      via: 'link',
-      requestId: request.requestId,
-    });
-    return updated;
+    throw err;
   }
 }

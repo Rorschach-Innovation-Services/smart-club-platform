@@ -21,6 +21,7 @@ import {
   filterPlayers,
   hasActiveFilters,
   emptyPlayerFilters,
+  useIdSearchKey,
 } from './playerFilters';
 import { filterClearances, readClearanceLinkId, clearanceLinkMissing } from './clearanceFilters';
 import { GUIDE_URL } from './help/HelpDrawer';
@@ -126,10 +127,12 @@ import {
   formatTime,
   formatWeekdayDay,
   formatWeekdayDayYear,
+  isPastStamp,
 } from './dates';
 import { exportRowsToXlsx, exportSheetsToXlsx, clubExportRow, playerExportRow } from './exportXlsx';
 import { Sentry } from './sentry';
 import { openBccReminder } from './mailto';
+import { useCopyLink } from './copyLink';
 import {
   EMAIL_RE,
   ApiError,
@@ -147,7 +150,7 @@ import {
 import { PlayerDetailModal } from './PlayerDetailModal';
 import { DocRequestModal } from './DocRequestModal';
 import { HistoryButton } from './AuditLog';
-import { RegLinkModal } from './RegLinkModal';
+import { RegLinkModal, regLinkNeedsMint } from './RegLinkModal';
 import { ReleaseDialog } from './ReleaseDialog';
 import { ClashPanel } from './ClashPanel';
 import { UmpireCell, doubleBookingIndex } from './umpires';
@@ -3567,10 +3570,15 @@ export function AdminSettingsView({
     }
   }
 
-  // Same generate/revoke handlers the share modal uses (threaded from main.jsx).
-  const signupUrl = signupLink
-    ? `${(typeof window !== 'undefined' && window.location.origin) || ''}/signup?t=${signupLink.token}`
-    : '';
+  // Same generate/revoke handlers the share modal uses (threaded from main.jsx). The token is
+  // never held here: Copy fetches it from the audited copy route at click time. The server
+  // refuses an expired token: never call it active or offer to copy it.
+  const signupLinkExpired = !!signupLink && isPastStamp(signupLink.expiresAt);
+  const {
+    copy: copySignupLink,
+    busyId: copyBusy,
+    node: copyNode,
+  } = useCopyLink(fetchClubSignupUrl, CLUB_SIGNUP_COPY_NOTE);
   async function runLink(kind, fn, doneMsg) {
     if (linkBusy || !fn) return;
     setLinkBusy(kind);
@@ -3581,25 +3589,6 @@ export function AdminSettingsView({
       /* the handler's withToast already surfaced the error */
     } finally {
       setLinkBusy(null);
-    }
-  }
-  function copySignupUrl() {
-    if (!signupUrl) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(signupUrl).then(() => toast?.('Signup link copied'));
-    } else {
-      // Fallback for non-secure contexts (e.g. LAN-IP dev) — same as the share modal.
-      const ta = document.createElement('textarea');
-      ta.value = signupUrl;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        toast?.('Signup link copied');
-      } catch {
-        toast?.(`Could not copy — copy it from the Invite ${vt.clubs} dialog`, 'warn');
-      }
-      ta.remove();
     }
   }
 
@@ -3625,6 +3614,7 @@ export function AdminSettingsView({
 
   return (
     <div>
+      {copyNode}
       <div className="page-head">
         <div className="ph-left">
           <div className="ph-crumb">{orgName} · Admin Console / Settings</div>
@@ -3729,17 +3719,35 @@ export function AdminSettingsView({
           sub={`One link for the whole ${vt.union} — ${vt.clubs} open it to register themselves.`}
         >
           <div style={{ ...rowStyle, marginBottom: 12 }}>
-            <span style={chip(!!signupLink)}>{signupLink ? 'Link active' : 'No link'}</span>
+            <span style={chip(!!signupLink && !signupLinkExpired)}>
+              {signupLinkExpired ? 'Link expired' : signupLink ? 'Link active' : 'No link'}
+            </span>
             {signupLink && (
-              <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                since {formatStampDay(signupLink.createdAt)}
+              <span
+                style={{ fontSize: 12, color: 'var(--muted)' }}
+                data-testid="club-signup-link-when"
+              >
+                {signupLinkExpired ? (
+                  <>expired {formatStampDay(signupLink.expiresAt)} · regenerate it to share again</>
+                ) : (
+                  <>
+                    since {formatStampDay(signupLink.createdAt)}
+                    {signupLink.expiresAt && <> · expires {formatStampDay(signupLink.expiresAt)}</>}
+                  </>
+                )}
               </span>
             )}
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            {signupLink && (
-              <Btn tone="outline" size="sm" icon={Icon.Form} onClick={copySignupUrl}>
-                Copy link
+            {signupLink && !signupLinkExpired && (
+              <Btn
+                tone="outline"
+                size="sm"
+                icon={Icon.Form}
+                disabled={copyBusy !== null}
+                onClick={() => copySignupLink('club')}
+              >
+                {copyBusy ? 'Copying…' : 'Copy link'}
               </Btn>
             )}
             <Btn
@@ -4207,6 +4215,16 @@ export function AdminClubsList({
   );
 }
 
+/** The club signup URL, from the audited copy route (the only read that returns the token). */
+function fetchClubSignupUrl(): Promise<{ url: string }> {
+  const base = (typeof window !== 'undefined' && window.location.origin) || '';
+  return api
+    .copyClubSignupLink()
+    .then((r) => ({ url: `${base}/signup?t=${r.clubSignupLink.token}` }));
+}
+const CLUB_SIGNUP_COPY_NOTE =
+  'Anyone with it can register a club until you regenerate or revoke it.';
+
 /* ─── ShareSignupLinkModal — the tenant-wide club self-registration link ───
    One link for the whole union: clubs open /signup?t=<token>, register
    themselves and appear in the cohort immediately. Generating a new link (or
@@ -4216,40 +4234,58 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
   const seasonLabel = useSeasonLabel();
   useEscapeClose(onClose);
   const baseUrl = (typeof window !== 'undefined' && window.location.origin) || '';
-  const url = signupLink ? `${baseUrl}/signup?t=${signupLink.token}` : '';
-  const [copied, setCopied] = useStateA(false);
+  // The token never reaches this modal until the admin copies or shares the link: each of those
+  // fetches it from the audited copy route at click time (a link copy in the audit trail).
+  const maskedUrl = `${baseUrl}/signup?t=••••••••`;
   const [busy, setBusy] = useStateA<'generate' | 'revoke' | null>(null); // null | 'generate' | 'revoke'
+  const [sharing, setSharing] = useStateA(false);
+  const {
+    copy: copyLink,
+    busyId: copyBusy,
+    node: copyNode,
+  } = useCopyLink(fetchClubSignupUrl, CLUB_SIGNUP_COPY_NOTE);
 
   const activeSince = signupLink ? formatStamp(signupLink.createdAt) : null;
-
-  function doCopy() {
-    if (!url) return;
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url).then(() => {
-        setCopied(true);
-        toast && toast('Signup link copied');
-      });
-    } else {
-      // Fallback for non-secure contexts
-      const ta = document.createElement('textarea');
-      ta.value = url;
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand('copy');
-        setCopied(true);
-        toast && toast('Signup link copied');
-      } catch {}
-      ta.remove();
-    }
-    setTimeout(() => setCopied(false), 2200);
-  }
+  // The server refuses an expired token: say so and hide the share buttons.
+  const expired = !!signupLink && isPastStamp(signupLink.expiresAt);
 
   // No recipient on either share — the link is union-wide, so the admin picks
   // who to send it to in their own client.
-  const shareText = `Register your ${vt.club} for the season here: ${url}`;
-  const mailtoUrl = `mailto:?subject=${encodeURIComponent(`Register your ${vt.club} · ${seasonLabel} season`)}&body=${encodeURIComponent(shareText)}`;
-  const waUrl = `https://wa.me/?text=${encodeURIComponent(shareText)}`;
+  const shareText = (url) => `Register your ${vt.club} for the season here: ${url}`;
+  const mailtoUrl = (url) =>
+    `mailto:?subject=${encodeURIComponent(`Register your ${vt.club} · ${seasonLabel} season`)}&body=${encodeURIComponent(shareText(url))}`;
+  const waUrl = (url) => `https://wa.me/?text=${encodeURIComponent(shareText(url))}`;
+
+  async function shareByEmail() {
+    if (sharing) return;
+    setSharing(true);
+    try {
+      const { url } = await fetchClubSignupUrl();
+      window.location.href = mailtoUrl(url);
+    } catch (err) {
+      toast?.(err instanceof api.ApiError ? err.message : 'Could not get the link', 'warn');
+    } finally {
+      setSharing(false);
+    }
+  }
+  async function shareByWhatsApp() {
+    if (sharing) return;
+    // Open the tab inside the click (a popup blocker allows that), then point it at WhatsApp
+    // once the link is back. `opener` is cut first, as `noopener` did on the old anchor.
+    const tab = window.open('', '_blank');
+    if (tab) tab.opener = null;
+    setSharing(true);
+    try {
+      const { url } = await fetchClubSignupUrl();
+      if (tab) tab.location.href = waUrl(url);
+      else window.location.href = waUrl(url);
+    } catch (err) {
+      tab?.close();
+      toast?.(err instanceof api.ApiError ? err.message : 'Could not get the link', 'warn');
+    } finally {
+      setSharing(false);
+    }
+  }
 
   async function run(kind, fn, doneMsg) {
     if (busy || !fn) return;
@@ -4275,6 +4311,7 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
 
   return createPortal(
     <div className="task-modal-backdrop" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      {copyNode}
       <div className="task-modal narrow" style={{ maxWidth: 620 }}>
         <div className="task-modal-head">
           <div className="task-modal-head-text">
@@ -4323,9 +4360,9 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   margin: '0 auto 18px',
                 }}
               >
-                Generate one link for the whole {vt.union}. {vt.Clubs} open it, register themselves
-                with their {vt.chair}&apos;s details, and appear in your cohort immediately — no
-                manual onboarding.
+                Generate one link for the whole {vt.union}. {vt.Clubs} open it and register
+                themselves with their {vt.chair}&apos;s details. Each signup confirms its email,
+                then waits under {vt.Club} signups until you approve it.
               </p>
               <Btn tone="teal" icon={Icon.Plus} onClick={generate} disabled={!!busy}>
                 {busy === 'generate' ? 'Generating…' : 'Generate link'}
@@ -4368,57 +4405,60 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                     border: '1px solid var(--line)',
                   }}
                 >
-                  {url}
+                  {maskedUrl}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Active since {activeSince}
-                </div>
+                {expired ? (
+                  <div
+                    className="insights-callout warn"
+                    role="alert"
+                    data-testid="share-signup-link-expired"
+                    style={{ fontSize: 12, marginTop: 8 }}
+                  >
+                    This link expired on {formatStamp(signupLink.expiresAt)}. {vt.Clubs} cannot
+                    register with it. Generate a new link and share that one.
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
+                    Active since {activeSince}
+                    {signupLink.expiresAt && (
+                      <> · expires {formatStamp(signupLink.expiresAt)}. Generate a new link then.</>
+                    )}{' '}
+                    · the full link is fetched when you copy or share it. {vt.Clubs} that sign up
+                    wait for your approval under {vt.Club} signups.
+                  </div>
+                )}
               </div>
 
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, 1fr)',
-                  gap: 8,
-                  marginBottom: 10,
-                }}
-              >
-                <Btn
-                  tone={copied ? 'teal' : 'outline'}
-                  icon={copied ? Icon.Check : Icon.Form}
-                  onClick={doCopy}
-                >
-                  {copied ? 'Copied' : 'Copy link'}
-                </Btn>
-                <a
-                  href={mailtoUrl}
-                  className="btn btn-outline"
+              {!expired && (
+                <div
                   style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(3, 1fr)',
+                    gap: 8,
+                    marginBottom: 10,
                   }}
                 >
-                  <Icon.Mail /> Email
-                </a>
-                <a
-                  href={waUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-outline"
-                  style={{
-                    textDecoration: 'none',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 6,
-                  }}
-                >
-                  <Icon.Arrow /> WhatsApp
-                </a>
-              </div>
+                  <Btn
+                    tone="outline"
+                    icon={Icon.Form}
+                    disabled={copyBusy !== null}
+                    onClick={() => copyLink('club')}
+                  >
+                    {copyBusy ? 'Copying…' : 'Copy link'}
+                  </Btn>
+                  <Btn tone="outline" icon={Icon.Mail} disabled={sharing} onClick={shareByEmail}>
+                    Email
+                  </Btn>
+                  <Btn
+                    tone="outline"
+                    icon={Icon.Arrow}
+                    disabled={sharing}
+                    onClick={shareByWhatsApp}
+                  >
+                    WhatsApp
+                  </Btn>
+                </div>
+              )}
 
               <div
                 style={{
@@ -4443,9 +4483,10 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   What happens next
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ink)', lineHeight: 1.5 }}>
-                  A club rep opens the link, registers the club and their own sign-in in one form,
-                  then continues through affiliation → compliance documents → CQI. The club shows up
-                  in your cohort the moment they submit.
+                  A club rep opens the link and registers the club and their own sign-in in one
+                  form, then confirms their email. The signup waits under {vt.Club} signups until
+                  you approve it; only then does the club join your cohort and continue through
+                  affiliation → compliance documents → CQI.
                 </div>
               </div>
 
@@ -5216,7 +5257,8 @@ export function AdminClubDetail({
   async function openModal() {
     // Await generation so the modal opens with the link present, not an empty
     // value that only fills in after the next refetch.
-    if (!club.playerRegLink && onGenerateLink) await onGenerateLink();
+    // No link, or an expired one: mint a fresh link (automatic renewal, security plan Task 4.3).
+    if (regLinkNeedsMint(club.playerRegLink) && onGenerateLink) await onGenerateLink();
     setShowLinkModal(true);
   }
   function emailChair() {
@@ -8992,7 +9034,8 @@ function playerRoleLabel(p, playerProfile: 'cricket' | 'positions' = 'cricket') 
 
 const PLAYERS_PER_PAGE = 25;
 
-// `onErasePlayer(naturalKey, playerName)` (main.tsx) runs the tenant-wide erasure; it resolves on
+// `onErasePlayer(naturalKey, playerName, closeDetail)` (main.tsx) runs the tenant-wide erasure; it
+// closes the detail (closeDetail) before the rosters refetch, resolves on
 // success and rejects (already toasted) on failure. Absent ⇒ the detail modal shows no erase zone.
 export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefined }) {
   const vt = useVertical().terms;
@@ -9060,6 +9103,20 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
   const [checked, setChecked] = useStateA<Set<string>>(() => new Set());
   const [docRequestOpen, setDocRequestOpen] = useStateA(false);
   const rowKey = (p) => `${p.clubId}:${p.naturalKey}`;
+  // Full rows for the selected list rows, keyed like the list, in the list's order. A row that has
+  // gone since the roster loaded (deleted meanwhile) is simply left out.
+  const fetchExportRows = async (rows) => {
+    const byClub = new Map<string, Map<string, unknown>>();
+    for (const clubId of new Set<string>(rows.map((p) => p.clubId))) {
+      // eslint-disable-next-line no-await-in-loop -- one club at a time keeps the daily cap honest
+      const full = await api.exportClubPlayers(clubId);
+      byClub.set(clubId, new Map(full.map((p) => [p.naturalKey, p])));
+    }
+    return rows.flatMap((p) => {
+      const row = byClub.get(p.clubId)?.get(p.naturalKey);
+      return row ? [{ ...(row as object), clubId: p.clubId, clubName: p.clubName }] : [];
+    });
+  };
   // Outstanding ID-doc requests (one partition read) → the row's "ID doc requested" indicator.
   const docRequestsQuery = useQuery({ queryKey: qk.docRequests(), queryFn: api.getDocRequests });
   const pendingIdDocRequests = useMemoA(() => {
@@ -9091,7 +9148,11 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
     const incomplete = scope === 'all' && erroredCount > 0;
     setExportingScope(scope);
     try {
-      const data = rows.map((p) =>
+      // The roster list carries no ID numbers, dates of birth or contacts (security plan Task
+      // 2.2), so the file is built from each club's FULL rows, read through the audited,
+      // daily-capped export route — one request per club in the selection, in turn.
+      const full = await fetchExportRows(rows);
+      const data = full.map((p) =>
         playerExportRow(p, (t) => teamLabel[t] || '', roleOf, {
           playerProfile,
           modules: { veterans: veteransOn },
@@ -9108,8 +9169,13 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
       api
         .logPlayerExport({ rowCount: rows.length, scope, erroredClubs: erroredCount })
         .catch((err) => Sentry.captureException(err, { tags: { audit: 'player-export' } }));
-    } catch {
-      toast?.('Export failed — please retry', 'warn');
+    } catch (err) {
+      toast?.(
+        err instanceof ApiError && err.code === 'export-daily-limit'
+          ? 'You have reached the daily export limit. Try again tomorrow.'
+          : 'Export failed — please retry',
+        'warn',
+      );
     } finally {
       setExportingScope(null);
     }
@@ -9123,7 +9189,11 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
     [allPlayers, filters.club],
   );
 
-  const filtered = useMemoA(() => filterPlayers(allPlayers, filters), [allPlayers, filters]);
+  const idKey = useIdSearchKey(filters.q);
+  const filtered = useMemoA(
+    () => filterPlayers(allPlayers, filters, idKey),
+    [allPlayers, filters, idKey],
+  );
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PLAYERS_PER_PAGE));
   const safePage = Math.min(page, totalPages);
@@ -9261,7 +9331,6 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                     />
                   </th>
                   <th>Player</th>
-                  <th>ID number</th>
                   <th>{vt.Club}</th>
                   <th>Team</th>
                   <th>{positionsMode ? 'Position' : 'Role'}</th>
@@ -9271,7 +9340,7 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
               <tbody>
                 {pageRows.map((p) => (
                   <tr
-                    key={`${p.clubId}:${p.naturalKey || p.idNumber}`}
+                    key={`${p.clubId}:${p.naturalKey}`}
                     onClick={() => setSelectedPlayer(p)}
                     style={{ cursor: 'pointer' }}
                   >
@@ -9299,9 +9368,6 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                           </Pill>
                         </div>
                       )}
-                    </td>
-                    <td>
-                      <span className="rost-id">{p.idNumber || '—'}</span>
                     </td>
                     <td>
                       <div style={{ fontSize: 12.5 }}>{p.clubName}</div>
@@ -9414,6 +9480,8 @@ export function AdminPlayersView({ clubs, leagues, toast, onErasePlayer = undefi
                     onErasePlayer(
                       selectedPlayer.naturalKey,
                       `${selectedPlayer.firstName ?? ''} ${selectedPlayer.lastName ?? ''}`.trim(),
+                      // Closed before the rosters refetch (main.tsx erasePlayerEverywhere).
+                      () => setSelectedPlayer(null),
                     ).then(() => setSelectedPlayer(null)),
                 }
               : undefined

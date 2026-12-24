@@ -329,7 +329,12 @@ describe('isMinor in the bundle is derived from dob', () => {
       [
         'glenwood',
         [
-          player({ naturalKey: 'nk-aged-out', clubId: 'glenwood', isMinor: true, dob: yearsAgo(19) }),
+          player({
+            naturalKey: 'nk-aged-out',
+            clubId: 'glenwood',
+            isMinor: true,
+            dob: yearsAgo(19),
+          }),
           player({ naturalKey: 'nk-junior', clubId: 'glenwood', isMinor: true, dob: yearsAgo(15) }),
           player({ naturalKey: 'nk-no-dob', clubId: 'glenwood', isMinor: true, dob: undefined }),
         ],

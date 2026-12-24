@@ -16,6 +16,8 @@ import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { Sentry } from './instrument.js';
 import { PLATFORM_TENANT } from './types.js';
 import { resolvePublicLabel } from './public-address.js';
+import { enforceUserRateLimit } from './user-rate-limit.js';
+import { devTenantHeaderAllowed } from './runtime-guard.js';
 import type { Membership, Role, TenantConfig } from './types.js';
 
 export interface AuthContext {
@@ -37,6 +39,8 @@ export type HonoEnv = {
     requestAuth?: RequestAuth;
     /** Per-request tenant-config memo — see getTenantConfigCached in index.ts. */
     tenantCfg?: { tenant: string; cfg: TenantConfig | null };
+    /** Set once the per-user limiter has counted this request (user-rate-limit.ts). */
+    rateCounted?: boolean;
   };
 };
 
@@ -147,8 +151,9 @@ async function tenantFromOrigin(origin: string | undefined): Promise<TenantResol
 export async function resolveTenant(c: Context): Promise<TenantResolution> {
   // The x-tenant header is a DEV convenience only (no custom domains locally).
   // In prod the host is the authorization boundary, so the header is ignored —
-  // otherwise any caller could target any tenant they hold a membership in.
-  if (process.env.STAGE !== 'prod') {
+  // otherwise any caller could target any tenant they hold a membership in. A Lambda with no
+  // STAGE counts as prod here (and the API refuses to start that way, runtime-guard.ts).
+  if (devTenantHeaderAllowed()) {
     const explicit = c.req.header('x-tenant');
     if (explicit) return resolveLabel(explicit.toLowerCase());
   }
@@ -170,8 +175,10 @@ export async function resolveTenant(c: Context): Promise<TenantResolution> {
 export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
   // LOCAL-DEV ONLY: when LOCAL_AUTH=1 (offline stack, never set in AWS), trust an
   // `x-dev-auth` header carrying base64(JSON {sub,email,memberships}) instead of a
-  // real Cognito JWT — Cognito passwordless OTP can't run offline. Strictly gated.
-  if (process.env.LOCAL_AUTH === '1') {
+  // real Cognito JWT — Cognito passwordless OTP can't run offline. Strictly gated: the API
+  // refuses to start with LOCAL_AUTH on prod or on any Lambda (runtime-guard.ts), and the prod
+  // check repeats here per request as a second lock.
+  if (process.env.LOCAL_AUTH === '1' && process.env.STAGE !== 'prod') {
     const raw = c.req.header('x-dev-auth');
     if (!raw) throw new HttpError(401, 'missing x-dev-auth (local dev)');
     try {
@@ -185,6 +192,7 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     } catch {
       throw new HttpError(401, 'invalid x-dev-auth');
     }
+    await enforceUserRateLimit(c, c.get('auth')!.sub, { localAuth: true });
     await next();
     return;
   }
@@ -209,6 +217,8 @@ export const authenticate: MiddlewareHandler<HonoEnv> = async (c, next) => {
     email: (payload.email as string) ?? '',
     memberships,
   });
+  // Per-user limiter (security plan Task 2.2): every signed-in route passes through here.
+  await enforceUserRateLimit(c, payload.sub as string);
   await next();
 };
 
@@ -226,20 +236,44 @@ export const requireTenantMembership: MiddlewareHandler<HonoEnv> = async (c, nex
   const tenant = resolved.tenant;
   const membership = auth.memberships.find((m) => m.tenantId === tenant);
   if (!membership) throw new HttpError(403, 'no membership for this tenant');
+  await refuseWriteWhileErasing(c, tenant);
   c.set('requestAuth', {
     tenant,
     membership,
     sub: auth.sub,
     email: auth.email,
   });
-  // Fingerprint every error from here on with who/where, for per-club triage.
-  // No-op when Sentry isn't initialised (no DSN). wrapHandler gives each Lambda
-  // invocation its own isolation scope, so this doesn't leak across requests.
-  Sentry.setUser({ id: auth.sub });
+  // Tag every error from here on with where it happened, for per-club triage. No user id: Sentry
+  // is a cross-border processor and the sub identifies a person (POPIA minimisation; the request
+  // log line carries the sub in-region). No-op when Sentry isn't initialised (no DSN).
+  // wrapHandler gives each Lambda invocation its own isolation scope, so this doesn't leak.
   Sentry.setTag('tenant', tenant);
   Sentry.setTag('role', membership.role);
   await next();
 };
+
+/** What a member or a link holder is told when a write reaches a tenant being erased. */
+export const TENANT_ERASING_MESSAGE =
+  'This union is closing its Smart Club account, so changes can no longer be saved.';
+
+/** Reads go on during an erasure, and so do removals; anything else could create data. */
+const ERASURE_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
+
+/**
+ * Refuse a write to a tenant that is being erased (repo.markTenantErasing): one strongly
+ * consistent GetItem of the fence row per write. A member's token keeps its memberships for up
+ * to an hour after the erasure removed them, and a registration, doc-request or captains-report
+ * link names its tenant itself, so this runs on every tenant write path, not only on grants.
+ * Requests already past this check when the fence goes up finish inside the erasure's drain
+ * (tenant-erasure.ts ERASURE_FENCE_DRAIN_MS). repo is loaded lazily, so importing auth.ts stays
+ * free of DynamoDB.
+ */
+export async function refuseWriteWhileErasing(c: Context, tenant: string): Promise<void> {
+  if (ERASURE_SAFE_METHODS.has(c.req.method.toUpperCase())) return;
+  const { isTenantErasing } = await import('./repo.js');
+  if (await isTenantErasing(tenant))
+    throw new HttpError(409, TENANT_ERASING_MESSAGE, { code: 'tenant_erasing' });
+}
 
 /** Require the caller to be an admin of the request's tenant. */
 export const requireAdmin: MiddlewareHandler<HonoEnv> = async (c, next) => {
@@ -260,9 +294,8 @@ export const requirePlatformOperator: MiddlewareHandler<HonoEnv> = async (c, nex
     (m) => m.tenantId === PLATFORM_TENANT && m.role === 'operator',
   );
   if (!membership) throw new HttpError(403, 'platform operator only');
-  // Same triage fingerprinting requireTenantMembership applies (no tenant tag —
-  // platform routes are tenant-independent).
-  Sentry.setUser({ id: auth.sub });
+  // Same triage tag requireTenantMembership applies (no tenant tag — platform routes are
+  // tenant-independent; no user id, as there).
   Sentry.setTag('role', membership.role);
   await next();
 };

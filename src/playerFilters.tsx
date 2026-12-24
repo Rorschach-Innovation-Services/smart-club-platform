@@ -1,6 +1,6 @@
 /* ─── Shared player-list filters (admin cross-club register + club roster) ─── */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Btn } from './atoms';
 import { useVertical } from './branding';
 import { BOWLER_TYPES, GENDERS } from './data';
@@ -38,7 +38,42 @@ function matchesRole(p, role) {
   return true;
 }
 
-export function filterPlayers(players, f) {
+/**
+ * The roster list carries no ID numbers (security plan Task 2.2), so an ID search matches on the
+ * player's natural key instead: the same sha256 of `sa-id-<13 digits>` the API stores
+ * (packages/api/src/player-identity.ts). Only a COMPLETE 13-digit RSA ID can match this way, and
+ * the ID never leaves the browser. Null for anything else.
+ */
+export async function saIdSearchKey(q: string): Promise<string | null> {
+  const digits = q.replace(/\s+/g, '');
+  if (!/^\d{13}$/.test(digits) || typeof crypto === 'undefined' || !crypto.subtle) return null;
+  const bytes = new TextEncoder().encode(`sa-id-${digits}`);
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** {@link saIdSearchKey} for the current search text, as React state (null until computed). */
+export function useIdSearchKey(q: string): string | null {
+  const [key, setKey] = useState<{ q: string; key: string | null } | null>(null);
+  useEffect(() => {
+    let live = true;
+    saIdSearchKey(q).then(
+      (k) => live && setKey({ q, key: k }),
+      () => live && setKey({ q, key: null }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [q]);
+  return key && key.q === q ? key.key : null;
+}
+
+/**
+ * `idKey` (from {@link useIdSearchKey}) matches a full RSA ID typed into the search box against
+ * the list row's natural key. A row that still carries `idNumber` (a full record) is also matched
+ * by substring, as before.
+ */
+export function filterPlayers(players, f, idKey: string | null = null) {
   const needle = f.q.trim().toLowerCase();
   const matched: Array<{ item: (typeof players)[number]; tier: FuzzyTier }> = [];
   for (const p of players) {
@@ -58,7 +93,8 @@ export function filterPlayers(players, f) {
     const tier = fuzzyMatchName(needle, `${p.firstName || ''} ${p.lastName || ''}`);
     // ID search stays a plain substring; an ID hit outranks a typo-rescued name.
     const id = (p.idNumber || '').toLowerCase();
-    if (id.includes(needle)) matched.push({ item: p, tier: 'exact' });
+    if ((idKey && p.naturalKey === idKey) || (id && id.includes(needle)))
+      matched.push({ item: p, tier: 'exact' });
     else if (tier) matched.push({ item: p, tier });
   }
   // Prefix (exact-tier) matches before typo matches, otherwise incoming order.
@@ -123,7 +159,7 @@ export function PlayerFilterBar({
       <input
         className="search-box"
         aria-label="Search players"
-        placeholder="Search by player name or ID number…"
+        placeholder="Search by player name, or a full ID number…"
         value={filters.q}
         onChange={set('q')}
       />

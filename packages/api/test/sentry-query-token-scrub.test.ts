@@ -46,3 +46,28 @@ test('path tokens are still redacted', () => {
     '/captains-report-link/[token]',
   );
 });
+
+// Review of #40: no user identity reaches Sentry (a cross-border processor), not even the sub.
+test('minimiseApiEvent drops the user and the dev identity header, and scrubs tokens', async () => {
+  const { minimiseApiEvent } = await import('../src/instrument.js');
+  const out = minimiseApiEvent({
+    user: { id: 'cognito-sub-123', email: 'a@b.test' },
+    request: {
+      url: `https://api.example/club-signup?t=${TOKEN}`,
+      headers: { 'x-dev-auth': 'eyJ…', accept: 'application/json' },
+    },
+  });
+  assert.equal(out.user, undefined);
+  assert.deepEqual(out.request?.headers, { accept: 'application/json' });
+  assert.ok(!JSON.stringify(out).includes(TOKEN));
+});
+
+test('the API never sets a Sentry user', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs');
+  const dir = new URL('../src/', import.meta.url);
+  const offenders = readdirSync(dir, { recursive: true })
+    .map(String)
+    .filter((f) => f.endsWith('.ts'))
+    .filter((f) => /Sentry\.setUser\(/.test(readFileSync(new URL(f, dir), 'utf8')));
+  assert.deepEqual(offenders, []);
+});

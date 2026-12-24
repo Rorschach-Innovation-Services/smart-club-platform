@@ -72,6 +72,8 @@ const pushes: Push[] = [];
 /** How the stub answers a push: per-ref status, or a whole-request HTTP failure. */
 let pushStatus: (ref: string, schedule: Record<string, unknown>) => string = () => 'applied';
 let pushHttpFail: number | null = null;
+/** The body sent with `pushHttpFail` (a §10.3 key refusal carries its code here). */
+let pushHttpBody = '{"error":"down"}';
 
 function startStub(): Promise<void> {
   stub = createServer((req, res) => {
@@ -90,7 +92,7 @@ function startStub(): Promise<void> {
         const body = JSON.parse(raw);
         pushes.push({ verified: check.ok, body });
         if (!check.ok) return void res.writeHead(401).end('{}');
-        if (pushHttpFail) return void res.writeHead(pushHttpFail).end('{"error":"down"}');
+        if (pushHttpFail) return void res.writeHead(pushHttpFail).end(pushHttpBody);
         const results = body.changes.map(
           (c: { ref: string; schedule: Record<string, unknown> }) => {
             const status = pushStatus(c.ref, c.schedule);
@@ -296,6 +298,7 @@ beforeEach(async () => {
   pushes.length = 0;
   pushStatus = () => 'applied';
   pushHttpFail = null;
+  pushHttpBody = '{"error":"down"}';
   conflictEmails.length = 0;
 });
 
@@ -951,6 +954,60 @@ describe('Slice 4 — the outbox', () => {
     const third = await flush();
     assert.equal(third.counts.stale, 1);
     assert.deepEqual(await repo.listPendingSync(T), []);
+  });
+
+  /** Two batches: the upsert chunk, then the ops chunk (a delete), in that order. */
+  const queueTwoBatches = async () => {
+    await patchFixture(S1, 'f1', { time: '10:00' });
+    const at = '2026-10-18T10:00:00.000Z';
+    await repo.putPendingSync(T, {
+      ref: REF(S1, 'f9'),
+      seriesId: S1,
+      fixtureId: 'f9',
+      op: 'delete',
+      sides: { home: 'a', away: 'b' },
+      schedule: {
+        scheduledTime: '2026-10-04T10:00:00+02:00',
+        timeTbc: false,
+        dateTbc: false,
+        venue: null,
+        postponed: false,
+        cancelled: false,
+        changedAt: at,
+      },
+      origin: 'admin',
+      enqueuedAt: at,
+      attempts: 0,
+    });
+  };
+
+  test('a key refusal stops the flush: later batches are not sent and stay queued', async () => {
+    for (const [status, code] of [
+      [403, 'SYNC_KEY_SCOPE_FORBIDDEN'],
+      [403, 'SYNC_KEY_TENANT_FORBIDDEN'],
+      [401, null],
+    ] as const) {
+      await resetTable();
+      await seed();
+      pushes.length = 0;
+      await queueTwoBatches();
+      pushHttpFail = status;
+      pushHttpBody = code ? JSON.stringify({ code }) : '{}';
+      const out = await flush();
+      const want = `medicoach answered HTTP ${status}${code ? ` ${code}` : ''}`;
+      assert.equal(pushes.length, 1, `${want}: one request, the second batch is not sent`);
+      assert.equal(out.counts.unreached, 2);
+      const left = await repo.listPendingSync(T);
+      assert.equal(left.length, 2);
+      assert.ok(left.every((r) => r.lastError === want && r.attempts === 1));
+    }
+  });
+
+  test('a 503 does not stop the flush: the next batch is still tried', async () => {
+    await queueTwoBatches();
+    pushHttpFail = 503;
+    await flush();
+    assert.equal(pushes.length, 2);
   });
 
   test('a flush with the secret unset is a dry run: nothing sent, rows kept', async () => {

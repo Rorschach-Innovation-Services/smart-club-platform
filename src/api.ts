@@ -40,6 +40,8 @@ import type {
   UserProfile,
   Club,
   PlayerRegistration,
+  PlayerListRow,
+  OutboundClearance,
   PlayerClearance,
   VeteransAffiliatePublic,
   VeteransRequestPublic,
@@ -97,8 +99,10 @@ import type {
   ClearanceCertTemplate,
   TenantUser,
   ClubSignupLink,
+  ClubSignupLinkState,
   ClubSignupInfo,
   ClubSignupResult,
+  PendingClubSignup,
   PostponementRequest,
   AuditPage,
   AuditEntryWithDetail,
@@ -402,13 +406,24 @@ export const deleteClub = (id: string) =>
 export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
-  request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
-export const getDocUploadUrl = (id: string, key: string, contentType?: string) =>
+  request<{ playerRegLink: { token: string; createdAt: string; expiresAt?: string } }>(
+    `/clubs/${id}/reg-link`,
+    { method: 'POST' },
+  );
+/** The club's live registration link token, fetched when it is copied or shared (audited). */
+export const copyRegLink = (id: string) =>
+  request<{ playerRegLink: { token: string; createdAt: string; expiresAt?: string } }>(
+    `/clubs/${id}/reg-link/copy`,
+    { method: 'POST' },
+  );
+// `size` (the file's byte length) is signed as the PUT's Content-Length: S3 refuses any
+// other body, and the API refuses a size over the document cap before signing.
+export const getDocUploadUrl = (id: string, key: string, contentType: string, size: number) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${id}/docs/${key}/upload-url`,
     {
       method: 'POST',
-      body: contentType ? { contentType } : undefined,
+      body: { contentType, size },
     },
   );
 export const markDocUploaded = (id: string, key: string, meta: Record<string, unknown>) =>
@@ -456,8 +471,16 @@ export const sendClubFixtures = (
 // in the portal (registerPlayer / the quick-add batch / the spreadsheet upload below). Every
 // chair path runs through the same clearance-aware core as the public link, so a player
 // already registered at another club opens a clearance rather than a silent duplicate.
-export const getPlayers = (clubId: string) =>
-  request<PlayerRegistration[]>(`/clubs/${clubId}/players`);
+// The LIST projection only (no ID number, date of birth, contacts, address or guardian).
+export const getPlayers = (clubId: string) => request<PlayerListRow[]>(`/clubs/${clubId}/players`);
+// One player's full record: tenant admins, or a rep of the player's own club. While a transfer
+// into the club is pending, a rep's copy leaves out `lastClub` (where the player is coming from).
+export const getPlayer = (clubId: string, naturalKey: string) =>
+  request<PlayerRegistration>(`/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}`);
+// Admin register export: one club's FULL player rows. Audited, and capped per admin per day
+// (429 `export-daily-limit`).
+export const exportClubPlayers = (clubId: string) =>
+  request<PlayerRegistration[]>(`/admin/clubs/${encodeURIComponent(clubId)}/players/export`);
 
 /**
  * What a chair registration did. `created` — on the roster, active. `clearance-opened` — on the
@@ -468,17 +491,25 @@ export const getPlayers = (clubId: string) =>
 export type ChairRegisterOutcome = 'created' | 'clearance-opened' | 'review-opened';
 export type RegisterPlayerResponse = PlayerRegistration & {
   outcome: ChairRegisterOutcome;
-  clearance?: { id: string; fromClubId: string; fromClubName: string };
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** `fromClubId` / `fromClubName` reach admins only: a rep learns the club once it accepts. */
+  clearance?: { id: string; fromClubId?: string; fromClubName?: string };
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
 };
 export const registerPlayer = (clubId: string, body: Record<string, unknown>) =>
   request<RegisterPlayerResponse>(`/clubs/${clubId}/players`, { method: 'POST', body });
 // Post-create ID document: presign a PUT, upload via uploadToPresigned, then record the meta.
-export const getPlayerIdDocUploadUrl = (clubId: string, naturalKey: string, contentType: string) =>
+export const getPlayerIdDocUploadUrl = (
+  clubId: string,
+  naturalKey: string,
+  contentType: string,
+  size: number,
+) =>
   request<{ uploadUrl: string; objectKey: string; contentType: string }>(
     `/clubs/${clubId}/players/${encodeURIComponent(naturalKey)}/id-doc/upload-url`,
-    { method: 'POST', body: { contentType } },
+    { method: 'POST', body: { contentType, size } },
   );
 export const markPlayerIdDoc = (
   clubId: string,
@@ -504,9 +535,12 @@ export interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
+  /** Admin callers only: a rep learns the source club once it accepts the clearance. */
   fromClubName?: string;
-  /** Clubs where the same name + date of birth is registered under another ID (a soft warning). */
+  /** Clubs where the same name + date of birth is registered under another ID (a soft warning).
+   *  Admins only; a rep gets `possibleExisting: true` without the club names. */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when the server has one (full text stays in `error`). */
   errorShort?: string;
@@ -541,16 +575,18 @@ export type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → commit opens a clearance; 'clearance-pending' → a transfer is in flight. */
       status: string;
     }
   | {
       /** The same ID is rostered under an older record (a different key): commit would refuse. */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only: a rep is not told which club holds this ID. */
+      clubId?: string;
+      clubName?: string;
       /** Full chair-facing reason (tooltip); `messageShort` fits the review column. */
       message: string;
       messageShort: string;
@@ -681,12 +717,14 @@ export const withdrawVeteransRequest = (vetsClubId: string, rid: string, body: u
 // Returns { incoming, outbound } for a club: incoming = it must action (source),
 // outbound = players moving to it (destination).
 export const getClearances = (clubId: string) =>
-  request<{ incoming: PlayerClearance[]; outbound: PlayerClearance[] }>(
+  request<{ incoming: PlayerClearance[]; outbound: OutboundClearance[] }>(
     `/clubs/${clubId}/clearances`,
   );
-// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }.
+// Destination club initiates: body { fromClubId, idNumber | playerNaturalKey, note? }. The answer
+// is only `{ status: 'requested' }`: nothing about the matched player comes back. A rep may file
+// 20 a day (429 `clearance-daily-limit`).
 export const createClearance = (toClubId: string, body: unknown) =>
-  request<PlayerClearance>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
+  request<{ status: 'requested' }>(`/clubs/${toClubId}/clearances`, { method: 'POST', body });
 export const patchClearance = (fromClubId: string, clearanceId: string, body: unknown) =>
   request<PlayerClearance>(`/clubs/${fromClubId}/clearances/${clearanceId}`, {
     method: 'PATCH',
@@ -1153,12 +1191,24 @@ export const mergePendingOfficial = <T = Umpire | Scorer>(
     officialPath(role, id, '/merge'),
     { method: 'POST', body: { targetId, submittedAt, ...(contact ? { contact } : {}) } },
   );
+/** Whether the role has a link, since when and until when. Never the URL: copy it at click time. */
 export const getOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string | null; createdAt?: string }>(`/admin/official-signup-link/${role}`);
+  request<{ active: boolean; createdAt?: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}`,
+  );
+/** The role's live link, fetched when the admin copies it (audited as a link copy). */
+export const copyOfficialSignupLink = (role: OfficialRole) =>
+  request<{ url: string; createdAt: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}/copy`,
+    { method: 'POST' },
+  );
 export const createOfficialSignupLink = (role: OfficialRole) =>
-  request<{ url: string; createdAt: string }>(`/admin/official-signup-link/${role}`, {
-    method: 'POST',
-  });
+  request<{ url: string; createdAt: string; expiresAt?: string }>(
+    `/admin/official-signup-link/${role}`,
+    {
+      method: 'POST',
+    },
+  );
 export const revokeOfficialSignupLink = (role: OfficialRole) =>
   request<{ ok: true }>(`/admin/official-signup-link/${role}`, { method: 'DELETE' });
 export const getOfficialSignup = (token: string) =>
@@ -1177,12 +1227,17 @@ export interface OfficialSignupBody {
   emergencyPhone?: string;
   address?: string;
 }
-export const submitOfficialSignup = (token: string, body: OfficialSignupBody) =>
+// The token travels in the body, not the URL (security plan Task 1.2); `turnstileToken` is the
+// bot-check answer (absent when the deployment has no Turnstile site key).
+export const submitOfficialSignup = (
+  token: string,
+  body: OfficialSignupBody,
+  turnstileToken?: string,
+) =>
   request<{ ok: true }>('/official-signup', {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body,
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
 
 // ── Result confirmation (the office's "checked and validated") ──
@@ -1380,7 +1435,14 @@ export interface MedicoachSyncStatus {
   /** The player sync (ADR 0019) — counts only. */
   players?: MedicoachPlayerSyncStatus;
   /** What needs an admin: held schedule changes, player reviews, players waiting for a team. */
-  attention?: { conflicts: number; playerReviews: number; playersParked: number; total: number };
+  attention?: {
+    conflicts: number;
+    playerReviews: number;
+    playersParked: number;
+    /** Parked for an operator (sync key / ref alias refusal); absent from older APIs. */
+    playersBlocked?: number;
+    total: number;
+  };
 }
 export type MedicoachPlayerSyncStatus =
   | { enabled: false }
@@ -1402,6 +1464,13 @@ export type MedicoachPlayerSyncStatus =
       missingTeamRefs: string[];
       lastError?: string;
       lastErrorText?: string;
+      /**
+       * Parked until an operator acts: medicoach refused this union's sync key for their
+       * change, or refused the player's v2 ref alias. Not resent by themselves.
+       */
+      blocked?: number;
+      blockedError?: string;
+      blockedErrorText?: string;
     };
 /**
  * Read-time detail about one smart-club registration on a review card. Never the full ID:
@@ -1448,6 +1517,22 @@ export interface MedicoachPlayerOptOut {
   note: string | null;
   by: string;
   at: string;
+}
+/**
+ * A person whose ref alias medicoach refused (contract §11.2) — PERSONAL DATA, admin only.
+ * `own-row` can be sent with the v2 ref only (`canSendV2Only`); `conflict` / `ref-not-v1` need
+ * a medicoach operator.
+ */
+export interface MedicoachPlayerAliasRefused {
+  naturalKey: string;
+  name: string | null;
+  club: string | null;
+  op: 'erase' | 'change';
+  reason: 'own-row' | 'conflict' | 'ref-not-v1';
+  canSendV2Only: boolean;
+  parkedAt: string | null;
+  /** A newer change arrived while held; it goes out once released. Absent from older APIs. */
+  newerChangeWaiting?: boolean;
 }
 export type MedicoachPlayerResolution =
   | { action: 'link'; medicoachPlayerId: string }
@@ -1622,6 +1707,14 @@ export const resolveMedicoachPlayerReview = (
     `/integrations/medicoach/player-reviews/${encodeURIComponent(naturalKey)}/resolve`,
     { method: 'POST', body: resolution },
   );
+export const getMedicoachPlayersAliasRefused = () =>
+  request<MedicoachPlayerAliasRefused[]>('/integrations/medicoach/players/alias-refused');
+/** "Send with v2 ref only" for one own-row person (contract §11.2); sent at once if it can be. */
+export const sendMedicoachPlayerV2Only = (naturalKey: string) =>
+  request<MedicoachResolveResult>(
+    `/integrations/medicoach/players/${encodeURIComponent(naturalKey)}/send-v2-only`,
+    { method: 'POST' },
+  );
 /** Un-park / restart player rows so the next sync sends them again. */
 export const retryMedicoachPlayers = (scope: 'parked' | 'stuck' | 'all') =>
   request<{ requeued: number }>('/integrations/medicoach/players/retry', {
@@ -1748,8 +1841,11 @@ export const getDocRequests = () => request<DocRequestSummary[]>('/admin/doc-req
 const docLinkPath = (token: string) => `/doc-request-link/${encodeURIComponent(token)}`;
 export const getLinkedDocRequest = (token: string) =>
   request<LinkedDocRequest>(docLinkPath(token), { auth: false });
+// Token-scoped presigned POST for the requested document (no auth). Submit the file via
+// uploadPresignedPost (S3 refuses one over the size cap or of another type), then complete with
+// the objectKey; the server HEADs the stored object before it accepts it.
 export const getDocRequestUploadUrl = (token: string, contentType: string) =>
-  request<{ uploadUrl: string; objectKey: string; contentType: string }>(
+  request<{ objectKey: string; contentType: string; post: PresignedPost }>(
     `${docLinkPath(token)}/upload-url`,
     { method: 'POST', body: { contentType }, auth: false },
   );
@@ -1943,11 +2039,14 @@ export const changeUserEmail = (sub: string, email: string) =>
 // Feed filters. `actor` is an actor key (a sub, or `link:…`) or an email; `type` a record
 // type; `from` / `to` ISO dates (inclusive). `limit` bounds the rows READ, so a page can come
 // back short or empty while a `cursor` remains — keep following it.
+// `kind`: `change` hides views of personal information (read entries), `read` shows only them;
+// omitted, both.
 export interface AuditFeedQuery {
   from?: string;
   to?: string;
   actor?: string;
   type?: string;
+  kind?: 'read' | 'change';
   cursor?: string;
   limit?: number;
 }
@@ -1955,7 +2054,7 @@ const auditPath = (type: string, id: string) =>
   `${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
 const auditEntryPath = (at: string, id: string) =>
   `${encodeURIComponent(at)}/${encodeURIComponent(id)}`;
-type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit'>;
+type AuditPageQuery = Pick<AuditFeedQuery, 'cursor' | 'limit' | 'kind'>;
 
 /** The union's activity feed (union admins; union-visible entries only). */
 export const getAuditFeed = (query: AuditFeedQuery = {}) =>
@@ -1970,11 +2069,30 @@ export const getAuditEntry = (at: string, id: string) =>
 // ── Club self-registration link (admin) ──
 // One tenant-wide link clubs use to register themselves (/signup?t=<token>).
 // Generating replaces any prior token — the old link stops working immediately.
+// The GET says only whether a link is active (and since when); the token comes from the copy
+// route, called when the admin copies or shares the link (each call is audited as a copy).
 export const getClubSignupLink = () =>
-  request<{ clubSignupLink: ClubSignupLink | null }>('/admin/club-signup-link');
+  request<{ clubSignupLink: ClubSignupLinkState | null }>('/admin/club-signup-link');
+export const copyClubSignupLink = () =>
+  request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link/copy', { method: 'POST' });
 export const generateClubSignupLink = () =>
   request<{ clubSignupLink: ClubSignupLink }>('/admin/club-signup-link', { method: 'POST' });
 export const revokeClubSignupLink = () => request('/admin/club-signup-link', { method: 'DELETE' });
+
+// ── Pending club signups (admin) ──
+// A self-signup files a pending row; the club and the rep's access exist only once approved.
+// Approve answers 409 `email_unconfirmed` until the rep has signed in once with the emailed code.
+export const listClubSignups = () => request<PendingClubSignup[]>('/admin/club-signups');
+export const approveClubSignup = (clubId: string) =>
+  request<{ clubId: string; status: 'approved'; replayed?: boolean }>(
+    `/admin/club-signups/${encodeURIComponent(clubId)}/approve`,
+    { method: 'POST' },
+  );
+export const rejectClubSignup = (clubId: string) =>
+  request<{ clubId: string; status: 'rejected'; replayed?: boolean }>(
+    `/admin/club-signups/${encodeURIComponent(clubId)}/reject`,
+    { method: 'POST' },
+  );
 
 // ── Veterans squad-selection requests (admin, ADR 0013) ──
 // Every veterans request in the tenant, listed once via the canonical gsi1 (public shape —
@@ -2017,40 +2135,56 @@ export const getRegistration = (clubId: string, token: string) =>
 // `transferWindow: { closed, nextWindow? }` on ApiError.details — nothing is recorded. Body may
 // include `currentClubId` to register into a club other than the one whose link was used — no
 // consent from that club is required.
-export const submitRegistration = (clubId: string, token: string, body: unknown) =>
+export const submitRegistration = (
+  clubId: string,
+  token: string,
+  body: Record<string, unknown>,
+  turnstileToken?: string,
+) =>
   request<{
     ok: boolean;
-    clearance?: { fromClubName: string };
+    /** A clearance was opened. The server never names the club it comes from. */
+    clearanceRequired?: boolean;
   }>(`/register/${clubId}`, {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body,
+    // The token travels in the body, not the URL (security plan Task 4.3).
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
+/** A presigned S3 POST grant: submit `fields` then the file as multipart form data to `url`. */
+export interface PresignedPost {
+  url: string;
+  fields: Record<string, string>;
+}
 // Token-scoped presign for the self-registering player's ID document (no auth). Returns
-// { uploadUrl, objectKey, contentType }; PUT the file via uploadToPresigned, then send the
-// resulting { objectKey, size, contentType } as idDocMeta on submitRegistration.
+// { objectKey, contentType, post }; submit the file via uploadPresignedPost (S3 refuses one over
+// 5 MB or of another type), then send { objectKey, size, contentType } as idDocMeta on
+// submitRegistration. The server HEADs the object before it accepts that meta.
 export const getRegistrationIdDocUploadUrl = (clubId: string, token: string, contentType: string) =>
-  request<{ uploadUrl: string; objectKey: string; contentType: string }>(
+  request<{ objectKey: string; contentType: string; post: PresignedPost }>(
     `/register/${clubId}/id-doc/upload-url`,
     {
       method: 'POST',
       auth: false,
-      query: { t: token },
-      body: { contentType },
+      body: { contentType, token },
     },
   );
 
 // ── Public club signup (the tenant-wide self-registration link) ──
 export const getClubSignup = (token: string) =>
   request<ClubSignupInfo>('/club-signup', { auth: false, query: { t: token } });
-// 201 echoes { clubId, clubName, email }; a 200 replay carries only { clubId, replayed }.
-export const submitClubSignup = (token: string, body: unknown) =>
+// 202 { clubId, clubName, email, status: 'pending' }: the signup waits for the office to approve
+// it. A 200 replay carries { clubId, replayed, status }. The token travels in the body, not the
+// URL; `turnstileToken` is the bot-check answer (absent with no Turnstile site key).
+export const submitClubSignup = (
+  token: string,
+  body: Record<string, unknown>,
+  turnstileToken?: string,
+) =>
   request<ClubSignupResult>('/club-signup', {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body,
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
 
 // ── Platform operator portal (/platform/*) ──
@@ -2557,6 +2691,19 @@ export async function uploadLogoToS3(post: LogoUploadPost, file: Blob) {
     }
     throw new ApiError(res.status, `logo upload failed (${res.statusText || res.status})`);
   }
+}
+
+/**
+ * Submit a file to a presigned S3 POST grant (not the API; no auth headers). Policy fields ride
+ * first and the file part LAST: S3 ignores form fields after the file. A file over the grant's
+ * `content-length-range`, or of another Content-Type, is refused by S3 with a 4xx.
+ */
+export async function uploadPresignedPost(post: PresignedPost, file: Blob) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(post.fields)) form.append(k, v);
+  form.append('file', file);
+  const res = await fetch(post.url, { method: 'POST', body: form });
+  if (!res.ok) throw new ApiError(res.status, 'upload failed');
 }
 
 /**

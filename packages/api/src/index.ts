@@ -12,6 +12,7 @@
  */
 import './instrument.js'; // MUST be first — inits Sentry before any client is built
 import { Sentry } from './instrument.js';
+import { assertApiRuntimeSafe } from './runtime-guard.js';
 import { Hono } from 'hono';
 import type { Context, MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
@@ -20,7 +21,7 @@ import dayjs from 'dayjs';
 import dayjsUtc from 'dayjs/plugin/utc.js';
 import dayjsCustomParseFormat from 'dayjs/plugin/customParseFormat.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   S3Client,
@@ -39,7 +40,8 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post';
 import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import {
-  ensurePasswordlessUser,
+  ensurePasswordlessUserDetailed,
+  cognitoEmailVerified,
   adminUpdateCognitoUserEmail,
   adminGlobalSignOut,
   adminDeleteCognitoUser,
@@ -49,6 +51,7 @@ import { reconcileTenantAdmins } from './reconcile.js';
 import {
   authenticate,
   requireTenantMembership,
+  refuseWriteWhileErasing,
   requireAdmin,
   requirePlatformOperator,
   assertClubAccess,
@@ -189,7 +192,9 @@ import { buildConnectionView, buildOverviewRow } from './medicoach-sync/connecti
 import {
   INTERACTIVE_PUSH_TIMEOUT_MS,
   flushPlayerOutbox,
+  isPlayerRowBlocked,
   playerSyncCoverageProbe,
+  reportV2OnlyByAdmin,
 } from './medicoach-sync/players.js';
 import { enrichPlayerReview, rowLoader } from './medicoach-sync/player-review-detail.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
@@ -226,6 +231,13 @@ import {
 } from './env.js';
 import { VersionConflictError, LastAdminError } from './repo.js';
 import { clubIdFromName } from './club-id.js';
+import { postedSignupToken, signupLinkExpired, signupLinkExpiry } from './signup-links.js';
+import { regLinkExpired, regLinkExpiry, regLinkNeedsMint } from './reg-links.js';
+import { unexpiringRefusedAfterMs } from './link-legacy.js';
+import { sourceIpOf, verifyTurnstile } from './turnstile.js';
+import { notePlayersRead } from './read-breadth.js';
+import { takeDailyAllowance } from './user-rate-limit.js';
+import { playerResponse, toOutboundClearance, toPlayerListRow } from './player-projection.js';
 import {
   playerNaturalKey,
   resolvePlayerDob,
@@ -341,7 +353,11 @@ import {
   DOC_FORMAT_MIME,
 } from './catalogue.js';
 import ExcelJS from 'exceljs';
-import { parseRosterSheet, findCrossClubDuplicates } from './roster-parse.js';
+import {
+  parseRosterSheet,
+  findCrossClubDuplicates,
+  rosterParseRowCapError,
+} from './roster-parse.js';
 import {
   registerPlayerForClub,
   resolveDeclaredPreviousClubId,
@@ -358,13 +374,30 @@ import {
   type NameDobIndex,
   type ClearanceOpenedNotifier,
   type RegisterPlayerOutcome,
-  PUBLIC_REG_UPLOAD_RE,
+  isPublicRegUploadKey,
+  isPublicRegFinalKey,
+  publicRegFinalKey,
+  PUBLIC_UPLOAD_STAGING_PREFIX,
 } from './register-player.js';
 import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js';
+import {
+  canarySendDecision,
+  canarySendRefused,
+  detectCanaryLookup,
+  excludeCanaryPlayers,
+  rosterForCaller,
+} from './canary.js';
+import { METRICS, emitMetric } from './metrics.js';
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
+import {
+  SCOUT_PRESIGN_SECONDS,
+  TUTORIAL_PART_URL_SECONDS,
+  UPLOAD_URL_MAX_SECONDS,
+} from './upload-limits.js';
 import { isLegacyXlsBuffer, parseCommitteeWorkbookAllSheets } from './committee-parse.js';
+import { checkWorkbookZip } from './workbook-zip-guard.js';
 import {
   sendClubFixtures,
   sendStaffInvite,
@@ -393,6 +426,7 @@ import {
   DOC_REQUEST_UPLOADS_PER_HOUR,
   aggregateDocRequestStatus,
   completeDocRequestUpload,
+  DOC_REQUEST_STAGING_PREFIX,
   docRequestLinkPayload,
   docRequestSkipReason,
   fmtDocRequestExpiry,
@@ -416,6 +450,7 @@ import type {
   AuditMention,
   CaptainsReport,
   Club,
+  PendingClubSignup,
   FixtureOfficials,
   ClubCommEvent,
   ClubSpec,
@@ -533,9 +568,11 @@ import {
   SYNC_SIGNATURE_HEADER,
   SYNC_TIMESTAMP_HEADER,
   isoInstant,
+  refAliasRefusedReason,
   UnsafePathSegmentError,
   verifySignature as verifySyncSignature,
 } from './medicoach-sync-contract.js';
+import { personSyncRefV2Key, SYNC_REF_V2_KEY_PATTERN, syncRefPepper } from './sync-ref-v2.js';
 import { SCORECARD_ANSWER_PROBLEM, submissionProblems } from '../../engine/src/captainsReport.js';
 import { hasFeature, hasModule } from './features.js';
 import {
@@ -640,6 +677,32 @@ const USER_POOL_ID = process.env.USER_POOL_ID!;
 const MAX_DOC_BYTES = 10 * 1024 * 1024; // 10 MB
 
 /**
+ * Ceiling for EVERY signed-in presigned PUT (owner decision, Dec 2026): 15 MB. A presigned PUT
+ * has no policy, so the size is bounded by signing the declared byte length as the request's
+ * Content-Length (S3 refuses a body of any other size, the scouting presign's pattern): the
+ * client sends `size`, {@link signedPutSize} checks it against the route's own cap (never above
+ * this ceiling) and the presign pins it. The record routes (PATCH) keep their own size checks.
+ */
+export const SIGNED_IN_UPLOAD_MAX_BYTES = 15 * 1024 * 1024;
+
+/** The declared upload size for a signed-in presigned PUT, or a typed 400. */
+function signedPutSize(raw: unknown, routeMaxBytes: number): number {
+  const max = Math.min(routeMaxBytes, SIGNED_IN_UPLOAD_MAX_BYTES);
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw <= 0)
+    throw new HttpError(
+      400,
+      'the file size is missing — reload the page and attach the file again',
+      { code: 'UPLOAD_SIZE_REQUIRED' },
+    );
+  if (raw > max)
+    throw new HttpError(400, `the file must be ${max / (1024 * 1024)} MB or smaller`, {
+      code: 'UPLOAD_TOO_LARGE',
+      maxBytes: max,
+    });
+  return raw;
+}
+
+/**
  * Dev-only local upload sink (self-serve onboarding): true only for `dev:local`
  * (STAGE=local + LOCAL_UPLOADS_DIR set by src/local/server.ts, or an int test that
  * sets both directly). Every behavior change gated on this stays byte-identical to
@@ -656,9 +719,20 @@ const isLocalUploadsMode = (): boolean =>
  * (e.g. leading/trailing/double dots) throws InvalidParameterException — which must read
  * as "fix the address", not surface as an opaque 500 (see Sentry DOLPHINS-API-1 / -WEB-1).
  */
-async function provisionInviteUser(email: string): Promise<string> {
+async function provisionInviteUser(
+  email: string,
+  opts: { emailVerified?: boolean } = {},
+): Promise<string> {
+  return (await provisionInviteLogin(email, opts)).sub;
+}
+
+/** {@link provisionInviteUser}, also saying whether the login was created by this call. */
+async function provisionInviteLogin(
+  email: string,
+  opts: { emailVerified?: boolean } = {},
+): Promise<{ sub: string; created: boolean }> {
   try {
-    return await ensurePasswordlessUser(cognito, USER_POOL_ID, email);
+    return await ensurePasswordlessUserDetailed(cognito, USER_POOL_ID, email, opts);
   } catch (err: unknown) {
     if ((err as { name?: string }).name === 'InvalidParameterException')
       throw new HttpError(400, 'enter a valid email address');
@@ -762,6 +836,10 @@ function assertDocMetaObjectKeys(
 const safeguardingMeta = normalizeDocMeta;
 const safeguardingValue = docMetaValue;
 
+// Fail the Lambda's init, not a request, when a dev-only trust path is switched on where it must
+// never be (LOCAL_AUTH on prod or a Lambda; no STAGE on a Lambda). See runtime-guard.ts.
+assertApiRuntimeSafe();
+
 const app = new Hono<HonoEnv>();
 
 // CORS trust (localhost, *.cloudfront.net, enumerated vanity hosts, and the wildcard
@@ -771,9 +849,17 @@ app.use(
   '*',
   cors({
     origin: (origin) => (origin && originAllowed(origin) ? origin : undefined),
-    // x-dev-auth is the local-dev identity header; harmless in cloud (the API only
-    // trusts it when LOCAL_AUTH=1 — see auth.ts), required for the offline stack.
-    allowHeaders: ['content-type', 'authorization', 'x-tenant', 'x-dev-auth'],
+    // x-dev-auth is the local-dev identity header, needed only by the offline stack (the API
+    // trusts it only when LOCAL_AUTH=1 — see auth.ts), so prod does not advertise it. x-tenant
+    // stays: the SPA sends it on every stage and prod simply ignores it. This middleware is the
+    // ONLY CORS answer: gateway CORS is off (owner decision, Dec 2026; API_GATEWAY_CORS in
+    // infra/security-headers.ts), so preflights for every route land here, before auth
+    // (test/cors-preflight.int.test.ts).
+    allowHeaders:
+      process.env.STAGE === 'prod'
+        ? ['content-type', 'authorization', 'x-tenant']
+        : ['content-type', 'authorization', 'x-tenant', 'x-dev-auth'],
+    maxAge: 3600,
   }),
 );
 
@@ -978,9 +1064,36 @@ function auditVeteransRequest(
  */
 const tenantToday = () => dayjs().utcOffset(TENANT_UTC_OFFSET_MINUTES).format('YYYY-MM-DD');
 
-/** Surface the club's denormalized player count as `players` (no N+1 COUNT). */
-function withPlayerCount(club: Club): Club {
-  return { ...club, players: (club as { playerCount?: number }).playerCount ?? 0 };
+/** The player registration link as a club read shows it: whether one is live, never the token. */
+type PlayerRegLinkState = { createdAt: string; expiresAt?: string };
+
+/** A club record as the API hands it out: the reg-link token replaced by its presence. */
+type ClientClub = Omit<Club, 'playerRegLink' | 'commLog'> & {
+  playerRegLink?: PlayerRegLinkState;
+  commLog?: Array<Omit<ClubCommEvent, 'idempotencyKey'>>;
+};
+
+/**
+ * Every club record the API returns goes through here. It surfaces the denormalized player
+ * count as `players` (no N+1 COUNT) and strips the player registration link's token: a club
+ * read says only whether a link is live and since when. The token itself leaves the server
+ * only from the mint and the audited copy route (POST /clubs/:id/reg-link[/copy]).
+ */
+function clientClub(club: Club): ClientClub {
+  const { playerRegLink: link, commLog, ...base } = club;
+  // A send's idempotency key is server bookkeeping, and stored reg-link events (written before
+  // the key was hashed) embed the live token in it: no comm-log event carries it out.
+  const rest = commLog
+    ? { ...base, commLog: commLog.map(({ idempotencyKey: _key, ...e }) => e) }
+    : base;
+  const players = (club as { playerCount?: number }).playerCount ?? 0;
+  if (!link) return { ...rest, players };
+  const expiresAt = (link as { expiresAt?: string }).expiresAt;
+  return {
+    ...rest,
+    players,
+    playerRegLink: { createdAt: link.createdAt, ...(expiresAt ? { expiresAt } : {}) },
+  };
 }
 
 /**
@@ -1050,6 +1163,28 @@ app.put('/local-uploads/local/*', async (c) => {
   await mkdir(path.dirname(filePath), { recursive: true });
   await writeFile(filePath, body);
   return c.json({ ok: true });
+});
+
+/**
+ * No-auth local twin of an S3 presigned POST — dev:local only (see isLocalUploadsMode). Takes
+ * the multipart form the SPA sends to a POST grant and stores its `file` part. Same size cap as
+ * the PUT twin; the real size/type bound is the submit's HEAD check.
+ */
+app.post('/local-uploads/local/*', async (c) => {
+  if (!isLocalUploadsMode()) throw new HttpError(404, 'not found');
+  const filePath = localUploadFilePath(c.req.path);
+  const form = await c.req.parseBody();
+  const file = form['file'];
+  if (!(file instanceof Blob)) throw new HttpError(400, 'missing file part');
+  if (file.size > LOCAL_UPLOAD_PUT_MAX_BYTES) {
+    throw new HttpError(
+      400,
+      `upload exceeds the ${LOCAL_UPLOAD_PUT_MAX_BYTES / (1024 * 1024)}MB local sink limit`,
+    );
+  }
+  await mkdir(path.dirname(filePath), { recursive: true });
+  await writeFile(filePath, Buffer.from(await file.arrayBuffer()));
+  return c.body(null, 204);
 });
 
 /** No-auth local twin of an S3 presigned GET — dev:local only (see isLocalUploadsMode). */
@@ -1151,6 +1286,8 @@ app.get('/verify/:serial', async (c) => {
   const serial = normaliseSerial(c.req.param('serial'));
   const record = serial ? await repo.getCertificateBySerial(serial) : null;
   if (!record) throw new HttpError(404, 'not found');
+  // The read entry lands in the certificate's tenant (an anonymous public check).
+  auditSet({ tenant: record.tenant });
   if (record.status === 'revoked') {
     return c.json({
       serial: record.serial,
@@ -1257,17 +1394,60 @@ async function resolveVeteransClub(
   return { id: vc.id, name: vc.name };
 }
 
-/** Validate a registration link → returns the club name. Token self-describes tenant. */
-app.get('/register/:clubId', async (c) => {
-  const token = c.req.query('t');
+/**
+ * Resolve a player registration token for `clubId`, or refuse: 400 without a token, 404 for an
+ * unknown token, one minted for another club (a club-signup token has no clubId, so it never
+ * matches) or one that is not the club's current `playerRegLink` pointer, 410 `link_expired` once an expiring link is past its `expiresAt`. A legacy link
+ * (no `expiresAt`) keeps working and is counted (reg-links.ts).
+ */
+async function resolveRegLink(
+  token: string | undefined,
+  clubId: string,
+): Promise<{ tenant: string; clubId?: string; expiresAt?: number }> {
   if (!token) throw new HttpError(400, 'missing token');
-  const clubId = c.req.param('clubId');
   const resolved = await repo.getToken(token);
-  // A club-signup token has no clubId, so it fails this match — reg links only.
   if (!resolved || resolved.clubId !== clubId) {
     throw new HttpError(404, 'invalid registration link');
   }
+  // The token must ALSO be the club's current link (resolveSignupTenant makes the same check).
+  // A token row alone is not enough: two renewals racing, a pointer write that failed after the
+  // token put, or an old token whose delete failed would otherwise stay live and unrevocable,
+  // since "regenerate" deletes only the token the pointer names.
+  const club = await repo.getClub(resolved.tenant, clubId);
+  if (!club || club.playerRegLink?.token !== token) {
+    throw new HttpError(404, 'invalid registration link');
+  }
+  const refused = regLinkExpired(
+    resolved,
+    Date.now(),
+    await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+  );
+  if (refused === 'retired') {
+    // A legacy link (no expiresAt) past the stored cutoff (link-legacy.ts): the owner retired
+    // every pre-expiry link. Same status and code as an expired link, so the page shows its
+    // "ask for a new one" state; the message says why.
+    throw new HttpError(
+      410,
+      'this registration link has been retired: ask your club for its new registration link',
+      { code: 'link_expired', reason: 'retired' },
+    );
+  }
+  if (refused) {
+    throw new HttpError(410, 'this registration link has expired: ask your club for a new one', {
+      code: 'link_expired',
+    });
+  }
   auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  return resolved;
+}
+
+/**
+ * Validate a registration link → returns the club name. Token self-describes tenant. The page
+ * reads `?t=` on first load only; the POSTs carry the token in the body (reg-links.ts).
+ */
+app.get('/register/:clubId', async (c) => {
+  const clubId = c.req.param('clubId');
+  const resolved = await resolveRegLink(c.req.query('t'), clubId);
   const club = await repo.getClub(resolved.tenant, clubId);
   if (!club) throw new HttpError(404, 'club not found');
   // The tenant league catalogue rides along so the public Team dropdown can populate and
@@ -1319,14 +1499,12 @@ function resolvePosition(cfg: TenantConfig | null, position: unknown): string | 
 }
 
 app.post('/register/:clubId', async (c) => {
-  const token = c.req.query('t');
-  if (!token) throw new HttpError(400, 'missing token');
   const clubId = c.req.param('clubId');
-  const resolved = await repo.getToken(token);
-  if (!resolved || resolved.clubId !== clubId) {
-    throw new HttpError(404, 'invalid registration link');
-  }
-  auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  // The token rides in the body (`token`) from the current page, `?t=` from an older one.
+  const posted: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(posted, c.req.query('t'));
+  const resolved = await resolveRegLink(token, clubId);
+  await refuseWriteWhileErasing(c, resolved.tenant);
   // Same per-token cap as the presign route (shared counter). The submit is unauthenticated
   // and the previous-club path below is a write primitive aimed at a club the caller names:
   // it reveals whether an ID number is registered there, flips that player to
@@ -1338,7 +1516,16 @@ app.post('/register/:clubId', async (c) => {
   // DESTINATION club, and bumpClubSourceCounter on a named on-system PREVIOUS club (below) —
   // the last because naming a club now queues a clearance in its portal regardless of whether
   // it has ever rostered the player.
-  const allowed = await repo.bumpSignupTokenCounter(token, now(), REGISTRATIONS_PER_HOUR);
+  //
+  // The Turnstile bot check runs first (turnstile.ts), so a bot without a solved challenge
+  // cannot even burn the link's hourly budget. Hono caches the parsed body, so the later
+  // c.req.json() reads the same object.
+  await verifyTurnstile(
+    (posted as { turnstileToken?: unknown } | null)?.turnstileToken,
+    'player-registration',
+    sourceIpOf(c.env),
+  );
+  const allowed = await repo.bumpSignupTokenCounter(token!, now(), REGISTRATIONS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registrations — please try again later');
   // cfg feeds the team/league validation below; the club read is the 404 check.
   const cfg = await repo.getTenantConfig(resolved.tenant);
@@ -1398,12 +1585,25 @@ app.post('/register/:clubId', async (c) => {
   if (idDocMeta.contentType && !ID_DOC_TYPES.has(idDocMeta.contentType)) {
     throw new HttpError(400, 'ID document must be an image or PDF');
   }
-  // assertOwnObjectKey stays against the LINK club (`clubId`): that's where the presign
-  // minted the objectKey, and the token authorizes writes under its prefix. The stored
+  // Only a key THIS link's presign minted: `staging/<tenant>/<clubId>/reg-<uuid>-id.<ext>`
+  // (register-player.ts). Public uploads land under the top-level `staging/` prefix and are
+  // copied to their final key below, so the browser never writes a key a row references, and
+  // any other object (under the club prefix or elsewhere) is refused before the HEAD.
+  if (!isPublicRegUploadKey(resolved.tenant, clubId, idDocMeta.objectKey)) {
+    throw new HttpError(400, 'ID document upload not found — please attach it again');
+  }
+  const stagedKey = idDocMeta.objectKey;
+  // The final key stays against the LINK club (`clubId`): that's where the presign minted the
+  // objectKey, and the token authorizes writes under its prefix. The stored
   // idDocMeta.objectKey therefore lives under the link club's S3 prefix even when the
   // player lands on a DIFFERENT club below — safe because every delete/purge path keys
   // off the stored objectKey, never the club prefix, but non-obvious.
-  assertOwnObjectKey(resolved.tenant, clubId, idDocMeta.objectKey);
+  const finalKey = publicRegFinalKey(resolved.tenant, clubId, stagedKey);
+  assertOwnObjectKey(resolved.tenant, clubId, finalKey);
+  // The size and type the form sent are only a claim: HEAD the stored object and keep ITS
+  // size and type (the doc-request link's completeDocRequestUpload does the same). An object
+  // that is missing, empty, over 5 MB or not an image/PDF is refused, and a bad one deleted.
+  const storedDoc = await verifyPublicRegUpload(resolved.tenant, clubId, stagedKey);
   // Closed windows refuse before the club inbound/source caps are charged (the per-token counter
   // above already has been); the ID doc the form already uploaded is
   // referenced by nothing, so it is discarded (see discardPublicRegUpload).
@@ -1411,7 +1611,7 @@ app.post('/register/:clubId', async (c) => {
     assertRegistrationOpen(cfg);
   } catch (err) {
     if (err instanceof RegistrationClosedError) {
-      await discardPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
+      await discardPublicRegUpload(resolved.tenant, clubId, stagedKey);
     }
     throw err;
   }
@@ -1479,9 +1679,9 @@ app.post('/register/:clubId', async (c) => {
       : {}),
     ...(position ? { position } : {}),
     idDocMeta: {
-      objectKey: idDocMeta.objectKey,
-      size: idDocMeta.size,
-      contentType: idDocMeta.contentType,
+      objectKey: finalKey,
+      size: storedDoc.size,
+      contentType: storedDoc.contentType,
       uploadedAt: now(),
     },
   };
@@ -1558,6 +1758,11 @@ app.post('/register/:clubId', async (c) => {
   // player is found there; otherwise a plain active row on the chosen club's roster (plus a
   // best-effort off-system review when a free-text "Other" club survived promotion — by
   // construction NOT an exact on-system match, so it deserves the alert).
+  // Promote the staged upload to its final key now, just before the write that references it:
+  // the copy is pinned to the ETag the HEAD saw, so a re-POST through a replayed grant between
+  // the HEAD and here fails the copy instead of storing bytes nobody checked. Any refusal above
+  // leaves only the staged object, which the `staging/` lifecycle rule expires.
+  await promotePublicRegUpload(stagedKey, finalKey, storedDoc.etag);
   let result: RegisterPlayerOutcome;
   try {
     result = await registerPlayerForClub(resolved.tenant, destClub, fields, {
@@ -1570,11 +1775,10 @@ app.post('/register/:clubId', async (c) => {
       notifyClearanceOpened,
     });
   } catch (err: unknown) {
+    // Nothing references the promoted copy when the write fails: discard it (a window that
+    // closed between the check above and the write, a destination club gone, any other fault).
+    await discardPublicRegUpload(resolved.tenant, clubId, finalKey);
     if (err instanceof repo.DestinationClubGoneError) throw new HttpError(409, err.message);
-    // A window that closed between the check above and the write: same cleanup.
-    if (err instanceof RegistrationClosedError) {
-      await discardPublicRegUpload(resolved.tenant, clubId, idDocMeta.objectKey);
-    }
     throw err;
   }
   // Deliberately ONE message for every conflict shape: an anonymous caller must not be
@@ -1586,6 +1790,8 @@ app.post('/register/:clubId', async (c) => {
     result.outcome === 'clearance-already-open' ||
     result.outcome === 'existing-registration-under-legacy-key'
   ) {
+    // No row took the promoted copy: discard it, or no erasure path could ever find it.
+    await discardPublicRegUpload(resolved.tenant, clubId, finalKey);
     throw new HttpError(409, 'already registered or a transfer is already in progress');
   }
   auditRegistration(destClub.id, result);
@@ -1598,7 +1804,10 @@ app.post('/register/:clubId', async (c) => {
         .bumpClubSourceCounter(resolved.tenant, lastClubId, now(), CLUB_SOURCE_PER_HOUR)
         .catch((err) => console.error('source-club counter bump failed', err));
     }
-    return c.json({ ok: true, clearance: { fromClubName: result.clearance.fromClubName } }, 201);
+    // "Clearance required", and nothing more (security plan Task 2.2): the club the lookup found
+    // this ID number at is never told to an anonymous link. The chair learns it once the source
+    // club accepts.
+    return c.json({ ok: true, clearanceRequired: true }, 201);
   }
   // Plain-active outcome (no clearance was opened): the player row is live on the joining
   // club's roster now, so materialize the veterans affiliation (write-on-activation).
@@ -1629,15 +1838,109 @@ app.post('/register/:clubId', async (c) => {
  * caller-supplied on an anonymous route, so only keys shaped like this link club's own presign
  * output are touched (never a delete-anything primitive). Best effort: never throws.
  */
+/** HEAD of an uploaded object; replaced only by tests (S3 is an external service there). */
+type UploadHead = (
+  objectKey: string,
+) => Promise<{ size: number; contentType: string; etag?: string } | null>;
+let uploadHeadOverride: UploadHead | null = null;
+
+/** Tests only: answer upload HEADs without S3. Pass null to restore the real HEAD. */
+export function setUploadHeadForTests(fn: UploadHead | null): void {
+  uploadHeadOverride = fn;
+}
+
+/** Copy of a staged public upload to its final key; replaced only by tests. */
+type UploadPromote = (stagedKey: string, finalKey: string, etag?: string) => Promise<void>;
+let uploadPromoteOverride: UploadPromote | null = null;
+
+/**
+ * Tests only: record (or fail) the staged-upload copy without S3. Pass null to restore the
+ * real copy. While a HEAD override is installed and no promote override is, the copy is a
+ * no-op: those suites have no S3 and reference objects that were never uploaded.
+ */
+export function setUploadPromoteForTests(fn: UploadPromote | null): void {
+  uploadPromoteOverride = fn;
+}
+
+/**
+ * Copy a staged public registration upload (`staging/…`) to its final key and delete the staged
+ * object. S3: CopyObject pinned to the HEAD's ETag (CopySourceIfMatch), so bytes rewritten
+ * after the check fail the copy (a 412, surfaced as "attach it again"); local: a file copy.
+ * The staged delete is best effort: the `staging/` lifecycle rule (infra/uploads.ts) expires it.
+ */
+async function promotePublicRegUpload(
+  stagedKey: string,
+  finalKey: string,
+  etag: string | undefined,
+): Promise<void> {
+  if (!uploadPromoteOverride && uploadHeadOverride) return;
+  try {
+    if (uploadPromoteOverride) {
+      await uploadPromoteOverride(stagedKey, finalKey, etag);
+      return;
+    }
+    if (stagedKey.startsWith('local/')) {
+      const target = localUploadPathForKey(finalKey);
+      await mkdir(path.dirname(target), { recursive: true });
+      await copyFile(localUploadPathForKey(stagedKey), target);
+    } else {
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: UPLOADS_BUCKET,
+          Key: finalKey,
+          CopySource: `${UPLOADS_BUCKET}/${stagedKey}`,
+          ...(etag ? { CopySourceIfMatch: etag } : {}),
+        }),
+      );
+    }
+  } catch (err) {
+    const name = (err as { name?: string })?.name;
+    const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (
+      name === 'PreconditionFailed' ||
+      status === 412 ||
+      name === 'NoSuchKey' ||
+      code === 'ENOENT'
+    ) {
+      throw new HttpError(400, 'ID document upload changed or vanished — please attach it again');
+    }
+    throw err;
+  }
+  await repo.deleteUploadObjects([stagedKey]);
+}
+
+/**
+ * The public registration's ID document as S3 stored it, or a 400. Missing ⇒ "upload not
+ * found"; empty, over MAX_ID_DOC_BYTES or not an ID_DOC_TYPES type ⇒ the object is deleted and
+ * the submit refused. The presigned POST already bounds size and type at S3; this catches an
+ * object put any other way (an older page's PUT, a replayed grant).
+ */
+async function verifyPublicRegUpload(
+  tenant: string,
+  linkClubId: string,
+  objectKey: string,
+): Promise<{ size: number; contentType: string; etag?: string }> {
+  const head = await (uploadHeadOverride ?? headUploadedObject)(objectKey);
+  if (!head) throw new HttpError(400, 'ID document upload not found — please attach it again');
+  if (head.size <= 0 || head.size > MAX_ID_DOC_BYTES || !ID_DOC_TYPES.has(head.contentType)) {
+    await discardPublicRegUpload(tenant, linkClubId, objectKey);
+    throw new HttpError(400, 'ID document must be a non-empty image/PDF under 5 MB');
+  }
+  return head;
+}
+
 async function discardPublicRegUpload(
   tenant: string,
   linkClubId: string,
   objectKey: string,
 ): Promise<void> {
-  const ownPrefix =
-    objectKey.startsWith(`${tenant}/${linkClubId}/`) ||
-    objectKey.startsWith(`local/${tenant}/${linkClubId}/`);
-  if (!ownPrefix || !PUBLIC_REG_UPLOAD_RE.test(objectKey)) return;
+  // Only a staged key this link's presign minted, or the final key the submit promoted it to.
+  if (
+    !isPublicRegUploadKey(tenant, linkClubId, objectKey) &&
+    !isPublicRegFinalKey(tenant, linkClubId, objectKey)
+  )
+    return;
   try {
     await repo.deleteUploadObjects([objectKey]);
   } catch (err) {
@@ -1667,52 +1970,71 @@ const CLUB_INBOUND_PER_HOUR = 30;
 const CLUB_SOURCE_PER_HOUR = 60;
 
 /**
- * Mint a presigned PUT for a self-registering player's ID document (image or PDF). Token-
- * scoped + unauthenticated like the other /register/:clubId handlers — the `t` token must
- * resolve to this club. The objectKey lands under the tenant/club prefix so the submit
- * handler's own-object-key check accepts it.
+ * Mint a presigned POST for a self-registering player's ID document (image or PDF). Token-
+ * scoped + unauthenticated like the other /register/:clubId handlers — the token (body
+ * `token`, else `?t=` from an older page) must resolve to this club. The objectKey lands under
+ * the tenant/club prefix so the submit handler's own-object-key check accepts it.
+ *
+ * The POST policy pins the object's size (1 byte to 5 MB, `content-length-range`) and its
+ * Content-Type, so S3 itself refuses an oversized or retyped upload; the submit then HEADs the
+ * object anyway (verifyPublicRegUpload). Response: `{ objectKey, contentType, post: { url,
+ * fields } }`. The old presigned PUT (`uploadUrl`, no size bound) is gone: the SPA that
+ * ships with this API posts the form instead (security plan Task 4.3).
  */
 app.post('/register/:clubId/id-doc/upload-url', async (c) => {
-  const token = c.req.query('t');
-  if (!token) throw new HttpError(400, 'missing token');
   const clubId = c.req.param('clubId');
-  const resolved = await repo.getToken(token);
-  if (!resolved || resolved.clubId !== clubId) {
-    throw new HttpError(404, 'invalid registration link');
-  }
-  auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
-  // Rate-limit the presigned-PUT minting per reg token: the link is shared + long-lived, and
+  const posted = (await c.req.json().catch(() => null)) as { contentType?: unknown } | null;
+  const token = postedSignupToken(posted, c.req.query('t'));
+  const resolved = await resolveRegLink(token, clubId);
+  await refuseWriteWhileErasing(c, resolved.tenant);
+  // Rate-limit the presigned-POST minting per reg token: the link is shared + long-lived, and
   // this endpoint is unauthenticated, so cap it to bound S3 write/cost amplification from a
   // leaked link. Generous enough for a club's whole roster to register in an onboarding window.
   // No upload while registration is closed: the submit would be refused and orphan the object.
   // Checked before the counter so retries against a closed window don't burn the hourly quota.
   assertRegistrationOpen(await repo.getTenantConfig(resolved.tenant));
-  const allowed = await repo.bumpSignupTokenCounter(token, now(), REGISTRATIONS_PER_HOUR);
+  const allowed = await repo.bumpSignupTokenCounter(token!, now(), REGISTRATIONS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registration uploads — please try again later');
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const contentType = typeof posted?.contentType === 'string' ? posted.contentType : undefined;
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
-  // Local mode has no S3 bucket: mint a `local/` key (trusted by assertOwnObjectKey on submit)
-  // and point the "presigned" PUT at this server's own /local-uploads sink.
+  // The grant writes only under the top-level `staging/` prefix (register-player.ts
+  // PUBLIC_UPLOAD_STAGING_PREFIX); the submit copies the checked bytes to the final key.
+  const stagedKey = `${PUBLIC_UPLOAD_STAGING_PREFIX}${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
+  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" POST at this
+  // server's own /local-uploads sink.
   if (isLocalUploadsMode()) {
-    const localKey = `local/${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
-    const uploadUrl = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
-    return c.json({ uploadUrl, objectKey: localKey, contentType: ct });
+    const localKey = `local/${stagedKey}`;
+    const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
+    return c.json({
+      objectKey: localKey,
+      contentType: ct,
+      post: { url, fields: { 'Content-Type': ct } },
+    });
   }
-  const objectKey = `${resolved.tenant}/${clubId}/reg-${randomUUID()}-id.${ext}`;
-  const url = await getSignedUrl(
-    s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
-  );
-  return c.json({ uploadUrl: url, objectKey, contentType: ct });
+  const objectKey = stagedKey;
+  const post = await createPresignedPost(s3, {
+    Bucket: UPLOADS_BUCKET,
+    Key: objectKey,
+    Conditions: [
+      ['content-length-range', 1, MAX_ID_DOC_BYTES],
+      ['eq', '$Content-Type', ct],
+    ],
+    Fields: { 'Content-Type': ct },
+    Expires: UPLOAD_URL_MAX_SECONDS,
+  });
+  return c.json({ objectKey, contentType: ct, post: { url: post.url, fields: post.fields } });
 });
 
 // ───────────────────── Club self-registration (public) ─────────────────────
 
 const SIGNUPS_PER_HOUR = 30;
+/**
+ * Club signups one link may file per 24 h. Unproven signups do not count toward the queue cap
+ * (MAX_PENDING_SIGNUPS), so this bounds the junk a leaked link can file. There is no per-IP
+ * limiter in this API to use instead.
+ */
+const SIGNUPS_PER_DAY = 20;
 const SIGNUP_NAME_MAX = 80;
 const SIGNUP_CELL_MAX = 20;
 
@@ -1751,9 +2073,24 @@ async function resolveSignupTenant(token: string | undefined): Promise<TenantCon
   if (!cfg || cfg.clubSignupLink?.token !== token) {
     throw new HttpError(404, 'invalid signup link');
   }
+  if (
+    signupLinkExpired(
+      resolved,
+      'club-signup',
+      Date.now(),
+      await unexpiringRefusedAfterMs('club-signup', repo.getLinkLegacyConfig),
+    )
+  )
+    throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('club-signup') });
   return cfg;
 }
+
+/** A signup link past its expiry (signup-links.ts): 410, so the page can say "ask for a new one". */
+const expiredSignupLink = () =>
+  new HttpError(410, 'this sign-up link has expired: ask the office for a new one', {
+    code: 'link_expired',
+  });
 
 /**
  * Resolve an official self-registration token to its tenant + role, or 404 (same rules as
@@ -1770,6 +2107,15 @@ async function resolveOfficialSignup(
   const cfg = await repo.getTenantConfig(resolved.tenant);
   if (!cfg || cfg.officialSignupLinks?.[resolved.role]?.token !== token)
     throw new HttpError(404, 'invalid signup link');
+  if (
+    signupLinkExpired(
+      resolved,
+      'official-signup',
+      Date.now(),
+      await unexpiringRefusedAfterMs('official-signup', repo.getLinkLegacyConfig),
+    )
+  )
+    throw expiredSignupLink();
   auditSet({ tenant: cfg.tenant, actor: linkActor('official-signup') });
   return { cfg, role: resolved.role };
 }
@@ -1800,13 +2146,23 @@ const createOfficialWithFreshId = (
   );
 
 app.post('/official-signup', async (c) => {
-  const token = c.req.query('t');
+  // The token rides in the body (the SPA moves it out of the address bar); `?t=` is the
+  // fallback for an older page (signup-links.ts).
+  const raw: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(raw, c.req.query('t'));
   const { cfg, role } = await resolveOfficialSignup(token);
   const tenant = cfg.tenant;
-  const body = signupBodyFrom(await c.req.json().catch(() => null), role, normalizeZaCell);
+  await refuseWriteWhileErasing(c, tenant);
+  const body = signupBodyFrom(raw, role, normalizeZaCell);
   // The register's own validation (lengths, email) — create mode, like the admin Add.
   const input =
     role === 'umpire' ? parseUmpireInput(body, 'create') : parseScorerInput(body, 'create');
+  // Bot check after the cheap validation, before the rate counter and any write.
+  await verifyTurnstile(
+    (raw as { turnstileToken?: unknown } | null)?.turnstileToken,
+    'official-signup',
+    sourceIpOf(c.env),
+  );
   const allowed = await repo.bumpSignupTokenCounter(token!, now(), OFFICIAL_SIGNUPS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many registrations — please try again later');
   const at = now();
@@ -1874,27 +2230,34 @@ app.get('/club-signup', async (c) => {
 });
 
 /**
- * Club self-registration: one POST creates the club AND the rep's login account
- * (they then sign in via the normal email OTP). The unguessable, admin-revocable
- * token is the primary abuse gate; the hourly cap on the token item is a cheap
- * backstop for a leaked link. Validation (and the name/slug pre-check) runs
- * BEFORE ensurePasswordlessUser so junk-name spam never mints Cognito accounts.
+ * Club self-registration (security plan Task 1.2). One POST files a PENDING signup: the club
+ * the form describes, and the rep's login (a Cognito account with no membership, so it can read
+ * nothing). The club and the rep's `rep` membership are written only when a tenant admin
+ * approves it (POST /admin/club-signups/:clubId/approve), and Approve waits until the rep has
+ * signed in once with the emailed code, which proves the address is theirs.
+ *
+ * The unguessable, admin-revocable, expiring token is the first gate; the Turnstile check,
+ * the hourly cap on the token item and the cap on undecided signups per tenant back it up.
+ * Validation (and the name/slug pre-check) runs BEFORE provisioning so junk-name spam never
+ * mints Cognito accounts.
  */
 app.post('/club-signup', async (c) => {
-  const token = c.req.query('t');
+  const raw: unknown = await c.req.json().catch(() => null);
+  const token = postedSignupToken(raw, c.req.query('t'));
   const cfg = await resolveSignupTenant(token);
   const tenant = cfg.tenant;
+  await refuseWriteWhileErasing(c, tenant);
 
-  const body = await c.req
-    .json<{
-      clubName?: string;
-      district?: string;
-      repName?: string;
-      repEmail?: string;
-      repCell?: string;
-    }>()
-    .catch(() => null);
-  if (!body) throw new HttpError(400, 'invalid request body');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new HttpError(400, 'invalid request body');
+  const body = raw as {
+    clubName?: string;
+    district?: string;
+    repName?: string;
+    repEmail?: string;
+    repCell?: string;
+    turnstileToken?: unknown;
+  };
   const clubName = (body.clubName ?? '').trim();
   const repName = (body.repName ?? '').trim();
   const repCell = (body.repCell ?? '').trim();
@@ -1921,73 +2284,203 @@ app.post('/club-signup', async (c) => {
   const slug = clubIdFromName(clubName);
   if (!slug) throw new HttpError(400, 'club name must contain letters or numbers');
 
+  // Bot check after the cheap validation, before the rate counter and any write.
+  await verifyTurnstile(body.turnstileToken, 'club-signup', sourceIpOf(c.env));
+
   const allowed = await repo.bumpSignupTokenCounter(token!, now(), SIGNUPS_PER_HOUR);
   if (!allowed) throw new HttpError(429, 'too many signups — please try again later');
-
-  // Name AND slug collision pre-check: "Kingsmead-CC" vs "Kingsmead CC" differ as
-  // names but collide on id, so a name check alone would die on createClub's guard.
-  const existing = await repo.listClubs(tenant);
-  const nameKey = clubName.toLowerCase();
-  const colliding = existing.find(
-    (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
-  );
-  if (colliding) return signupReplayOr409(c, tenant, colliding, email, token!);
-
-  const sub = await provisionInviteUser(email);
-  const club = buildClubFromSpec(
-    {
-      name: clubName,
-      district,
-      chair: repName,
-      chairEmail: email,
-      chairCell: repCellNorm ?? undefined,
-    },
-    resolveRequiredDocs(cfg),
-  );
-  club.onboardedVia = 'self-signup';
-  // Implied POPIA consent: submitting the self-signup form (which carries a notice that
-  // the union stores these details to administer affiliation) records consent at submit.
-  club.signupConsentAt = now();
-  club.changedBy = email;
-  try {
-    await repo.createClub(tenant, club);
-  } catch (err: unknown) {
-    if ((err as { name?: string }).name === 'ConditionalCheckFailedException') {
-      // A concurrent signup won the id between our pre-check and this put — re-run
-      // the replay heuristic against the club that actually landed at that id.
-      const winner = await repo.getClub(tenant, club.id);
-      if (winner) return signupReplayOr409(c, tenant, winner, email, token!);
-      throw err;
-    }
-    throw err;
+  if (!(await repo.bumpSignupTokenDailyCounter(token!, now(), SIGNUPS_PER_DAY))) {
+    emitMetric('ClubSignupDailyCapped');
+    throw new HttpError(
+      429,
+      'too many signups through this link today — please try again tomorrow',
+    );
   }
-  let membership: SignupMembershipWrite;
+
+  const { collision, proven } = await findSignupCollision(tenant, slug, clubName);
+  if (collision) return signupReplayOr409(c, collision, email);
+  // The queue cap counts only email-proven signups: junk filed with addresses nobody proves
+  // cannot fill it, and expires after 72 h (sweepExpiredSignups).
+  if (proven >= MAX_PENDING_SIGNUPS)
+    throw new HttpError(
+      429,
+      'the office has too many club signups waiting already — please try again later',
+    );
+
+  // No `email_verified` stamp: nobody has proved the address yet (cognito-users.ts).
+  const { sub, created } = await provisionInviteLogin(email, { emailVerified: false });
+  const rec: PendingClubSignup = {
+    tenant,
+    clubId: slug,
+    status: 'pending',
+    sub,
+    clubName,
+    district,
+    repName,
+    repEmail: email,
+    ...(repCellNorm ? { repCell: repCellNorm } : {}),
+    // Only a login this signup created may ever be deleted with it (cleanupSignupLogin).
+    createdBySignup: created,
+    // Also the club's implied POPIA consent time: submitting the form, which carries a
+    // notice that the union stores these details, is the consent (see popia-compliance.md).
+    submittedAt: now(),
+  };
   try {
-    membership = await ensureSignupMembership(tenant, sub, email, club.id);
+    await repo.createPendingSignup(rec);
   } catch (err) {
-    auditClub(null, club, 'create'); // the club is written: its entry closes as failed
+    if (err instanceof repo.PendingSignupWriteFailedError) {
+      // Nothing was filed and the pointer is gone: drop the login this request provisioned if
+      // nothing else needs it, then fail as before.
+      await cleanupSignupLogin(rec, 'write-failed').catch(() => {});
+      throw err.cause;
+    }
+    if (!(err instanceof repo.PendingSignupExistsError)) throw err;
+    // A concurrent signup won the id between our pre-check and this put: answer against it,
+    // and drop the login this request provisioned if nothing else needs it.
+    const winner = (await findSignupCollision(tenant, slug, clubName)).collision;
+    await cleanupSignupLogin(rec, 'lost-race');
+    if (winner) return signupReplayOr409(c, winner, email);
     throw err;
   }
   // The link may have been revoked (a tenant erasure revokes it first) after
-  // resolveSignupTenant passed: the erasure may already have listed this tenant, so undo
-  // what this request wrote rather than leave the rep's details behind. Checked before the
-  // audit record so a refused signup writes no audit row either; a re-check that cannot be
-  // read still records the club it wrote (a retry would take the replay path, which writes
-  // no club and no entry).
+  // resolveSignupTenant passed: undo what this request wrote rather than leave the rep's
+  // details behind. Checked before the audit record so a refused signup writes no audit row;
+  // a re-check that cannot be read still records the signup it filed.
   let live: boolean;
   try {
     live = await signupLinkLive(token!, 'club-signup');
   } catch (err) {
-    auditClub(null, club, 'create');
+    auditPendingSignup(rec);
     throw err;
   }
   if (!live) {
-    await undoClubSignup(tenant, club.id, sub, email, membership);
+    await repo.deletePendingSignup(tenant, slug, sub);
+    await cleanupSignupLogin(rec, 'link-revoked');
     throw new HttpError(410, 'this sign-up link is no longer valid');
   }
-  auditClub(null, club, 'create');
-  return c.json({ clubId: club.id, clubName: club.name, email }, 201);
+  auditPendingSignup(rec);
+  // Counted for the ClubSignupBurst alarm (sst.config.ts): a farmed link shows up as a burst.
+  emitMetric('ClubSignupFiled');
+  console.info(`[club-signup] ${tenant}: signup filed, awaiting approval`);
+  return c.json({ clubId: slug, clubName, email, status: 'pending' }, 202);
 });
+
+/** Undecided signups one tenant may hold at once. */
+const MAX_PENDING_SIGNUPS = 50;
+
+/** What a new signup's club id or name collides with. */
+type SignupCollision = { kind: 'club'; club: Club } | { kind: 'signup'; signup: PendingClubSignup };
+
+/**
+ * An undecided signup: pending, or approved with its approval not finished yet (the row still
+ * holds the login). Decided tombstones are not.
+ */
+const isUndecidedSignup = (r: PendingClubSignup) =>
+  r.status === 'pending' || (r.status === 'approved' && !!r.sub);
+
+/**
+ * An expired signup: still pending and never proven, filed {@link repo.SIGNUP_UNPROVEN_MS}
+ * (72 h) or more ago. It no longer counts, collides or shows in the queue, and cannot be
+ * proven any more (repo.markSignupEmailProven).
+ */
+const isExpiredSignup = (r: PendingClubSignup, nowMs: number) =>
+  r.status === 'pending' &&
+  !r.emailProvenAt &&
+  Date.parse(r.submittedAt) + repo.SIGNUP_UNPROVEN_MS <= nowMs;
+
+/** Queue depth for the ClubSignupQueueNearCap alarm (sst.config.ts): email-proven signups. */
+const QUEUE_DEPTH_METRIC = 'ClubSignupQueueDepth';
+
+/**
+ * A tenant's live undecided signups, after lazily removing the expired ones: their rows and
+ * pointers go by a conditional delete, and so does each login one of them created and nothing
+ * else needs (cleanupSignupLogin). Runs on the next signup or queue read, off the tenant Query
+ * those already make; no scan, no schedule. DynamoDB TTL is only the backstop. A failed removal
+ * is logged and counted, and the row is left out of the answer either way.
+ */
+async function liveUndecidedSignups(tenant: string): Promise<PendingClubSignup[]> {
+  const nowIso = now();
+  const nowMs = Date.parse(nowIso);
+  const cutoff = new Date(nowMs - repo.SIGNUP_UNPROVEN_MS).toISOString();
+  const live: PendingClubSignup[] = [];
+  for (const r of (await repo.listPendingSignups(tenant)).filter(isUndecidedSignup)) {
+    if (!isExpiredSignup(r, nowMs)) {
+      live.push(r);
+      continue;
+    }
+    try {
+      if (await repo.deleteExpiredPendingSignup(tenant, r.clubId, r.sub, cutoff)) {
+        emitMetric('ClubSignupExpired');
+        await cleanupSignupLogin(r, 'expired');
+      }
+    } catch (err) {
+      emitMetric('ClubSignupSweepFailed');
+      console.warn(
+        `[club-signup] ${tenant}: could not remove expired signup ${r.clubId}:`,
+        (err as Error).message,
+      );
+    }
+  }
+  return live;
+}
+
+/**
+ * Name AND slug collision check against the tenant's clubs and its live undecided signups:
+ * "Kingsmead-CC" vs "Kingsmead CC" differ as names but collide on id. Also returns how many
+ * of those signups are email-proven (the queue cap), and reports that depth as a metric.
+ */
+async function findSignupCollision(
+  tenant: string,
+  slug: string,
+  clubName: string,
+): Promise<{ collision: SignupCollision | null; proven: number }> {
+  const nameKey = clubName.trim().toLowerCase();
+  const club = (await repo.listClubs(tenant)).find(
+    (cl) => cl.id === slug || cl.name.trim().toLowerCase() === nameKey,
+  );
+  const undecided = await liveUndecidedSignups(tenant);
+  const proven = undecided.filter((r) => !!r.emailProvenAt).length;
+  emitMetric(QUEUE_DEPTH_METRIC, {}, proven);
+  if (club) return { collision: { kind: 'club', club }, proven };
+  const signup = undecided.find(
+    (r) => r.clubId === slug || (r.clubName ?? '').trim().toLowerCase() === nameKey,
+  );
+  return { collision: signup ? { kind: 'signup', signup } : null, proven };
+}
+
+/** Audit trail: the signup names the club it proposes (no club record exists yet). */
+function auditPendingSignup(rec: PendingClubSignup): void {
+  auditTarget({ type: 'club', id: rec.clubId, label: rec.clubName, op: 'signup' });
+}
+
+/**
+ * Delete the login a signup provisioned, when the signup goes (reject, expiry, a lost race or a
+ * revoked link) and ONLY when all of these hold:
+ *   - the signup created it (`createdBySignup === true`; a row without the field never deletes):
+ *     anyone can file a signup with somebody else's address, and that person may already have
+ *     a login;
+ *   - there is no USER# record (so no membership anywhere);
+ *   - no other undecided signup points at it;
+ *   - Cognito does not show `email_verified=true`: nobody has proved the address, so nobody has
+ *     used the login. Any error reading it keeps the login (cognitoEmailVerified fails safe).
+ * Otherwise the login is kept and counted (`SignupLoginKept`, by reason). Best-effort on the
+ * Cognito side (adminDeleteCognitoUser logs a failure). The caller removes this signup's own
+ * pointer first.
+ */
+async function cleanupSignupLogin(
+  rec: Pick<PendingClubSignup, 'sub' | 'repEmail' | 'createdBySignup'>,
+  why: 'rejected' | 'expired' | 'lost-race' | 'link-revoked' | 'write-failed',
+): Promise<void> {
+  const keep = (reason: string) => emitMetric('SignupLoginKept', { Reason: reason, Why: why });
+  if (!rec.repEmail) return;
+  if (rec.createdBySignup !== true) return keep('not-created');
+  if (await repo.getUser(rec.sub)) return keep('user-record');
+  if ((await repo.listSignupPointers(rec.sub)).length) return keep('other-signup');
+  if (await cognitoEmailVerified(cognito, USER_POOL_ID, rec.repEmail))
+    return keep('email-verified');
+  await adminDeleteCognitoUser(cognito, USER_POOL_ID, rec.repEmail);
+  emitMetric('SignupLoginDeleted', { Why: why });
+}
 
 /**
  * Whether a signup token still exists (and is still that kind of link). The routes re-check
@@ -2001,84 +2494,26 @@ async function signupLinkLive(
 }
 
 /**
- * Undo a club signup whose link was revoked mid-request: its club, and the membership it
- * added (see undoSignupMembership).
+ * Replay vs name-taken. A resubmit by the SAME person (the colliding club's chair email, or
+ * the colliding signup's rep email, equals the submitted email) is a replay: 200 with the
+ * club id and nothing written, so a double click or a lost-response retry converges. A
+ * replay never grants anything: a club that already exists keeps its memberships as the
+ * office left them, and a pending signup still waits for approval. Anyone else gets a 409
+ * carrying `code: 'name_taken'`, which the SPA shows as "choose a different name". The email
+ * oracle this implies is mild, token-gated, and accepted.
  */
-async function undoClubSignup(
-  tenant: string,
-  clubId: string,
-  sub: string,
-  email: string,
-  membership: SignupMembershipWrite,
-): Promise<void> {
-  await repo.deleteClubItem(tenant, clubId);
-  await undoSignupMembership(tenant, clubId, sub, email, membership);
-}
-
-/**
- * Undo what ensureSignupMembership wrote for a signup whose link was revoked mid-request.
- * A USER# record this request created (no record existed before) goes with its Cognito
- * account, which this request provisioned or found with no memberships; a user who already
- * had a record keeps it and every other membership, losing only this club; 'unchanged'
- * (an admin, or the club already on their membership) touches nothing.
- */
-async function undoSignupMembership(
-  tenant: string,
-  clubId: string,
-  sub: string,
-  email: string,
-  membership: SignupMembershipWrite,
-): Promise<void> {
-  if (membership === 'unchanged') return;
-  const profile = await repo.getUser(sub);
-  if (!profile) return;
-  const memberships = profile.memberships.flatMap((m) => {
-    if (m.tenantId !== tenant) return [m];
-    const clubIds = m.clubIds.filter((id) => id !== clubId);
-    // A membership this request created holds only this club: drop it whole.
-    return membership === 'created-membership' || membership === 'created-user'
-      ? []
-      : [{ ...m, clubIds }];
-  });
-  if (membership === 'created-user' && memberships.length === 0) {
-    await repo.deleteUser(sub);
-    await adminDeleteCognitoUser(cognito, USER_POOL_ID, email);
-    return;
-  }
-  await repo.putUser({ ...profile, memberships });
-}
-
-/**
- * Replay vs name-taken. A resubmit by the SAME chair (the colliding club's
- * exco.chair.email matches the submitted email) is a replay of their own signup —
- * return 200 with the existing clubId and re-ensure the membership idempotently,
- * so a lost-response retry converges instead of erroring. Anyone else gets a 409
- * carrying `code: 'name_taken'`, which the SPA branches on to show "choose a
- * different name" inline (never the sign-in route). The chair-email oracle this
- * implies is mild, token-gated, and accepted.
- *
- * A replay re-checks the link after its writes like a first signup does: a tenant erasure
- * that revoked the link meanwhile may already have deleted the chair's USER# record and
- * login, which this replay just recreated. It undoes the membership it wrote (not the club,
- * which an earlier request created) and answers 410.
- */
-async function signupReplayOr409(
+function signupReplayOr409(
   c: Context<HonoEnv>,
-  tenant: string,
-  club: Club,
+  collision: SignupCollision,
   email: string,
-  token: string,
-): Promise<Response> {
-  const exco = (club.exco ?? {}) as { chair?: { email?: string } };
-  const chairEmail = (exco.chair?.email ?? '').trim().toLowerCase();
-  if (chairEmail && chairEmail === email) {
-    const sub = await provisionInviteUser(email);
-    const membership = await ensureSignupMembership(tenant, sub, email, club.id);
-    if (!(await signupLinkLive(token, 'club-signup'))) {
-      await undoSignupMembership(tenant, club.id, sub, email, membership);
-      throw new HttpError(410, 'this sign-up link is no longer valid');
-    }
-    return c.json({ clubId: club.id, replayed: true });
+): Response {
+  if (collision.kind === 'club') {
+    const exco = (collision.club.exco ?? {}) as { chair?: { email?: string } };
+    const chairEmail = (exco.chair?.email ?? '').trim().toLowerCase();
+    if (chairEmail && chairEmail === email)
+      return c.json({ clubId: collision.club.id, replayed: true, status: 'active' });
+  } else if ((collision.signup.repEmail ?? '').trim().toLowerCase() === email) {
+    return c.json({ clubId: collision.signup.clubId, replayed: true, status: 'pending' });
   }
   return c.json(
     {
@@ -2102,10 +2537,10 @@ type SignupMembershipWrite = 'unchanged' | 'added-club' | 'created-membership' |
  * membership stamped 'self-signup'. Filter-then-reattach so memberships in OTHER
  * tenants are preserved (same rule as the admin user-management routes).
  *
- * Read-modify-write with no version guard, like those admin routes: two
- * concurrent signups by one email (or a racing Team & Access edit) can drop a
- * clubIds append. Accepted — the loser's rep just resubmits and the replay path
- * re-ensures the membership.
+ * The write is conditional on the memberships it read (repo.putUserIfMembershipsUnchanged)
+ * and retried on a conflict, so two approvals for one rep (two clubs) both keep their club:
+ * nothing replays an approval later to repair a lost append. An unconditional Team & Access
+ * write racing it can still win; that path is the admin's own edit.
  */
 async function ensureSignupMembership(
   tenant: string,
@@ -2113,7 +2548,22 @@ async function ensureSignupMembership(
   email: string,
   clubId: string,
 ): Promise<SignupMembershipWrite> {
-  const existing = await repo.getUser(sub);
+  for (let attempt = 0; ; attempt++) {
+    const wrote = await tryEnsureSignupMembership(tenant, sub, email, clubId);
+    if (wrote) return wrote;
+    if (attempt >= 4) throw new HttpError(503, 'the rep account is busy: approve again');
+  }
+}
+
+/** One attempt of {@link ensureSignupMembership}; null when another write got there first. */
+async function tryEnsureSignupMembership(
+  tenant: string,
+  sub: string,
+  email: string,
+  clubId: string,
+): Promise<SignupMembershipWrite | null> {
+  // Strongly consistent: a retry after a conflict must see the write that beat it.
+  const existing = await repo.getUser(sub, { consistent: true });
   const current = existing?.memberships.find((m) => m.tenantId === tenant);
   if (current?.role === 'admin') return 'unchanged';
   if (current?.clubIds.includes(clubId)) return 'unchanged';
@@ -2135,7 +2585,8 @@ async function ensureSignupMembership(
     memberships: [...others, membership],
     onboardingSeen: existing?.onboardingSeen ?? {},
   };
-  await writeUserGuarded(tenant, next, 0);
+  // adminDelta is always 0 here (a rep membership), so no CONFIG.adminCount write is needed.
+  if (!(await repo.putUserIfMembershipsUnchanged(next, existing))) return null;
   if (!existing) return 'created-user';
   return current ? 'added-club' : 'created-membership';
 }
@@ -2181,6 +2632,14 @@ interface ClearanceOpenedNotifyOpts {
   adminBatch?: PlayerClearance[];
 }
 
+/** What the destination chair's email may name, mirroring toOutboundClearance's redaction. */
+function destinationNoticeFields(clearance: PlayerClearance): {
+  fromClubName?: string;
+  playerName?: string;
+} {
+  if (clearance.origin === 'registration') return { playerName: clearance.playerName };
+  return { fromClubName: clearance.fromClubName };
+}
 /**
  * Best-effort notices for a newly opened clearance. Never throws — a notify fault must not fail
  * the clearance write that already committed. There is deliberately no claim/idempotency
@@ -2221,6 +2680,8 @@ async function notifyClearanceOpened(
   by: string,
   opts: ClearanceOpenedNotifyOpts = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   // Best-effort like the sends: a failed label read means link-less notices, never a failure.
   const linkOrigin = await tenantWebOrigin(tenant).catch((err: unknown) => {
     console.error(`clearance notice: web origin lookup failed for ${tenant}`, err);
@@ -2299,8 +2760,10 @@ async function notifyClearanceOpened(
           }
         : await sendClearanceDestNotice({
             chair: chairContactOf(toClub),
-            fromClubName: clearance.fromClubName,
-            playerName: clearance.playerName,
+            // The destination chair hears only what its redacted outbound view shows (security
+            // plan Task 2.2, player-projection.ts): the source club for a request it made, the
+            // typed name for a registration, never the source roster's name or a looked-up club.
+            ...destinationNoticeFields(clearance),
             toClubName: clearance.toClubName,
             ...(portalLink ? { portalLink } : {}),
           });
@@ -2363,6 +2826,10 @@ async function notifyClearanceAdminSummary(
   opened: PlayerClearance[],
   adminEmails: AdminEmailsProvider,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  const kept: PlayerClearance[] = [];
+  for (const x of opened) if (!(await canarySendRefused(tenant, x.playerNaturalKey))) kept.push(x);
+  opened = kept;
   if (opened.length === 0) return;
   try {
     const admins = await adminEmails();
@@ -2427,6 +2894,8 @@ async function notifyClearanceResolved(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2498,6 +2967,8 @@ async function notifyClearanceReopened(
   by: string,
   linkOrigin: () => Promise<string | null> = () => tenantWebOrigin(tenant),
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, clearance.playerNaturalKey)) return;
   try {
     // A failed label read means link-less notices, not a skipped notice.
     const origin = await linkOrigin().catch((err: unknown) => {
@@ -2777,6 +3248,14 @@ app.use('/integrations/*', authenticate, requireTenantMembership, requireAdmin);
 // Platform operator portal — tenant-INDEPENDENT (no requireTenantMembership /
 // host resolution): the '*'/operator membership itself is the authorization.
 app.use('/platform/*', authenticate, requirePlatformOperator);
+// An operator's writes to a tenant being erased (new clubs, reps, imports, upload URLs) would
+// race the erasure: refused like a member's (auth.ts refuseWriteWhileErasing). Reads and
+// DELETEs go on.
+for (const p of ['/platform/tenants/:slug', '/platform/tenants/:slug/*'])
+  app.use(p, async (c, next) => {
+    await refuseWriteWhileErasing(c, c.req.param('slug') ?? '');
+    await next();
+  });
 
 /**
  * 403 a route family whose module (veterans / cqi / compliance / clearances) is off for the
@@ -2848,7 +3327,9 @@ app.use('*', auditStartedMiddleware);
 app.get('/clubs', requireAdmin, async (c) => {
   const { tenant } = c.get('requestAuth')!;
   const clubs = await repo.listClubs(tenant);
-  const withCounts = clubs.map((club) => withPlayerCount(club));
+  const withCounts = clubs.map((club) => clientClub(club));
+  // Read audit (ADR 0023): the club list carries chair contact details. Counts only.
+  safeAudit(() => auditSet({ counts: { clubs: withCounts.length } }));
   return c.json(withCounts);
 });
 
@@ -2871,7 +3352,7 @@ app.get('/clubs/:id', async (c) => {
   assertClubAccess(ra, id);
   const club = await repo.getClub(ra.tenant, id);
   if (!club) throw new HttpError(404, 'club not found');
-  return c.json(withPlayerCount(club));
+  return c.json(clientClub(club));
 });
 
 /**
@@ -2908,6 +3389,12 @@ app.patch('/clubs/:id', async (c) => {
   // updateClub that forwards a client body must repeat this strip.
   delete (patch as { playerCount?: unknown }).playerCount;
   delete (patch as { players?: unknown }).players;
+  // The registration link and the comm log are server-owned too: the link is written only by
+  // the mint paths (server-built patches) and the log only by list_append. A client PATCHing
+  // its own read (the link's presence object, comm events without their keys) or an old cached
+  // full object must never overwrite them: restoring an old token would defeat a regenerate.
+  delete (patch as { playerRegLink?: unknown }).playerRegLink;
+  delete (patch as { commLog?: unknown }).commLog;
   const current = await repo.getClub(ra.tenant, id);
   if (!current) throw new HttpError(404, 'club not found');
   const auditBefore = safeAudit(() => clubAuditView(current)) ?? {};
@@ -3103,7 +3590,7 @@ app.patch('/clubs/:id', async (c) => {
       changes: clubChanges(null, updated, { beforeView: auditBefore }),
     }),
   );
-  return c.json(withPlayerCount(updated));
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -3142,18 +3629,29 @@ async function mintAndDeliverOnboarding(
 ): Promise<Club> {
   let current = club;
   let justMinted = false;
-  if (!current.playerRegLink) {
+  // No link yet, or an expired one (reg-links.ts): mint a fresh link rather than re-send a dead
+  // one, and delete the expired token once the new pointer is stored.
+  if (
+    regLinkNeedsMint(
+      current.playerRegLink,
+      Date.now(),
+      await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+    )
+  ) {
     const token = randomUUID();
     const createdAt = now();
+    const expiry = regLinkExpiry(Date.parse(createdAt));
+    const expiredToken = current.playerRegLink?.token;
     try {
-      await repo.putToken(token, tenant, current.id, createdAt);
+      await repo.putToken(token, tenant, current.id, createdAt, expiry.epochSeconds);
       current = await applyClubPatch(
         tenant,
         current.id,
-        { playerRegLink: { token, createdAt } },
+        { playerRegLink: { token, createdAt, expiresAt: expiry.iso } },
         by,
       );
       justMinted = true;
+      if (expiredToken) await repo.deleteToken(expiredToken);
     } catch (err) {
       console.error('reg-link mint failed on affiliation complete', err);
       return current;
@@ -3220,7 +3718,8 @@ async function mintAndDeliverOnboarding(
         ...(r.error ? { error: r.error } : {}),
         at: now(),
         by,
-        idempotencyKey: `reglink-${token}-${r.channel}`,
+        // Keyed on a digest of the token, never the token: the comm log rides club records.
+        idempotencyKey: `reglink-${createHash('sha256').update(token).digest('hex')}-${r.channel}`,
         kind: 'reglink' as const,
       })),
     );
@@ -3287,13 +3786,68 @@ app.delete('/clubs/:id', requireAdmin, async (c) => {
   return c.json({ ok: true, removed: { ...removed, users } });
 });
 
-/** List a club's player registrations (rep: own only; admin: any in tenant). */
+/**
+ * List a club's players (rep: own only; admin: any in tenant). The LIST projection only
+ * (player-projection.ts, security plan Task 2.2): name, team, status and the roster table's
+ * non-identifying fields. ID number, date of birth, contacts, address and guardian are on the
+ * detail route below; a bulk download goes through the admin export route.
+ */
 app.get('/clubs/:id/players', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  return c.json(await repo.listPlayers(ra.tenant, id));
+  // Canary detection on read (review of #40, item 1), then exclusion: canaries live in a decoy
+  // tenant, so any read of a roster that holds one is someone working inside the decoy; and a
+  // canary never reaches a roster screen (or an export built from it).
+  const players = await rosterForCaller('roster-read', await repo.listPlayers(ra.tenant, id), {
+    tenant: ra.tenant,
+    actor: c.get('auth')?.sub,
+  });
+  // Read audit (ADR 0023): who read which club's players, and how many. No player values.
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  await notePlayersRead(c, players);
+  return c.json(players.map(toPlayerListRow));
 });
+
+/**
+ * One player's full record (security plan Task 2.2): the only route that returns a player's ID
+ * number, date of birth, contacts, address and guardian. Tenant admins, or a rep of the player's
+ * own club (assertClubAccess on the path club, and the row is read under that club). A canary
+ * player answers 404, like the list never shows one. A rep does not see where a mid-transfer
+ * player is coming from until the source club accepts (toPlayerDetail).
+ */
+app.get('/clubs/:id/players/:nk', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  const nk = c.req.param('nk');
+  assertClubAccess(ra, id);
+  // A read of a canary by key is the alarm (security plan 0.2); it then answers 404 like any
+  // unknown player.
+  await detectCanaryLookup('player-detail', [nk], { tenant: ra.tenant, actor: ra.sub });
+  const row = await repo.getPlayer(ra.tenant, id, nk);
+  const [player] = row ? await excludeCanaryPlayers(ra.tenant, [row]) : [];
+  if (!player) throw new HttpError(404, 'player not found');
+  await notePlayersRead(c, [player]);
+  return c.json(playerResponse(player, ra.membership));
+});
+
+/**
+ * A club name an ID-number or name+dob lookup found, for the response: kept for an admin, dropped
+ * for anyone else (security plan Task 2.2). A rep who types an ID number or a name and date of
+ * birth must not learn which club already holds that person.
+ */
+function clubNameForAdmin(ra: RequestAuth, clubName: string): string | undefined {
+  return ra.membership.role === 'admin' ? clubName : undefined;
+}
+
+/** The soft duplicate warning (ADR 0019): the club names for an admin, a bare flag for a rep. */
+function softDuplicateFor(
+  ra: RequestAuth,
+  at: string[],
+): { possibleExistingAt: string[] } | { possibleExisting: true } | Record<string, never> {
+  if (!at.length) return {};
+  return ra.membership.role === 'admin' ? { possibleExistingAt: at } : { possibleExisting: true };
+}
 
 /**
  * Register a player directly from the club portal (chair-filled Union form). Unlike the
@@ -3409,7 +3963,7 @@ app.post('/clubs/:id/players', async (c) => {
     throw new HttpError(409, 'a clearance for this player is already in progress');
   }
   if (result.outcome === 'existing-registration-under-legacy-key') {
-    throw new HttpError(409, legacyKeyMessage(result.matchedClubName));
+    throw new HttpError(409, legacyKeyMessage(clubNameForAdmin(ra, result.matchedClubName)));
   }
   auditRegistration(id, result);
   const player = result.player;
@@ -3437,18 +3991,24 @@ app.post('/clubs/:id/players', async (c) => {
       console.warn('failed to write veterans affiliation', err);
     }
   }
+  // A rep is not told which club the cross-club lookup found this ID number at until that club
+  // accepts the clearance (security plan Task 2.2): the clearance carries only its id, and the
+  // row's `lastClub` is dropped while it is clearance-pending. Admins see both.
+  const isAdmin = ra.membership.role === 'admin';
   return c.json(
     {
-      ...player,
+      ...playerResponse(player, ra.membership),
       outcome: result.outcome,
-      ...(possibleExistingAt.length ? { possibleExistingAt } : {}),
+      ...softDuplicateFor(ra, possibleExistingAt),
       ...(result.outcome === 'clearance-opened'
         ? {
-            clearance: {
-              id: result.clearance.id,
-              fromClubId: result.clearance.fromClubId,
-              fromClubName: result.clearance.fromClubName,
-            },
+            clearance: isAdmin
+              ? {
+                  id: result.clearance.id,
+                  fromClubId: result.clearance.fromClubId,
+                  fromClubName: result.clearance.fromClubName,
+                }
+              : { id: result.clearance.id },
           }
         : {}),
     },
@@ -3494,10 +4054,12 @@ interface ChairBulkResult {
   sheet?: string;
   outcome: ChairBulkOutcome;
   naturalKey?: string;
-  /** The club the opened (or already-open) clearance comes from, when known. */
+  /** The club the opened clearance comes from. Admin callers only (security plan Task 2.2). */
   fromClubName?: string;
-  /** Clubs where the same name + dob is registered under another identity (soft warning). */
+  /** Clubs where the same name + dob is registered under another identity (soft warning).
+   *  Admin callers only; a rep gets `possibleExisting: true` instead (security plan Task 2.2). */
   possibleExistingAt?: string[];
+  possibleExisting?: true;
   error?: string;
   /** A grid-cell-sized form of `error`, when one exists (the full text stays in `error`). */
   errorShort?: string;
@@ -3553,7 +4115,7 @@ async function registerChairRows(
     addToNameDobIndex(nameDob, club.name, await repo.listPlayerNameDobRows(ra.tenant, club.id));
   const warnAt = (p: PlayerRegistration) => {
     const at = nameDob ? possibleExistingRegistrations(nameDob, p) : [];
-    return at.length ? { possibleExistingAt: at } : {};
+    return softDuplicateFor(ra, at);
   };
   const adminEmails = adminEmailsProvider(repo, ra.tenant);
   const adminBatch: PlayerClearance[] = [];
@@ -3588,7 +4150,8 @@ async function registerChairRows(
           ...base,
           outcome: 'clearance-opened',
           naturalKey,
-          fromClubName: r.clearance.fromClubName,
+          // Admins only: a rep learns the source club when it accepts (security plan Task 2.2).
+          ...(ra.membership.role === 'admin' ? { fromClubName: r.clearance.fromClubName } : {}),
           ...warnAt(r.player),
         });
       } else if (r.outcome === 'clearance-already-open') {
@@ -3600,8 +4163,8 @@ async function registerChairRows(
           ...base,
           outcome: 'error',
           naturalKey,
-          error: legacyKeyMessage(r.matchedClubName),
-          errorShort: legacyKeyShortMessage(r.matchedClubName),
+          error: legacyKeyMessage(clubNameForAdmin(ra, r.matchedClubName)),
+          errorShort: legacyKeyShortMessage(clubNameForAdmin(ra, r.matchedClubName)),
         });
       } else {
         results.push({ ...base, outcome: 'created', naturalKey, ...warnAt(r.player) });
@@ -3749,6 +4312,20 @@ app.post('/clubs/:id/players/batch', async (c) => {
 /** Byte cap on a chair-uploaded roster workbook (a 500-row sheet is ~50 KB). */
 const CHAIR_ROSTER_MAX_BYTES = 2 * 1024 * 1024;
 
+const UNREADABLE_XLSX = 'unable to read the workbook — check the file is a valid .xlsx';
+
+/**
+ * Refuse a workbook whose zip would expand past the bound (decompression bomb) or holds an
+ * absurd number of parts — 413 — BEFORE exceljs inflates it into memory; a file that is not
+ * a readable zip gets the route's usual 400. See workbook-zip-guard.ts.
+ */
+function assertWorkbookZipBounded(bytes: Buffer): void {
+  const check = checkWorkbookZip(bytes);
+  if (check.ok) return;
+  if (check.kind === 'unreadable') throw new HttpError(400, UNREADABLE_XLSX);
+  throw new HttpError(413, check.message);
+}
+
 /**
  * Read the uploaded workbook from a chair roster-parse request. Primary transport is
  * multipart/form-data (`file` = the .xlsx, optional `ageGroupMap` = a JSON string); the JSON
@@ -3805,8 +4382,9 @@ type ChairRosterConflict =
   | { type: 'in-club-duplicate' }
   | {
       type: 'cross-club';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       /** 'active' → committing opens a clearance from this club; 'clearance-pending' → a
        *  transfer is already in flight (commit reports clearance-already-open). */
       status: PlayerRegistration['status'];
@@ -3816,8 +4394,9 @@ type ChairRosterConflict =
        *  committing is refused (existing-registration-under-legacy-key), so the review shows it
        *  as a refusal up front instead of "new registration". */
       type: 'legacy-id';
-      clubId: string;
-      clubName: string;
+      /** Admin callers only (security plan Task 2.2). */
+      clubId?: string;
+      clubName?: string;
       message: string;
       messageShort: string;
     };
@@ -3846,6 +4425,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
   if (isLegacyXlsBuffer(bytes)) {
     throw new HttpError(400, 'legacy .xls workbook — save it as .xlsx and upload it again');
   }
+  assertWorkbookZipBounded(bytes);
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -3871,6 +4451,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       ageGroupMap,
     }),
   }));
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request, refused before any roster read.
+  const tooMany = rosterParseRowCapError(parsed.map((p) => p.result));
+  if (tooMany) throw new HttpError(400, tooMany.message, tooMany.details);
 
   // Conflict annotation: this club's own roster (one query) + every other club's roster
   // indexed once (buildCrossClubIndex) — never a per-row × per-club read.
@@ -3891,12 +4474,12 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     if (ownKeys.has(naturalKey)) return { type: 'in-club-duplicate' };
     const legacy = legacyKeyHit(idIndex, player);
     if (legacy) {
+      const named = clubNameForAdmin(ra, legacy.clubName);
       return {
         type: 'legacy-id',
-        clubId: legacy.clubId,
-        clubName: legacy.clubName,
-        message: legacyKeyMessage(legacy.clubName),
-        messageShort: legacyKeyShortMessage(legacy.clubName),
+        ...(named ? { clubId: legacy.clubId, clubName: named } : {}),
+        message: legacyKeyMessage(named),
+        messageShort: legacyKeyShortMessage(named),
       };
     }
     const hits = (crossClubIndex.get(naturalKey) ?? []) as Array<{
@@ -3909,8 +4492,24 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       hits.find((h) => h.status === 'clearance-pending') ??
       hits.find((h) => h.status === 'active') ??
       hits[0];
-    return { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status };
+    // The club holding this ID is named to an admin only: for a rep the preview would otherwise be
+    // an ID-number → club lookup (security plan Task 2.2). Commit still opens the clearance.
+    return ra.membership.role === 'admin'
+      ? { type: 'cross-club', clubId: hit.clubId, clubName: hit.clubName, status: hit.status }
+      : { type: 'cross-club', status: hit.status };
   };
+
+  // Every parsed row is an identity looked up against every club (review of #40, item 2): meter
+  // the rows (RosterParseRows, alarmed in sst.config.ts), check them for canaries, and record a
+  // read entry with counts only. The response itself is unchanged.
+  const parsedPlayers = parsed.flatMap((p) => p.result?.rows.map((r) => r.player) ?? []);
+  emitMetric(METRICS.rosterParseRows, { Route: 'chair' }, parsedPlayers.length);
+  await detectCanaryLookup(
+    'roster-parse',
+    parsedPlayers.map((p) => p.naturalKey),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
+  let conflicts = 0;
 
   const sheets = parsed.map(({ ws, result }) => {
     if (!result) {
@@ -3938,6 +4537,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
       totalDataRows: result.totalDataRows,
       rows: result.rows.map((r) => {
         const conflict = conflictFor(r.player);
+        if (conflict && conflict.type !== 'in-club-duplicate') conflicts++;
         return {
           rowNumber: r.rowNumber,
           firstName: r.player.firstName,
@@ -3957,6 +4557,9 @@ app.post('/clubs/:id/roster/parse', async (c) => {
     };
   });
 
+  safeAudit(() =>
+    auditSet({ counts: { rows: parsedPlayers.length, otherClubMatches: conflicts } }),
+  );
   return c.json(
     {
       parseable: true,
@@ -4047,9 +4650,10 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
   assertClubAccess(ra, id);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
+  const bytes = signedPutSize(size, MAX_ID_DOC_BYTES);
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA data-minimisation: the object key must not embed the natural key (now the
@@ -4057,8 +4661,13 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const objectKey = `${ra.tenant}/${id}/player-id-${randomUUID()}.${ext}`;
   const url = await getSignedUrl(
     s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
+    new PutObjectCommand({
+      Bucket: UPLOADS_BUCKET,
+      Key: objectKey,
+      ContentType: ct,
+      ContentLength: bytes,
+    }),
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -4098,7 +4707,7 @@ app.patch('/clubs/:id/players/:nk/id-doc', async (c) => {
     auditPlayer(id, current, updated, 'update');
     // The document arrived by the console: any pending link request for it dies now.
     await repo.completeDocRequest(ra.tenant, nk, 'idDoc', { at: now(), via: 'console' });
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof VersionConflictError) throw new HttpError(409, 'player changed; refetch');
     throw err;
@@ -4201,7 +4810,7 @@ app.put('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, vet!, source);
     auditPlayer(id, before, updated, 'set');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -4224,7 +4833,7 @@ app.delete('/clubs/:id/players/:nk/veterans-club', async (c) => {
   try {
     const updated = await repo.setPlayerVeteransClub(ra.tenant, id, nk, null, source);
     auditPlayer(id, before, updated, 'remove');
-    return c.json(updated);
+    return c.json(playerResponse(updated, ra.membership));
   } catch (err) {
     if (err instanceof Error && err.message === 'player not found') {
       throw new HttpError(404, 'player not found');
@@ -4248,6 +4857,7 @@ app.get('/clubs/:id/veterans-affiliates', async (c) => {
   const projected: VeteransAffiliatePublic[] = affiliates.map(
     ({ naturalKey: _naturalKey, ...rest }) => rest,
   );
+  safeAudit(() => auditSet({ counts: { affiliates: projected.length } }));
   return c.json(projected);
 });
 
@@ -4307,6 +4917,8 @@ async function notifyVeteransRequestOpened(
   request: VeteransRequest,
   by: string,
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const primaryClub = await repo.getClub(tenant, request.primaryClubId);
     if (!primaryClub) return;
@@ -4342,6 +4954,8 @@ async function notifyVeteransRequestResolved(
   by: string,
   opts: { both?: boolean } = {},
 ): Promise<void> {
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(tenant, request.playerNaturalKey)) return;
   try {
     const kind = outcome === 'accepted' ? 'veterans-request-accepted' : 'veterans-request-declined';
     const notifyClubChair = async (club: Club | null): Promise<void> => {
@@ -4405,9 +5019,15 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
   const leagues = config?.leagues ?? [];
   const clubNameById = new Map(clubs.map((cl) => [cl.id, cl.name]));
   const otherClubIds = clubs.map((cl) => cl.id).filter((cid) => cid !== id);
-  const rows = await repo.listPlayerFinderRows(ra.tenant, otherClubIds);
+  const rows = await rosterForCaller(
+    'veterans-candidates',
+    await repo.listPlayerFinderRows(ra.tenant, otherClubIds),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
 
   const candidates: VeteransCandidate[] = [];
+  // The finder shows players at OTHER clubs: the read-breadth meter's out-of-scope tier.
+  const shown: Array<{ clubId: string; naturalKey: string }> = [];
   let truncated = false;
   for (const row of rows) {
     if (!repo.isActiveRow(row)) continue; // non-active roster row
@@ -4426,10 +5046,12 @@ app.get('/clubs/:id/veterans-candidates', async (c) => {
       primaryClubId: row.clubId,
       primaryClubName: clubNameById.get(row.clubId) ?? '',
     });
+    shown.push({ clubId: row.clubId, naturalKey: row.naturalKey });
   }
   console.log(
     `[veterans-finder] tenant=${ra.tenant} club=${id} rep=${ra.email} qlen=${q.length} results=${candidates.length}`,
   );
+  await notePlayersRead(c, shown);
   return c.json({ candidates, truncated });
 });
 
@@ -4474,7 +5096,11 @@ app.post('/clubs/:id/veterans-requests', async (c) => {
     throw new HttpError(400, 'leagueKey is not a veterans league your club is entered in');
 
   // Resolve the player by matching the HMAC handle over the primary club's projected rows.
-  const rows = await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]);
+  const rows = await rosterForCaller(
+    'veterans-request',
+    await repo.listPlayerFinderRows(ra.tenant, [body.primaryClubId]),
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   const primaryClubId = body.primaryClubId;
   const row = rows.find(
     (r) => candidateHandle(ra.tenant, primaryClubId, r.naturalKey) === body.candidateId,
@@ -4522,6 +5148,7 @@ app.get('/clubs/:id/veterans-requests', async (c) => {
     repo.listVeteransRequestsForPrimary(ra.tenant, id),
     repo.listOutboundVeteransRequests(ra.tenant, id),
   ]);
+  safeAudit(() => auditSet({ counts: { inbound: inbound.length, outbound: outbound.length } }));
   return c.json({
     // Inbound (canonical) rows keep `playerNaturalKey`: they live in THIS (primary) club's own
     // partition and the club already receives the natural key on its roster GET — no new exposure.
@@ -4621,6 +5248,12 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 // ── Player clearances (inter-club transfers) ──
 
 /**
+ * Clearance requests one person may file per day (security plan Task 2.2). A club files a few a
+ * season; twenty a day is far above that and far below an ID-number sweep.
+ */
+const CLEARANCE_REQUESTS_PER_DAY = 20;
+
+/**
  * Initiate a clearance request. The DESTINATION club initiates (it wants a player who
  * currently sits at another club). Because this is a deliberate cross-club write,
  * assertClubAccess(:id) alone is insufficient — it only proves the rep owns the path club.
@@ -4630,7 +5263,18 @@ app.post('/clubs/:id/veterans-requests/:rid/withdraw', async (c) => {
 app.post('/clubs/:id/clearances', async (c) => {
   const ra = c.get('requestAuth')!;
   const toClubId = c.req.param('id');
+  // Volume signal (alarmed): every signed-in attempt, before validation, so a probe that
+  // walks ID numbers and gets 404s still counts.
+  emitMetric(METRICS.clearanceRequest);
   assertClubAccess(ra, toClubId);
+  // Per-person daily cap (security plan Task 2.2), taken before any lookup so a probe that walks
+  // ID numbers and gets 404s uses it up too. Fails open (user-rate-limit.ts).
+  if (!(await takeDailyAllowance(ra.sub, 'CLEARANCE', CLEARANCE_REQUESTS_PER_DAY)))
+    throw new HttpError(
+      429,
+      `You can request at most ${CLEARANCE_REQUESTS_PER_DAY} clearances a day. Try again tomorrow, or ask the union office.`,
+      { code: 'clearance-daily-limit' },
+    );
   const body = await c.req.json<{
     fromClubId?: string;
     playerNaturalKey?: string;
@@ -4644,6 +5288,20 @@ app.post('/clubs/:id/clearances', async (c) => {
   }
   if (body.fromClubId === toClubId)
     throw new HttpError(400, 'source and destination are the same club');
+  // Canary detection (security plan 0.2): the lookup key as the caller gave it, before any
+  // refusal, so a probe of a canary ID is caught even when it ends in a 404 or a closed window.
+  // Fails open; the response is unchanged either way.
+  await detectCanaryLookup(
+    'clearance-request',
+    // Only string fields: this optional check must never turn a malformed body into a 500.
+    [
+      typeof body.playerNaturalKey === 'string' ? body.playerNaturalKey : undefined,
+      typeof body.idNumber === 'string' && normalizeId(body.idNumber)
+        ? playerNaturalKey({ idNumber: compactIdNumber(body.idNumber) })
+        : undefined,
+    ],
+    { tenant: ra.tenant, actor: c.get('auth')?.sub },
+  );
   // Outside every transfer window no registration of any kind may start (ADR 0017, revised).
   assertRegistrationOpen(await getTenantConfigCached(c, ra.tenant));
   const [fromClub, toClub] = await Promise.all([
@@ -4700,7 +5358,10 @@ app.post('/clubs/:id/clearances', async (c) => {
   // degrades to the flag's default inside notifyClearanceOpened.
   const tenantConfig = await getTenantConfigCached(c, ra.tenant).catch(() => null);
   await notifyClearanceOpened(ra.tenant, tenantConfig, fromClub, clearance, ra.email);
-  return c.json(clearance, 201);
+  // Nothing about the matched player comes back (security plan Task 2.2): echoing the name, ID,
+  // team or club of the source roster row would make this an ID-number lookup. The source club
+  // sees the request in its own queue; the destination sees it, redacted, in its outbound list.
+  return c.json({ status: 'requested' as const }, 201);
 });
 
 /** A club's clearances: ones it must action (source) + ones moving to it (destination). */
@@ -4712,7 +5373,14 @@ app.get('/clubs/:id/clearances', async (c) => {
     repo.listClearancesForSource(ra.tenant, id),
     repo.listInboundForDest(ra.tenant, id),
   ]);
-  return c.json({ incoming, outbound });
+  // Read audit: clearance rows hold names and raw ID numbers. Counts only.
+  safeAudit(() => auditSet({ counts: { incoming: incoming.length, outbound: outbound.length } }));
+  // The destination's view of a transfer it is waiting on carries none of the source roster's
+  // details until the source club accepts (player-projection.ts). Admins see the whole row.
+  return c.json({
+    incoming,
+    outbound: ra.membership.role === 'admin' ? outbound : outbound.map(toOutboundClearance),
+  });
 });
 
 /**
@@ -4941,7 +5609,7 @@ app.post('/clubs/:id/exco', async (c) => {
     ra.email,
   );
   auditClub(current, updated, 'update');
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned PUT for a compliance document (rep or admin). */
@@ -4960,14 +5628,15 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
   // in S3. The presign locks the upload to the echoed type, so the client must PUT
   // with exactly this Content-Type.
   const mimes = acceptedMimes(docDef);
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const { contentType, size } = await c.req
+    .json<{ contentType?: string; size?: unknown }>()
+    .catch(() => ({ contentType: undefined, size: undefined }));
   if (contentType !== undefined && !mimes[contentType]) {
     throw new HttpError(400, 'file type not accepted for this document');
   }
   const ct = contentType ?? 'application/pdf';
   if (!mimes[ct]) throw new HttpError(400, 'file type not accepted for this document');
+  const bytes = signedPutSize(size, MAX_DOC_BYTES);
   const objectKey = `${ra.tenant}/${id}/${key}-${randomUUID()}.${mimes[ct]}`;
   const url = await getSignedUrl(
     s3,
@@ -4975,8 +5644,9 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
       Bucket: UPLOADS_BUCKET,
       Key: objectKey,
       ContentType: ct,
+      ContentLength: bytes,
     }),
-    { expiresIn: 300 },
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -5057,7 +5727,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       ra.email,
     );
     auditClub(current, updated, 'update');
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const prev = docMeta[key] as { objectKey?: string } | undefined;
   const prevKey = prev?.objectKey;
@@ -5101,7 +5771,7 @@ app.patch('/clubs/:id/docs/:key', async (c) => {
       console.warn(`docs replace: failed to delete prior object ${prevKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /**
@@ -5174,7 +5844,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
         console.warn(`docs remove: failed to delete object ${objectKey}`, err);
       }
     }
-    return c.json(updated);
+    return c.json(clientClub(updated));
   }
   const norm = safeguardingMeta(docMeta[key]);
   if (!norm.files.some((f) => f.objectKey === objectKey)) {
@@ -5217,7 +5887,7 @@ app.delete('/clubs/:id/docs/:key/file', async (c) => {
       console.warn(`docs remove: failed to delete object ${objectKey}`, err);
     }
   }
-  return c.json(updated);
+  return c.json(clientClub(updated));
 });
 
 /** Mint a presigned GET so a rep or admin can preview a stored compliance doc inline. */
@@ -5266,7 +5936,10 @@ app.post('/clubs/:id/docs/:key/view-url', async (c) => {
   return c.json({ viewUrl: url });
 });
 
-/** Generate a fresh player-registration link (admin or rep). Server-side token. */
+/**
+ * Generate a fresh player-registration link (admin or rep). Server-side token, expiring 30 days
+ * out (reg-links.ts); the previous token dies.
+ */
 app.post('/clubs/:id/reg-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const id = c.req.param('id');
@@ -5275,17 +5948,56 @@ app.post('/clubs/:id/reg-link', async (c) => {
   if (!current) throw new HttpError(404, 'club not found');
   const token = randomUUID();
   const createdAt = now();
-  await repo.putToken(token, ra.tenant, id, createdAt);
+  // Every new link expires (reg-links.ts); the portal calls this again to renew an expired one.
+  const expiry = regLinkExpiry(Date.parse(createdAt));
+  await repo.putToken(token, ra.tenant, id, createdAt, expiry.epochSeconds);
   // Revoke the previous link so regenerating truly invalidates the old one.
   const oldToken = current.playerRegLink?.token;
   if (oldToken && oldToken !== token) await repo.deleteToken(oldToken);
   const updated = await applyClubPatch(
     ra.tenant,
     id,
-    { playerRegLink: { token, createdAt } },
+    { playerRegLink: { token, createdAt, expiresAt: expiry.iso } },
     ra.email,
   );
   return c.json({ playerRegLink: updated.playerRegLink });
+});
+
+/**
+ * Copy the club's player registration link: the only read that returns the live token (the
+ * SPA builds the /register/:id?t= URL). Club reads carry only its presence (clientClub). The
+ * same callers as the mint (the tenant's admins, the club's own reps). Audited as `link.copy`;
+ * the token is never recorded or logged. 404 when the club has no live link: none, one past its
+ * `expiresAt`, or a legacy one past the stored cutoff (reg-links.ts), which the public page
+ * would refuse anyway. The SPA renews an expired link with the mint above.
+ */
+app.post('/clubs/:id/reg-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  assertClubAccess(ra, id);
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  const link = club.playerRegLink;
+  if (
+    !link?.token ||
+    regLinkNeedsMint(
+      link,
+      Date.now(),
+      await unexpiringRefusedAfterMs('registration', repo.getLinkLegacyConfig),
+    )
+  )
+    throw new HttpError(404, 'no active registration link');
+  return c.json(
+    {
+      playerRegLink: {
+        token: link.token,
+        createdAt: link.createdAt,
+        ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}),
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
 
 /** Append a note to the club's communication log (admin only) — audited. */
@@ -5307,7 +6019,7 @@ app.post('/clubs/:id/notes', requireAdmin, async (c) => {
       op: 'add',
       changes: [{ field: 'note', masked: true }],
     });
-    return c.json(withPlayerCount(updated));
+    return c.json(clientClub(updated));
   } catch (err) {
     if ((err as { name?: string }).name === 'ConditionalCheckFailedException')
       throw new HttpError(404, 'club not found');
@@ -5386,7 +6098,8 @@ app.post('/clubs/:id/send-fixtures', async (c) => {
     cfg?.seasonLabel,
   );
 
-  const players = await repo.listPlayers(ra.tenant, id);
+  // Canary players are never messaged (security plan 0.2; fails closed).
+  const players = await excludeCanaryPlayers(ra.tenant, await repo.listPlayers(ra.tenant, id));
 
   const { results } = await sendClubFixtures({ club, players, channels, scheduleText, season });
   auditSendCounts(results);
@@ -6379,7 +7092,9 @@ app.get('/integrations/medicoach/status', async (c) => {
     attention: {
       conflicts: conflicts.length,
       playerReviews: playerReviews.length,
-      playersParked: playerRows.filter((r) => r.parked).length,
+      // Waiting for a team only; rows parked for an operator (§10 / §11.2) are counted apart.
+      playersParked: playerRows.filter((r) => r.parked && !isPlayerRowBlocked(r)).length,
+      playersBlocked: playerRows.filter(isPlayerRowBlocked).length,
       total: conflicts.length + playerReviews.length + playerRows.filter((r) => r.parked).length,
     },
     pendingReports: markers.length,
@@ -6417,7 +7132,12 @@ app.get('/integrations/medicoach/live', async (c) => {
       {
         url: medicoachSyncUrl(),
         secret: medicoachSyncSecret(),
-        listPlayers: repo.listPlayers,
+        // Player names are served: through the one canary-safe roster read.
+        listPlayers: async (t: string, clubId: string) =>
+          rosterForCaller('match-monitor', await repo.listPlayers(t, clubId), {
+            tenant: t,
+            actor: c.get('auth')?.sub,
+          }),
         getResult: (seriesId, fixtureId) => repo.getFixtureResult(tenant, seriesId, fixtureId),
         recordHealth: (patch) => recordLiveHealth(repo, tenant, patch),
       },
@@ -6644,8 +7364,14 @@ app.post('/integrations/medicoach/outbox/drop', async (c) => {
  * stuck (STUCK_ATTEMPTS+ failed pushes, still retried) and reviews waiting on an admin.
  */
 function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: number) {
-  const parked = rows.filter((r) => r.parked);
+  // Parked for an operator (contract §10 sync key, §11.2 ref alias): never resent by itself.
+  const isBlocked = isPlayerRowBlocked;
+  const blocked = rows.filter(isBlocked);
+  const parked = rows.filter((r) => r.parked && !isBlocked(r));
   const live = rows.filter((r) => !r.parked);
+  const blockedError = [...blocked].sort((a, b) =>
+    String(b.lastAttemptAt ?? '').localeCompare(String(a.lastAttemptAt ?? '')),
+  )[0]?.lastError;
   const stuck = live.filter((r) => r.attempts >= STUCK_ATTEMPTS);
   // Re-queued by an admin (retry / review resolution) and not sent yet.
   const queued = live.filter((r) => !!r.requeuedAt);
@@ -6663,6 +7389,8 @@ function playerSyncStatus(rows: PendingPlayerSync[], reviews: number, optedOut: 
     optedOut,
     missingTeamRefs: [...new Set(parked.flatMap((r) => r.missingTeamRefs ?? []))].sort(),
     ...(lastError ? { lastError, lastErrorText: explainSyncError(lastError) } : {}),
+    blocked: blocked.length,
+    ...(blockedError ? { blockedError, blockedErrorText: explainSyncError(blockedError) } : {}),
   };
 }
 
@@ -6687,15 +7415,123 @@ app.post('/integrations/medicoach/players/retry', async (c) => {
     throw new HttpError(400, 'scope must be parked, stuck or all');
   let requeued = 0;
   for (const r of await repo.listPendingPlayerSync(tenant)) {
+    // A §11.2 alias refusal: own-row has its own admin action (send with the v2 ref only; a
+    // dual-write resend is only refused again), so Retry skips it. A conflict (or a refusal with
+    // no known reason), once a medicoach operator repointed or deleted the alias, and a
+    // ref-not-v1, once the Smart Club fix is out, are released by this Retry and resent in
+    // dual-write form (the v1 ref as `ref`, `refV2`), whatever the acknowledgement says.
+    const aliasHeld = r.parked === true && r.parkedReason === 'ref-alias-refused';
+    if (aliasHeld && refAliasRefusedReason(r.lastError) === 'own-row') continue;
     const stuck = !r.parked && r.attempts >= STUCK_ATTEMPTS;
     if (scope === 'parked' && !r.parked) continue;
     if (scope === 'stuck' && !stuck) continue;
     if (scope === 'all' && !r.parked && !stuck) continue;
-    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey)) requeued++;
+    if (await repo.retryPendingPlayerSync(tenant, r.naturalKey, { dualWrite: aliasHeld }))
+      requeued++;
   }
   // Counts only: which people were re-queued is not named (bulk, operational).
   auditSet({ counts: { requeued } });
   return c.json({ requeued });
+});
+
+/**
+ * The people whose ref alias medicoach refused (contract §11.2), one row each, for the admin
+ * page: `own-row` may be sent with the v2 ref only (POST …/send-v2-only); `conflict` (and a
+ * refusal with no known reason) needs a medicoach operator first, and `ref-not-v1` a Smart Club
+ * fix; then the bulk Retry resends either, dual-write. Personal data (names): admins only, like
+ * the rest of /integrations. The natural key is the person's handle for the action, as on the
+ * review routes.
+ */
+app.get('/integrations/medicoach/players/alias-refused', async (c) => {
+  const { tenant } = c.get('requestAuth')!;
+  await requirePlayerSync(tenant);
+  const rows = (await repo.listPendingPlayerSync(tenant)).filter(
+    (r) => r.parked && r.parkedReason === 'ref-alias-refused',
+  );
+  const load = rowLoader(repo, tenant);
+  const clubs = rows.length ? await repo.listClubs(tenant) : [];
+  const out = await Promise.all(
+    rows.map(async (r) => {
+      const row = await load(r.naturalKey, null);
+      const reason = refAliasRefusedReason(r.lastError) ?? 'conflict';
+      return {
+        naturalKey: r.naturalKey,
+        name: row ? `${row.firstName} ${row.lastName}`.trim() : null,
+        club: clubs.find((cl) => cl.id === row?.clubId)?.name ?? null,
+        op: r.op === 'erase' || r.eraseFirst ? 'erase' : 'change',
+        reason,
+        canSendV2Only: reason === 'own-row',
+        parkedAt: r.parkedAt ?? null,
+        // A newer change arrived while held; it goes out once the row is released.
+        newerChangeWaiting: !!r.changedWhileParkedAt,
+      };
+    }),
+  );
+  safeAudit(() => auditSet({ counts: { people: out.length } }));
+  return c.json(out.sort((a, b) => String(b.parkedAt).localeCompare(String(a.parkedAt))));
+});
+
+/**
+ * "Send with v2 ref only" (contract §11.2 `own-row`): medicoach refused this person's alias
+ * because their v2 ref has its own medicoach mapping, and the contract's answer is to send the v2
+ * ref as `ref`, with no `refV2`, for every op of that person. This marks the person (who, when,
+ * the v2 key) and un-parks the row, then sends it at once like a review resolution (a failure
+ * leaves it queued for the cron). Refused for any other row: never automatic, never for a
+ * `conflict` (the v2 ref is ANOTHER person's alias: a v2-only send would reach them) or
+ * `ref-not-v1`. Loud: audit + Sentry warning (tenant and a count only).
+ */
+app.post('/integrations/medicoach/players/:nk/send-v2-only', async (c) => {
+  const auth = c.get('requestAuth')!;
+  const { tenant } = auth;
+  const config = await requirePlayerSync(tenant);
+  const nk = c.req.param('nk');
+  const row = await repo.getPendingPlayerSync(tenant, nk);
+  if (!row) throw new HttpError(404, 'no queued change for this player');
+  const reason =
+    row.parked && row.parkedReason === 'ref-alias-refused'
+      ? refAliasRefusedReason(row.lastError)
+      : null;
+  if (reason !== 'own-row')
+    throw new HttpError(
+      409,
+      reason
+        ? `medicoach refused this player's ref alias (${reason}): a medicoach operator must ` +
+            'look at it; it cannot be sent with the v2 ref only'
+        : 'only a player medicoach refused with own-row can be sent with the v2 ref only',
+    );
+  // The key medicoach refused (stored at park time), else the person's key now (rows parked
+  // before the key was stored).
+  let key: string | null =
+    row.refusedRefV2Key && SYNC_REF_V2_KEY_PATTERN.test(row.refusedRefV2Key)
+      ? row.refusedRefV2Key
+      : row.syncRefV2Key && SYNC_REF_V2_KEY_PATTERN.test(row.syncRefV2Key)
+        ? row.syncRefV2Key
+        : null;
+  if (!key) {
+    const person = await rowLoader(repo, tenant)(nk, null);
+    key = person ? personSyncRefV2Key([person], syncRefPepper()) : null;
+  }
+  if (!key) throw new HttpError(409, "this player's v2 ref cannot be worked out here");
+  const at = now();
+  await repo.putPlayerSyncV2OnlyMark(tenant, {
+    naturalKey: nk,
+    syncRefV2Key: key,
+    by: auth.email,
+    at,
+  });
+  await repo.retryPendingPlayerSync(tenant, nk);
+  auditTarget({
+    type: 'player',
+    id: nk,
+    op: 'resolve',
+    changes: [{ field: 'medicoach.refMode', from: 'dual-write', to: 'v2-only' }],
+  });
+  reportV2OnlyByAdmin(tenant);
+  const delivered = await deliverResolvedPlayers(tenant, config, [nk]);
+  auditSet({
+    counts: { sent: delivered.sent, queued: delivered.queued, review: delivered.review },
+  });
+  return c.json(delivered);
 });
 
 /** A review as the page shows it. The other person's natural key never leaves the server. */
@@ -9452,10 +10288,15 @@ function correctionHttpError(
     // Never the admin's doing, and every correction fails until the secret is fixed: page us.
     Sentry.captureException(err, {
       level: 'error',
-      tags: { feature: 'result-correction', medicoachStatus: String(err.status) },
+      tags: {
+        feature: 'result-correction',
+        medicoachStatus: String(err.status),
+        ...(err.syncKeyCode ? { medicoachCode: err.syncKeyCode } : {}),
+      },
     });
     throw new HttpError(502, "medicoach refused smart club's credentials — nothing was changed", {
       code: 'medicoach_auth_failed',
+      ...(err.syncKeyCode ? { technical: `HTTP ${err.status} ${err.syncKeyCode}` } : {}),
     });
   }
   if (err instanceof MedicoachCorrectionError)
@@ -9980,6 +10821,7 @@ async function planAppointmentsUpload(c: Context<HonoEnv>, tenant: string) {
   // Every .xlsx is a zip: anything else (an old .xls, a CSV renamed) is refused unread.
   if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50)
     throw new HttpError(400, 'that file is not an Excel .xlsx workbook');
+  assertWorkbookZipBounded(buffer);
   const imp = await import('./import-umpire-appointments.js');
   const wb = new ExcelJS.Workbook();
   try {
@@ -10663,6 +11505,8 @@ async function linkedReportOr410(c: Context<HonoEnv>) {
     captainsReportLinkSecret(),
   );
   if (!found.ok) throw new HttpError(found.status, found.error);
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   // The link's addressee (the token's member id): the current recipient, or the chair's kept
   // link after "Send to captain".
   const { report, memberId } = found;
@@ -10790,6 +11634,8 @@ async function linkedSquadOr410(c: Context<HonoEnv>) {
   );
   if (!found.ok)
     throw new HttpError(found.status, found.error, found.kind ? { kind: found.kind } : undefined);
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   const { request, memberId } = found;
   const kind = memberId === request.recipient.memberId ? request.recipient.kind : 'chair';
   auditSet({ tenant: found.tenant, actor: linkActor('squad', { kind, id: memberId }) });
@@ -10900,8 +11746,9 @@ app.post('/squad-link/:token/forward', async (c) => {
 
 /* ─── Player document requests (public `/doc-request-link/:token`, the `/d/<token>` page) ───
    The token (HMAC, `docreq-link.v1.`) is the capability. GET resolves state; upload-url
-   presigns under the club's prefix (10/hour per link); complete validates the stored object
-   itself and writes `idDocMeta`. Logic and terminal states live in doc-requests.ts. */
+   presigns under `staging/` + the club's prefix (10/hour per link); complete validates the
+   stored object itself, claims the request (first upload wins, a second is refused with 409
+   DOC_REQUEST_ALREADY_COMPLETED), copies it to its final key and writes `idDocMeta`. Logic and terminal states live in doc-requests.ts. */
 
 async function linkedDocRequest(c: Context<HonoEnv>) {
   c.header('Cache-Control', 'no-store');
@@ -10912,6 +11759,8 @@ async function linkedDocRequest(c: Context<HonoEnv>) {
     Date.now(),
     captainsReportLinkSecret(),
   );
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   // Keyed on the (random) request id: the player's natural key never names an actor.
   auditSet({
     tenant: found.tenant,
@@ -10961,7 +11810,7 @@ async function deleteUploadedObject(objectKey: string, tag = 'upload'): Promise<
 /** The stored object's real size + type (S3 HEAD; the local sink derives type from the ext). */
 async function headUploadedObject(
   objectKey: string,
-): Promise<{ size: number; contentType: string } | null> {
+): Promise<{ size: number; contentType: string; etag?: string } | null> {
   if (objectKey.startsWith('local/')) {
     if (!isLocalUploadsMode()) return null;
     try {
@@ -10976,12 +11825,60 @@ async function headUploadedObject(
   }
   try {
     const res = await s3.send(new HeadObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey }));
-    return { size: res.ContentLength ?? 0, contentType: res.ContentType ?? '' };
+    return {
+      size: res.ContentLength ?? 0,
+      contentType: res.ContentType ?? '',
+      ...(res.ETag ? { etag: res.ETag } : {}),
+    };
   } catch (err) {
     const name = (err as { name?: string })?.name;
     if (name === 'NotFound' || name === 'NoSuchKey') return null;
     throw err;
   }
+}
+
+/**
+ * Copy a staged link upload (`staging/…`) to its final key, then delete the staged object.
+ * S3: CopyObject pinned to the HEAD's ETag (CopySourceIfMatch), so bytes rewritten after the
+ * check fail the copy (a 412, surfaced as "attach it again"); local: a file copy. The staged
+ * delete is best effort: the `staging/` lifecycle rule expires it.
+ */
+async function promoteStagedUpload(
+  stagedKey: string,
+  finalKey: string,
+  etag: string | undefined,
+): Promise<void> {
+  try {
+    if (stagedKey.startsWith('local/')) {
+      if (!isLocalUploadsMode()) throw new HttpError(400, 'upload not found — please try again');
+      const target = localUploadPathForKey(finalKey);
+      await mkdir(path.dirname(target), { recursive: true });
+      await copyFile(localUploadPathForKey(stagedKey), target);
+    } else {
+      await s3.send(
+        new CopyObjectCommand({
+          Bucket: UPLOADS_BUCKET,
+          Key: finalKey,
+          CopySource: `${UPLOADS_BUCKET}/${stagedKey}`,
+          ...(etag ? { CopySourceIfMatch: etag } : {}),
+        }),
+      );
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    const name = (err as { name?: string })?.name;
+    const status = (err as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (
+      name === 'PreconditionFailed' ||
+      status === 412 ||
+      name === 'NoSuchKey' ||
+      code === 'ENOENT'
+    )
+      throw new HttpError(400, 'your upload changed or vanished — please attach it again');
+    throw err;
+  }
+  await deleteUploadedObject(stagedKey, 'doc-request');
 }
 
 app.get('/doc-request-link/:token', async (c) => {
@@ -10993,6 +11890,15 @@ app.get('/doc-request-link/:token', async (c) => {
   return c.json(docRequestLinkPayload(found, cfg, club?.name ?? ''));
 });
 
+/**
+ * Mint a presigned POST for the requested document (image or PDF), the same grant shape as the
+ * registration upload (`/register/:clubId/id-doc/upload-url`). The POST policy pins the object's
+ * size (1 byte to MAX_ID_DOC_BYTES, `content-length-range`) and its Content-Type, so S3 itself
+ * refuses an oversized or retyped upload; `complete` still HEADs the stored object and refuses
+ * (and deletes) anything else (completeDocRequestUpload). Response: `{ objectKey, contentType,
+ * post: { url, fields } }`. The old presigned PUT (`uploadUrl`, no size bound) is gone: the SPA
+ * that ships with this API posts the form instead.
+ */
 app.post('/doc-request-link/:token/upload-url', async (c) => {
   const found = await linkedDocRequest(c);
   const { tenant, request } = found;
@@ -11005,27 +11911,38 @@ app.post('/doc-request-link/:token/upload-url', async (c) => {
     DOC_REQUEST_UPLOADS_PER_HOUR,
   );
   if (!allowed) throw new HttpError(429, 'too many uploads — please try again later');
-  const { contentType } = await c.req
-    .json<{ contentType?: string }>()
-    .catch(() => ({ contentType: undefined }));
+  const posted = (await c.req.json().catch(() => null)) as { contentType?: unknown } | null;
+  const contentType = typeof posted?.contentType === 'string' ? posted.contentType : undefined;
   const ct = contentType && ID_DOC_TYPES.has(contentType) ? contentType : 'application/pdf';
   const ext = ct === 'image/jpeg' ? 'jpg' : ct === 'image/png' ? 'png' : 'pdf';
   // POPIA: a random name — never the natural key (keys.ts playerKey rule).
   const name = `player-id-${randomUUID()}.${ext}`;
-  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" PUT at this
+  // Local mode has no S3 bucket: mint a `local/` key and point the "presigned" POST at this
   // server's own /local-uploads sink (same branch as the register flow).
   if (isLocalUploadsMode()) {
-    const localKey = `local/${tenant}/${request.clubId}/${name}`;
-    const uploadUrl = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
-    return c.json({ uploadUrl, objectKey: localKey, contentType: ct });
+    // Staged like the S3 key below: complete copies it to its final key.
+    const localKey = `local/${DOC_REQUEST_STAGING_PREFIX}${tenant}/${request.clubId}/${name}`;
+    const url = `${new URL(c.req.url).origin}/local-uploads/${localKey}`;
+    return c.json({
+      objectKey: localKey,
+      contentType: ct,
+      post: { url, fields: { 'Content-Type': ct } },
+    });
   }
-  const objectKey = `${tenant}/${request.clubId}/${name}`;
-  const url = await getSignedUrl(
-    s3,
-    new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
-  );
-  return c.json({ uploadUrl: url, objectKey, contentType: ct });
+  // A public upload lands under `staging/` (expired after 2 days by the bucket lifecycle rule)
+  // and is copied to its final key only on complete.
+  const objectKey = `${DOC_REQUEST_STAGING_PREFIX}${tenant}/${request.clubId}/${name}`;
+  const post = await createPresignedPost(s3, {
+    Bucket: UPLOADS_BUCKET,
+    Key: objectKey,
+    Conditions: [
+      ['content-length-range', 1, MAX_ID_DOC_BYTES],
+      ['eq', '$Content-Type', ct],
+    ],
+    Fields: { 'Content-Type': ct },
+    Expires: UPLOAD_URL_MAX_SECONDS,
+  });
+  return c.json({ objectKey, contentType: ct, post: { url: post.url, fields: post.fields } });
 });
 
 app.post('/doc-request-link/:token/complete', async (c) => {
@@ -11035,6 +11952,7 @@ app.post('/doc-request-link/:token/complete', async (c) => {
     {
       repo,
       headObject: headUploadedObject,
+      promoteObject: promoteStagedUpload,
       deleteObject: (objectKey) => deleteUploadedObject(objectKey, 'doc-request'),
       now,
       isVersionConflict: (err) => err instanceof VersionConflictError,
@@ -13650,6 +14568,12 @@ app.post('/platform/tenants', async (c) => {
   const slug = (body.slug ?? '').trim().toLowerCase();
   const slugError = validateTenantSlug(slug);
   if (slugError) throw new HttpError(400, slugError);
+  for (const k of repo.GUARDED_SYNC_REF_FEATURES)
+    if (body.features?.[k] !== undefined)
+      throw new HttpError(
+        400,
+        `features.${k} cannot be set on a new client: switch it later with scripts/set-sync-ref-flags.ts`,
+      );
   const name = body.branding?.name?.trim();
   if (!name) throw new HttpError(400, 'branding.name required');
   const deadline = (body.submissionDeadline ?? '').trim();
@@ -14149,6 +15073,24 @@ app.put('/platform/tenants/:slug', async (c) => {
     const rp = (body.features as Record<string, unknown> | null)?.resultPosts;
     if (rp !== undefined && typeof rp !== 'boolean')
       throw new HttpError(400, 'features.resultPosts must be true or false');
+    // The sync ref switches are not this route's to change (repo.putTenantConfig carries the
+    // stored values): sent unchanged they are accepted, any other value is refused.
+    const stored = ((await getCurrent()).features ?? {}) as Record<string, unknown>;
+    // A near-miss key (`syncRefV2only`) would be a different, inert flag: refuse it.
+    for (const sentKey of Object.keys((body.features as Record<string, unknown> | null) ?? {})) {
+      const meant = repo.GUARDED_SYNC_REF_FEATURES.find(
+        (k) => k !== sentKey && k.toLowerCase() === sentKey.toLowerCase(),
+      );
+      if (meant) throw new HttpError(400, `unknown feature "${sentKey}" (did you mean ${meant}?)`);
+    }
+    for (const k of repo.GUARDED_SYNC_REF_FEATURES) {
+      const sent = (body.features as Record<string, unknown> | null)?.[k];
+      if (sent !== undefined && sent !== stored[k])
+        throw new HttpError(
+          400,
+          `features.${k} changes only through scripts/set-sync-ref-flags.ts, which checks its gate`,
+        );
+    }
     patch.features = body.features;
   }
   // Explicit clear (null): an own `undefined` key overrides the stored value in the merge and
@@ -14463,7 +15405,7 @@ app.post('/platform/tenants/:slug/logo-upload', async (c) => {
       ['eq', '$Cache-Control', BRANDING_CACHE_CONTROL],
     ],
     Fields: { 'Content-Type': contentType, 'Cache-Control': BRANDING_CACHE_CONTROL },
-    Expires: 300,
+    Expires: UPLOAD_URL_MAX_SECONDS,
   });
   return c.json({
     url: post.url,
@@ -14555,7 +15497,7 @@ app.post('/platform/tenants/:slug/tutorial-upload', async (c) => {
         ['eq', '$Cache-Control', TUTORIAL_CACHE_CONTROL],
       ],
       Fields: { 'Content-Type': contentType, 'Cache-Control': TUTORIAL_CACHE_CONTROL },
-      Expires: 300,
+      Expires: UPLOAD_URL_MAX_SECONDS,
     });
     return c.json({ mode: 'post', url: post.url, fields: post.fields, objectKey, publicUrl });
   }
@@ -14586,7 +15528,7 @@ app.post('/platform/tenants/:slug/tutorial-upload', async (c) => {
           UploadId,
           PartNumber: partNumber,
         }),
-        { expiresIn: 6 * 3600 },
+        { expiresIn: TUTORIAL_PART_URL_SECONDS },
       ).then((url) => ({ partNumber, url }));
     }),
   );
@@ -14694,7 +15636,7 @@ app.post('/platform/tenants/:slug/tutorial-upload/abort', async (c) => {
 // ─────────────── Operator Scouting (ADR 0025): files, settings, derived source ───────────────
 
 /** Per-file cap for a scouting CSV — the dev:local sink's own limit, so both paths agree. */
-const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB
+const SCOUT_FILE_MAX_BYTES = 12 * 1024 * 1024; // 12 MB (under SIGNED_IN_UPLOAD_MAX_BYTES)
 const SCOUT_FILE_ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const SCOUT_FILE_NAME_MAX = 200;
 
@@ -14821,7 +15763,6 @@ const SCOUT_FILE_SIZE_MESSAGE = `a file must be non-empty and ${SCOUT_FILE_MAX_B
  * expiry when a request starts, so a slow upload that starts in time still completes; the
  * browser PUTs straight after the presign, and a retry presigns again.
  */
-const SCOUT_PRESIGN_SECONDS = 120;
 
 /**
  * POST …/scouting/files/presign — a 120 s presigned PUT for one CSV, to the pending key
@@ -15395,14 +16336,17 @@ app.post('/platform/tenants/:slug/doc-intake/presign', async (c) => {
         return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
       }
       const objectKey = `${slug}/${item.clubId}/${item.docKey}-${randomUUID()}.${mimes[item.contentType]}`;
+      // The declared size (checked above, under the 15 MB ceiling) is signed as the
+      // Content-Length, so S3 refuses any other body (SIGNED_IN_UPLOAD_MAX_BYTES).
       const uploadUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: UPLOADS_BUCKET,
           Key: objectKey,
           ContentType: item.contentType,
+          ContentLength: Math.min(item.size, SIGNED_IN_UPLOAD_MAX_BYTES),
         }),
-        { expiresIn: 300 },
+        { expiresIn: UPLOAD_URL_MAX_SECONDS },
       );
       return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
     }),
@@ -15809,6 +16753,17 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
       reason: 'CSV file — save it as .xlsx and re-upload via document intake',
     });
   }
+  // Decompression-bomb guard before exceljs inflates the stored file (workbook-zip-guard.ts).
+  const zipCheck = checkWorkbookZip(bytes);
+  if (!zipCheck.ok) {
+    return noStore({
+      parseable: false,
+      reason:
+        zipCheck.kind === 'unreadable'
+          ? 'unable to read the workbook — the file may be corrupted'
+          : zipCheck.message,
+    });
+  }
   const wb = new ExcelJS.Workbook();
   try {
     // exceljs resolves its own nested @types/node, structurally incompatible with ours
@@ -15886,6 +16841,10 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
     };
   });
 
+  // At most ROSTER_PARSE_MAX_ROWS data rows per request (owner decision, Dec 2026).
+  const tooMany = rosterParseRowCapError(sheets);
+  if (tooMany) return noStore({ parseable: false, reason: tooMany.message, ...tooMany.details });
+
   return noStore({
     parseable: true,
     sheets,
@@ -15898,6 +16857,13 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
 /** Max rows accepted per roster-intake commit call — the review wizard batches per club
  *  well under this; it exists as a backstop against a runaway request. */
 const ROSTER_INTAKE_MAX_ITEMS = 500;
+/**
+ * Roster-intake rows ONE operator may commit per UTC day (owner decision, Dec 2026: the commit is
+ * metered like the clearance and export allowances, takeDailyAllowance). A whole union's
+ * onboarding is a few thousand rows; a stolen operator session cannot write tens of thousands of
+ * people. Over it: 429 `roster-intake-daily-cap`, counted as UserRateLimited{limiter=roster_intake}.
+ */
+export const ROSTER_INTAKE_ROWS_PER_DAY = 10_000;
 
 interface RosterIntakeCommitItem {
   clubId?: string;
@@ -16042,6 +17008,16 @@ app.post('/platform/tenants/:slug/roster-intake/commit', async (c) => {
     const err = validateRosterIntakeItem(items[i], clubIds, leagueKeys, i);
     if (err) throw new HttpError(400, err);
   }
+  // Metered per operator (every row, before any write; a refused batch takes nothing).
+  if (
+    items.length &&
+    !(await takeDailyAllowance(auth.sub, 'ROSTER_INTAKE', ROSTER_INTAKE_ROWS_PER_DAY, items.length))
+  )
+    throw new HttpError(
+      429,
+      `You can commit at most ${ROSTER_INTAKE_ROWS_PER_DAY} roster rows a day. Try again tomorrow.`,
+      { code: 'roster-intake-daily-cap' },
+    );
 
   const runNow = now();
   const yyyymmdd = runNow.slice(0, 10).replace(/-/g, '');
@@ -16277,6 +17253,7 @@ app.post('/platform/tenants/:slug/structure-intake/parse', async (c) => {
     );
   }
   const buffer = Buffer.from(dataBase64, 'base64');
+  assertWorkbookZipBounded(buffer);
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -16647,6 +17624,7 @@ app.get('/platform/tenants/:slug/reps', async (c) => {
     }),
   );
   const reps = enriched.filter((r): r is NonNullable<typeof r> => r !== null);
+  safeAudit(() => auditSet({ counts: { reps: reps.length } }));
   const repCounts = new Map<string, number>();
   for (const rep of reps) {
     for (const clubId of rep.clubIds) repCounts.set(clubId, (repCounts.get(clubId) ?? 0) + 1);
@@ -16827,6 +17805,17 @@ app.post('/platform/tenants/:slug/clubs/:clubId/committee-extract', async (c) =>
         "CSV file — it can't be read automatically; view the document and type the details in",
     });
   }
+  // Decompression-bomb guard before exceljs inflates the stored file (workbook-zip-guard.ts).
+  const zipCheck = checkWorkbookZip(bytes);
+  if (!zipCheck.ok) {
+    return noStore({
+      status: 'unparseable',
+      reason:
+        zipCheck.kind === 'unreadable'
+          ? 'unable to read the workbook — the file may be corrupted'
+          : zipCheck.message,
+    });
+  }
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -16963,7 +17952,7 @@ app.post('/platform/tenants/:slug/clubs', async (c) => {
     .catch(() => ({}) as { name?: string; district?: string });
   const club = await createOperatorClub(slug, cfg, body);
   auditClub(null, club, 'create');
-  return c.json(club, 201);
+  return c.json(clientClub(club), 201);
 });
 
 /**
@@ -17073,7 +18062,7 @@ const AMENDMENTS_MAX_BASE64_LENGTH = Math.ceil((AMENDMENTS_MAX_BYTES * 4) / 3) +
  * tenant slug always starts with a letter (TENANT_SLUG_RE) — a plain `backups/` prefix
  * would be reachable by a tenant slugged "backups".
  */
-const AMENDMENTS_BACKUP_PREFIX = '_backups/fixture-amendments';
+const AMENDMENTS_BACKUP_PREFIX = repo.FIXTURE_AMENDMENTS_BACKUP_PREFIX;
 
 async function planFixtureAmendmentsUpload(c: Context<HonoEnv>, slug: string) {
   const config = await repo.getTenantConfig(slug);
@@ -17117,6 +18106,7 @@ async function planFixtureAmendmentsUpload(c: Context<HonoEnv>, slug: string) {
   // Every .xlsx is a zip: anything else (an old .xls, a CSV renamed) is refused unread.
   if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50)
     throw new HttpError(400, 'that file is not an Excel .xlsx workbook');
+  assertWorkbookZipBounded(buffer);
   const rf = await import('./reminder-fixtures.js');
   const wb = new ExcelJS.Workbook();
   try {
@@ -17663,13 +18653,84 @@ app.patch('/admin/users/:sub/email', async (c) => {
 
 // ───────────────── Admin: club self-registration link ─────────────────
 
-/** The tenant's active club signup link, or null. SPA builds the /signup?t= URL. */
+/**
+ * Whether the tenant has an active club signup link, since when, and when it stops working.
+ * Never the token: the SPA reads this on every admin load, so the live credential is handed out
+ * only by the audited copy route below. `expiresAt` is always present: a pointer from before
+ * link expiry gets its derived date (created + 30 days, signup-links.ts), so the Settings card
+ * can say when it stops working.
+ */
 app.get('/admin/club-signup-link', async (c) => {
   const ra = c.get('requestAuth')!;
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  return c.json({ clubSignupLink: cfg.clubSignupLink ?? null });
+  const link = withLinkExpiry(cfg.clubSignupLink);
+  return c.json(
+    {
+      clubSignupLink: link
+        ? { createdAt: link.createdAt, ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}) }
+        : null,
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
+
+/**
+ * Copy the club signup link: the only read that returns the live token (the SPA builds the
+ * /signup?t= URL). Audited as `link.copy`; the token is never recorded or logged. 404 when no
+ * link is live: none, or one the public signup page would refuse as expired (signup-links.ts).
+ */
+app.post('/admin/club-signup-link/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.clubSignupLink;
+  if (!link?.token || (await signupPointerExpired(link, 'club-signup')))
+    throw new HttpError(404, 'no active signup link');
+  const shown = withLinkExpiry(link)!;
+  return c.json(
+    {
+      clubSignupLink: {
+        token: link.token,
+        createdAt: link.createdAt,
+        ...(shown.expiresAt ? { expiresAt: shown.expiresAt } : {}),
+      },
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
+});
+
+/**
+ * Whether a signup-link pointer is past the time the public signup routes stop accepting it, so
+ * a copy would hand out a dead link. The same rule as `signupLinkExpired` on the TOKEN# item,
+ * read off the pointer and without its use metrics: its own `expiresAt`; for a legacy pointer
+ * (none), the kind's stored cutoff when one is set (link-legacy.ts), else created + 30 days.
+ */
+async function signupPointerExpired(
+  link: { createdAt: string; expiresAt?: string },
+  kind: 'club-signup' | 'official-signup',
+  nowMs = Date.now(),
+): Promise<boolean> {
+  if (!link.expiresAt) {
+    const cutoff = await unexpiringRefusedAfterMs(kind, repo.getLinkLegacyConfig);
+    if (cutoff !== undefined) return cutoff <= nowMs;
+  }
+  const at = withLinkExpiry(link)?.expiresAt;
+  const atMs = at ? Date.parse(at) : NaN;
+  return Number.isFinite(atMs) && atMs <= nowMs;
+}
+
+/** A link pointer with its expiry filled in when it predates `expiresAt` (or null). */
+function withLinkExpiry<T extends { createdAt: string; expiresAt?: string }>(
+  link: T | undefined,
+): T | null {
+  if (!link) return null;
+  if (link.expiresAt) return link;
+  const created = Date.parse(link.createdAt);
+  return Number.isFinite(created) ? { ...link, expiresAt: signupLinkExpiry(created).iso } : link;
+}
 
 /**
  * Mint a fresh club signup link. Single active link per tenant: the prior token
@@ -17682,11 +18743,14 @@ app.post('/admin/club-signup-link', async (c) => {
   if (!cfg) throw new HttpError(404, 'tenant not found');
   const token = randomUUID();
   const createdAt = now();
-  await repo.putSignupToken(token, ra.tenant, createdAt);
+  // Every new link expires (signup-links.ts): rotation mints a fresh 30 days.
+  const expiry = signupLinkExpiry(Date.parse(createdAt));
+  await repo.putSignupToken(token, ra.tenant, createdAt, expiry.epochSeconds);
   const oldToken = cfg.clubSignupLink?.token;
   if (oldToken && oldToken !== token) await repo.deleteToken(oldToken);
-  await repo.updateClubSignupLink(ra.tenant, { token, createdAt });
-  return c.json({ clubSignupLink: { token, createdAt } });
+  const clubSignupLink = { token, createdAt, expiresAt: expiry.iso };
+  await repo.updateClubSignupLink(ra.tenant, clubSignupLink);
+  return c.json({ clubSignupLink });
 });
 
 /** Revoke the club signup link (token + pointer). Idempotent. */
@@ -17697,6 +18761,216 @@ app.delete('/admin/club-signup-link', async (c) => {
   if (cfg.clubSignupLink?.token) await repo.deleteToken(cfg.clubSignupLink.token);
   await repo.updateClubSignupLink(ra.tenant, null);
   return c.json({ ok: true });
+});
+
+// ───────────────── Admin: pending club signups (security plan Task 1.2) ─────────────────
+// A club self-signup waits here until an admin of THIS tenant (requireAdmin on /admin/*, the
+// tenant from the request) approves or rejects it. Both decisions are one conditional update
+// (repo.claimPendingSignup), so a double click has one effect; a repeat answers 200 as a replay.
+
+/** What the queue shows for one signup. `emailConfirmed`: the rep has signed in once. */
+function pendingSignupView(r: PendingClubSignup) {
+  return {
+    clubId: r.clubId,
+    clubName: r.clubName ?? '',
+    district: r.district ?? '',
+    repName: r.repName ?? '',
+    repEmail: r.repEmail ?? '',
+    repCell: r.repCell ?? '',
+    submittedAt: r.submittedAt,
+    emailConfirmed: !!r.emailProvenAt,
+    status: r.status,
+  };
+}
+
+/**
+ * The tenant's live undecided club signups, oldest first (expired ones are removed on the way:
+ * liveUndecidedSignups). Contact details: no-store.
+ */
+app.get('/admin/club-signups', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const rows = (await liveUndecidedSignups(ra.tenant)).sort((a, b) =>
+    a.submittedAt.localeCompare(b.submittedAt),
+  );
+  emitMetric(QUEUE_DEPTH_METRIC, {}, rows.filter((r) => !!r.emailProvenAt).length);
+  safeAudit(() => auditSet({ counts: { signups: rows.length } }));
+  return c.json(rows.map(pendingSignupView), 200, { 'Cache-Control': 'no-store' });
+});
+
+/** Whether `club` is the one this signup's approval wrote (a resumed or racing approve). */
+const isClubOfSignup = (club: Club, rec: PendingClubSignup) =>
+  club.onboardedVia === 'self-signup' && club.signupConsentAt === rec.submittedAt;
+
+/**
+ * Write the club an approved signup describes, built like the old self-signup did (slug id,
+ * neutral affiliation, the rep as `exco.chair`, the tenant's active document catalogue) plus
+ * the approval provenance. Idempotent: when the id is already taken by the club an earlier or
+ * concurrent approve of this signup wrote, that club is returned with `created: false`; when
+ * it is taken by any other club, null.
+ */
+async function writeSignupClub(
+  cfg: TenantConfig | null,
+  rec: PendingClubSignup,
+): Promise<{ club: Club; created: boolean } | null> {
+  const club = buildClubFromSpec(
+    {
+      id: rec.clubId,
+      name: rec.clubName,
+      district: rec.district,
+      chair: rec.repName,
+      chairEmail: rec.repEmail,
+      chairCell: rec.repCell,
+    },
+    resolveRequiredDocs(cfg),
+  );
+  club.onboardedVia = 'self-signup';
+  club.signupConsentAt = rec.submittedAt;
+  club.signupApprovedAt = rec.decidedAt;
+  club.signupApprovedBy = rec.decidedBy;
+  club.changedBy = rec.decidedBy;
+  try {
+    await repo.createClub(rec.tenant, club);
+    return { club, created: true };
+  } catch (err: unknown) {
+    if ((err as { name?: string }).name !== 'ConditionalCheckFailedException') throw err;
+    const there = await repo.getClub(rec.tenant, rec.clubId);
+    return there && isClubOfSignup(there, rec) ? { club: there, created: false } : null;
+  }
+}
+
+/** A decision read against one submission, while another has replaced it under the same id. */
+const signupChanged = () =>
+  new HttpError(
+    409,
+    'this signup changed since you opened it (a new submission, or another decision): review it again',
+    { code: 'signup_changed' },
+  );
+
+/** Approvals stop once a tenant is being erased (or is gone): see repo.markTenantErasing. */
+const tenantErasing = () =>
+  new HttpError(409, 'this union is being erased: no signup can be approved', {
+    code: 'tenant_erasing',
+  });
+
+const signupNameTaken = () =>
+  new HttpError(
+    409,
+    'a club with that name or id now exists: reject this signup, or rename the existing club first',
+    { code: 'name_taken' },
+  );
+
+/**
+ * Approve a pending signup: write the club, give the rep their `rep` membership for it, and
+ * close the row (contact fields removed). Refused (409 `email_unconfirmed`) until the rep has
+ * signed in once with the emailed code. A repeat, or a concurrent second click, answers
+ * `replayed: true` and changes nothing; an approve cut short half-way is finished by the next.
+ */
+app.post('/admin/club-signups/:clubId/approve', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const tenant = ra.tenant;
+  const clubId = c.req.param('clubId');
+  let rec = await repo.getPendingSignup(tenant, clubId);
+  if (!rec) throw new HttpError(404, 'no such club signup');
+  if (rec.status === 'rejected')
+    throw new HttpError(409, 'this signup was rejected', { code: 'signup_rejected' });
+  if (rec.status === 'approved' && !rec.sub) {
+    auditNoChange();
+    return c.json({ clubId, status: 'approved', replayed: true });
+  }
+  if (rec.status === 'pending') {
+    if (!rec.emailProvenAt)
+      throw new HttpError(
+        409,
+        'the rep has not confirmed their email yet: they need to sign in once with the code we email them',
+        { code: 'email_unconfirmed' },
+      );
+    // The submission this approve checked: the claim lands only on it, never on a new one
+    // filed under the same id after a reject.
+    const checked = { sub: rec.sub, submittedAt: rec.submittedAt };
+    // A club created since the signup (by an admin or the operator) may now own the name or id.
+    const nameKey = (rec.clubName ?? '').trim().toLowerCase();
+    const taken = (await repo.listClubs(tenant)).find(
+      (cl) => cl.id === rec!.clubId || cl.name.trim().toLowerCase() === nameKey,
+    );
+    if (taken && !isClubOfSignup(taken, rec)) throw signupNameTaken();
+    if (!(await repo.tenantAcceptsApprovals(tenant))) throw tenantErasing();
+    await repo.claimPendingSignup(tenant, clubId, 'approved', ra.email, now(), checked);
+    // Winner or not, re-read: a concurrent approve may have claimed it first (then both finish
+    // the same idempotent steps below), or a concurrent reject.
+    rec = await repo.getPendingSignup(tenant, clubId);
+    if (!rec) throw new HttpError(404, 'no such club signup');
+    if (rec.submittedAt !== checked.submittedAt) throw signupChanged();
+    if (rec.status === 'rejected')
+      throw new HttpError(409, 'this signup was rejected', { code: 'signup_rejected' });
+    if (!rec.sub) {
+      auditNoChange();
+      return c.json({ clubId, status: 'approved', replayed: true });
+    }
+  }
+  // The erasure fence, read strongly just before anything is written: the erase-tenant CLI
+  // fences the tenant, then waits out every request already past this check before it lists
+  // anything, so an approval either lands before the listing (and is erased with the rest) or
+  // is refused here.
+  if (!(await repo.tenantAcceptsApprovals(tenant))) throw tenantErasing();
+  const written = await writeSignupClub(await repo.getTenantConfig(tenant), rec);
+  if (!written) {
+    await repo.reopenPendingSignup(tenant, clubId);
+    throw signupNameTaken();
+  }
+  await ensureSignupMembership(tenant, rec.sub, rec.repEmail ?? '', clubId);
+  await repo.closePendingSignup(tenant, clubId, rec.sub);
+  // One entry for the request that wrote the club; the second of two clicks records nothing.
+  if (written.created) auditClub(null, written.club, 'create');
+  else auditNoChange();
+  return c.json({
+    clubId,
+    status: 'approved',
+    ...(written.created ? {} : { replayed: true }),
+  });
+});
+
+/**
+ * Reject a pending signup: no club is written, the row is closed (contact fields removed),
+ * and the rep's login is deleted when nothing else needs it (cleanupSignupLogin). A repeat
+ * answers `replayed: true`. An approved signup cannot be rejected (delete the club instead).
+ */
+app.post('/admin/club-signups/:clubId/reject', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const tenant = ra.tenant;
+  const clubId = c.req.param('clubId');
+  const rec = await repo.getPendingSignup(tenant, clubId);
+  if (!rec) throw new HttpError(404, 'no such club signup');
+  const won =
+    rec.status === 'pending' &&
+    (await repo.claimPendingSignup(tenant, clubId, 'rejected', ra.email, now(), {
+      sub: rec.sub,
+      submittedAt: rec.submittedAt,
+    }));
+  let finishing = rec;
+  if (!won) {
+    const after = (await repo.getPendingSignup(tenant, clubId)) ?? rec;
+    // A new submission filed under this id since the admin opened the old one.
+    if (after.status === 'pending' || after.submittedAt !== rec.submittedAt) throw signupChanged();
+    if (after.status === 'approved')
+      throw new HttpError(409, 'this signup was approved: delete the club instead', {
+        code: 'signup_approved',
+      });
+    // Rejected and closed (no login left on the row): a true replay.
+    if (!after.sub) {
+      auditNoChange();
+      return c.json({ clubId, status: 'rejected', replayed: true });
+    }
+    // Rejected but not finished (an earlier reject was cut short): finish it below.
+    finishing = after;
+  }
+  // Pointer first (cleanupSignupLogin keeps a login any pointer still names), then the login,
+  // then the row: until the row is closed it keeps the login's sub, so a reject cut short at
+  // any step is finished by the next one.
+  await repo.deleteSignupPointer(tenant, clubId, finishing.sub);
+  await cleanupSignupLogin(finishing, 'rejected');
+  await repo.closePendingSignup(tenant, clubId, finishing.sub);
+  auditTarget({ type: 'club', id: clubId, label: finishing.clubName, op: 'signup-reject' });
+  return c.json({ clubId, status: 'rejected' });
 });
 
 // ───────────────── Admin: official self-registration links ─────────────────
@@ -17717,17 +18991,49 @@ function signupRoleParam(c: Context<HonoEnv>): SignupRole {
   return role;
 }
 
-/** The role's live self-registration link, or `url: null`. A bearer credential: no-store. */
+/**
+ * Whether the role has a self-registration link, since when, and when it stops working. Never
+ * the URL. `expiresAt` is derived for a pointer from before link expiry (withLinkExpiry).
+ */
 app.get('/admin/official-signup-link/:role', async (c) => {
   const ra = c.get('requestAuth')!;
   const role = signupRoleParam(c);
   const cfg = await repo.getTenantConfig(ra.tenant);
   if (!cfg) throw new HttpError(404, 'tenant not found');
-  const link = cfg.officialSignupLinks?.[role];
+  const link = withLinkExpiry(cfg.officialSignupLinks?.[role]);
   const body = link
-    ? { url: await officialSignupUrl(c, ra.tenant, link.token), createdAt: link.createdAt }
-    : { url: null };
+    ? {
+        active: true,
+        createdAt: link.createdAt,
+        ...(link.expiresAt ? { expiresAt: link.expiresAt } : {}),
+      }
+    : { active: false };
   return c.json(body, 200, { 'Cache-Control': 'no-store' });
+});
+
+/**
+ * Copy the role's self-registration link: the only read that returns the live URL. A bearer
+ * credential (no-store), audited as `link.copy`; the token is never recorded or logged. 404 when
+ * the role has no live link (none, or expired: signupPointerExpired).
+ */
+app.post('/admin/official-signup-link/:role/copy', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const role = signupRoleParam(c);
+  const cfg = await repo.getTenantConfig(ra.tenant);
+  if (!cfg) throw new HttpError(404, 'tenant not found');
+  const link = cfg.officialSignupLinks?.[role];
+  if (!link?.token || (await signupPointerExpired(link, 'official-signup')))
+    throw new HttpError(404, 'no active registration link');
+  const shown = withLinkExpiry(link)!;
+  return c.json(
+    {
+      url: await officialSignupUrl(c, ra.tenant, link.token),
+      createdAt: link.createdAt,
+      ...(shown.expiresAt ? { expiresAt: shown.expiresAt } : {}),
+    },
+    200,
+    { 'Cache-Control': 'no-store' },
+  );
 });
 
 /** Mint (or rotate) the role's link; the previous token dies. Pointer via a targeted update. */
@@ -17738,13 +19044,18 @@ app.post('/admin/official-signup-link/:role', async (c) => {
   if (!cfg) throw new HttpError(404, 'tenant not found');
   const token = randomUUID();
   const createdAt = now();
+  const expiry = signupLinkExpiry(Date.parse(createdAt));
   const url = await officialSignupUrl(c, ra.tenant, token);
-  await repo.putOfficialSignupToken(token, ra.tenant, role, createdAt);
+  await repo.putOfficialSignupToken(token, ra.tenant, role, createdAt, expiry.epochSeconds);
   const old = cfg.officialSignupLinks?.[role]?.token;
   if (old && old !== token) await repo.deleteToken(old);
-  await repo.updateOfficialSignupLink(ra.tenant, role, { token, createdAt });
+  await repo.updateOfficialSignupLink(ra.tenant, role, {
+    token,
+    createdAt,
+    expiresAt: expiry.iso,
+  });
   auditTarget({ type: 'signup-link', id: role, op: 'mint' });
-  return c.json({ url, createdAt }, 200, { 'Cache-Control': 'no-store' });
+  return c.json({ url, createdAt, expiresAt: expiry.iso }, 200, { 'Cache-Control': 'no-store' });
 });
 
 /** Revoke the role's link (token + pointer). Idempotent. */
@@ -17789,6 +19100,42 @@ app.post('/admin/export-log', async (c) => {
     erroredClubs: Number(erroredClubs) || 0,
   });
   return c.json({ ok: true });
+});
+
+/**
+ * Club-roster exports one admin may download per day (security plan Task 2.2). The register
+ * export asks for one club at a time, so a full export of a 50-club union is 50; this allows
+ * several full exports a day and stops a script draining the tenant on a loop.
+ */
+const PLAYER_EXPORT_CLUBS_PER_DAY = 300;
+
+/**
+ * The full player rows of one club, for the admin register's spreadsheet export (security plan
+ * Task 2.2). The roster LIST no longer carries ID numbers, dates of birth, contacts, addresses or
+ * guardians, so the export reads them here instead: admin-only (the /admin/* chain), canaries
+ * excluded (fail closed), audited as a read with counts only, metered by the read-breadth meter,
+ * and capped per admin per day (429 `export-daily-limit`).
+ */
+app.get('/admin/clubs/:id/players/export', async (c) => {
+  const ra = c.get('requestAuth')!;
+  const id = c.req.param('id');
+  if (!(await takeDailyAllowance(ra.sub, 'EXPORT', PLAYER_EXPORT_CLUBS_PER_DAY)))
+    throw new HttpError(
+      429,
+      'The daily export limit for your account has been reached. Try again tomorrow.',
+      { code: 'export-daily-limit' },
+    );
+  const club = await repo.getClub(ra.tenant, id);
+  if (!club) throw new HttpError(404, 'club not found');
+  // Detection on the raw rows, then exclusion (rosterForCaller): an export of a club holding a
+  // canary is the alarm, and the canary is never in the file.
+  const players = await rosterForCaller('player-export', await repo.listPlayers(ra.tenant, id), {
+    tenant: ra.tenant,
+    actor: ra.sub,
+  });
+  safeAudit(() => auditSet({ counts: { players: players.length } }));
+  await notePlayersRead(c, players);
+  return c.json(players.map((p) => playerResponse(p, ra.membership)));
 });
 
 /**
@@ -17927,6 +19274,7 @@ app.get('/admin/clearances', async (c) => {
     if (x.origin === 'registration') row.sourceRostered = !!probe;
     return row;
   });
+  safeAudit(() => auditSet({ counts: { clearances: view.length } }));
   return c.json(view);
 });
 
@@ -18266,6 +19614,9 @@ app.post('/admin/clearances/:cid/remind', async (c) => {
     return null;
   });
   const portalLink = clearanceChairLink(linkOrigin, fromClub.id, cid);
+  // Canary players are never messaged about (security plan 0.2; fails closed).
+  if (await canarySendRefused(ra.tenant, clearance.playerNaturalKey))
+    throw new HttpError(422, 'no reminder can be sent for this clearance');
   const today = tenantDate();
   const key = clearanceReminderClaimKey(cid, today);
   const replay = await repo.claimInviteSend(
@@ -18398,8 +19749,19 @@ app.post('/admin/doc-requests', async (c) => {
   const nowMs = Date.now();
   const at = new Date(nowMs).toISOString();
 
-  for (const t of targets) {
-    const player = await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
+  // A canary player is never messaged (security plan 0.2; fails closed): it reads as not found.
+  // An unreadable canary config refuses the whole request before anything is claimed or sent
+  // (503, retry), never a silent "not found" for a real player.
+  const canaryDecisions = await Promise.all(
+    targets.map((t) => canarySendDecision(ra.tenant, t.naturalKey)),
+  );
+  if (canaryDecisions.includes('unavailable'))
+    throw new HttpError(503, 'could not check the selected players right now — try again');
+  for (const [i, t] of targets.entries()) {
+    const player =
+      canaryDecisions[i] === 'canary'
+        ? null
+        : await repo.getPlayer(ra.tenant, t.clubId, t.naturalKey);
     const club = player ? await clubOf(t.clubId) : null;
     if (!player || !club) {
       results.push({ ...t, displayName: 'Unknown player', status: 'skipped_not_found' });
@@ -18653,6 +20015,7 @@ app.post('/admin/registration-reviews/:rid/ack', async (c) => {
 app.get('/admin/veterans-requests', async (c) => {
   const ra = c.get('requestAuth')!;
   const list = await repo.listAllVeteransRequests(ra.tenant);
+  safeAudit(() => auditSet({ counts: { requests: list.length } }));
   return c.json(list.map(publicVeteransRequest));
 });
 
@@ -19116,8 +20479,8 @@ function hashCode(s: string): number {
 }
 
 // ───────────────────────── Audit trail: read API (ADR 0023) ─────────────────────────
-// Contract: docs/api/audit.md. Reads are not themselves audited (GETs outside the audit
-// registry). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
+// Contract: docs/api/audit.md. Each read writes one `audit.read` entry holding the number of
+// entries returned and nothing else (audit-routes.ts). Union admins (the /admin/* chain: requireAdmin) see their own tenant's
 // `visibility: 'tenant'` entries; operators (/platform/*) see every visibility of any tenant,
 // plus the platform partition. The partition is always built from the caller's own tenant or
 // the operator's :slug — never from the query.
@@ -19139,7 +20502,13 @@ function auditQuery(c: Context<HonoEnv>) {
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1))
     throw new HttpError(400, 'limit must be a positive integer');
+  // `kind=change` hides read entries (the console's default), `kind=read` shows only them.
+  const kindRaw = q('kind');
+  if (kindRaw !== undefined && kindRaw !== 'read' && kindRaw !== 'change')
+    throw new HttpError(400, 'kind must be read or change');
+  const kind: repo.AuditKindFilter | undefined = kindRaw;
   return {
+    ...(kind ? { kind } : {}),
     ...(from ? { from } : {}),
     ...(to ? { to } : {}),
     ...(q('actor') ? { actor: q('actor') } : {}),
@@ -19167,10 +20536,14 @@ const tenantOnly = (items: AuditEntry[]) => items.filter((e) => e.visibility ===
  * take, so `C#` is a superset); other types read `E#` only.
  */
 async function auditEntityPage(c: Context<HonoEnv>, tenant: string, all: boolean) {
-  const { cursor, limit } = auditQuery(c);
+  const { cursor, limit, kind } = auditQuery(c);
   const type = c.req.param('type')!;
   const id = c.req.param('id')!;
-  const opts = { ...(cursor ? { cursor } : {}), ...(limit ? { limit } : {}) };
+  const opts = {
+    ...(cursor ? { cursor } : {}),
+    ...(limit ? { limit } : {}),
+    ...(kind ? { kind } : {}),
+  };
   const page = await auditRead(() =>
     type === 'club'
       ? repo.listAuditForClub(tenant, id, opts)
@@ -19215,47 +20588,70 @@ async function auditFeed(
   );
 }
 
+/**
+ * Record how many entries a read of the audit trail returned (its `audit.read` entry). Counts
+ * only: nothing from the entries themselves. Recorded once the page is built, so a refused or
+ * failed read records no count.
+ */
+function countedAuditPage<P extends { items: AuditEntry[] }>(page: P): P {
+  safeAudit(() => auditSet({ counts: { entries: page.items.length } }));
+  return page;
+}
+
+function countedAuditEntry<E>(found: E): E {
+  safeAudit(() => auditSet({ counts: { entries: 1 } }));
+  return found;
+}
+
 /** GET /admin/audit — the tenant's activity feed (union admins; tenant-visible entries). */
 app.get('/admin/audit', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditFeed(c, tenant, 'tenant'));
+  return c.json(countedAuditPage(await auditFeed(c, tenant, 'tenant')));
 });
 
 /** GET /admin/audit/entity/:type/:id — one record's history. */
 app.get('/admin/audit/entity/:type/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntityPage(c, tenant, false));
+  return c.json(countedAuditPage(await auditEntityPage(c, tenant, false)));
 });
 
 /** GET /admin/audit/entry/:at/:id — one entry's headline + detail. */
 app.get('/admin/audit/entry/:at/:id', async (c) => {
   const { tenant } = c.get('requestAuth')!;
-  return c.json(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false));
+  return c.json(
+    countedAuditEntry(await auditEntryOr404(tenant, c.req.param('at'), c.req.param('id'), false)),
+  );
 });
 
 /** GET /platform/tenants/:slug/audit — any tenant's feed, every visibility (operators). */
 app.get('/platform/tenants/:slug/audit', async (c) => {
-  return c.json(await auditFeed(c, c.req.param('slug')));
+  return c.json(countedAuditPage(await auditFeed(c, c.req.param('slug'))));
 });
 
 app.get('/platform/tenants/:slug/audit/entity/:type/:id', async (c) => {
-  return c.json(await auditEntityPage(c, c.req.param('slug'), true));
+  return c.json(countedAuditPage(await auditEntityPage(c, c.req.param('slug'), true)));
 });
 
 app.get('/platform/tenants/:slug/audit/entry/:at/:id', async (c) => {
   return c.json(
-    await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    countedAuditEntry(
+      await auditEntryOr404(c.req.param('slug'), c.req.param('at'), c.req.param('id'), true),
+    ),
   );
 });
 
 /** GET /platform/audit — platform-level entries (no tenant: e.g. creating a client). */
 app.get('/platform/audit', async (c) => {
-  return c.json(await auditFeed(c, PLATFORM_TENANT));
+  return c.json(countedAuditPage(await auditFeed(c, PLATFORM_TENANT)));
 });
 
 /** GET /platform/audit/entry/:at/:id — one platform-level entry's headline + detail. */
 app.get('/platform/audit/entry/:at/:id', async (c) => {
-  return c.json(await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true));
+  return c.json(
+    countedAuditEntry(
+      await auditEntryOr404(PLATFORM_TENANT, c.req.param('at'), c.req.param('id'), true),
+    ),
+  );
 });
 
 // ───────────────────────── Error handling ─────────────────────────
@@ -19285,6 +20681,10 @@ app.onError((err, c) => {
   // mistake, not ours: answering 500 blames the server for it AND pages Sentry every time
   // a script sends a truncated payload. Nothing else in a request throws SyntaxError.
   if (err instanceof SyntaxError) return c.json({ error: 'body must be valid JSON' }, 400);
+  // A CONFIG write (create, save, seed) on a slug whose erasure has not finished: expected,
+  // and the operator's fix is to re-run erase-tenant (repo.TenantErasureUnfinishedError).
+  if (err instanceof repo.TenantErasureUnfinishedError)
+    return c.json({ code: 'tenant_erasing', error: err.message }, 409);
   // Unexpected (non-HttpError) → report. Tenant/user/role were tagged in authenticate.
   // No-op when Sentry was not initialised (no DSN). 4xx HttpErrors are intentionally
   // excluded above so expected validation/auth failures don't create noise.

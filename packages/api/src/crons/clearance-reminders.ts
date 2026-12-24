@@ -48,6 +48,7 @@
 import '../instrument.js'; // MUST be first — inits Sentry before any client is built
 import { Sentry } from '../instrument.js';
 import * as repoModule from '../repo.js';
+import { excludeCanaries } from '../canary.js';
 import { chairContactOf } from '../notify/contacts.js';
 import {
   hasUsableChairContact,
@@ -217,8 +218,14 @@ export async function runClearanceReminders(
     summary.tenants++;
     const tenant = cfg.tenant;
     try {
-      const pending = (await repo.listAllClearances(tenant)).filter(
-        (c) => c.status === 'pending' && daysPending(c, today) >= CLEARANCE_REMINDER_AFTER_DAYS,
+      // Canary players are never reminded about or digested (security plan 0.2). Fails closed:
+      // an unreadable canary config fails this tenant's run (counted as an error), never sends.
+      const pending = await excludeCanaries(
+        tenant,
+        (await repo.listAllClearances(tenant)).filter(
+          (c) => c.status === 'pending' && daysPending(c, today) >= CLEARANCE_REMINDER_AFTER_DAYS,
+        ),
+        (c) => c.playerNaturalKey,
       );
       if (pending.length === 0) continue;
       const channels = reminderChannels(cfg, deps.whatsappTemplateStatus);
