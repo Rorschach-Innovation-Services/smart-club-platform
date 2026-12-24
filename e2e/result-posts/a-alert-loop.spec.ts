@@ -45,6 +45,9 @@ const day = (n: number) => addDays(demo.monday, n); // Monday + n
 test.beforeAll(async ({ request }) => {
   demo = await resetAll(request);
   await setClock(request, sast(day(0), '09:00'));
+  // The first tests run before Meta approves the template; the registry now says registered
+  // (#39), so pin it pending here. The cell test below switches it to registered.
+  await setTemplateStatus(request, 'pending');
 });
 
 test.afterAll(async ({ request }) => {
