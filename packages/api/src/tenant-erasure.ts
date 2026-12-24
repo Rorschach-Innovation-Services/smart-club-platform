@@ -4,6 +4,7 @@
  * (erase-tenant.ts) only wires these to Cognito and the console.
  */
 import * as repo from './repo.js';
+import { UPLOAD_FINISH_MARGIN_SECONDS, UPLOAD_URL_MAX_SECONDS } from './upload-limits.js';
 import type { UserProfile } from './types.js';
 
 export type EraseMode = 'dry-run' | 'confirm';
@@ -161,6 +162,32 @@ export const ERASURE_FENCE_DRAIN_MS = 35_000;
  * between, so the gsi1 listings catch up) before it gives up and leaves the fence up.
  */
 export const ERASURE_VERIFY_ATTEMPTS = 5;
+
+/**
+ * The earliest moment the final verification may run and the fence may lift (epoch ms): the
+ * STORED fence time (a re-run keeps it, so resuming does not restart the wait) plus the drain,
+ * plus the longest an upload URL signed just before the fence can stay usable
+ * (upload-limits.ts), plus time for an upload that started just before expiry to finish.
+ * The deletion work runs before this; only the last check waits for it.
+ */
+export function erasureUploadDeadline(fenceAt: string): number {
+  const at = Date.parse(fenceAt);
+  return (
+    (Number.isFinite(at) ? at : Date.now()) +
+    ERASURE_FENCE_DRAIN_MS +
+    (UPLOAD_URL_MAX_SECONDS + UPLOAD_FINISH_MARGIN_SECONDS) * 1000
+  );
+}
+
+/** Sleep until `deadline` (epoch ms), telling the operator why. */
+async function waitForUploadDeadline(deadline: number): Promise<void> {
+  const ms = deadline - Date.now();
+  if (ms <= 0) return;
+  console.log(
+    `waiting until ${new Date(deadline).toISOString()} before the final check: an upload URL signed just before the fence may still deliver a file`,
+  );
+  await new Promise<void>((r) => setTimeout(r, ms));
+}
 export const ERASURE_VERIFY_PAUSE_MS = 2_000;
 
 /**
@@ -205,10 +232,12 @@ export async function runTenantErasure(
     drain?: () => Promise<void>;
     /** The pause between re-listings; tests pass a no-op. */
     pause?: () => Promise<void>;
+    /** Waits for {@link erasureUploadDeadline}; tests pass their own. */
+    waitUntil?: (deadline: number) => Promise<void>;
   } = {},
 ): Promise<{ deleted: number; members: MemberErasure[] }> {
   const wait = (ms: number) => () => new Promise<void>((r) => setTimeout(r, ms));
-  await repo.markTenantErasing(tenant, new Date().toISOString());
+  const fenceAt = await repo.markTenantErasing(tenant, new Date().toISOString());
   await (opts.drain ?? wait(ERASURE_FENCE_DRAIN_MS))();
   await repo.revokeSignupLinks(tenant);
   // Reconcile users first (before their markers are deleted by eraseTenantData).
@@ -216,7 +245,9 @@ export async function runTenantErasure(
   await eraseMembers(members, deleteLogin);
   // Every club id seen in any pass is walked again in every later one (repo.ErasureClubIds).
   const clubIds: repo.ErasureClubIds = new Set();
-  const deleted = await repo.eraseTenantData(tenant, clubIds);
+  let deleted = await repo.eraseTenantData(tenant, clubIds);
+  // Only the final check waits out the upload URLs signed before the fence.
+  await (opts.waitUntil ?? waitForUploadDeadline)(erasureUploadDeadline(fenceAt));
 
   let left: repo.TenantErasureLeftovers | null = null;
   for (let attempt = 0; attempt < ERASURE_VERIFY_ATTEMPTS; attempt++) {
@@ -234,12 +265,14 @@ export async function runTenantErasure(
       await eraseMembers(late, deleteLogin);
       members.push(...late.filter((m) => !members.some((x) => x.sub === m.sub)));
     }
+    // The final pass deletes again before it counts: a file a pre-fence URL delivered after the
+    // first pass (it sits under the tenant prefix with no row naming it) goes now.
+    deleted += await repo.eraseTenantData(tenant, clubIds);
     left = await repo.tenantErasureLeftovers(tenant, clubIds);
     if (!late.length && !left.items && !left.userMarkers && !left.objects && !left.root) {
       await repo.clearTenantErasing(tenant);
       return { deleted, members };
     }
-    if (left.items || left.objects || left.root) await repo.eraseTenantData(tenant, clubIds);
   }
   throw new TenantErasureIncompleteError(tenant, left!);
 }

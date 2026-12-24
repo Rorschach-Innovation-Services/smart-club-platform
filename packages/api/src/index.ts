@@ -369,6 +369,11 @@ import { luhnValid, normalizeGender, normalizeRace } from './roster-normalize.js
 import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
+import {
+  SCOUT_PRESIGN_SECONDS,
+  TUTORIAL_PART_URL_SECONDS,
+  UPLOAD_URL_MAX_SECONDS,
+} from './upload-limits.js';
 import { isLegacyXlsBuffer, parseCommitteeWorkbookAllSheets } from './committee-parse.js';
 import {
   sendClubFixtures,
@@ -1734,7 +1739,7 @@ app.post('/register/:clubId/id-doc/upload-url', async (c) => {
   const url = await getSignedUrl(
     s3,
     new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -2925,6 +2930,14 @@ app.use('/integrations/*', authenticate, requireTenantMembership, requireAdmin);
 // Platform operator portal — tenant-INDEPENDENT (no requireTenantMembership /
 // host resolution): the '*'/operator membership itself is the authorization.
 app.use('/platform/*', authenticate, requirePlatformOperator);
+// An operator's writes to a tenant being erased (new clubs, reps, imports, upload URLs) would
+// race the erasure: refused like a member's (auth.ts refuseWriteWhileErasing). Reads and
+// DELETEs go on.
+for (const p of ['/platform/tenants/:slug', '/platform/tenants/:slug/*'])
+  app.use(p, async (c, next) => {
+    await refuseWriteWhileErasing(c, c.req.param('slug') ?? '');
+    await next();
+  });
 
 /**
  * 403 a route family whose module (veterans / cqi / compliance / clearances) is off for the
@@ -4206,7 +4219,7 @@ app.post('/clubs/:id/players/:nk/id-doc/upload-url', async (c) => {
   const url = await getSignedUrl(
     s3,
     new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -5124,7 +5137,7 @@ app.post('/clubs/:id/docs/:key/upload-url', async (c) => {
       Key: objectKey,
       ContentType: ct,
     }),
-    { expiresIn: 300 },
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -11177,7 +11190,7 @@ app.post('/doc-request-link/:token/upload-url', async (c) => {
   const url = await getSignedUrl(
     s3,
     new PutObjectCommand({ Bucket: UPLOADS_BUCKET, Key: objectKey, ContentType: ct }),
-    { expiresIn: 300 },
+    { expiresIn: UPLOAD_URL_MAX_SECONDS },
   );
   return c.json({ uploadUrl: url, objectKey, contentType: ct });
 });
@@ -14617,7 +14630,7 @@ app.post('/platform/tenants/:slug/logo-upload', async (c) => {
       ['eq', '$Cache-Control', BRANDING_CACHE_CONTROL],
     ],
     Fields: { 'Content-Type': contentType, 'Cache-Control': BRANDING_CACHE_CONTROL },
-    Expires: 300,
+    Expires: UPLOAD_URL_MAX_SECONDS,
   });
   return c.json({
     url: post.url,
@@ -14709,7 +14722,7 @@ app.post('/platform/tenants/:slug/tutorial-upload', async (c) => {
         ['eq', '$Cache-Control', TUTORIAL_CACHE_CONTROL],
       ],
       Fields: { 'Content-Type': contentType, 'Cache-Control': TUTORIAL_CACHE_CONTROL },
-      Expires: 300,
+      Expires: UPLOAD_URL_MAX_SECONDS,
     });
     return c.json({ mode: 'post', url: post.url, fields: post.fields, objectKey, publicUrl });
   }
@@ -14740,7 +14753,7 @@ app.post('/platform/tenants/:slug/tutorial-upload', async (c) => {
           UploadId,
           PartNumber: partNumber,
         }),
-        { expiresIn: 6 * 3600 },
+        { expiresIn: TUTORIAL_PART_URL_SECONDS },
       ).then((url) => ({ partNumber, url }));
     }),
   );
@@ -14975,7 +14988,6 @@ const SCOUT_FILE_SIZE_MESSAGE = `a file must be non-empty and ${SCOUT_FILE_MAX_B
  * expiry when a request starts, so a slow upload that starts in time still completes; the
  * browser PUTs straight after the presign, and a retry presigns again.
  */
-const SCOUT_PRESIGN_SECONDS = 120;
 
 /**
  * POST …/scouting/files/presign — a 120 s presigned PUT for one CSV, to the pending key
@@ -15556,7 +15568,7 @@ app.post('/platform/tenants/:slug/doc-intake/presign', async (c) => {
           Key: objectKey,
           ContentType: item.contentType,
         }),
-        { expiresIn: 300 },
+        { expiresIn: UPLOAD_URL_MAX_SECONDS },
       );
       return { ok: true as const, uploadUrl, objectKey, contentType: item.contentType };
     }),
@@ -17227,7 +17239,7 @@ const AMENDMENTS_MAX_BASE64_LENGTH = Math.ceil((AMENDMENTS_MAX_BYTES * 4) / 3) +
  * tenant slug always starts with a letter (TENANT_SLUG_RE) — a plain `backups/` prefix
  * would be reachable by a tenant slugged "backups".
  */
-const AMENDMENTS_BACKUP_PREFIX = '_backups/fixture-amendments';
+const AMENDMENTS_BACKUP_PREFIX = repo.FIXTURE_AMENDMENTS_BACKUP_PREFIX;
 
 async function planFixtureAmendmentsUpload(c: Context<HonoEnv>, slug: string) {
   const config = await repo.getTenantConfig(slug);

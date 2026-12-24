@@ -20,6 +20,11 @@
  * left. If it stops part-way (crash, a refused S3 delete, "erasure ... is not complete"), the
  * fence stays up and creating the tenant again is refused: run `--confirm` again.
  *
+ * The final check waits until the stored fence time + drain + the longest upload URL lifetime
+ * + a finish margin (about 16 minutes; tenant-erasure.ts erasureUploadDeadline), so a file sent
+ * through a URL signed just before the fence cannot land after the fence lifts. The deletes run
+ * first; only the last check waits, and a re-run counts from the first fence time.
+ *
  * Removes the tenant's config, clubs, series, player registrations, and user
  * markers (no table Scan — see repo.eraseTenantData). For each member: if the
  * tenant was their ONLY membership, their USER# record and Cognito account are

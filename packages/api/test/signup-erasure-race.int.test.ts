@@ -298,7 +298,7 @@ describe('erase-tenant run revokes the signup links first', () => {
         // A rep submits the signup form while the operator's run is under way.
         late = await clubSignup(token);
       },
-      { drain: noDrain },
+      { drain: noDrain, waitUntil: noDrain },
     );
 
     assert.deepEqual(deletedLogins, ['member@erase-run.test']);
@@ -322,7 +322,7 @@ describe('erase-tenant run revokes the signup links first', () => {
       async (m) => {
         deletedLogins.push(m.email);
       },
-      { loginProven: async () => false, drain: noDrain },
+      { loginProven: async () => false, drain: noDrain, waitUntil: noDrain },
     );
     assert.deepEqual(deletedLogins, ['lee@late.test'], 'the pending rep login is removed');
     await assertNoSignupLeft(T, 'lee@late.test');
@@ -361,6 +361,7 @@ describe('erase-tenant run revokes the signup links first', () => {
           return email === 'proved@keep.test';
         },
         drain: noDrain,
+        waitUntil: noDrain,
       },
     );
     assert.deepEqual(deletedLogins, ['gone@keep.test'], 'only the unproven created login goes');
@@ -385,7 +386,7 @@ describe('erase-tenant run revokes the signup links first', () => {
       async (m) => {
         deletedLogins.push(m.email);
       },
-      { drain: noDrain },
+      { drain: noDrain, waitUntil: noDrain },
     );
     assert.deepEqual(deletedLogins, [], 'fails safe: a login is kept when nobody can check it');
     await assertNoSignupLeft(T, 'lee@late.test');
@@ -414,7 +415,7 @@ describe('a signup that resolved its link before the erasure revoked it', () => 
     armed = {
       pkPrefix: `TENANT#${T}#SIGNUP`,
       step: async () => {
-        await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
+        await erasure.runTenantErasure(T, async () => {}, { drain: noDrain, waitUntil: noDrain });
       },
     };
     const res = await clubSignup(token);
@@ -643,7 +644,9 @@ describe('signup decisions under races', () => {
       op: 'GetItem',
       match: isFenceRead,
       skip: 2,
-      step: () => repo.markTenantErasing(T, new Date().toISOString()),
+      step: async () => {
+        await repo.markTenantErasing(T, new Date().toISOString());
+      },
     };
     const res = await decide(T, 'late-fence-cc', 'approve');
     assert.equal(armed, null, 'the interleaving ran');
@@ -662,6 +665,7 @@ describe('signup decisions under races', () => {
     assert.equal(await repo.tenantAcceptsApprovals(T), true);
     let fencedDuringDrain: boolean | null = null;
     await erasure.runTenantErasure(T, async () => {}, {
+      waitUntil: noDrain,
       drain: async () => {
         fencedDuringDrain = !(await repo.tenantAcceptsApprovals(T));
       },
@@ -753,7 +757,7 @@ describe('signup decisions under races', () => {
       async (m) => {
         deletedLogins.push(m.email);
       },
-      { drain: noDrain },
+      { drain: noDrain, waitUntil: noDrain },
     );
     assert.deepEqual(deletedLogins, [], 'the login stays for the signup in B');
     assert.equal(await repo.getUser(sub), null, 'the USER# record (no memberships left) goes');
@@ -819,11 +823,11 @@ describe('the erasure fence and membership writes under stale saves', () => {
         async () => {
           throw new Error('cognito down');
         },
-        { drain: noDrain },
+        { drain: noDrain, waitUntil: noDrain },
       ),
     );
     assert.equal(await repo.tenantAcceptsApprovals(T), false, 'half-erased: still fenced');
-    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
+    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain, waitUntil: noDrain });
     assert.equal(await repo.getTenantConfig(T), null);
     await recreate(T);
     assert.equal(await repo.tenantAcceptsApprovals(T), true, 'the new tenant takes approvals');
@@ -835,14 +839,16 @@ describe('the erasure fence and membership writes under stale saves', () => {
     await repo.putClub(T, { id: 'old-cc', name: 'Old CC' } as never);
     // The fence delete is the last step: fail it, so the run dies with CONFIG already gone.
     failGet = { op: 'DeleteItem', pkPrefix: `TENANT#${T}#ERASING`, skip: 0 };
-    await assert.rejects(erasure.runTenantErasure(T, async () => {}, { drain: noDrain }));
+    await assert.rejects(
+      erasure.runTenantErasure(T, async () => {}, { drain: noDrain, waitUntil: noDrain }),
+    );
     assert.equal(failGet, null, 'the fence delete was failed');
     assert.equal(await repo.getTenantConfig(T), null, 'CONFIG is gone');
     await assert.rejects(recreate(T), repo.TenantErasureUnfinishedError);
     assert.equal(await repo.getTenantConfig(T), null, 'the refused create wrote nothing');
 
     // Re-running the erasure with no CONFIG row finishes it and frees the slug.
-    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain });
+    await erasure.runTenantErasure(T, async () => {}, { drain: noDrain, waitUntil: noDrain });
     await recreate(T);
     assert.equal(await repo.tenantAcceptsApprovals(T), true);
     assert.deepEqual(await repo.listClubs(T), [], 'the new tenant inherits no old rows');
@@ -854,6 +860,7 @@ describe('the erasure fence and membership writes under stale saves', () => {
     await repo.putClub(T, { id: 'racing-cc', name: 'Racing CC' } as never);
     const during: string[] = [];
     await erasure.runTenantErasure(T, async () => {}, {
+      waitUntil: noDrain,
       drain: async () => {
         await recreate(T).catch((e: Error) => during.push(`create:${e.name}`));
         const cfg = await repo.getTenantConfig(T);
@@ -979,14 +986,22 @@ describe('a resumable erasure, and grants while it runs', () => {
       const file = await seedErasable(T);
       const undo = stage.kill(T, file);
       await assert.rejects(
-        erasure.runTenantErasure(T, async () => {}, { drain: noDrain, pause: noDrain }),
+        erasure.runTenantErasure(T, async () => {}, {
+          drain: noDrain,
+          waitUntil: noDrain,
+          pause: noDrain,
+        }),
       );
       undo();
       assert.equal(await repo.tenantAcceptsApprovals(T), false, 'still fenced');
       // "exists" while CONFIG is still stored, TenantErasureUnfinishedError once it is gone.
       await assert.rejects(recreate(T), /already exists|has not finished/, 'the slug is not free');
 
-      await erasure.runTenantErasure(T, async () => {}, { drain: noDrain, pause: noDrain });
+      await erasure.runTenantErasure(T, async () => {}, {
+        drain: noDrain,
+        waitUntil: noDrain,
+        pause: noDrain,
+      });
       await assertGone(T, file);
       await recreate(T);
       assert.equal(await repo.tenantAcceptsApprovals(T), true, 'fence lifted, slug free');
@@ -1065,7 +1080,7 @@ describe('a resumable erasure, and grants while it runs', () => {
         release();
         await grant;
       },
-      { drain: noDrain, pause: noDrain },
+      { drain: noDrain, waitUntil: noDrain, pause: noDrain },
     );
     const after = await repo.getUser(sub, { consistent: true });
     assert.deepEqual(
@@ -1156,7 +1171,12 @@ describe('erasure under failures and late writes', () => {
       submittedAt: new Date().toISOString(),
       createdBySignup: true,
     } as never);
-    const opts = { drain: noDrain, pause: noDrain, loginProven: async () => false };
+    const opts = {
+      drain: noDrain,
+      waitUntil: noDrain,
+      pause: noDrain,
+      loginProven: async () => false,
+    };
 
     let failNext = true;
     const deleted: string[] = [];
@@ -1230,6 +1250,33 @@ describe('erasure under failures and late writes', () => {
         body: JSON.stringify({ contentType: 'application/pdf', size: 10 }),
       }),
     );
+    // An operator's upload URL and club create for the tenant are refused too.
+    const operator = {
+      'content-type': 'application/json',
+      'x-dev-auth': Buffer.from(
+        JSON.stringify({
+          sub: 'op-1',
+          email: 'op@platform.test',
+          memberships: [{ tenantId: '*', role: 'operator' }],
+        }),
+      ).toString('base64'),
+    };
+    await refused(
+      await app.request(`/platform/tenants/${T}/doc-intake/presign`, {
+        method: 'POST',
+        headers: operator,
+        body: JSON.stringify({ items: [] }),
+      }),
+    );
+    await refused(
+      await app.request(`/platform/tenants/${T}/clubs`, {
+        method: 'POST',
+        headers: operator,
+        body: JSON.stringify({ name: 'Late CC' }),
+      }),
+    );
+    const opRead = await app.request(`/platform/tenants/${T}`, { headers: operator });
+    assert.notEqual(opRead.status, 409, 'operator reads go on');
     assert.deepEqual(await repo.listPlayers(T, 'fw-cc'), [], 'nothing was written');
     // Reads and removals are not refused.
     const read = await app.request('/clubs', { headers });
@@ -1258,5 +1305,65 @@ describe('erasure under failures and late writes', () => {
       root: false,
     });
     assert.deepEqual(await repo.listPlayers(T, 'gone-cc'), []);
+  });
+});
+
+describe('upload URLs signed before the fence', () => {
+  test('files delivered during the run and after the deletion pass are gone when the fence lifts', async () => {
+    const T = 'late-upload';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'lu-cc', name: 'LU CC' } as never);
+    // No row names these files: they arrive through a URL signed just before the fence.
+    const dir = path.join(process.env.LOCAL_UPLOADS_DIR!, T, 'lu-cc');
+    const drop = (name: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, name), 'late');
+    };
+    let deadline = 0;
+    let expected = 0;
+    await erasure.runTenantErasure(T, async () => {}, {
+      pause: noDrain,
+      // Uploaded during the run, before the first deletion pass.
+      drain: async () => drop('during-run.pdf'),
+      waitUntil: async (d) => {
+        deadline = d;
+        const at = await repo.tenantErasingAt(T);
+        assert.ok(at, 'still fenced while waiting');
+        expected = erasure.erasureUploadDeadline(at);
+        // A slow upload finishes after the first deletion pass.
+        drop('after-deletion-pass.pdf');
+      },
+    });
+    assert.equal(deadline, expected, 'the wait counts from the stored fence time');
+    assert.equal(existsSync(path.join(dir, 'during-run.pdf')), false);
+    assert.equal(existsSync(path.join(dir, 'after-deletion-pass.pdf')), false);
+    assert.equal(existsSync(path.join(process.env.LOCAL_UPLOADS_DIR!, T)), false, 'prefix gone');
+    assert.equal(await repo.tenantErasingAt(T), null, 'fence lifted');
+  });
+
+  test('a re-run keeps the first fence time, so the wait never restarts', async () => {
+    const T = 'late-upload-rerun';
+    await makeTenant(T);
+    const first = '2026-12-20T08:00:00.000Z';
+    assert.equal(await repo.markTenantErasing(T, first), first);
+    assert.equal(await repo.markTenantErasing(T, new Date().toISOString()), first);
+    let deadline = 0;
+    await erasure.runTenantErasure(T, async () => {}, {
+      drain: noDrain,
+      pause: noDrain,
+      waitUntil: async (d) => {
+        deadline = d;
+      },
+    });
+    assert.equal(
+      deadline,
+      Date.parse(first) + erasure.ERASURE_FENCE_DRAIN_MS + (300 + 600) * 1000,
+      'fence time + drain + longest URL lifetime + finish margin',
+    );
+  });
+
+  test('a slug that could name a shared top-level folder is never purged whole', async () => {
+    await assert.rejects(repo.eraseTenantData('scouting-pending'), /not a tenant slug/);
+    await assert.rejects(repo.eraseTenantData('_backups'), /not a tenant slug/);
   });
 });

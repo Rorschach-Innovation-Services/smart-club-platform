@@ -260,6 +260,7 @@ import type {
 } from './types.js';
 
 import { fromSstResource, tableName } from './env.js';
+import { RESERVED_TENANT_SLUGS, TENANT_SLUG_RE } from './tenant-validation.js';
 import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
@@ -795,10 +796,30 @@ function cancellationCodes(err: unknown): Array<string | undefined> | null {
  * eraseTenantData deletes it as its LAST step; a failed run leaves it up (the tenant is half
  * erased, so approvals stay refused until a re-run finishes).
  */
-export async function markTenantErasing(tenant: string, at: string): Promise<void> {
-  await ddb.send(
-    new PutCommand({ TableName: TABLE, Item: { ...tenantErasingKey(tenant), tenant, at } }),
+export async function markTenantErasing(tenant: string, at: string): Promise<string> {
+  // A re-run keeps the FIRST fence time: erasure's upload wait counts from it
+  // (tenant-erasure.ts erasureUploadDeadline), so resuming never restarts the wait.
+  try {
+    await ddb.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...tenantErasingKey(tenant), tenant, at },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return at;
+  } catch (err) {
+    if (!isCcf(err)) throw err;
+    return (await tenantErasingAt(tenant)) ?? at;
+  }
+}
+
+/** When the stored erasure fence went up (strongly consistent), or null with no fence. */
+export async function tenantErasingAt(tenant: string): Promise<string | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: tenantErasingKey(tenant), ConsistentRead: true }),
   );
+  return typeof res.Item?.at === 'string' ? res.Item.at : null;
 }
 
 /** Lift the erasure fence: eraseTenantData's last step, and nothing else's. */
@@ -3370,6 +3391,18 @@ export const scoutObjectPrefix = (tenant: string) => `${tenant}/scouting/`;
  * can fall under that rule.
  */
 export const scoutPendingPrefix = (tenant: string) => `scouting-pending/${tenant}/`;
+
+/** Every Uploads object of a tenant that is not in a top-level folder sits under this. */
+export const tenantUploadPrefix = (tenant: string) => `${tenant}/`;
+
+/**
+ * Pre-write backups of a tenant's fixture amendments (index.ts planFixtureAmendmentsUpload).
+ * The leading underscore keeps it out of reach of every tenant route (a slug starts with a
+ * letter), and puts it outside `<tenant>/`, so erasure lists it by name.
+ */
+export const FIXTURE_AMENDMENTS_BACKUP_PREFIX = '_backups/fixture-amendments';
+export const fixtureAmendmentsBackupPrefix = (tenant: string) =>
+  `${FIXTURE_AMENDMENTS_BACKUP_PREFIX}/${tenant}/`;
 
 // ── Results posts: download watch (RESULTPOSTS#<from>) ──
 
@@ -12526,6 +12559,17 @@ async function collectTenantErasure(
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // The WHOLE tenant prefix, not only keys a row names: an upload through a URL signed before
+  // the fence (or a file orphaned between its PUT and its row write) has no row. Every Uploads
+  // key of a tenant sits under `<tenant>/`, except the two top-level folders below and the
+  // dev-only `local/` twin (LOCAL_UPLOADS_DIR); the trailing slash keeps tenant "ab" off "abc".
+  // A slug that could name a top-level folder (reserved, or not slug-shaped) is refused before
+  // its whole prefix is purged: `scouting-pending/` belongs to every tenant.
+  if (!TENANT_SLUG_RE.test(tenant) || (RESERVED_TENANT_SLUGS as readonly string[]).includes(tenant))
+    throw new Error(
+      `refusing to erase "${tenant}": not a tenant slug, so its upload prefix is unsafe`,
+    );
+  prefixes.push(tenantUploadPrefix(tenant), fixtureAmendmentsBackupPrefix(tenant));
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {
