@@ -37,7 +37,10 @@ export interface CustomMetricAlarm {
   /** The Pulumi resource name (also the alarm's name in the console). */
   name: string;
   description: string;
-  /** Must be a value of METRICS in packages/api/src/metrics.ts. */
+  /**
+   * Must be a metric the API emits: a value of METRICS in packages/api/src/metrics.ts, or of a
+   * module's own metric map that the module passes to emitMetric (src/securityAlarms.test.ts).
+   */
   metricName: string;
   /** Dimensions besides Stage. */
   dimensions?: Record<string, string>;
@@ -102,6 +105,59 @@ export const CUSTOM_METRIC_ALARMS: readonly CustomMetricAlarm[] = [
     metricName: 'CanaryConfigUnusable',
     period: 300,
     threshold: 0,
+  },
+  // ── Link and form signals (gaps G11). Each metric is emitted by its own module, not METRICS;
+  // src/securityAlarms.test.ts checks the module really calls emitMetric with it. ──
+  // A link kind's keyring secret is malformed: every link of that kind is opened against the
+  // fallback, so a broken rotation shows here at once (link-keys.ts). Never normal.
+  {
+    name: 'LinkKeyringInvalid',
+    description: 'A link keyring secret is malformed: links of that kind verify on the fallback',
+    metricName: 'LinkKeyringInvalid',
+    period: 300,
+    threshold: 0,
+  },
+  // The stored legacy-link cutoff could not be read, so legacy links are treated as allowed
+  // (link-legacy.ts). Never normal.
+  {
+    name: 'LinkLegacyConfigUnreadable',
+    description: 'The legacy-link cutoff row could not be read: legacy links are not refused',
+    metricName: 'LinkLegacyConfigUnreadable',
+    period: 300,
+    threshold: 0,
+  },
+  // A form with a Turnstile widget ran without the Turnstile keys, so bots are not checked
+  // (turnstile.ts). Never normal once the keys are set.
+  {
+    name: 'TurnstileUnconfigured',
+    description:
+      'A public form ran without Turnstile keys: no bot check on signups or registration',
+    metricName: 'TurnstileUnconfigured',
+    period: 3600,
+    threshold: 0,
+  },
+  // Old links still accepted while they drain. A few a day is expected until the stored cutoff;
+  // a burst is someone replaying old links. Volume alarms, loose on purpose.
+  {
+    name: 'LinkTokenLegacyKeyVolume',
+    description: 'Many legacy (unkeyed) report, squad or document links were opened in an hour',
+    metricName: 'LinkTokenLegacyKey',
+    period: 3600,
+    threshold: 50,
+  },
+  {
+    name: 'RegLinkWithoutExpiryVolume',
+    description: 'Many registration links with no expiry were used in an hour',
+    metricName: 'RegLinkWithoutExpiry',
+    period: 3600,
+    threshold: 50,
+  },
+  {
+    name: 'SignupLinkWithoutExpiryVolume',
+    description: 'Many club or official signup links with no expiry were used in an hour',
+    metricName: 'SignupLinkWithoutExpiry',
+    period: 3600,
+    threshold: 10,
   },
 ];
 

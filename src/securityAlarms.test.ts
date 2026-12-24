@@ -20,6 +20,32 @@ function emittedMetricNames(): Set<string> {
   return new Set([...block.matchAll(/^\s+\w+: '(\w+)',/gm)].map((m) => m[1]));
 }
 
+/**
+ * Metrics a module emits from its own map (e.g. LINK_KEY_METRICS in link-keys.ts): a map value
+ * counts only if the module calls `emitMetric(MAP.key` for it, so a renamed or dead metric fails.
+ */
+const MODULE_METRIC_MAPS: Array<[file: string, map: string]> = [
+  ['../packages/api/src/link-keys.ts', 'LINK_KEY_METRICS'],
+  ['../packages/api/src/link-legacy.ts', 'LINK_LEGACY_METRICS'],
+  ['../packages/api/src/turnstile.ts', 'TURNSTILE_METRICS'],
+  ['../packages/api/src/reg-links.ts', 'REG_LINK_METRICS'],
+  ['../packages/api/src/signup-links.ts', 'SIGNUP_LINK_METRICS'],
+];
+
+function moduleEmittedMetricNames(): Set<string> {
+  const names = new Set<string>();
+  for (const [file, map] of MODULE_METRIC_MAPS) {
+    const src = read(file);
+    const start = src.indexOf(`export const ${map} = {`);
+    expect(start, `${map} in ${file}`).toBeGreaterThanOrEqual(0);
+    const block = src.slice(start, src.indexOf('} as const', start));
+    for (const m of block.matchAll(/(\w+): '(\w+)'/g)) {
+      if (src.includes(`emitMetric(${map}.${m[1]}`)) names.add(m[2]);
+    }
+  }
+  return names;
+}
+
 describe('alarmEmailFor', () => {
   it('refuses a prod deploy without ALARM_EMAIL (it would delete the subscription)', () => {
     expect(() => alarmEmailFor('prod', {})).toThrow(AlarmEmailMissingError);
@@ -47,7 +73,7 @@ describe('alarmEmailFor', () => {
 
 describe('custom metric alarms', () => {
   it('watch only metrics the API actually emits', () => {
-    const emitted = emittedMetricNames();
+    const emitted = new Set([...emittedMetricNames(), ...moduleEmittedMetricNames()]);
     expect(emitted.size).toBeGreaterThan(0);
     for (const a of CUSTOM_METRIC_ALARMS) expect(emitted, a.name).toContain(a.metricName);
   });
@@ -61,6 +87,18 @@ describe('custom metric alarms', () => {
     const watched = new Set([...CUSTOM_METRIC_ALARMS.map((a) => a.metricName), ...helperAlarmed]);
     for (const name of emittedMetricNames()) expect(watched, name).toContain(name);
     expect(CUSTOM_METRIC_ALARMS.find((a) => a.metricName === 'RosterParseRows')).toBeTruthy();
+  });
+
+  it('alarm on the link and form signals (G11), the misconfigurations at 1 or more', () => {
+    const byMetric = new Map(CUSTOM_METRIC_ALARMS.map((a) => [a.metricName, a]));
+    for (const m of ['LinkKeyringInvalid', 'LinkLegacyConfigUnreadable', 'TurnstileUnconfigured'])
+      expect(byMetric.get(m)?.threshold, m).toBe(0); // GreaterThanThreshold 0 = one is enough
+    for (const m of ['LinkTokenLegacyKey', 'RegLinkWithoutExpiry', 'SignupLinkWithoutExpiry'])
+      expect(byMetric.get(m), m).toBeTruthy();
+    // Each of these is really emitted by its module, not only listed in a map.
+    const emitted = moduleEmittedMetricNames();
+    for (const m of byMetric.keys())
+      if (!emittedMetricNames().has(m)) expect(emitted, m).toContain(m);
   });
 
   it('have unique resource names and fire on any canary touch', () => {
