@@ -253,6 +253,13 @@ The dry run runs the same reads as the erasure and changes nothing. It prints:
   `<tenant>/scouting/` and `scouting-pending/<tenant>/`);
 - the signup tokens it would revoke and whether public address labels would be retired.
 
+The `--confirm` run also deletes every old version and delete marker under each purged prefix
+(the Uploads bucket is versioned, ADR 0029), and its final check counts them: the erasure fence
+lifts only when no current object, old version or delete marker remains. The operator's
+credentials therefore need `s3:ListBucketVersions` and `s3:DeleteObjectVersion` on the Uploads
+bucket, besides the list, get and delete it already used. Without them the run stops with the
+rows and the fence in place; rerun it with the right role.
+
 The dry run and the erasure share one key list (`repo.planTenantErasure` and
 `repo.eraseTenantData` both read it from the same collector), so the `--confirm` run deletes
 what the dry run counted, plus anything written in between. The `--confirm` run prints
@@ -423,13 +430,14 @@ deletes them. Erasing a union deletes all of its audit rows at once.
 
 **Recovery copies (ADR 0029):** erased data does not vanish from the recovery layers at once.
 A deleted or overwritten file in the Uploads bucket stays as a noncurrent S3 version for
-**30 days**, EXCEPT on person erasure: erasing a person deletes every version and delete marker
-of their documents at once (owner decision, Dec 2026; `upload-versions.ts`); table rows stay in
+**30 days**, EXCEPT on erasure: erasing a person deletes every version and delete marker
+of their documents at once, and erasing a union deletes every version and delete marker under
+its prefixes before it reports done (owner decision, Dec 2026; `upload-versions.ts`); table rows stay in
 point-in-time recovery for **35 days**; on prod, the daily AWS Backup copy of the table and the
 Uploads bucket is kept **35 days**, under a governance-mode Vault Lock (deleted early only by
 removing the lock, which pages), and copied to the dedicated backup account for the same 35 days
-once that is set up. For an erased person's files the bound is therefore **35 days** (the
-recovery points taken before the erasure). For other deletions and overwrites it is still about
+once that is set up. For an erased person's or union's files the bound is therefore
+**35 days** (the recovery points taken before the erasure). For other deletions and overwrites it is still about
 65 days (a recovery point taken up to 30 days later can hold the noncurrent version, and is kept
 35 days). A table row has no noncurrent copy for a later backup to
 capture, so its bound stays 35 days (PITR, and the backups taken before the erasure). None of these copies is served by the platform. A restore from any of

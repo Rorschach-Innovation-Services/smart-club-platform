@@ -128,7 +128,11 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
   prefixes (`ListObjectVersions`) and deletes each version and delete marker by version id
   (`packages/api/src/upload-versions.ts`), so the bucket no longer holds the erased person's
   documents for 30 days; a failure is counted (`UploadVersionPurgeFailed`, alarmed) and the
-  30-day rule remains the backstop. The AWS Backup recovery points (and their cross-account
+  30-day rule remains the backstop. Tenant erasure (`eraseTenantData`) does the same for every
+  prefix it purges (`<tenant>/`, `staging/<tenant>/`, the Scouting prefixes and the
+  fixture-amendment backups), strictly: a failed purge keeps the rows and the erasure fence, and
+  the final leftovers check counts old versions and delete markers too, so the fence lifts only
+  once none remain. The AWS Backup recovery points (and their cross-account
   copies) taken before the erasure still hold them for up to 35 days: under the governance lock
   they are deleted early only by removing the lock (break-glass, pages).
 - **Cost:** a few cents a month for noncurrent versions; AWS Backup charges for DynamoDB and S3
@@ -153,7 +157,10 @@ attacks (a wiped table, a deleted bucket) both found gaps here:
    a placeholder until the owner creates it); re-erase-on-restore stays the restore procedure.
    A move to compliance mode needs an erasure-ledger replay first.
 5. **Versions on erasure: DECIDED (Dec 2026), applied.** Person erasure deletes every old
-   version and delete marker of the erased person's documents (`upload-versions.ts`).
+   version and delete marker of the erased person's documents (`upload-versions.ts`); tenant
+   erasure deletes every old version and delete marker under the tenant's prefixes, and does not
+   report done until none remain. Only the locked AWS Backup recovery points outlive an erasure,
+   for their 35-day retention.
 6. **Turnstile when Cloudflare is unreachable: DECIDED (Dec 2026), applied.** Fail OPEN with an
    alarm (`TurnstileFailedOpen`, 1 in 5 minutes) on a network error, the 5 s timeout or an HTTP
    5xx; a token Cloudflare failed is still refused (`packages/api/src/turnstile.ts`).

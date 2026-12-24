@@ -1257,15 +1257,16 @@ export default $config({
       'The read-breadth meter failed 5 or more times in 5 minutes and is not counting',
     );
 
-    // POPIA erasure could not delete an erased person's old S3 object versions
-    // (packages/api/src/upload-versions.ts). The 30-day noncurrent rule still removes them, but
-    // the erasure was not complete when it reported done, so one failure pages.
+    // POPIA erasure could not delete old S3 object versions (packages/api/src/upload-versions.ts):
+    // an erased person's documents, or a prefix of an erased tenant. The 30-day noncurrent rule
+    // still removes them, but the erasure was not complete, so one failure pages. (Tenant
+    // erasure also stops with its rows and fence in place until a re-run purges them.)
     securityMetricAlarm(
       'UploadVersionPurgeFailed',
       'UploadVersionPurgeFailed',
       1,
       300,
-      "An erasure could not delete an erased person's old document versions (S3); re-run it",
+      'An erasure could not delete old document versions (S3); re-run it',
     );
 
     // ── Signup abuse alarms (security plan Task 1.2) ──
