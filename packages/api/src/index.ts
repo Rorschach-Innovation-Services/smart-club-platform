@@ -3779,7 +3779,7 @@ app.get('/clubs/:id/players/:nk', async (c) => {
   // unknown player.
   await detectCanaryLookup('player-detail', [nk], { tenant: ra.tenant, actor: ra.sub });
   const row = await repo.getPlayer(ra.tenant, id, nk);
-  const [player] = row ? await excludeCanaryPlayers([row]) : [];
+  const [player] = row ? await excludeCanaryPlayers(ra.tenant, [row]) : [];
   if (!player) throw new HttpError(404, 'player not found');
   await notePlayersRead(c, [player]);
   return c.json(playerResponse(player, ra.membership));
