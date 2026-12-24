@@ -1055,7 +1055,9 @@ export default $config({
     // One SNS topic for every alarm below. The email subscription comes from ALARM_EMAIL in the
     // deploy env (never committed); AWS then emails a confirmation link that must be clicked
     // before alarms are delivered:
-    //   ALARM_EMAIL=<monitored address> npm run deploy
+    //   ALARM_EMAIL=devops@medicoach.co.za npm run deploy
+    // (the address Medicoach's security alerts use; docs/guides/deploy-and-spike.md). Confirm
+    // the SNS subscription email after the first deploy, or no alarm arrives.
     // A PROD deploy without it fails (infra/alarms.ts): dropping the variable would delete the
     // subscription and every alarm would publish to nobody. Other stages only warn.
     // Thresholds are starting points for a small union platform, not tuned values: expect to

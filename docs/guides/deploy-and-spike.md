@@ -281,6 +281,24 @@ Rotating it invalidates outstanding finder handles (a new search re-issues them)
 requests are unaffected. `LOCAL_AUTH=1` (the offline stack) uses a fixed dev fallback and needs
 no secret.
 
+## Security alarm email — set on EVERY prod deploy (required)
+
+Every security alarm (canary touches, read breadth, signup bursts, Turnstile, erasure version
+purges and the rest in `infra/alarms.ts`) publishes to the `SecurityAlarms` SNS topic. Its email
+subscription exists only while `ALARM_EMAIL` is set in the deploying shell, so a prod deploy
+without it is refused (`infra/alarms.ts`): dropping it would delete the subscription and every
+alarm would go to nobody. The address is the one Medicoach's security alerts use:
+
+```bash
+ALARM_EMAIL=devops@medicoach.co.za npm run deploy
+```
+
+**After the first deploy with it, confirm the subscription:** AWS sends a confirmation email to
+devops@medicoach.co.za, and no alarm arrives until its link is clicked. Check with
+`aws sns list-subscriptions-by-topic` (the subscription must not read `PendingConfirmation`).
+Other stages may deploy without it (a warning, no subscription); set the same address on a
+stage whose alarms someone should see.
+
 ## 7. Tear down dev
 
 ```bash

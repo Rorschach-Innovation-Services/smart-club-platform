@@ -9,7 +9,7 @@ export class AlarmEmailMissingError extends Error {
     super(
       `ALARM_EMAIL is not set for stage "${stage}". A deploy without it deletes the alarm email ` +
         'subscription, so every security alarm (CanaryTouched included) publishes to a topic ' +
-        'with no subscriber. Run: ALARM_EMAIL=<monitored address> npm run deploy',
+        'with no subscriber. Run: ALARM_EMAIL=devops@medicoach.co.za npm run deploy',
     );
     this.name = 'AlarmEmailMissingError';
   }
