@@ -49,6 +49,7 @@
     "resolve-venue-clashes": "tsx src/resolve-venue-clashes.ts",
     "recall-release": "tsx src/recall-fixture-release.ts",
     "shift-fixture-dates": "tsx src/shift-fixture-dates.ts",
+    "import-promotion-women-t20": "tsx src/import-promotion-women-t20.ts",
     "patch-fixtures": "tsx src/patch-fixtures.ts",
     "reminder-fixtures": "tsx src/reminder-fixtures.ts",
     "import-emcu-fixtures": "tsx src/import-emcu-fixtures.ts",

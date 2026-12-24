@@ -7,9 +7,10 @@
  *     calendars from league-setups-backup-dolphins-2026-09-27…json.
  * The raw backups are gitignored; these trimmed copies are what the tests pin.
  *
- * Encodes the handover §9.3 recipes for the five flagship leagues (via
- * medicoach-recipes/dolphins.ts). The sixth, Promotion Women's, does not exist yet (union,
- * 1 Oct 2026) and is excluded by recipe even though the catalogue and series carry it. Carry vs subdivide is the highest-risk mapping.
+ * Encodes the handover §9.3 recipes for the flagship leagues (via
+ * medicoach-recipes/dolphins.ts), Promotion Women's included since the union settled it in
+ * Dec 2026. The data here still holds its September draft (four rounds, 40 per group).
+ * Carry vs subdivide is the highest-risk mapping.
  *
  * Run with the API package's test runner (tsx --test).
  */
@@ -63,28 +64,24 @@ describe('Plan-B backup → bundle', () => {
     );
   });
 
-  test('all 500 fixtures of the exported leagues are exported, plus 15 recipe placeholders', () => {
-    // 620 in the source; the excluded Promotion Women's series carry the other 120.
+  test('all 620 fixtures of the exported leagues are exported, plus 15 recipe placeholders', () => {
     const total = series.reduce((n, s) => n + (s.fixtures?.length ?? 0), 0);
-    const excludedPw = series
-      .filter((s) => s.leagueKey === PW)
-      .reduce((n, s) => n + (s.fixtures?.length ?? 0), 0);
     assert.equal(total, 620);
-    assert.equal(excludedPw, 120);
-    assert.equal(summary.fixtures.read, 500);
+    assert.equal(summary.fixtures.read, 620);
     assert.equal(summary.fixtures.cancelledSkipped, 0);
     assert.equal(summary.fixtures.unresolvedSideSkipped, 0);
-    assert.equal(bundle.counts.fixtures, 515);
+    assert.equal(bundle.counts.fixtures, 635);
     assert.equal(bundle.counts.placeholderFixtures, 15);
   });
 
-  test('one competition per (league, stream): 10 competitions, 20 groups', () => {
+  test('one competition per (league, stream): 11 competitions, 23 groups', () => {
     const got = summary.competitions.map((c) => `${c.league}/${c.stream}`).sort();
     assert.deepEqual(got, [
       'premier/50-over',
       'premier/t20',
       'premierWomen/30-over',
       'premierWomen/t20',
+      `${PW}/t20`,
       'promotion/30-over',
       'promotion/t20',
       'veterans-premier/30-over',
@@ -92,8 +89,8 @@ describe('Plan-B backup → bundle', () => {
       'veterans-promotion/30-over',
       'veterans-promotion/t20',
     ]);
-    assert.equal(bundle.counts.groups, 20);
-    assert.equal(bundle.counts.competitions, 10);
+    assert.equal(bundle.counts.groups, 23);
+    assert.equal(bundle.counts.competitions, 11);
     assert.equal(bundle.counts.swaps, 1);
     assert.equal(bundle.counts.positionRelegations, 1); // Premier Men only
   });
@@ -230,23 +227,29 @@ describe('flagship recipes (handover §9.3)', () => {
     assert.equal(ov30.format.rounds, 2);
     assert.deepEqual(sizes(ov30), [4, 4]);
     const pw = bundle.leagues.find((l) => l.key === 'premierWomen')!;
-    // The relegation into Promotion Women's waits for that league to exist.
+    // The relegation into Promotion Women's waits for the union to confirm it.
     assert.deepEqual(pw.relegation.positionRelegations, []);
     assert.deepEqual(pw.relegation.targetLeagueRefs, []);
     // Not configured at all, so the drop-unexported-target path stays quiet.
     assert.ok(!summary.warnings.some((w) => /relegation target not exported/.test(w)));
   });
 
-  test('Promotion Women: excluded by recipe (not yet created by the union), absent from the bundle', () => {
-    assert.ok(
-      summary.warnings.includes(`league ${PW} excluded by recipe: not yet created by the union`),
+  test('Promotion Women T20: a league of three groups of five, no knockout placeholders', () => {
+    assert.equal(bundle.leagues.length, 31);
+    const c = comp(PW, 't20');
+    assert.equal(c.formatSource, 'recipe');
+    assert.equal(c.format.type, 'league');
+    assert.equal(c.cricketMatchFormat, 'T20');
+    assert.deepEqual(sizes(c), [5, 5, 5]);
+    assert.deepEqual(
+      c.groups.map((g) => [g.name, g.sourceName]),
+      [
+        ['Group 1', 'Group A'],
+        ['Group 2', 'Group B'],
+        ['Group 3', 'Group C'],
+      ],
     );
-    assert.equal(bundle.leagues.length, 30);
-    assert.ok(!bundle.leagues.some((l) => l.key === PW));
-    assert.ok(!bundle.teams.some((t) => t.leagueKey === PW));
-    assert.ok(!summary.leagues.exported.includes(PW));
-    // Not a seed/demo exclusion either: the key appears nowhere in the bundle, meta included.
-    assert.ok(!JSON.stringify(bundle).includes(PW));
+    assert.equal(placeholders(c).length, 0);
   });
 
   test('Veterans Premier: T20 2×6 cross-pool; 30 Over a single group of 12', () => {

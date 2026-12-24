@@ -509,6 +509,7 @@ describe('fan-out — recipe classification lint', () => {
       premier: 'senior-open',
       promotion: 'senior-open',
       premierWomen: 'womens',
+      'promotion-women-s-league': 'womens',
       'veterans-premier': 'veterans',
       'veterans-promotion': 'veterans',
       emcuD1: 'senior-open',
