@@ -4449,7 +4449,12 @@ function ShareSignupLinkModal({ signupLink, onClose, onGenerate, onRevoke, toast
                   <Btn tone="outline" icon={Icon.Mail} disabled={sharing} onClick={shareByEmail}>
                     Email
                   </Btn>
-                  <Btn tone="outline" icon={Icon.Arrow} disabled={sharing} onClick={shareByWhatsApp}>
+                  <Btn
+                    tone="outline"
+                    icon={Icon.Arrow}
+                    disabled={sharing}
+                    onClick={shareByWhatsApp}
+                  >
                     WhatsApp
                   </Btn>
                 </div>

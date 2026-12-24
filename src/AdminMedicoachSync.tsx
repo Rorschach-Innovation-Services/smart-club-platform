@@ -895,9 +895,9 @@ function PlayersPanel({
             </Btn>
           </div>
           <p className="mcs-note">
-            Retry once fixed resends players whose sync key was refused, players whose ID
-            reference a Medicoach operator has fixed, and players refused for the form of the
-            reference once Smart Club has fixed it. Use it only after the fix is confirmed. It never resends a
+            Retry once fixed resends players whose sync key was refused, players whose ID reference
+            a Medicoach operator has fixed, and players refused for the form of the reference once
+            Smart Club has fixed it. Use it only after the fix is confirmed. It never resends a
             player who has the Send with v2 ref only button.
           </p>
         </div>

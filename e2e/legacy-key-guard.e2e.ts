@@ -372,9 +372,7 @@ test('roster upload: the review flags a legacy-ID row and leaves it out; the cle
   expect(reviewNote).not.toContain(legacyClub);
   expect(reviewNote).not.toMatch(/new registration/i);
   await expect(
-    reviewRow
-      .getByRole('note')
-      .filter({ hasText: 'ask the union office to resolve it' }),
+    reviewRow.getByRole('note').filter({ hasText: 'ask the union office to resolve it' }),
   ).toBeVisible();
 
   await dialog.getByRole('button', { name: /Register 1 player\b/ }).click();

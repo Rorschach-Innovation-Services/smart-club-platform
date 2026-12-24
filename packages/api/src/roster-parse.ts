@@ -376,9 +376,7 @@ export function findCrossClubDuplicates(
 export const ROSTER_PARSE_MAX_ROWS = 500;
 
 /** The typed refusal for a parse over {@link ROSTER_PARSE_MAX_ROWS} data rows, or null. */
-export function rosterParseRowCapError(
-  sheets: ReadonlyArray<{ totalDataRows: number } | null>,
-): {
+export function rosterParseRowCapError(sheets: ReadonlyArray<{ totalDataRows: number } | null>): {
   message: string;
   details: { code: 'ROSTER_TOO_MANY_ROWS'; rows: number; maxRows: number };
 } | null {

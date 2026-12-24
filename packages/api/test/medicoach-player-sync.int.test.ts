@@ -1384,10 +1384,10 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
   test('tenancy and roles: only an admin of the tenant; another tenant cannot reach the row', async () => {
     const p = await refused(OWN_ROW);
     // Unauthenticated, wrong role, platform operator (no tenant membership), other tenant's admin.
-    const anon = await app.request(
-      `/integrations/medicoach/players/${p.naturalKey}/send-v2-only`,
-      { method: 'POST', headers: { 'x-tenant': T } },
-    );
+    const anon = await app.request(`/integrations/medicoach/players/${p.naturalKey}/send-v2-only`, {
+      method: 'POST',
+      headers: { 'x-tenant': T },
+    });
     assert.equal(anon.status, 401);
     assert.equal((await sendV2Only(p.naturalKey, REP_SOLO)).status, 403);
     assert.equal((await sendV2Only(p.naturalKey, OPERATOR)).status, 403);

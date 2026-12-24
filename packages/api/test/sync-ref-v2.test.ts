@@ -437,7 +437,11 @@ describe('flushPlayerOutbox sends refV2 (fake repo)', () => {
   };
 
   test('a canary (#40: per-tenant classifier) is never sent, under v2-only and v1-off too', async () => {
-    const cases: Array<Record<string, boolean>> = [{}, { syncRefV2Only: true }, { syncRefV1Off: true }];
+    const cases: Array<Record<string, boolean>> = [
+      {},
+      { syncRefV2Only: true },
+      { syncRefV1Off: true },
+    ];
     for (const features of cases) {
       const asked: string[] = [];
       const { players, summary, dropped } = await run(features, PEPPER, new Map(), async (t) => {

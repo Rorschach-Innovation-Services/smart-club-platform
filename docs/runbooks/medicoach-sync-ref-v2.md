@@ -138,6 +138,7 @@ that text in the own-row case only.
   `REF_V2_UNALIASED` answer to a marked entry is a normal failure, never resent dual-write (that
   would only be refused own-row again). Run logs count these sends as `v2OnlyByAdmin`.
   This is the way out for a POPIA erase that was refused own-row.
+
 - **`conflict`**: the v2 ref is the alias of ANOTHER person. A v2-only send would reach that
   person, so the page has no send button and the route refuses with 409. Hand it to a Medicoach
   operator (`repoint-smartclub-ref-alias.ts`, above). Only after they confirm the fix, press

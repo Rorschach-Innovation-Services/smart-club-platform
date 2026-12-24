@@ -7496,7 +7496,7 @@ app.post('/integrations/medicoach/players/:nk/send-v2-only', async (c) => {
       409,
       reason
         ? `medicoach refused this player's ref alias (${reason}): a medicoach operator must ` +
-          'look at it; it cannot be sent with the v2 ref only'
+            'look at it; it cannot be sent with the v2 ref only'
         : 'only a player medicoach refused with own-row can be sent with the v2 ref only',
     );
   // The key medicoach refused (stored at park time), else the person's key now (rows parked
