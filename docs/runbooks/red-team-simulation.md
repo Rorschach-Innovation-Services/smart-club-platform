@@ -84,4 +84,13 @@ npx tsx packages/api/scripts/red-team-sim.ts            # plan only
 … npx tsx packages/api/scripts/red-team-sim.ts --confirm  # send
 ```
 
+### Against a local stack
+
+`SIM_STAGE=local` with `SIM_API_URL=http://localhost:<port>` runs the same steps against
+`npm --prefix packages/api run dev:local` (in-memory dynalite, `LOCAL_AUTH=1`). That API reads
+the caller from the `x-dev-auth` header, so on a local stage the script sends each token there
+instead of as a bearer token: give `SIM_REP_TOKEN` and `SIM_ADMIN_TOKEN` as base64 JSON
+`{"sub","email","memberships":[{"tenantId","role","clubIds"}]}`, the same value the e2e helpers
+build (`e2e/helpers.ts`, `encodeDevAuth`). Seed the rest through the local API as for dev.
+
 Tests (guard, stage preflight, confirm flag, judges, burst pacing, table, fake-API runs): `packages/api/test/red-team-sim.test.ts`.

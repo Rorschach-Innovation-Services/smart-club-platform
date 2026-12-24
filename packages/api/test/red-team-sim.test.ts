@@ -451,6 +451,21 @@ describe('createHttp', () => {
     assert.equal(seen[0].init.body, '{"b":2}');
     assert.equal((seen[1].init.headers as Record<string, string>).authorization, undefined);
   });
+
+  test('a local stack gets the token as x-dev-auth, never as a bearer token', async () => {
+    let headers: Record<string, string> = {};
+    const fake = (async (_url: string, init: RequestInit) => {
+      headers = init.headers as Record<string, string>;
+      return new Response('{}', { status: 200 });
+    }) as unknown as typeof fetch;
+    const http = createHttp(
+      { stage: 'local', apiUrl: 'http://localhost:3333', tenant: 't1' },
+      fake,
+    );
+    await http({ method: 'GET', path: '/me', token: 'ZGV2' });
+    assert.equal(headers['x-dev-auth'], 'ZGV2');
+    assert.equal(headers.authorization, undefined);
+  });
 });
 
 const TOP_OF_MINUTE: SimClock = { now: () => 1_000, sleep: async () => {} };

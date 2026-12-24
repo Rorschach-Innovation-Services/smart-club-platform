@@ -36,7 +36,8 @@
  *   SIM_API_URL             https://<SIM_API_ID>.execute-api.<region>.amazonaws.com or http://localhost:<port>
  *   SIM_API_ID              the dev HTTP API id (`sst output` on the dev stage)  (required for dev)
  *   SIM_TENANT              tenant slug, sent as x-tenant; confirmed by GET /tenant (required)
- *   SIM_REP_TOKEN           Cognito ID token of a pre-seeded club rep       (steps 2-4)
+ *   SIM_REP_TOKEN           Cognito ID token of a pre-seeded club rep       (steps 2-4);
+ *                           local: the x-dev-auth value (base64 JSON {sub, email, memberships})
  *   SIM_REP_CLUB_ID         that rep's club id                              (steps 2-3)
  *   SIM_ADMIN_TOKEN         Cognito ID token of a pre-seeded tenant admin   (step 1)
  *   SIM_SIGNUP_TOKEN        a live club-signup link token                   (step 1)
@@ -189,7 +190,12 @@ export type SimHttp = (req: SimRequest) => Promise<SimResponse>;
 export function createHttp(target: SimTarget, fetchImpl: typeof fetch = fetch): SimHttp {
   return async ({ method, path, token, body }) => {
     const headers: Record<string, string> = { 'x-tenant': target.tenant };
-    if (token) headers.authorization = `Bearer ${token}`;
+    // A local stack runs with LOCAL_AUTH=1 and reads the identity from `x-dev-auth`
+    // (base64 JSON {sub, email, memberships}); it rejects a bearer token. Dev gets Cognito's.
+    if (token) {
+      if (target.stage === 'local') headers['x-dev-auth'] = token;
+      else headers.authorization = `Bearer ${token}`;
+    }
     if (body !== undefined) headers['content-type'] = 'application/json';
     const res = await fetchImpl(`${target.apiUrl}${path}`, {
       method,
