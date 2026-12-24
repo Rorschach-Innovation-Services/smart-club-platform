@@ -1152,13 +1152,22 @@ export const whatsappMessageKey = (wamid: string) => ({
 /**
  * One-off broadcast delivery records (send-dolphins-welcome-broadcast.ts): one partition per run
  * (`<tenant>#BCAST#<runId>`), one `WA#<wamid>` row per WhatsApp message sent, updated by the
- * status webhook via a `WAMSG#<wamid>` lookup of kind 'broadcast'. Tenant-prefixed, but the run
- * ids are chosen by the script and cannot be listed without a scan, so tenant erasure does NOT
- * reach them (a known gap, recorded in test/erasure-key-coverage.test.ts); they self-expire
- * (`expiresAt`, 180 days).
+ * status webhook via a `WAMSG#<wamid>` lookup of kind 'broadcast'. The run ids are chosen by the
+ * script (a timestamp), so they cannot be derived; every delivery write therefore also writes a
+ * run pointer in the tenant's `BCASTRUNS` partition ({@link broadcastRunPointerKey}), and tenant
+ * erasure walks the runs through it. Rows written before the pointer existed are not listed and
+ * self-expire (`expiresAt`, 180 days); erase-tenant says so.
  */
 export const broadcastPartitionPk = (tenant: string, runId: string) =>
   `${tenantPrefix(tenant)}#BCAST#${runId}`;
+
+/** The tenant's broadcast run pointers: one `RUN#<runId>` row per run, ids and times only. */
+export const broadcastRunsPk = (tenant: string) => `${tenantPrefix(tenant)}#BCASTRUNS`;
+
+export const broadcastRunPointerKey = (tenant: string, runId: string) => ({
+  pk: broadcastRunsPk(tenant),
+  sk: `RUN#${runId}`,
+});
 
 export const broadcastDeliveryKey = (tenant: string, runId: string, wamid: string) => ({
   pk: broadcastPartitionPk(tenant, runId),

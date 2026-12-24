@@ -58,6 +58,8 @@ async function main(): Promise<void> {
     // Same reads as the real run; nothing is changed (signup links included).
     const members = await planMemberErasure(tenant, { loginProven });
     console.log(formatErasurePlan(await repo.planTenantErasure(tenant), members));
+    const note = repo.broadcastResidueNote();
+    if (note) console.log(note);
     return;
   }
 
@@ -70,6 +72,8 @@ async function main(): Promise<void> {
   console.log(
     `erased tenant "${tenant}": ${deleted} items + ${members.length} user link(s) removed.`,
   );
+  const note = repo.broadcastResidueNote();
+  if (note) console.log(note);
 }
 
 main().catch((err) => {

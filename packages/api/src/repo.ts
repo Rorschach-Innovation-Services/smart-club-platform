@@ -168,6 +168,8 @@ import {
   captainsReportPartitionPk,
   broadcastPartitionPk,
   broadcastDeliveryKey,
+  broadcastRunsPk,
+  broadcastRunPointerKey,
   docRequestPartitionPk,
   docRequestKey,
   docRequestLinkKey,
@@ -6562,10 +6564,23 @@ export interface BroadcastDelivery {
 
 /**
  * Record a broadcast WhatsApp send: the delivery row plus the `WAMSG#<wamid>` lookup (kind
- * 'broadcast') the status webhook resolves it through.
+ * 'broadcast') the status webhook resolves it through. The run pointer is written FIRST, so tenant
+ * erasure ({@link listBroadcastErasureKeys}) can always reach a delivery row that exists; the
+ * pointer's expiry is renewed on each write, so it outlives every row of its run.
  */
 export async function putBroadcastDelivery(tenant: string, d: BroadcastDelivery): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: {
+        ...broadcastRunPointerKey(tenant, d.runId),
+        runId: d.runId,
+        lastWrittenAt: new Date(now * 1000).toISOString(),
+        expiresAt: now + BROADCAST_DELIVERY_TTL_SECONDS,
+      },
+    }),
+  );
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
@@ -6599,6 +6614,57 @@ export async function getBroadcastDelivery(
     new GetCommand({ TableName: TABLE, Key: broadcastDeliveryKey(tenant, runId, wamid) }),
   );
   return res.Item ? (stripKeys<BroadcastDelivery>(res.Item) as BroadcastDelivery) : null;
+}
+
+/**
+ * When broadcast run pointers started being written. Delivery rows written before then have no
+ * pointer: tenant erasure cannot list them, and they self-expire 180 days after they were sent.
+ */
+export const BROADCAST_RUN_POINTERS_SINCE = '2026-12-24';
+
+/**
+ * What tenant erasure cannot reach among broadcast deliveries, said plainly, or null once every
+ * row older than the pointers has expired (180 days after {@link BROADCAST_RUN_POINTERS_SINCE}).
+ */
+export function broadcastResidueNote(now: Date = new Date()): string | null {
+  const allExpiredAt = new Date(
+    Date.parse(`${BROADCAST_RUN_POINTERS_SINCE}T00:00:00Z`) + BROADCAST_DELIVERY_TTL_SECONDS * 1000,
+  );
+  if (now >= allExpiredAt) return null;
+  return (
+    `note: broadcast delivery rows written before ${BROADCAST_RUN_POINTERS_SINCE} have no run ` +
+    `pointer, so this erasure cannot list them. They hold a recipient's name and number and ` +
+    `expire on their own within 180 days of sending (all gone by ` +
+    `${allExpiredAt.toISOString().slice(0, 10)}).`
+  );
+}
+
+/**
+ * Every broadcast key of a tenant, for tenant erasure: each run pointer and every row of the run
+ * it names. One Query of the pointer partition, then one per run; no scan.
+ */
+async function listBroadcastErasureKeys(
+  tenant: string,
+): Promise<Array<{ pk: string; sk: string }>> {
+  const pointers = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': broadcastRunsPk(tenant), ':s': 'RUN#' },
+    ProjectionExpression: 'pk, sk, runId',
+  });
+  const keys: Array<{ pk: string; sk: string }> = [];
+  for (const p of pointers) {
+    const rows = await queryAll({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p',
+      ExpressionAttributeValues: { ':p': broadcastPartitionPk(tenant, String(p.runId)) },
+      ProjectionExpression: 'pk, sk',
+    });
+    for (const r of rows) keys.push({ pk: r.pk as string, sk: r.sk as string });
+    // The pointer goes after its rows, so a retry after a partial erase still finds them.
+    keys.push({ pk: p.pk as string, sk: p.sk as string });
+  }
+  return keys;
 }
 
 /** Every delivery row of one broadcast run. */
@@ -13166,6 +13232,9 @@ async function collectTenantErasure(
   // Audit trail (TENANT#<t>#AUDIT#<yyyy-mm>): one partition per month, no gsi1/META listing —
   // enumerate every month from the feature's launch.
   add('audit trail', ...(await listAuditKeys(tenant)));
+  // Broadcast deliveries (`<t>#BCAST#<runId>`) hold a recipient's name and number; the runs are
+  // found through the tenant's BCASTRUNS pointers (rows older than the pointers self-expire).
+  add('broadcast deliveries', ...(await listBroadcastErasureKeys(tenant)));
   // Operator Scouting (ADR 0025): the uploaded-file manifest (+ SCOUTSHA# claims), the shared
   // lists (+ COUNT# rows) and the settings partitions, and the raw CSVs under `<t>/scouting/`
   // and any uncommitted upload under `scouting-pending/<t>/` (in dev:local the same prefixes

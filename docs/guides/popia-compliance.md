@@ -253,6 +253,14 @@ The dry run runs the same reads as the erasure and changes nothing. It prints:
   `<tenant>/scouting/` and `scouting-pending/<tenant>/`);
 - the signup tokens it would revoke and whether public address labels would be retired.
 
+Broadcast delivery rows (`<tenant>#BCAST#<runId>`, written by the one-off WhatsApp broadcast
+scripts) hold a recipient's name and number. The run id is a timestamp the script picks, so
+erasure cannot work it out. Instead, every delivery write also writes a run pointer in the
+tenant's `BCASTRUNS` partition, and erasure walks the runs through it (group "broadcast
+deliveries"). Rows written before 2026-12-24 have no pointer and cannot be listed without a
+scan. They expire on their own within 180 days of sending, so all are gone by 2027-06-22. Until
+then, both the dry run and the `--confirm` run end with a note saying so.
+
 The `--confirm` run also deletes every old version and delete marker under each purged prefix
 (the Uploads bucket is versioned, ADR 0029), and its final check counts them: the erasure fence
 lifts only when no current object, old version or delete marker remains. The operator's

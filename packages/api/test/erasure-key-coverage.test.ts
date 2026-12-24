@@ -214,13 +214,13 @@ const DECISIONS: Record<string, Decision> = {
   // ── WhatsApp ledgers ──
   whatsappMessageKey: { kept: 'global wamid lookup, ids only (no PII), self-expires (expiresAt)' },
   broadcastPartitionPk: PART,
-  // KNOWN GAP (pre-existing on main, not from this release): a broadcast run id is chosen by
-  // the one-off script, so erasure cannot enumerate the partitions without a scan. The rows
-  // hold the recipient's name and number and self-expire after 180 days. Follow-up: list the
-  // run ids on a tenant row so erasure can reach them.
-  broadcastDeliveryKey: {
-    kept: 'GAP: not enumerable without a scan; recipient contact, self-expires in 180 days',
-  },
+  // A run id is chosen by the one-off script (a timestamp), so it cannot be derived: every
+  // delivery write also writes a tenant-findable run pointer, and erasure walks the runs through
+  // it. Rows written before the pointers existed self-expire (180 days); erase-tenant says so
+  // (repo.broadcastResidueNote).
+  broadcastDeliveryKey: { erased: 'listBroadcastErasureKeys' },
+  broadcastRunsPk: PART,
+  broadcastRunPointerKey: { erased: 'listBroadcastErasureKeys' },
 
   // ── Security rows (#40, #42, #43) ──
   canaryConfigKey: {
