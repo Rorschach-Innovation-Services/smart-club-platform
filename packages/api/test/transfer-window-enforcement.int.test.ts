@@ -18,6 +18,8 @@
  */
 import { test, before, after, describe, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink, regUploadKey } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
 
@@ -129,7 +131,7 @@ const register = (linkClubId: string, id: ReturnType<typeof identity>, extra = {
       team: teamKey,
       district: 'Ethekwini',
       idDocMeta: {
-        objectKey: `local/${TENANT}/${linkClubId}/${id.idNumber}.png`,
+        objectKey: regUploadKey(TENANT, linkClubId, id.idNumber),
         size: 100,
         contentType: 'image/png',
       },
@@ -143,7 +145,7 @@ async function seedPair(prefix: string) {
   const dst = `${prefix}-dst`;
   await repo.createClub(TENANT, mkClub(src, `${prefix} Source CC`));
   await repo.createClub(TENANT, mkClub(dst, `${prefix} Dest CC`));
-  await repo.putToken(`tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
+  await putRegLink(repo, `tok-${dst}`, TENANT, dst, '2026-06-01T00:00:00.000Z');
   return { src, dst };
 }
 
@@ -230,6 +232,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig(TENANT);
   ({ app } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   ({ tenantToday } = await import('../src/transfer-windows.js'));
   teamKey = ((await repo.getTenantConfig(TENANT))?.leagues ?? [])[0]?.key ?? '';
@@ -434,7 +438,7 @@ describe('enforcement while closed', () => {
     await assertClosed409(await register(dst, identity(), { lastClub: '—' }), undefined);
   });
 
-  test("the refused submission's uploaded ID document is deleted (own-prefix keys only)", async () => {
+  test("the refused submission's uploaded ID document is deleted (minted keys only)", async () => {
     const { mkdtemp, mkdir, writeFile, access, rm } = await import('node:fs/promises');
     const path = await import('node:path');
     const { tmpdir } = await import('node:os');
@@ -459,15 +463,16 @@ describe('enforcement while closed', () => {
         idDocMeta: { objectKey, size: 100, contentType: 'image/png' },
       });
 
-      const ownKey = `local/${TENANT}/${dst}/reg-${randomUUID()}-id.png`;
+      const ownKey = `local/staging/${TENANT}/${dst}/reg-${randomUUID()}-id.png`;
       const own = await put(ownKey);
       await assertClosed409(await register(dst, identity(), doc(ownKey)), closedWindows()[0]);
       assert.equal(await exists(own), false, 'the unreferenced upload is gone');
 
-      // A key under the club's prefix that is NOT a public-link upload shape is never deleted.
+      // A key under the club's prefix that is NOT a public-link upload shape is refused before
+      // the window check (the submit accepts only keys its presign minted), and never deleted.
       const otherKey = `local/${TENANT}/${dst}/compliance-doc.png`;
       const other = await put(otherKey);
-      await assertClosed409(await register(dst, identity(), doc(otherKey)), closedWindows()[0]);
+      assert.equal((await register(dst, identity(), doc(otherKey))).status, 400);
       assert.equal(await exists(other), true, 'a non-registration key is left alone');
     } finally {
       if (prevDir === undefined) delete process.env.LOCAL_UPLOADS_DIR;
@@ -489,7 +494,7 @@ describe('enforcement while closed', () => {
   test('a player already mid-transfer elsewhere gets the closed 409, nothing new written', async () => {
     const { src, dst } = await seedPair('inflight');
     await repo.createClub(TENANT, mkClub('inflight-c', 'inflight C CC'));
-    await repo.putToken('tok-inflight-c', TENANT, 'inflight-c', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'tok-inflight-c', TENANT, 'inflight-c', '2026-06-01T00:00:00.000Z');
     const id = identity();
     const nk = await rosterAt(src, id);
     await openPendingRequest(src, dst, nk);

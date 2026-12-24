@@ -8,12 +8,13 @@
  */
 import { useEffect, useId, useState } from 'react';
 import type { ReactNode, ChangeEventHandler } from 'react';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
+import { useLinkToken } from './linkToken';
 import {
   getRegistration,
   submitRegistration,
   getRegistrationIdDocUploadUrl,
-  uploadToPresigned,
+  uploadPresignedPost,
   ApiError,
 } from './api';
 import {
@@ -61,7 +62,7 @@ export function registrationErrorMessage(err: unknown, phase: 'upload' | 'submit
   if (err instanceof ApiError && err.status === 409) {
     return 'This person is already registered, or a transfer is already in progress. Contact your club or the union office if you think this is wrong.';
   }
-  // uploadToPresigned's own failure ('upload failed') is a storage answer, not an API one.
+  // uploadPresignedPost's own failure ('upload failed') is a storage answer, not an API one.
   const fromApi = err instanceof ApiError && err.message !== 'upload failed';
   if (fromApi && err.status >= 400 && err.status < 500 && err.message) return err.message;
   return phase === 'upload'
@@ -123,10 +124,10 @@ function isMinor(dob) {
 
 export function RegisterPage() {
   const { clubId } = useParams();
-  const [params] = useSearchParams();
-  const token = params.get('t');
+  // Read once from `?t=`, then dropped from the address bar; the POSTs carry it in the body.
+  const token = useLinkToken();
 
-  const [state, setState] = useState('loading'); // loading | ready | invalid | done
+  const [state, setState] = useState('loading'); // loading | ready | invalid | expired | done
   const [clubName, setClubName] = useState('');
   const [leagues, setLeagues] = useState([]);
   // Tenant district list; the constant fallback covers deploy skew (SPA ahead of API).
@@ -181,8 +182,8 @@ export function RegisterPage() {
         setDistricts(r.districts ?? DISTRICTS);
         setClubs(r.clubs ?? []);
         setState('ready');
-      } catch {
-        if (live) setState('invalid');
+      } catch (err) {
+        if (live) setState(err instanceof ApiError && err.status === 410 ? 'expired' : 'invalid');
       }
     })();
     return () => {
@@ -318,12 +319,12 @@ export function RegisterPage() {
       // Presign + upload the ID document first so its meta rides on the registration POST
       // (one atomic create, mirroring the portal's create-then-record but without auth).
       const ct = idFile.type || 'application/pdf';
-      const { uploadUrl, objectKey, contentType } = await getRegistrationIdDocUploadUrl(
+      const { post, objectKey, contentType } = await getRegistrationIdDocUploadUrl(
         clubId,
         token,
         ct,
       );
-      await uploadToPresigned(uploadUrl, idFile, contentType);
+      await uploadPresignedPost(post, idFile);
       phase = 'submit';
       const res = await submitRegistration(
         clubId,
@@ -403,6 +404,18 @@ export function RegisterPage() {
   // synchronously, and that screen renders vertical copy too.
   if (!tenantSettled || state === 'loading') {
     return <CenterCard>Checking your registration link…</CenterCard>;
+  }
+  if (state === 'expired') {
+    return (
+      <CenterCard>
+        <h1 className="ps-title" style={{ fontSize: 22 }}>
+          Link expired
+        </h1>
+        <p className="ps-desc">
+          Registration links work for 30 days. Ask your {t.club} for a new link.
+        </p>
+      </CenterCard>
+    );
   }
   if (state === 'invalid') {
     return (

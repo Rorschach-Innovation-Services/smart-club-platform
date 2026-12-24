@@ -13,6 +13,8 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink, regUploadKey } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import type { Club, League, PlayerRegistration } from '../src/types.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
@@ -161,6 +163,8 @@ before(async () => {
     }),
   );
   app = (await import('../src/index.js')).app;
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   playerNaturalKey = (await import('../src/player-identity.js')).playerNaturalKey;
 
@@ -394,7 +398,7 @@ describe('POST /clubs/:id/players — single registration through the shared cor
 
 describe('POST /register/:clubId — public self-registration parity (link stamp unchanged)', () => {
   test('the public route still opens the clearance and stamps registeredVia link', async () => {
-    await repo.putToken('chairreg-tok', TENANT, 'other', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'chairreg-tok', TENANT, 'other', '2026-06-01T00:00:00.000Z');
     const idNumber = validSaId('1985-12-12', 11);
     await seedActive(TENANT, 'src', idNumber, '1985-12-12');
     const res = await app.request(`/register/other?t=chairreg-tok`, {
@@ -404,7 +408,7 @@ describe('POST /register/:clubId — public self-registration parity (link stamp
         fullBody({
           idNumber,
           idDocMeta: {
-            objectKey: `${TENANT}/other/reg-x.png`,
+            objectKey: regUploadKey(TENANT, 'other', 'chairreg-public', { local: false }),
             size: 100,
             contentType: 'image/png',
           },
@@ -582,7 +586,7 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
       body: JSON.stringify({
         ...body,
         idDocMeta: {
-          objectKey: `${TENANT}/${clubId}/reg-x.png`,
+          objectKey: regUploadKey(TENANT, clubId, 'chairreg-dedup', { local: false }),
           size: 100,
           contentType: 'image/png',
         },
@@ -619,7 +623,7 @@ describe('ID-number dedup guard — a legacy-key row with the same ID refuses th
   });
 
   test('public link: refused with the uniform 409, byte-identical to a plain duplicate', async () => {
-    await repo.putToken('chairreg-tok', TENANT, 'other', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'chairreg-tok', TENANT, 'other', '2026-06-01T00:00:00.000Z');
     const legacyId = validSaId('1991-08-08', 41);
     await seedLegacy('src', legacyId, '1991-08-08');
     const legacyRes = await publicRegister('other', fullBody({ idNumber: legacyId }));

@@ -906,7 +906,8 @@ export interface Club {
   commLog?: ClubCommEvent[];
   /** Chair's reminders choice. Absent counts as opted in; only `false` stops fixture reminders. */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /** `expiresAt` (ISO) on links minted since the security plan's Task 4.3; an older link has none. */
+  playerRegLink?: { token: string; createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI. */
   demo?: boolean;
   onboardedAt?: string;

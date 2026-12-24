@@ -3,7 +3,23 @@ import { createPortal } from 'react-dom';
 import { Icon, Btn } from './atoms';
 import { currentSeasonLabel } from './data';
 import { useCopy, useFeature } from './branding';
-import { formatStamp } from './dates';
+import { formatStamp, formatStampDay } from './dates';
+
+/**
+ * Whether a club needs a new registration link before it can share one: none yet, or the live
+ * one is past its `expiresAt` (links minted since the security plan's Task 4.3 expire after 30
+ * days; an older link has no `expiresAt` and keeps working). The callers mint on open when this
+ * is true, which is the link's automatic renewal.
+ */
+export function regLinkNeedsMint(
+  link: { token: string; expiresAt?: string } | undefined,
+  nowMs = Date.now(),
+): boolean {
+  if (!link?.token) return true;
+  if (!link.expiresAt) return false;
+  const at = Date.parse(link.expiresAt);
+  return Number.isFinite(at) && at <= nowMs;
+}
 
 /* ─── RegLinkModal — shared player-registration link modal ───
    Used on BOTH the admin club-detail page and the club portal. A per-club link
@@ -12,7 +28,9 @@ import { formatStamp } from './dates';
    sharing and a summary of what the player will be asked for. */
 export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
   const baseUrl = (typeof window !== 'undefined' && window.location.origin) || '';
-  const linkRecord = club.playerRegLink;
+  // An expired link is treated as no link: the modal offers to generate a fresh one.
+  const linkRecord = regLinkNeedsMint(club.playerRegLink) ? undefined : club.playerRegLink;
+  const hadExpiredLink = !!club.playerRegLink && !linkRecord;
   const url = linkRecord ? `${baseUrl}/register/${club.id}?t=${linkRecord.token}` : '';
   const season = currentSeasonLabel();
   const copy = useCopy();
@@ -52,6 +70,7 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
   }
 
   const createdLabel = linkRecord ? formatStamp(linkRecord.createdAt) : null;
+  const expiresLabel = linkRecord?.expiresAt ? formatStampDay(linkRecord.expiresAt) : null;
 
   // Normalise the chair's cell into wa.me format (digits only, 0→27)
   function waNumber(cell) {
@@ -123,7 +142,7 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
                   marginBottom: 6,
                 }}
               >
-                No registration link yet
+                {hadExpiredLink ? 'The registration link has expired' : 'No registration link yet'}
               </div>
               <p
                 style={{
@@ -182,7 +201,9 @@ export function RegLinkModal({ club, onClose, onRegenerate, toast }) {
                   {url}
                 </div>
                 <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 8 }}>
-                  Created {createdLabel} · token <code>{linkRecord.token}</code>
+                  Created {createdLabel}
+                  {expiresLabel ? ` · works until ${expiresLabel}` : ''} · token{' '}
+                  <code>{linkRecord.token}</code>
                 </div>
               </div>
 

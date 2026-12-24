@@ -84,6 +84,9 @@ export const readBreadthKey = (tenant: string, sub: string, sk: string) => ({
 /** The read-breadth meter's config row: mode (shadow | enforce) and thresholds. Platform-wide. */
 export const readBreadthConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'READ_BREADTH' });
 
+/** The stored legacy-link cutoff row (link-legacy.ts): per link kind, when legacy links stop. */
+export const linkLegacyConfigKey = () => ({ pk: 'PLATFORM#SECURITY', sk: 'LINK_LEGACY' });
+
 /** gsi1pk used to enumerate every tenant CONFIG row (platform registry). */
 export const tenantsListGsi1pk = () => 'PLATFORM#TENANTS';
 

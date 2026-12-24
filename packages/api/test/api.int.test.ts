@@ -11,6 +11,8 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 // Pure module (no env reads at load) — safe to import before the env block below.
 import { DEFAULT_DISTRICTS } from '../src/catalogue.js';
@@ -94,6 +96,8 @@ before(async () => {
   const seed = await import('../src/seed-core.js');
   await seed.seedTenantConfig('dolphins');
   ({ app, buildClubSchedule } = await import('../src/index.js'));
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
 });
 
@@ -1918,23 +1922,52 @@ describe('public registration ID-doc upload-url', () => {
   };
   before(async () => {
     await repo.createClub('dolphins', regClub);
-    await repo.putToken('reg-upload-token', 'dolphins', 'regclub', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'reg-upload-token', 'dolphins', 'regclub', '2026-06-01T00:00:00.000Z');
   });
 
-  test('mints a presigned PUT under the club prefix for a valid token', async () => {
-    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+  test('mints a size- and type-bound presigned POST under the club prefix', async () => {
+    // The token rides in the body (security plan Task 4.3); `?t=` is only an older page's way.
+    const res = await app.request('/register/regclub/id-doc/upload-url', {
       method: 'POST',
-      body: JSON.stringify({ contentType: 'image/jpeg' }),
+      body: JSON.stringify({ contentType: 'image/jpeg', token: 'reg-upload-token' }),
     });
     assert.equal(res.status, 200);
     const body = (await res.json()) as {
-      uploadUrl: string;
+      uploadUrl?: string;
       objectKey: string;
       contentType: string;
+      post: { url: string; fields: Record<string, string> };
     };
-    assert.ok(body.uploadUrl.startsWith('http'), 'returns a presigned URL');
-    assert.match(body.objectKey, /^dolphins\/regclub\/reg-.*-id\.jpg$/, 'own tenant/club prefix');
+    assert.equal(body.uploadUrl, undefined, 'no unbounded presigned PUT any more');
+    assert.ok(body.post.url.startsWith('http'), 'returns the POST target');
+    assert.match(
+      body.objectKey,
+      /^staging\/dolphins\/regclub\/reg-.*-id\.jpg$/,
+      'the staging prefix, then own tenant/club',
+    );
     assert.equal(body.contentType, 'image/jpeg');
+    assert.equal(body.post.fields.key, body.objectKey);
+    assert.equal(body.post.fields['Content-Type'], 'image/jpeg');
+    // S3 refuses an oversized or retyped upload because the signed policy says so.
+    const policy = JSON.parse(Buffer.from(body.post.fields.Policy, 'base64').toString('utf8')) as {
+      conditions: unknown[];
+    };
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[0] === 'content-length-range'),
+      ['content-length-range', 1, 5 * 1024 * 1024],
+    );
+    assert.deepEqual(
+      policy.conditions.find((x) => Array.isArray(x) && x[1] === '$Content-Type'),
+      ['eq', '$Content-Type', 'image/jpeg'],
+    );
+  });
+
+  test('still accepts the token from ?t= (a page loaded before this release)', async () => {
+    const res = await app.request('/register/regclub/id-doc/upload-url?t=reg-upload-token', {
+      method: 'POST',
+      body: JSON.stringify({ contentType: 'image/png' }),
+    });
+    assert.equal(res.status, 200);
   });
 
   test('rejects a missing token (400) and a foreign/invalid token (404)', async () => {
@@ -1961,7 +1994,7 @@ describe('public registration ID-doc upload-url', () => {
     assert.match(body.objectKey, /-id\.pdf$/);
   });
 
-  test('local uploads mode: a local/ key and a PUT to this server’s /local-uploads sink', async () => {
+  test('local uploads mode: a local/ key and a POST to this server’s /local-uploads sink', async () => {
     // dev:local has no S3 bucket — without this branch the public flow 500s at the presign.
     const prev = process.env.LOCAL_UPLOADS_DIR;
     process.env.LOCAL_UPLOADS_DIR = '/tmp/never-written-by-this-test';
@@ -1971,9 +2004,9 @@ describe('public registration ID-doc upload-url', () => {
         { method: 'POST', body: JSON.stringify({ contentType: 'image/png' }) },
       );
       assert.equal(res.status, 200);
-      const body = (await res.json()) as { uploadUrl: string; objectKey: string };
-      assert.match(body.objectKey, /^local\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
-      assert.equal(body.uploadUrl, `http://localhost/local-uploads/${body.objectKey}`);
+      const body = (await res.json()) as { objectKey: string; post: { url: string } };
+      assert.match(body.objectKey, /^local\/staging\/dolphins\/regclub\/reg-[0-9a-f-]+-id\.png$/);
+      assert.equal(body.post.url, `http://localhost/local-uploads/${body.objectKey}`);
     } finally {
       if (prev === undefined) delete process.env.LOCAL_UPLOADS_DIR;
       else process.env.LOCAL_UPLOADS_DIR = prev;
@@ -2007,7 +2040,7 @@ describe('POST /register/:clubId (public self-registration body)', () => {
 
   before(async () => {
     await repo.createClub('dolphins', regClub);
-    await repo.putToken('reg-body-token', 'dolphins', 'regbody', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'reg-body-token', 'dolphins', 'regbody', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     // Mint a real id-doc objectKey via the existing presign route (proven above).
@@ -2146,8 +2179,8 @@ describe('veterans second-club affiliations', () => {
     await repo.createClub('dolphins', mkClub('vt2', 'Vet Club Two CC'));
     await repo.createClub('dolphins', mkClub('vpr', 'Vet Previous CC'));
     await repo.createClub('dolphins', mkClub('vother', 'Vet Other CC'));
-    await repo.putToken('vp-token', 'dolphins', 'vp', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('vpr-token', 'dolphins', 'vpr', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'vp-token', 'dolphins', 'vp', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'vpr-token', 'dolphins', 'vpr', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     keyVp = await mintKey('vp', 'vp-token');
@@ -2658,8 +2691,8 @@ describe('POST /register — cross-club registrations, off-system alerts, admin 
     await repo.createClub('dolphins', mkClub('rlink', 'Reg Link CC'));
     await repo.createClub('dolphins', mkClub('rdest', 'Reg Dest CC'));
     await repo.createClub('dolphins', mkClub('rprev', 'Reg Prev CC'));
-    await repo.putToken('rev-link-token', 'dolphins', 'rlink', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('rev-prev-token', 'dolphins', 'rprev', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rev-link-token', 'dolphins', 'rlink', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rev-prev-token', 'dolphins', 'rprev', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     const upLink = await app.request('/register/rlink/id-doc/upload-url?t=rev-link-token', {
       method: 'POST',
@@ -4437,8 +4470,8 @@ describe('registration-origin clearances (previous-club dropdown on the public f
   before(async () => {
     await repo.createClub('dolphins', mkClub('rc-a', 'RC Alpha CC'));
     await repo.createClub('dolphins', mkClub('rc-b', 'RC Beta CC'));
-    await repo.putToken('rc-a-token', 'dolphins', 'rc-a', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('rc-b-token', 'dolphins', 'rc-b', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-a-token', 'dolphins', 'rc-a', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-b-token', 'dolphins', 'rc-b', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     keyA = await mintKey('rc-a', 'rc-a-token');
@@ -4505,6 +4538,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const clr = (await repo.listClearancesForSource('dolphins', 'rc-a')).find(
       (x) => x.idNumber === 'RC9001',
     )!;
+    // The submit promoted the upload to a key of its own; the row is where that key lives.
+    const sourceDocKey = (await repo.listPlayers('dolphins', 'rc-a')).find(
+      (p) => p.idNumber === 'RC9001',
+    )?.idDocMeta?.objectKey;
     const res = await app.request(`/clubs/rc-a/clearances/${clr.id}`, {
       method: 'PATCH',
       headers: headers(REP_RCA),
@@ -4519,9 +4556,10 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     const dest = (await repo.listPlayers('dolphins', 'rc-b')).find((p) => p.idNumber === 'RC9001');
     assert.equal(dest?.status, 'active');
     assert.equal(dest?.cell, '0830000002', 'activated row is the registration, not a copy');
+    assert.ok(sourceDocKey);
     assert.equal(
       dest?.previousIdDocMeta?.objectKey,
-      keyA,
+      sourceDocKey,
       'source club’s vetted ID doc carried over as evidence',
     );
     const source = (await repo.listPlayers('dolphins', 'rc-a')).find(
@@ -5127,7 +5165,7 @@ describe('registration-origin clearances (previous-club dropdown on the public f
     // third club naming rc-a: the atomic source guard rejects it, and the third club
     // must carry NO residue (no player row, no clearance items).
     await repo.createClub('dolphins', mkClub('rc-c', 'RC Gamma CC'));
-    await repo.putToken('rc-c-token', 'dolphins', 'rc-c', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-c-token', 'dolphins', 'rc-c', '2026-06-01T00:00:00.000Z');
     const keyC = await mintKey('rc-c', 'rc-c-token');
     await registerAt('rc-a', 'rc-a-token', {
       ...regBody({ idNumber: 'RC9005', cell: '0830000006' }),
@@ -5162,7 +5200,7 @@ describe('registration-origin clearances (previous-club dropdown on the public f
 
   test('the public submit endpoint is rate-limited per token (429)', async () => {
     await repo.createClub('dolphins', mkClub('rc-rl', 'RC RateLimit CC'));
-    await repo.putToken('rc-rl-token', 'dolphins', 'rc-rl', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'rc-rl-token', 'dolphins', 'rc-rl', '2026-06-01T00:00:00.000Z');
     // Invalid bodies still consume quota (the cap runs before validation, like the
     // presign route) — so the loop is cheap 400s until the cap trips.
     let status = 0;
@@ -5818,7 +5856,7 @@ describe('DELETE /clubs/:id (admin club deletion)', () => {
         },
       }),
     );
-    await repo.putToken('del-reg-token', T, 'doomed', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'del-reg-token', T, 'doomed', '2026-06-01T00:00:00.000Z');
     await repo.createClub(T, mkClub('survivor', 'Survivor CC'));
 
     await repo.createPlayer(
@@ -6586,8 +6624,8 @@ describe('club directory (operator-entered previous clubs → real pending clear
     await repo.createClub('dolphins', mkClub('kd-dest', 'KD Dest CC'));
     await repo.createClub('dolphins', mkClub('kd-src', 'KD Source CC'));
     await repo.createClub('dolphins', mkClub('kd-shadow', 'Shadow CC'));
-    await repo.putToken('kd-dest-token', 'dolphins', 'kd-dest', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('kd-src-token', 'dolphins', 'kd-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'kd-dest-token', 'dolphins', 'kd-dest', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'kd-src-token', 'dolphins', 'kd-src', '2026-06-01T00:00:00.000Z');
     teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     assert.ok(teamKey, 'precondition: tenant has a league catalogue');
     const up = await app.request('/register/kd-dest/id-doc/upload-url?t=kd-dest-token', {
@@ -7278,7 +7316,7 @@ describe('Clearance chairman notice (comm log + channels)', () => {
         exco: { chair: { name: 'Decla', email: 'chair@declared.test', cell: '0835558888' } },
       }),
     );
-    await repo.putToken('ntc-reg-token', 'dolphins', 'ntc-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'ntc-reg-token', 'dolphins', 'ntc-dst', '2026-06-01T00:00:00.000Z');
     const teamKey = ((await repo.getTenantConfig('dolphins'))?.leagues ?? [])[0]?.key ?? '';
     const up = await app.request('/register/ntc-dst/id-doc/upload-url?t=ntc-reg-token', {
       method: 'POST',
@@ -7724,8 +7762,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-d-src', 'Res D Source CC', fullChair('crv-d-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-d-dst', 'Res D Dest CC', fullChair('crv-d-dst')));
-    await repo.putToken('crv-d-src-token', 'dolphins', 'crv-d-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-d-dst-token', 'dolphins', 'crv-d-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-d-src-token', 'dolphins', 'crv-d-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-d-dst-token', 'dolphins', 'crv-d-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-d-src', 'crv-d-src-token');
     const keyDst = await mintKey('crv-d-dst', 'crv-d-dst-token');
     const base = {
@@ -7810,8 +7848,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-e-src', 'Res E Source CC', fullChair('crv-e-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-e-dst', 'Res E Dest CC', fullChair('crv-e-dst')));
-    await repo.putToken('crv-e-src-token', 'dolphins', 'crv-e-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-e-dst-token', 'dolphins', 'crv-e-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-e-src-token', 'dolphins', 'crv-e-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-e-dst-token', 'dolphins', 'crv-e-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-e-src', 'crv-e-src-token');
     const keyDst = await mintKey('crv-e-dst', 'crv-e-dst-token');
     const base = {
@@ -7874,8 +7912,8 @@ describe('Clearance resolved notice (union reject / override → both clubs)', (
       mkClub('crv-f-src', 'Res F Source CC', fullChair('crv-f-src')),
     );
     await repo.createClub('dolphins', mkClub('crv-f-dst', 'Res F Dest CC', fullChair('crv-f-dst')));
-    await repo.putToken('crv-f-src-token', 'dolphins', 'crv-f-src', '2026-06-01T00:00:00.000Z');
-    await repo.putToken('crv-f-dst-token', 'dolphins', 'crv-f-dst', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-f-src-token', 'dolphins', 'crv-f-src', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'crv-f-dst-token', 'dolphins', 'crv-f-dst', '2026-06-01T00:00:00.000Z');
     const keySrc = await mintKey('crv-f-src', 'crv-f-src-token');
     const keyDst = await mintKey('crv-f-dst', 'crv-f-dst-token');
     const base = {
@@ -8352,7 +8390,7 @@ describe('fixtures-only leagues (League.fixturesOnly — a KO Cup on its own cal
       ],
     });
     await repo.createClub('dolphins', mkClub('kocup', []));
-    await repo.putToken('ko-reg-token', 'dolphins', 'kocup', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'ko-reg-token', 'dolphins', 'kocup', '2026-06-01T00:00:00.000Z');
   });
 
   after(async () => {

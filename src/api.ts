@@ -405,7 +405,9 @@ export const deleteClub = (id: string) =>
 export const saveExco = (id: string, exco: Record<string, unknown>) =>
   request<Club>(`/clubs/${id}/exco`, { method: 'POST', body: exco });
 export const generateRegLink = (id: string) =>
-  request<{ token: string; createdAt: string }>(`/clubs/${id}/reg-link`, { method: 'POST' });
+  request<{ playerRegLink: NonNullable<Club['playerRegLink']> }>(`/clubs/${id}/reg-link`, {
+    method: 'POST',
+  });
 // `size` (the file's byte length) is signed as the PUT's Content-Length: S3 refuses any
 // other body, and the API refuses a size over the document cap before signing.
 export const getDocUploadUrl = (id: string, key: string, contentType: string, size: number) =>
@@ -2083,20 +2085,25 @@ export const submitRegistration = (
   }>(`/register/${clubId}`, {
     method: 'POST',
     auth: false,
-    query: { t: token },
-    body: { ...body, ...(turnstileToken ? { turnstileToken } : {}) },
+    // The token travels in the body, not the URL (security plan Task 4.3).
+    body: { ...body, token, ...(turnstileToken ? { turnstileToken } : {}) },
   });
+/** A presigned S3 POST grant: submit `fields` then the file as multipart form data to `url`. */
+export interface PresignedPost {
+  url: string;
+  fields: Record<string, string>;
+}
 // Token-scoped presign for the self-registering player's ID document (no auth). Returns
-// { uploadUrl, objectKey, contentType }; PUT the file via uploadToPresigned, then send the
-// resulting { objectKey, size, contentType } as idDocMeta on submitRegistration.
+// { objectKey, contentType, post }; submit the file via uploadPresignedPost (S3 refuses one over
+// 5 MB or of another type), then send { objectKey, size, contentType } as idDocMeta on
+// submitRegistration. The server HEADs the object before it accepts that meta.
 export const getRegistrationIdDocUploadUrl = (clubId: string, token: string, contentType: string) =>
-  request<{ uploadUrl: string; objectKey: string; contentType: string }>(
+  request<{ objectKey: string; contentType: string; post: PresignedPost }>(
     `/register/${clubId}/id-doc/upload-url`,
     {
       method: 'POST',
       auth: false,
-      query: { t: token },
-      body: { contentType },
+      body: { contentType, token },
     },
   );
 
@@ -2621,6 +2628,19 @@ export async function uploadLogoToS3(post: LogoUploadPost, file: Blob) {
     }
     throw new ApiError(res.status, `logo upload failed (${res.statusText || res.status})`);
   }
+}
+
+/**
+ * Submit a file to a presigned S3 POST grant (not the API; no auth headers). Policy fields ride
+ * first and the file part LAST: S3 ignores form fields after the file. A file over the grant's
+ * `content-length-range`, or of another Content-Type, is refused by S3 with a 4xx.
+ */
+export async function uploadPresignedPost(post: PresignedPost, file: Blob) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(post.fields)) form.append(k, v);
+  form.append('file', file);
+  const res = await fetch(post.url, { method: 'POST', body: form });
+  if (!res.ok) throw new ApiError(res.status, 'upload failed');
 }
 
 /**

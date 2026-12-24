@@ -15,6 +15,8 @@
  */
 import { test, before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import type { Club, PlayerRegistration } from '../src/types.js';
 import { dynaliteEnv, freePort, startDynalite, stopDynalite } from './dynalite-harness.js';
@@ -148,6 +150,8 @@ let nkB = '';
 before(async () => {
   ddb = await startDynalite(DDB_PORT, TABLE);
   app = (await import('../src/index.js')).app;
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   metrics = await import('../src/metrics.js');
   identity = await import('../src/player-identity.js');
@@ -599,7 +603,7 @@ describe('public registration lookup', () => {
   test('a clearance outcome says clearance required and names no club', async () => {
     const prev = player('club-b', 'Lerato', 'Moved', '9001015800086');
     await repo.createPlayer(T, prev);
-    await repo.putToken('p2-link-token', T, 'club-a', '2026-06-01T00:00:00.000Z');
+    await putRegLink(repo, 'p2-link-token', T, 'club-a', '2026-06-01T00:00:00.000Z');
     const teamKey = ((await repo.getTenantConfig(T))?.leagues ?? [])[0]?.key ?? '';
     const up = await app.request('/register/club-a/id-doc/upload-url?t=p2-link-token', {
       method: 'POST',

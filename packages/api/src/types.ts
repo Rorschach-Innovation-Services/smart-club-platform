@@ -603,7 +603,11 @@ export interface Club {
    * is the master switch).
    */
   remindersOptIn?: boolean;
-  playerRegLink?: { token: string; createdAt: string };
+  /**
+   * The live player registration link. `expiresAt` (ISO) is set on links minted since the
+   * security plan's Task 4.3; an older link has none and does not expire (reg-links.ts).
+   */
+  playerRegLink?: { token: string; createdAt: string; expiresAt?: string };
   /** Marks a club loaded from the demo snapshot; gates illustrative-only UI (e.g. seeded comm-log events). */
   demo?: boolean;
   onboardedAt?: string;

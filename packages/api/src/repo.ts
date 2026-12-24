@@ -75,6 +75,7 @@ import {
   userRateKey,
   readBreadthKey,
   readBreadthConfigKey,
+  linkLegacyConfigKey,
   tenantErasingKey,
   tenantConfigGsi1,
   tenantsListGsi1pk,
@@ -658,6 +659,31 @@ export async function putReadBreadthConfig(config: Record<string, unknown>): Pro
     new PutCommand({
       TableName: TABLE,
       Item: { ...readBreadthConfigKey(), rowType: 'read-breadth-config', ...config },
+    }),
+  );
+}
+
+/** The stored legacy-link cutoff row (link-legacy.ts), or null when none is stored (off). */
+export async function getLinkLegacyConfig(): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(
+    new GetCommand({ TableName: TABLE, Key: linkLegacyConfigKey(), ConsistentRead: true }),
+  );
+  return stripKeys<Record<string, unknown>>(res.Item);
+}
+
+/** Write the legacy-link cutoff row (scripts/set-legacy-link-cutoff.ts; tests use it too). */
+export async function putLinkLegacyConfig(config: {
+  refuseLegacyAfter: Partial<Record<'capreport' | 'squad' | 'docreq', string>>;
+  /** Per UUID-token link kind: when links with no expiry of their own stop (link-legacy.ts). */
+  refuseUnexpiringAfter?: Partial<
+    Record<'registration' | 'official-signup' | 'club-signup', string>
+  >;
+  updatedAt: string;
+}): Promise<void> {
+  await ddb.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...linkLegacyConfigKey(), rowType: 'link-legacy-config', ...config },
     }),
   );
 }
@@ -10921,7 +10947,8 @@ export async function getToken(token: string): Promise<{
   role?: 'umpire' | 'scorer';
   createdAt: string;
   /**
-   * Club / official signup tokens minted since the security plan's Task 1.2: epoch seconds.
+   * Club / official signup tokens minted since the security plan's Task 1.2, and player
+   * registration tokens minted since Task 4.3 (reg-links.ts): epoch seconds.
    * It is also the table's TTL attribute, so DynamoDB deletes the expired item some time later;
    * the routes enforce the time themselves (see signup-links.ts).
    */
@@ -10931,16 +10958,27 @@ export async function getToken(token: string): Promise<{
   return stripKeys(res.Item);
 }
 
+/**
+ * Store a player registration token. `expiresAt` is epoch seconds (also the table TTL; see
+ * reg-links.ts); omitted only by tests and scripts that need a legacy (never-expiring) item.
+ */
 export async function putToken(
   token: string,
   tenant: string,
   clubId: string,
   createdAt: string,
+  expiresAt?: number,
 ): Promise<void> {
   await ddb.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { ...tokenKey(token), tenant, clubId, createdAt },
+      Item: {
+        ...tokenKey(token),
+        tenant,
+        clubId,
+        createdAt,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      },
     }),
   );
 }
@@ -12430,6 +12468,9 @@ async function collectTenantErasure(tenant: string): Promise<{
   add('scouting lists (SCOUTLIST)', ...scout.lists);
   add('scouting settings (SCOUTCFG)', ...scout.settings);
   prefixes.push(scoutObjectPrefix(tenant), scoutPendingPrefix(tenant));
+  // Public link uploads not yet submitted (`staging/<t>/…`, register-player.ts): a staged ID
+  // document is referenced by no row, so only this prefix reaches it before the lifecycle does.
+  prefixes.push(`staging/${tenant}/`);
 
   const seen = new Set<string>();
   const unique = keys.filter(({ key }) => {

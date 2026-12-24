@@ -143,7 +143,7 @@ import {
 } from './ClearanceCertificateModal';
 import { qk, queryClient } from './query';
 import { DocPreviewModal } from './DocPreviewModal';
-import { RegLinkModal } from './RegLinkModal';
+import { RegLinkModal, regLinkNeedsMint } from './RegLinkModal';
 import { PlayerDetailModal } from './PlayerDetailModal';
 import { ClubNameModal } from './ClubNameModal';
 import { SeriesOriginPill } from './season-run';
@@ -5483,7 +5483,8 @@ export function ClubPlayersView({
   const affiliates = affiliatesQuery.data ?? [];
   async function openLink() {
     // Mint a link on first open so the modal never shows an empty value.
-    if (!club.playerRegLink && onGenerateLink) await onGenerateLink();
+    // An expired link is renewed the same way (security plan Task 4.3).
+    if (regLinkNeedsMint(club.playerRegLink) && onGenerateLink) await onGenerateLink();
     setShowLink(true);
   }
   const teamLabel = labelByKey(leagues);

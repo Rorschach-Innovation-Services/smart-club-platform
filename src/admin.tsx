@@ -149,7 +149,7 @@ import {
 import { PlayerDetailModal } from './PlayerDetailModal';
 import { DocRequestModal } from './DocRequestModal';
 import { HistoryButton } from './AuditLog';
-import { RegLinkModal } from './RegLinkModal';
+import { RegLinkModal, regLinkNeedsMint } from './RegLinkModal';
 import { ReleaseDialog } from './ReleaseDialog';
 import { ClashPanel } from './ClashPanel';
 import { UmpireCell, doubleBookingIndex } from './umpires';
@@ -5253,7 +5253,8 @@ export function AdminClubDetail({
   async function openModal() {
     // Await generation so the modal opens with the link present, not an empty
     // value that only fills in after the next refetch.
-    if (!club.playerRegLink && onGenerateLink) await onGenerateLink();
+    // No link, or an expired one: mint a fresh link (automatic renewal, security plan Task 4.3).
+    if (regLinkNeedsMint(club.playerRegLink) && onGenerateLink) await onGenerateLink();
     setShowLinkModal(true);
   }
   function emailChair() {

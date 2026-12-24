@@ -7,6 +7,8 @@
  */
 import { test, before, after, describe } from 'node:test';
 import assert from 'node:assert/strict';
+import { putRegLink } from './reg-link-helper.js';
+import { acceptAnyUpload } from './upload-head-stub.js';
 import type { Server } from 'node:http';
 import { mkdtemp, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -88,6 +90,8 @@ const P_AW = { teamId: 'african-warriors', clubId: 'african-warriors', name: 'Af
 before(async () => {
   ddb = await startDynalite(DDB_PORT, TABLE);
   app = (await import('../src/index.js')).app;
+  // No S3 here: the registration submit's ID-document HEAD answers from the stub.
+  (await import('../src/index.js')).setUploadHeadForTests(acceptAnyUpload);
   repo = await import('../src/repo.js');
   keys = await import('../src/keys.js');
   cr = await import('../src/captains-reports.js');
@@ -201,7 +205,7 @@ async function oneEntry(fn: () => Response | Promise<Response>, expectStatus = 2
 
 describe('self-registration links', () => {
   test('player registration: tenant + a shared registration-link actor', async () => {
-    await repo.putToken('reg-token-audit-123', T, 'umzinto', new Date().toISOString());
+    await putRegLink(repo, 'reg-token-audit-123', T, 'umzinto', new Date().toISOString());
     tokens.push('reg-token-audit-123');
     const ctx = (await (await app.request('/register/umzinto?t=reg-token-audit-123')).json()) as {
       leagues: Array<{ key: string }>;
