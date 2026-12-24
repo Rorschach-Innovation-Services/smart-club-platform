@@ -7276,6 +7276,33 @@ export async function listVenues(tenant: string): Promise<Venue[]> {
   return items.map((i) => stripKeys<Venue>(i)!);
 }
 
+/**
+ * The Connection Console rows at pk `TENANT#<t>` (ADR 0020): MCAWAIT# per series, the last
+ * reconciliation and its lease. Above the tenant partitions, with no gsi1/META listing, so
+ * erasure enumerates them like the venues and export logs beside them.
+ */
+async function listMcConsoleKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
+  const { pk, skPrefix } = mcAwaitListKey(tenant);
+  const items = await queryAll({
+    TableName: TABLE,
+    KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+    ExpressionAttributeValues: { ':p': pk, ':s': skPrefix },
+    ProjectionExpression: 'pk, sk',
+  });
+  // The two fixed rows are deleted by key whether or not they are stored (harmless if absent),
+  // but only stored ones are counted, so the dry run and the final check stay truthful.
+  const fixed = [mcReconKey(tenant), mcReconLockKey(tenant)];
+  const stored = await Promise.all(
+    fixed.map((Key) =>
+      ddb.send(new GetCommand({ TableName: TABLE, Key, ProjectionExpression: 'pk' })),
+    ),
+  );
+  return [
+    ...items.map((i) => ({ pk: i.pk as string, sk: i.sk as string })),
+    ...fixed.filter((_, i) => !!stored[i].Item),
+  ];
+}
+
 /** pk/sk pairs for a tenant's venues — the erasure sweep needs keys, not records. */
 async function listVenueKeys(tenant: string): Promise<Array<{ pk: string; sk: string }>> {
   const { pk, skPrefix } = venuesListKey(tenant);
@@ -13113,6 +13140,8 @@ async function collectTenantErasure(
   add('export / erasure logs', ...(await listPlayerEraseLogKeys(tenant)));
   add('export / erasure logs', ...(await listOfficialEraseLogKeys(tenant)));
   add('venues', ...(await listVenueKeys(tenant)));
+  // Medicoach Connection Console (ADR 0020): awaiting-carry rows, reconciliation and lease.
+  add('medicoach sync', ...(await listMcConsoleKeys(tenant)));
   // Pending club signups (security plan Task 1.2) hold a rep's name and contact details, in
   // their own partition with no gsi1/META listing; their per-login pointers are global rows.
   add('pending club signups', ...(await listPendingSignupKeys(tenant)));
