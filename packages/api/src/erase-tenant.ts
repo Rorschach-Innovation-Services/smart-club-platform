@@ -26,13 +26,10 @@
  * deleted too; multi-union users keep their other memberships. Reg-link TOKEN#
  * items are global and harmlessly resolve to a deleted club afterwards.
  */
-import {
-  CognitoIdentityProviderClient,
-  AdminDeleteUserCommand,
-} from '@aws-sdk/client-cognito-identity-provider';
+import { CognitoIdentityProviderClient } from '@aws-sdk/client-cognito-identity-provider';
 import * as repo from './repo.js';
 import { userPoolId } from './env.js';
-import { cognitoEmailVerified } from './cognito-users.js';
+import { cognitoEmailVerified, eraseCognitoLogin } from './cognito-users.js';
 import {
   formatErasurePlan,
   parseEraseArgs,
@@ -61,15 +58,8 @@ async function main(): Promise<void> {
 
   const { deleted, members } = await runTenantErasure(
     tenant,
-    async (m) => {
-      try {
-        await cognito.send(
-          new AdminDeleteUserCommand({ UserPoolId: userPoolId(), Username: m.email }),
-        );
-      } catch (err) {
-        console.warn(`could not delete Cognito user ${m.email}:`, (err as Error).message);
-      }
-    },
+    // Strict: a Cognito error stops the run with the fence up; re-run to retry it.
+    (m) => eraseCognitoLogin(cognito, userPoolId(), m.email),
     { loginProven },
   );
   console.log(

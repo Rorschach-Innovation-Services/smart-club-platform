@@ -226,6 +226,7 @@ export const requireTenantMembership: MiddlewareHandler<HonoEnv> = async (c, nex
   const tenant = resolved.tenant;
   const membership = auth.memberships.find((m) => m.tenantId === tenant);
   if (!membership) throw new HttpError(403, 'no membership for this tenant');
+  await refuseWriteWhileErasing(c, tenant);
   c.set('requestAuth', {
     tenant,
     membership,
@@ -240,6 +241,29 @@ export const requireTenantMembership: MiddlewareHandler<HonoEnv> = async (c, nex
   Sentry.setTag('role', membership.role);
   await next();
 };
+
+/** What a member or a link holder is told when a write reaches a tenant being erased. */
+export const TENANT_ERASING_MESSAGE =
+  'This union is closing its Smart Club account, so changes can no longer be saved.';
+
+/** Reads go on during an erasure, and so do removals; anything else could create data. */
+const ERASURE_SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'DELETE']);
+
+/**
+ * Refuse a write to a tenant that is being erased (repo.markTenantErasing): one strongly
+ * consistent GetItem of the fence row per write. A member's token keeps its memberships for up
+ * to an hour after the erasure removed them, and a registration, doc-request or captains-report
+ * link names its tenant itself, so this runs on every tenant write path, not only on grants.
+ * Requests already past this check when the fence goes up finish inside the erasure's drain
+ * (tenant-erasure.ts ERASURE_FENCE_DRAIN_MS). repo is loaded lazily, so importing auth.ts stays
+ * free of DynamoDB.
+ */
+export async function refuseWriteWhileErasing(c: Context, tenant: string): Promise<void> {
+  if (ERASURE_SAFE_METHODS.has(c.req.method.toUpperCase())) return;
+  const { isTenantErasing } = await import('./repo.js');
+  if (await isTenantErasing(tenant))
+    throw new HttpError(409, TENANT_ERASING_MESSAGE, { code: 'tenant_erasing' });
+}
 
 /** Require the caller to be an admin of the request's tenant. */
 export const requireAdmin: MiddlewareHandler<HonoEnv> = async (c, next) => {

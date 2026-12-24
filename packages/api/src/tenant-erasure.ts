@@ -133,8 +133,12 @@ export async function eraseMembers(
 ): Promise<void> {
   for (const m of members) {
     if (m.action === 'delete-account') {
-      await repo.deleteUser(m.sub);
+      // Login first: while the USER# record (and this tenant's marker) stands, a re-run still
+      // finds the member and retries a login delete that failed. The other way round, a crash
+      // between the two would leave a login nothing points at any more. `deleteLogin` must
+      // throw on failure (a login already gone is success): eraseCognitoLogin.
       await deleteLogin(m);
+      await repo.deleteUser(m.sub);
     } else if (m.action === 'keep-login') {
       // No membership left, so the USER# record goes; the login stays for the other signup.
       await repo.deleteUser(m.sub);
@@ -210,7 +214,9 @@ export async function runTenantErasure(
   // Reconcile users first (before their markers are deleted by eraseTenantData).
   const members = await planMemberErasure(tenant, opts);
   await eraseMembers(members, deleteLogin);
-  const deleted = await repo.eraseTenantData(tenant);
+  // Every club id seen in any pass is walked again in every later one (repo.ErasureClubIds).
+  const clubIds: repo.ErasureClubIds = new Set();
+  const deleted = await repo.eraseTenantData(tenant, clubIds);
 
   let left: repo.TenantErasureLeftovers | null = null;
   for (let attempt = 0; attempt < ERASURE_VERIFY_ATTEMPTS; attempt++) {
@@ -228,12 +234,12 @@ export async function runTenantErasure(
       await eraseMembers(late, deleteLogin);
       members.push(...late.filter((m) => !members.some((x) => x.sub === m.sub)));
     }
-    left = await repo.tenantErasureLeftovers(tenant);
+    left = await repo.tenantErasureLeftovers(tenant, clubIds);
     if (!late.length && !left.items && !left.userMarkers && !left.objects && !left.root) {
       await repo.clearTenantErasing(tenant);
       return { deleted, members };
     }
-    if (left.items || left.objects || left.root) await repo.eraseTenantData(tenant);
+    if (left.items || left.objects || left.root) await repo.eraseTenantData(tenant, clubIds);
   }
   throw new TenantErasureIncompleteError(tenant, left!);
 }

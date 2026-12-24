@@ -259,7 +259,7 @@ import type {
   DocRequestLink,
 } from './types.js';
 
-import { tableName } from './env.js';
+import { fromSstResource, tableName } from './env.js';
 import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
@@ -303,15 +303,24 @@ const ddb = DynamoDBDocumentClient.from(
 );
 
 const s3 = new S3Client({});
-const UPLOADS_BUCKET = process.env.UPLOADS_BUCKET;
+/**
+ * The uploads bucket, resolved like env.ts uploadsBucket(): the Lambda's env var, or the
+ * `Uploads` resource SST injects under `sst shell` (erase-tenant runs there). Read per call, not
+ * once at import, and `undefined` when neither is set: best-effort callers then skip S3, while a
+ * strict caller (tenant erasure) treats it as a failure — never as "nothing to delete".
+ */
+const uploadsBucketName = (): string | undefined =>
+  process.env.UPLOADS_BUCKET || fromSstResource('Uploads', 'name') || undefined;
 /** Charset screen for a `local/` key before it is joined onto LOCAL_UPLOADS_DIR. */
 const LOCAL_KEY_RE = /^[A-Za-z0-9._/-]+$/;
 
 /**
  * Best-effort delete of stored upload objects (compliance PDFs, player ID docs) during
  * tenant/cohort erasure — so a POPIA "right to erasure" actually removes the files, not
- * just the DynamoDB rows. Never throws: a failed object delete is logged (recoverable via a
- * bucket lifecycle rule) and must not abort the erase. `local/` keys are the no-S3 dev
+ * just the DynamoDB rows. Best-effort by default: a failed object delete is logged (recoverable
+ * via a bucket lifecycle rule) and does not abort the erase. `strict` (tenant erasure) throws
+ * {@link UploadDeleteError} instead when any key failed, was refused by validation, or had no
+ * bucket to be deleted from. `local/` keys are the no-S3 dev
  * sentinel: skipped, except under dev:local / tests (STAGE=local + LOCAL_UPLOADS_DIR), which
  * remove the on-disk twin — like deleteUploadPrefixes.
  */
@@ -325,16 +334,28 @@ export async function deleteUploadObjects(
     if (!key) continue;
     if (key.startsWith('local/')) {
       const rel = key.slice('local/'.length);
-      if (!localDir || rel.includes('..') || !LOCAL_KEY_RE.test(rel)) continue;
+      // No LOCAL_UPLOADS_DIR: the no-S3 sentinel, nothing stored anywhere.
+      if (!localDir) continue;
+      if (rel.includes('..') || !LOCAL_KEY_RE.test(rel)) {
+        // Refused by validation: the file (if any) was not removed.
+        console.warn(`erase: refusing malformed local upload key ${key}`);
+        failed.push(key);
+        continue;
+      }
       await rm(path.join(localDir, rel), { force: true }).catch((err: unknown) => {
         console.warn(`erase: failed to delete local upload ${key}`, err);
         failed.push(key);
       });
       continue;
     }
-    if (!UPLOADS_BUCKET) continue;
+    const bucket = uploadsBucketName();
+    if (!bucket) {
+      // Nowhere to delete it from: a strict caller must not take that for success.
+      failed.push(key);
+      continue;
+    }
     try {
-      await s3.send(new DeleteObjectCommand({ Bucket: UPLOADS_BUCKET, Key: key }));
+      await s3.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
     } catch (err) {
       console.warn(`erase: failed to delete upload object ${key}`, err);
       failed.push(key);
@@ -348,8 +369,13 @@ export async function deleteUploadObjects(
  * not deleted yet, so re-running the erasure finds and retries them. PII-free (a count).
  */
 export class UploadDeleteError extends Error {
-  constructor(public count: number) {
-    super(`${count} upload object(s) or prefix(es) could not be deleted`);
+  constructor(
+    public count: number,
+    reason?: string,
+  ) {
+    super(
+      `${count} upload object(s) or prefix(es) could not be deleted${reason ? ` (${reason})` : ''}`,
+    );
     this.name = 'UploadDeleteError';
   }
 }
@@ -366,8 +392,12 @@ const isUploadPrefix = (prefix: string) => PREFIX_RE.test(prefix) && !prefix.inc
  * validation and the same dev:local twin): erasure's dry run. Read-only; 0 for a refused
  * prefix or when there is no bucket, like the delete.
  */
-export async function countUploadPrefix(prefix: string): Promise<number> {
-  if (!isUploadPrefix(prefix)) return 0;
+export async function countUploadPrefix(
+  prefix: string,
+  opts: { strict?: boolean } = {},
+): Promise<number> {
+  // Strict (erasure's final check): a prefix that cannot be checked counts as data left.
+  if (!isUploadPrefix(prefix)) return opts.strict ? 1 : 0;
   const localDir = process.env.STAGE === 'local' ? process.env.LOCAL_UPLOADS_DIR : undefined;
   if (localDir) {
     try {
@@ -381,13 +411,17 @@ export async function countUploadPrefix(prefix: string): Promise<number> {
       throw err;
     }
   }
-  if (!UPLOADS_BUCKET) return 0;
+  const bucket = uploadsBucketName();
+  if (!bucket) {
+    if (opts.strict) throw new UploadDeleteError(1, 'no uploads bucket is configured');
+    return 0;
+  }
   let count = 0;
   let token: string | undefined;
   do {
     const page = await s3.send(
       new ListObjectsV2Command({
-        Bucket: UPLOADS_BUCKET,
+        Bucket: bucket,
         Prefix: prefix,
         ContinuationToken: token,
       }),
@@ -402,7 +436,8 @@ export async function countUploadPrefix(prefix: string): Promise<number> {
  * Best-effort delete of EVERY object under each prefix — erasure's backstop for a
  * certificate PDF orphaned between its S3 put and the pointer write (no row names it).
  * dev:local / tests (STAGE=local + LOCAL_UPLOADS_DIR) remove the on-disk twin instead.
- * Never throws, like deleteUploadObjects.
+ * Best-effort unless `strict`, like deleteUploadObjects (a refused prefix, a missing bucket or
+ * a DeleteObjects `Errors` entry all count as failures).
  */
 export async function deleteUploadPrefixes(
   prefixes: string[],
@@ -413,6 +448,7 @@ export async function deleteUploadPrefixes(
   for (const prefix of new Set(prefixes)) {
     if (!isUploadPrefix(prefix)) {
       console.warn(`erase: refusing malformed upload prefix ${prefix}`);
+      failed += 1;
       continue;
     }
     try {
@@ -420,12 +456,16 @@ export async function deleteUploadPrefixes(
         await rm(path.join(localDir, prefix), { recursive: true, force: true });
         continue;
       }
-      if (!UPLOADS_BUCKET) continue;
+      const bucket = uploadsBucketName();
+      if (!bucket) {
+        failed += 1;
+        continue;
+      }
       let token: string | undefined;
       do {
         const page = await s3.send(
           new ListObjectsV2Command({
-            Bucket: UPLOADS_BUCKET,
+            Bucket: bucket,
             Prefix: prefix,
             ContinuationToken: token,
           }),
@@ -435,7 +475,7 @@ export async function deleteUploadPrefixes(
           // DeleteObjects answers 200 even when some objects failed: they come back in Errors.
           const out = await s3.send(
             new DeleteObjectsCommand({
-              Bucket: UPLOADS_BUCKET,
+              Bucket: bucket,
               Delete: { Objects: objects, Quiet: true },
             }),
           );
@@ -600,6 +640,9 @@ export class TenantErasureUnfinishedError extends Error {
 // Inside a transaction use fenceConditionCheck instead, so the check is atomic with the write.
 
 /** Strongly consistent: is the slug's erasure fence up? */
+/** Whether `tenant` is fenced for erasure (strongly consistent): API write paths refuse then. */
+export const isTenantErasing = (tenant: string): Promise<boolean> => tenantFenced(tenant);
+
 async function tenantFenced(tenant: string): Promise<boolean> {
   const res = await ddb.send(
     new GetCommand({
@@ -12330,7 +12373,19 @@ interface ErasureKey {
  * rehearsal cannot drift from the real thing. No table Scan: each known partition/index is
  * queried.
  */
-async function collectTenantErasure(tenant: string): Promise<{
+/**
+ * Club ids an erasure run has seen, carried from pass to pass (runTenantErasure). Rows keyed
+ * under a club (players, clearances, reviews…) are found by walking each club, and the club
+ * listing comes from gsi1: once a club row is deleted, a row written into its partition later
+ * (a request in flight when the fence went up) would never be listed again. So every club id
+ * seen in any pass is walked in every later pass, listed or not.
+ */
+export type ErasureClubIds = Set<string>;
+
+async function collectTenantErasure(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<{
   address: TenantPublicAddress | null;
   config: TenantConfig | null;
   /** Club / official signup tokens (global TOKEN# items) revoked before the config goes. */
@@ -12356,7 +12411,15 @@ async function collectTenantErasure(tenant: string): Promise<{
   /** CERT# registry items, collected by collectCertificateArtifacts. */
   const certs: Array<{ pk: string; sk: string }> = [];
 
-  const clubs = await listClubs(tenant);
+  const listed = await listClubs(tenant);
+  for (const club of listed) seenClubIds.add(club.id);
+  const listedIds = new Set(listed.map((c) => c.id));
+  const clubs: Club[] = [...listed];
+  for (const id of seenClubIds) {
+    if (listedIds.has(id)) continue;
+    // No longer listed (deleted, or the index lags): walk its partitions all the same.
+    clubs.push((await getClub(tenant, id)) ?? ({ id } as Club));
+  }
   for (const club of clubs) {
     add('clubs', clubKey(tenant, club.id));
     objectKeys.push(...clubDocObjectKeys(club));
@@ -12559,12 +12622,15 @@ export async function revokeSignupLinks(tenant: string): Promise<void> {
  * The erase-tenant CLI removes single-tenant users' accounts separately.
  * {@link planTenantErasure} counts the same list without deleting anything.
  */
-export async function eraseTenantData(tenant: string): Promise<number> {
+export async function eraseTenantData(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<number> {
   invalidatePlayerSyncFlag(tenant);
   // Revoke the signup links before listing anything (see above). The erase-tenant CLI has
   // already done this before its member step; repeating it is harmless.
   await revokeSignupLinks(tenant);
-  const e = await collectTenantErasure(tenant);
+  const e = await collectTenantErasure(tenant, seenClubIds);
   // Retire the tenant's public labels FIRST (ADR 0024): they stay as tombstones so the
   // addresses are never reissued. The address record is deleted in the last tier, so a retry
   // after a partial erase still finds it and re-retires (idempotently).
@@ -12668,8 +12734,11 @@ export interface TenantErasureLeftovers {
  * that come from gsi1 (clubs, series, users, umpires…) cannot be read strongly; the caller
  * re-checks a few times before it gives up or lifts the fence.
  */
-export async function tenantErasureLeftovers(tenant: string): Promise<TenantErasureLeftovers> {
-  const e = await collectTenantErasure(tenant);
+export async function tenantErasureLeftovers(
+  tenant: string,
+  seenClubIds: ErasureClubIds = new Set(),
+): Promise<TenantErasureLeftovers> {
+  const e = await collectTenantErasure(tenant, seenClubIds);
   // A gsi1 listing can still show a row deleted a moment ago: count only keys a strongly
   // consistent read finds stored.
   const stored = await storedKeys(e.keys.map((k) => k.key));
@@ -12677,7 +12746,8 @@ export async function tenantErasureLeftovers(tenant: string): Promise<TenantEras
   const items = live.filter((k) => k.group !== MEMBER_STEP_GROUP).length;
   const userMarkers = live.length - items;
   let objects = 0;
-  for (const prefix of new Set(e.prefixes)) objects += await countUploadPrefix(prefix);
+  for (const prefix of new Set(e.prefixes))
+    objects += await countUploadPrefix(prefix, { strict: true });
   const rootRead = await Promise.all(
     [tenantConfigKey(tenant), tenantPublicAddressKey(tenant)].map((Key) =>
       ddb.send(new GetCommand({ TableName: TABLE, Key, ConsistentRead: true })),

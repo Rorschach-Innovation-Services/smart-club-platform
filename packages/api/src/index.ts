@@ -50,6 +50,7 @@ import { reconcileTenantAdmins } from './reconcile.js';
 import {
   authenticate,
   requireTenantMembership,
+  refuseWriteWhileErasing,
   requireAdmin,
   requirePlatformOperator,
   assertClubAccess,
@@ -1343,6 +1344,7 @@ app.post('/register/:clubId', async (c) => {
     throw new HttpError(404, 'invalid registration link');
   }
   auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  await refuseWriteWhileErasing(c, resolved.tenant);
   // Same per-token cap as the presign route (shared counter). The submit is unauthenticated
   // and the previous-club path below is a write primitive aimed at a club the caller names:
   // it reveals whether an ID number is registered there, flips that player to
@@ -1707,6 +1709,7 @@ app.post('/register/:clubId/id-doc/upload-url', async (c) => {
     throw new HttpError(404, 'invalid registration link');
   }
   auditSet({ tenant: resolved.tenant, actor: linkActor('player-registration') });
+  await refuseWriteWhileErasing(c, resolved.tenant);
   // Rate-limit the presigned-PUT minting per reg token: the link is shared + long-lived, and
   // this endpoint is unauthenticated, so cap it to bound S3 write/cost amplification from a
   // leaked link. Generous enough for a club's whole roster to register in an onboarding window.
@@ -1846,6 +1849,7 @@ app.post('/official-signup', async (c) => {
   const token = postedSignupToken(raw, c.req.query('t'));
   const { cfg, role } = await resolveOfficialSignup(token);
   const tenant = cfg.tenant;
+  await refuseWriteWhileErasing(c, tenant);
   const body = signupBodyFrom(raw, role, normalizeZaCell);
   // The register's own validation (lengths, email) — create mode, like the admin Add.
   const input =
@@ -1939,6 +1943,7 @@ app.post('/club-signup', async (c) => {
   const token = postedSignupToken(raw, c.req.query('t'));
   const cfg = await resolveSignupTenant(token);
   const tenant = cfg.tenant;
+  await refuseWriteWhileErasing(c, tenant);
 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw))
     throw new HttpError(400, 'invalid request body');
@@ -10806,6 +10811,8 @@ async function linkedReportOr410(c: Context<HonoEnv>) {
     captainsReportLinkSecret(),
   );
   if (!found.ok) throw new HttpError(found.status, found.error);
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   // The link's addressee (the token's member id): the current recipient, or the chair's kept
   // link after "Send to captain".
   const { report, memberId } = found;
@@ -10933,6 +10940,8 @@ async function linkedSquadOr410(c: Context<HonoEnv>) {
   );
   if (!found.ok)
     throw new HttpError(found.status, found.error, found.kind ? { kind: found.kind } : undefined);
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   const { request, memberId } = found;
   const kind = memberId === request.recipient.memberId ? request.recipient.kind : 'chair';
   auditSet({ tenant: found.tenant, actor: linkActor('squad', { kind, id: memberId }) });
@@ -11055,6 +11064,8 @@ async function linkedDocRequest(c: Context<HonoEnv>) {
     Date.now(),
     captainsReportLinkSecret(),
   );
+  // A link names its tenant: no write through it lands while that tenant is erased.
+  await refuseWriteWhileErasing(c, found.tenant);
   // Keyed on the (random) request id: the player's natural key never names an actor.
   auditSet({
     tenant: found.tenant,

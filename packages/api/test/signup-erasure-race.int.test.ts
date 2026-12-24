@@ -575,6 +575,9 @@ describe('signup decisions under races', () => {
       pkPrefix: `TENANT#${T}`,
       op: 'GetItem',
       match: isFenceRead,
+      // The first fence read is the tenant-write middleware's (auth.ts refuseWriteWhileErasing);
+      // the second is the approve's own check, just before its claim.
+      skip: 1,
       step: async () => {
         assert.equal((await decide(T, 'twice-cc', 'reject')).status, 200);
         await pendingSignup(T, 'twice-cc', 'second@race.test', {
@@ -633,12 +636,13 @@ describe('signup decisions under races', () => {
     const T = 'fence-after';
     await makeTenant(T);
     await pendingSignup(T, 'late-fence-cc', 'rep@fence.test');
-    // The second fence read is the one just before the writes.
+    // Fence reads: the write middleware's, the approve's check, then the one just before the
+    // writes (the third).
     armed = {
       pkPrefix: `TENANT#${T}`,
       op: 'GetItem',
       match: isFenceRead,
-      skip: 1,
+      skip: 2,
       step: () => repo.markTenantErasing(T, new Date().toISOString()),
     };
     const res = await decide(T, 'late-fence-cc', 'approve');
@@ -1109,5 +1113,150 @@ describe('a resumable erasure, and grants while it runs', () => {
     await repo.recountAdmins(T);
     await repo.decrementAdminCount(T);
     assert.equal(await repo.getTenantConfig(T), null, 'no CONFIG row was created');
+  });
+});
+
+describe('erasure under failures and late writes', () => {
+  const recreate = (T: string) =>
+    repo.createTenantConfig({ tenant: T, orgName: 'Again' } as unknown as TenantConfig);
+  const player = (clubId: string, naturalKey: string) =>
+    ({
+      naturalKey,
+      clubId,
+      firstName: 'Late',
+      lastName: 'Player',
+      dob: '1995-03-03',
+      isMinor: false,
+      status: 'active',
+      consentAt: '2026-05-01T00:00:00.000Z',
+      createdAt: '2026-05-01T00:00:00.000Z',
+    }) as never;
+
+  test('a login delete that fails keeps the member findable and the fence up; a re-run retries it', async () => {
+    const T = 'login-fails';
+    await makeTenant(T);
+    const solo = 'solo@login-fails.test';
+    await repo.putUser({
+      sub: subFor(solo),
+      email: solo,
+      memberships: [{ tenantId: T, role: 'rep', clubIds: [] }],
+      onboardingSeen: {},
+    } as never);
+    // A pending rep whose login this signup created and nobody proved: it goes too.
+    const pending = 'pending@login-fails.test';
+    await repo.createPendingSignup({
+      tenant: T,
+      clubId: 'pend-cc',
+      status: 'pending',
+      sub: subFor(pending),
+      clubName: 'pend cc',
+      district: 'North',
+      repName: 'Rep',
+      repEmail: pending,
+      submittedAt: new Date().toISOString(),
+      createdBySignup: true,
+    } as never);
+    const opts = { drain: noDrain, pause: noDrain, loginProven: async () => false };
+
+    let failNext = true;
+    const deleted: string[] = [];
+    const deleteLogin = async (m: { email: string }) => {
+      if (failNext) {
+        failNext = false;
+        throw Object.assign(new Error('Cognito is down'), { name: 'InternalErrorException' });
+      }
+      deleted.push(m.email);
+    };
+    await assert.rejects(erasure.runTenantErasure(T, deleteLogin, opts), /Cognito is down/);
+    assert.equal(await repo.tenantAcceptsApprovals(T), false, 'still fenced');
+    assert.ok(
+      await repo.getUser(subFor(solo), { consistent: true }),
+      'the member is still findable',
+    );
+    assert.ok(await repo.getPendingSignup(T, 'pend-cc'), 'the pending rep is still findable');
+    await assert.rejects(recreate(T), /already exists|has not finished/);
+
+    await erasure.runTenantErasure(T, deleteLogin, opts);
+    assert.deepEqual(deleted.sort(), [pending, solo].sort(), 'both logins deleted on the re-run');
+    assert.equal(await repo.getUser(subFor(solo), { consistent: true }), null);
+    await recreate(T);
+    assert.equal(
+      await repo.tenantAcceptsApprovals(T),
+      true,
+      'fence lifted only after the logins went',
+    );
+  });
+
+  test('writes to a fenced tenant are refused with a public message; reads and removals go on', async () => {
+    const T = 'fenced-writes';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'fw-cc', name: 'FW CC' } as never);
+    await repo.putToken('fw-reg-token', T, 'fw-cc', new Date().toISOString());
+    await repo.markTenantErasing(T, new Date().toISOString());
+    const headers = {
+      'content-type': 'application/json',
+      'x-tenant': T,
+      'x-dev-auth': devAuth(`admin@${T}.test`, T),
+    };
+    const refused = async (res: Response) => {
+      assert.equal(res.status, 409, await res.clone().text());
+      const body = (await res.json()) as { code: string; error: string };
+      assert.equal(body.code, 'tenant_erasing');
+      assert.match(body.error, /closing its Smart Club account/);
+    };
+    // A member whose token still carries the membership: create a player, edit a club.
+    await refused(
+      await app.request('/clubs/fw-cc/players', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ firstName: 'No', lastName: 'Way', dob: '1990-01-01' }),
+      }),
+    );
+    await refused(
+      await app.request('/clubs/fw-cc', { method: 'PATCH', headers, body: JSON.stringify({}) }),
+    );
+    // A public registration link names its tenant itself.
+    await refused(
+      await app.request('/register/fw-cc?t=fw-reg-token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    );
+    await refused(
+      await app.request('/register/fw-cc/id-doc/upload-url?t=fw-reg-token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ contentType: 'application/pdf', size: 10 }),
+      }),
+    );
+    assert.deepEqual(await repo.listPlayers(T, 'fw-cc'), [], 'nothing was written');
+    // Reads and removals are not refused.
+    const read = await app.request('/clubs', { headers });
+    assert.equal(read.status, 200, await read.clone().text());
+    const removed = await app.request('/clubs/fw-cc', { method: 'DELETE', headers });
+    assert.notEqual(removed.status, 409, await removed.clone().text());
+  });
+
+  test('a row written into an erased club after the club went is still found and erased', async () => {
+    const T = 'late-club-row';
+    await makeTenant(T);
+    await repo.putClub(T, { id: 'gone-cc', name: 'Gone CC' } as never);
+    await repo.createPlayer(T, player('gone-cc', 'nk-first'));
+    const seen = new Set<string>();
+    await repo.eraseTenantData(T, seen);
+    assert.ok(seen.has('gone-cc'), 'the run remembers the club it erased');
+    // A write in flight when the fence went up lands in the deleted club's partition.
+    await repo.createPlayer(T, player('gone-cc', 'nk-late'));
+    const left = await repo.tenantErasureLeftovers(T, seen);
+    assert.ok(left.items > 0, 'the re-walk of every seen club finds the late row');
+    await repo.eraseTenantData(T, seen);
+    assert.deepEqual(await repo.tenantErasureLeftovers(T, seen), {
+      items: 0,
+      userMarkers: 0,
+      objects: 0,
+      root: false,
+    });
+    assert.deepEqual(await repo.listPlayers(T, 'gone-cc'), []);
   });
 });
