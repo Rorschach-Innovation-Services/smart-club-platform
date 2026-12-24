@@ -120,9 +120,27 @@ leaves out keeps its default; a malformed value is ignored.
   to a minute.
 
 Containers cache the row for 5 minutes, so a change takes up to 5 minutes to apply everywhere.
-Write it with `repo.putReadBreadthConfig` from a reviewed one-off script; never hand-edit the
-table. Run shadow for at least two weeks and compare the `read-breadth-exceeded` lines with real
-use before switching to enforce.
+Change the mode only with the operator script, never by hand-editing the table. It is a dry run
+by default, and writes only with `APPLY=1` and `CONFIRM_TABLE` equal to the table the shell points
+at. It changes `mode` alone and keeps the thresholds. After writing it reads the row back and
+records a platform audit entry naming you (`security.read-breadth.mode`).
+
+```sh
+sst shell --stage <stage> -- npx tsx packages/api/scripts/set-read-breadth-mode.ts --status
+sst shell --stage <stage> -- npx tsx packages/api/scripts/set-read-breadth-mode.ts --mode=enforce --by=<you>
+APPLY=1 CONFIRM_TABLE=<table> sst shell --stage <stage> -- \
+  npx tsx packages/api/scripts/set-read-breadth-mode.ts --mode=enforce --by=<you>
+# back to shadow: the same with --mode=shadow
+```
+
+Exit codes:
+
+- 2: the read-back did not show the new mode. Investigate.
+- 3: the change is made, but its audit entry failed. Record the change by hand.
+
+Thresholds are still set by a reviewed one-off script (`repo.putReadBreadthConfig` writes the whole
+row). Run shadow for at least two weeks and compare the `read-breadth-exceeded` lines with real use
+before switching to enforce.
 
 The meter **fails open**: a config read, roster read, counter write or marker write that fails
 lets the request through and emits `ReadBreadthError{stage}` (`config`, `roster`, `flush`,

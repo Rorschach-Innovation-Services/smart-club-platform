@@ -124,6 +124,7 @@ export function auditActorDisplay(actor: AuditActor | undefined): ActorDisplay {
     ...(name && actor.email ? { nameGiven: `Name given: “${name}”` } : {}),
     operator: !!actor.operator,
     ...(actor.via === 'platform' ? { detail: 'Operator portal' } : {}),
+    ...(actor.via === 'script' ? { detail: 'Operator script' } : {}),
     // A result correction whose answer never reached the dialog: the sync found it in
     // Medicoach later and recorded it in the name of the admin who sent it.
     ...(actor.via === 'reconcile' ? { detail: 'Recorded later by the Medicoach sync' } : {}),
@@ -257,6 +258,8 @@ export const AUDIT_ACTION_SENTENCES: Readonly<Record<string, string>> = {
   // Settings, team, clients
   'tenant-config.update': 'Changed settings',
   'tenant-config.support.update': 'Changed the support contact',
+  'security.read-breadth.mode': 'Changed the read-limit mode',
+  'tenant.sync-ref-flags': 'Changed the Medicoach sync ref switches',
   'tenant.create': 'Created client',
   'tenant.update': 'Changed client settings',
   'tenant.setup-complete': 'Marked setup complete',

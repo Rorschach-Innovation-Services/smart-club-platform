@@ -829,13 +829,27 @@ export async function admitReadBreadthMarker(
   }
 }
 
-/** The read-breadth config row, or null when none is stored (the meter then runs in shadow). */
-export async function getReadBreadthConfig(): Promise<Record<string, unknown> | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: readBreadthConfigKey() }));
+/**
+ * The read-breadth config row, or null when none is stored (the meter then runs in shadow).
+ * `consistent` is for the operator script's read-back (scripts/set-read-breadth-mode.ts).
+ */
+export async function getReadBreadthConfig(
+  opts: { consistent?: boolean } = {},
+): Promise<Record<string, unknown> | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: readBreadthConfigKey(),
+      ...(opts.consistent ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<Record<string, unknown>>(res.Item);
 }
 
-/** Write the read-breadth config row (an operator change; tests use it too). */
+/**
+ * Write the read-breadth config row: the whole row, so pass every field to keep. Operators change
+ * it only through scripts/set-read-breadth-mode.ts (guarded, audited); tests use it directly.
+ */
 export async function putReadBreadthConfig(config: Record<string, unknown>): Promise<void> {
   await ddb.send(
     new PutCommand({
