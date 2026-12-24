@@ -16,6 +16,7 @@ import type { Server } from 'node:http';
 import ExcelJS from 'exceljs';
 import type { Club, League, PlayerRegistration } from '../src/types.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { makeZip } from './zip-fixture.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -374,6 +375,27 @@ describe('POST /clubs/:id/roster/parse', () => {
   test('a rep cannot parse for a club outside their scope (403)', async () => {
     const res = await parseMultipart(REP_OTHER, 'home');
     assert.equal(res.status, 403);
+  });
+
+  test('a small workbook that expands past the bound is refused before it is opened (413)', async () => {
+    // ~30 KB on the wire, 26 MB of sheet XML once inflated; the header even claims 100 bytes.
+    const bomb = makeZip([
+      { name: '[Content_Types].xml', data: Buffer.from('<Types/>') },
+      {
+        name: 'xl/worksheets/sheet1.xml',
+        data: Buffer.alloc(26 * 1024 * 1024, 0x20),
+        declaredSize: 100,
+      },
+    ]);
+    const form = new FormData();
+    form.append('file', new Blob([bomb]), 'roster.xlsx');
+    const res = await app.request('/clubs/home/roster/parse', {
+      method: 'POST',
+      headers: authHeaders(REP_HOME),
+      body: form,
+    });
+    assert.equal(res.status, 413);
+    assert.match(((await res.json()) as { error: string }).error, /expands to more than 25MB/);
   });
 
   test('no file / a non-workbook / a legacy .xls are 400s', async () => {
