@@ -74,12 +74,13 @@ const tenantItem = {
   features: { scouting: true },
 };
 
-/** Answers the tenant config read; everything else goes to `rest`. */
+/** Answers the tenant config read and the erasure-fence read (no fence); the rest goes to `rest`. */
 const withTenant =
   (rest: Script): Script =>
   (s) => {
     const key = s.input.Key as { pk?: string; sk?: string } | undefined;
     if (s.name === 'GetCommand' && key?.sk === 'CONFIG') return { Item: tenantItem };
+    if (s.name === 'GetCommand' && key?.sk === 'FENCE') return {};
     return rest(s);
   };
 
