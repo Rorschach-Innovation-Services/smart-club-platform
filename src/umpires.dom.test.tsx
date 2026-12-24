@@ -871,11 +871,13 @@ describe('AdminUmpiresView — erase, pending and the registration link', () => 
   it('an expired link says so and cannot be copied', async () => {
     const { user } = setupFull({
       signupLink: {
+        // Presence only (#40): the URL is never loaded on open.
         load: vi.fn().mockResolvedValue({
-          url: 'https://app.example/officials/register?t=old',
+          active: true,
           createdAt: '2020-10-01T08:00:00Z',
           expiresAt: '2020-10-31T08:00:00Z',
         }),
+        copy: vi.fn(),
         create: vi.fn(),
         revoke: vi.fn(),
       },
