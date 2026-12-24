@@ -280,7 +280,12 @@ import { teamIdsForClub } from './teams.js';
 import { isoInstant } from './medicoach-sync-contract.js';
 import { fixtureHighWater } from './fixture-identity.js';
 import { playerSyncEnabled } from './medicoach-sync/player-placement.js';
-import { personSyncRefV2Key, withSyncRefV2Key } from './sync-ref-v2.js';
+import {
+  personSyncRefV2Key,
+  SYNC_REF_V1_OFF_FEATURE,
+  SYNC_REF_V2_ONLY_FEATURE,
+  withSyncRefV2Key,
+} from './sync-ref-v2.js';
 import { clearPublicAddressCache } from './public-address.js';
 import {
   SCOUT_FILE_KINDS,
@@ -655,8 +660,17 @@ export async function queryAll(input: QueryCommandInput): Promise<Record<string,
 
 // ── Tenant config ──
 
-export async function getTenantConfig(tenant: string): Promise<TenantConfig | null> {
-  const res = await ddb.send(new GetCommand({ TableName: TABLE, Key: tenantConfigKey(tenant) }));
+export async function getTenantConfig(
+  tenant: string,
+  opts: { consistent?: boolean } = {},
+): Promise<TenantConfig | null> {
+  const res = await ddb.send(
+    new GetCommand({
+      TableName: TABLE,
+      Key: tenantConfigKey(tenant),
+      ...(opts?.consistent === true ? { ConsistentRead: true } : {}),
+    }),
+  );
   return stripKeys<TenantConfig>(res.Item);
 }
 
@@ -1016,6 +1030,11 @@ async function guardMembershipWrite(next: UserProfile): Promise<UserProfile | nu
  * tenant's. The create never lifts the fence.
  */
 export async function createTenantConfig(config: TenantConfig): Promise<void> {
+  // A new tenant has nothing acknowledged, so neither sync ref switch can start on: they change
+  // only through setSyncRefFeature, behind its gates.
+  for (const k of GUARDED_SYNC_REF_FEATURES)
+    if ((config.features as Record<string, unknown> | undefined)?.[k] !== undefined)
+      throw new SyncRefFeatureGuardedError(config.tenant, k);
   // gsi1 (the platform tenant registry) is derived HERE, at the write choke
   // point: stripKeys removes gsi attrs on read, so a caller round-tripping a
   // read config could never carry them back. Derived keys spread LAST so a
@@ -1153,23 +1172,181 @@ export async function tenantAcceptsApprovals(tenant: string): Promise<boolean> {
 }
 
 /**
+ * The sync ref switches (contract §11, §11.6) a CONFIG write may never change: only
+ * {@link setSyncRefFeature} does, behind its gates (scripts/set-sync-ref-flags.ts). Switching
+ * `syncRefV1Off` on writes system marks that keep people v2-only even after it goes off, so a
+ * casual save must not be able to flip it, and a stale whole-row save must not wipe it.
+ */
+export const GUARDED_SYNC_REF_FEATURES = [
+  SYNC_REF_V2_ONLY_FEATURE,
+  SYNC_REF_V1_OFF_FEATURE,
+] as const;
+export type GuardedSyncRefFeature = (typeof GUARDED_SYNC_REF_FEATURES)[number];
+
+/** A CONFIG write tried to change a guarded sync ref switch outside its gated path. */
+export class SyncRefFeatureGuardedError extends Error {
+  constructor(
+    public tenant: string,
+    public feature: GuardedSyncRefFeature,
+  ) {
+    super(
+      `features.${feature} changes only through scripts/set-sync-ref-flags.ts, which checks its gate`,
+    );
+    this.name = 'SyncRefFeatureGuardedError';
+  }
+}
+
+/** The stored value of each guarded switch (undefined = absent). */
+function guardedSyncRefValues(
+  config: Pick<TenantConfig, 'features'> | null | undefined,
+): Record<GuardedSyncRefFeature, boolean | undefined> {
+  const f = (config?.features ?? {}) as Record<string, unknown>;
+  const pick = (k: GuardedSyncRefFeature) =>
+    typeof f[k] === 'boolean' ? (f[k] as boolean) : undefined;
+  return { syncRefV2Only: pick('syncRefV2Only'), syncRefV1Off: pick('syncRefV1Off') };
+}
+
+/**
  * Whole-item write of a tenant's CONFIG row. Refused while the slug's erasure fence is up
  * (TenantErasureUnfinishedError), so no save, seed (`--force`) or import can restore a CONFIG
  * row an erasure is removing. A request-scoped save that passed this check finishes within the
  * API Lambda timeout, which the erasure's drain (ERASURE_FENCE_DRAIN_MS) outlasts.
+ *
+ * The guarded sync ref switches ({@link GUARDED_SYNC_REF_FEATURES}) are carried from the stored
+ * row, never from `config`: a save that leaves them out keeps them, and a save that sets a
+ * different value is refused ({@link SyncRefFeatureGuardedError}). The Put is conditional on the
+ * stored values still being the ones read, so a switch changed meanwhile is never reverted (the
+ * save retries on a fresh read).
  */
 export async function putTenantConfig(config: TenantConfig): Promise<void> {
   await assertTenantsNotFenced([config.tenant]);
-  await ddb.send(
-    new PutCommand({
+  for (let attempt = 0; ; attempt++) {
+    const storedRes = await ddb.send(
+      new GetCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(config.tenant),
+        ConsistentRead: true,
+        ProjectionExpression: 'features',
+      }),
+    );
+    const stored = guardedSyncRefValues(storedRes.Item as Pick<TenantConfig, 'features'>);
+    const given = guardedSyncRefValues(config);
+    const givenRaw = (config.features ?? {}) as Record<string, unknown>;
+    for (const k of GUARDED_SYNC_REF_FEATURES)
+      if (k in givenRaw && given[k] !== stored[k])
+        throw new SyncRefFeatureGuardedError(config.tenant, k);
+    const features: Record<string, unknown> = { ...givenRaw };
+    for (const k of GUARDED_SYNC_REF_FEATURES) {
+      if (stored[k] === undefined) delete features[k];
+      else features[k] = stored[k];
+    }
+    const names: Record<string, string> = { '#f': 'features' };
+    const values: Record<string, unknown> = {};
+    const conds = GUARDED_SYNC_REF_FEATURES.map((k, i) => {
+      names[`#g${i}`] = k;
+      if (stored[k] === undefined) return `attribute_not_exists(#f.#g${i})`;
+      values[`:g${i}`] = stored[k];
+      return `#f.#g${i} = :g${i}`;
+    });
+    const hasFeatures = config.features !== undefined || Object.keys(features).length > 0;
+    try {
+      await ddb.send(
+        new PutCommand({
+          TableName: TABLE,
+          // Whole-item Put: re-derive gsi1 so a config save can't delist the tenant
+          // from the platform registry (see createTenantConfig). Derived keys spread
+          // LAST so a config that smuggles pk/sk/gsi1* can never override them.
+          Item: {
+            ...config,
+            ...(hasFeatures ? { features } : {}),
+            ...tenantConfigKey(config.tenant),
+            ...tenantConfigGsi1(config.tenant),
+          },
+          ConditionExpression: conds.join(' AND '),
+          ExpressionAttributeNames: names,
+          ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+        }),
+      );
+      break;
+    } catch (err) {
+      // A guarded switch changed between the read and the Put: read again, never revert it.
+      if (isCcf(err) && attempt < 2) continue;
+      throw err;
+    }
+  }
+  invalidatePlayerSyncFlag(config.tenant);
+}
+
+/**
+ * Set one guarded sync ref switch, and nothing else on the row (scripts/set-sync-ref-flags.ts,
+ * which runs the gates first). Conditional, so the write lands only when:
+ *  - the row exists and the switch still holds `expect` (what the script read and checked);
+ *  - `syncRefV1Off` goes on only while `syncRefV2Only` is on;
+ *  - `syncRefV2Only` goes off only while `syncRefV1Off` is off.
+ * Refused while the erasure fence is up. Returns false when a condition failed (nothing written).
+ */
+export async function setSyncRefFeature(
+  tenant: string,
+  feature: GuardedSyncRefFeature,
+  value: boolean,
+  expect: boolean | undefined,
+): Promise<boolean> {
+  await assertTenantsNotFenced([tenant]);
+  const current = await ddb.send(
+    new GetCommand({
       TableName: TABLE,
-      // Whole-item Put: re-derive gsi1 so a config save can't delist the tenant
-      // from the platform registry (see createTenantConfig). Derived keys spread
-      // LAST so a config that smuggles pk/sk/gsi1* can never override them.
-      Item: { ...config, ...tenantConfigKey(config.tenant), ...tenantConfigGsi1(config.tenant) },
+      Key: tenantConfigKey(tenant),
+      ConsistentRead: true,
+      ProjectionExpression: 'pk, features',
     }),
   );
-  invalidatePlayerSyncFlag(config.tenant);
+  if (!current.Item) return false;
+  const hasMap = !!current.Item.features && typeof current.Item.features === 'object';
+  const names: Record<string, string> = { '#f': 'features', '#k': feature };
+  const values: Record<string, unknown> = {};
+  const conds = ['attribute_exists(pk)'];
+  if (expect === undefined) conds.push('attribute_not_exists(#f.#k)');
+  else {
+    conds.push('#f.#k = :expect');
+    values[':expect'] = expect;
+  }
+  if (feature === SYNC_REF_V1_OFF_FEATURE && value) {
+    names['#v2'] = SYNC_REF_V2_ONLY_FEATURE;
+    values[':true'] = true;
+    conds.push('#f.#v2 = :true');
+  }
+  if (feature === SYNC_REF_V2_ONLY_FEATURE && !value) {
+    names['#v1'] = SYNC_REF_V1_OFF_FEATURE;
+    values[':false'] = false;
+    conds.push('(attribute_not_exists(#f.#v1) OR #f.#v1 = :false)');
+  }
+  let update: string;
+  if (hasMap) {
+    update = 'SET #f.#k = :v';
+    values[':v'] = value;
+    conds.push('attribute_exists(#f)');
+  } else {
+    update = 'SET #f = :m';
+    values[':m'] = { [feature]: value };
+    conds.push('attribute_not_exists(#f)');
+  }
+  try {
+    await ddb.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: tenantConfigKey(tenant),
+        UpdateExpression: update,
+        ConditionExpression: conds.join(' AND '),
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+  } catch (err) {
+    if (isCcf(err)) return false;
+    throw err;
+  }
+  invalidatePlayerSyncFlag(tenant);
+  return true;
 }
 
 /**

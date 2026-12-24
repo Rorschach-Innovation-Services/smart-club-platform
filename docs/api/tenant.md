@@ -91,6 +91,15 @@ the current config. `200 → TenantConfig`. The same strip-and-merge core backs 
 operator's `PUT /platform/tenants/:slug`
 ([ADR 0006](../architecture/0006-platform-operator-and-tenant-registry.md)).
 
+> The Medicoach sync ref switches `features.syncRefV2Only` and `features.syncRefV1Off` are
+> never changed by a config write. `PUT /platform/tenants/:slug` accepts them only unchanged.
+> It answers 400 to a different value, a non-boolean or a case-only near miss
+> (`syncRefV2only`). It keeps the stored values when `features` leaves them out.
+> `POST /platform/tenants` refuses either one. `repo.putTenantConfig` carries the stored values
+> on every save, scripts included, so a stale whole-row save cannot wipe them. They change only
+> through `packages/api/scripts/set-sync-ref-flags.ts`, which runs the gates
+> ([medicoach-sync-ref-v2.md](../runbooks/medicoach-sync-ref-v2.md)).
+
 > `clubSignupLink` is stripped from patches — it is managed only via
 > `/admin/club-signup-link` ([signup.md](signup.md)) so a concurrent Settings save can't
 > resurrect a revoked link.

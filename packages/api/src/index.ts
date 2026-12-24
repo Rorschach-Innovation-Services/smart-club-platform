@@ -14568,6 +14568,12 @@ app.post('/platform/tenants', async (c) => {
   const slug = (body.slug ?? '').trim().toLowerCase();
   const slugError = validateTenantSlug(slug);
   if (slugError) throw new HttpError(400, slugError);
+  for (const k of repo.GUARDED_SYNC_REF_FEATURES)
+    if (body.features?.[k] !== undefined)
+      throw new HttpError(
+        400,
+        `features.${k} cannot be set on a new client: switch it later with scripts/set-sync-ref-flags.ts`,
+      );
   const name = body.branding?.name?.trim();
   if (!name) throw new HttpError(400, 'branding.name required');
   const deadline = (body.submissionDeadline ?? '').trim();
@@ -15067,6 +15073,24 @@ app.put('/platform/tenants/:slug', async (c) => {
     const rp = (body.features as Record<string, unknown> | null)?.resultPosts;
     if (rp !== undefined && typeof rp !== 'boolean')
       throw new HttpError(400, 'features.resultPosts must be true or false');
+    // The sync ref switches are not this route's to change (repo.putTenantConfig carries the
+    // stored values): sent unchanged they are accepted, any other value is refused.
+    const stored = ((await getCurrent()).features ?? {}) as Record<string, unknown>;
+    // A near-miss key (`syncRefV2only`) would be a different, inert flag: refuse it.
+    for (const sentKey of Object.keys((body.features as Record<string, unknown> | null) ?? {})) {
+      const meant = repo.GUARDED_SYNC_REF_FEATURES.find(
+        (k) => k !== sentKey && k.toLowerCase() === sentKey.toLowerCase(),
+      );
+      if (meant) throw new HttpError(400, `unknown feature "${sentKey}" (did you mean ${meant}?)`);
+    }
+    for (const k of repo.GUARDED_SYNC_REF_FEATURES) {
+      const sent = (body.features as Record<string, unknown> | null)?.[k];
+      if (sent !== undefined && sent !== stored[k])
+        throw new HttpError(
+          400,
+          `features.${k} changes only through scripts/set-sync-ref-flags.ts, which checks its gate`,
+        );
+    }
     patch.features = body.features;
   }
   // Explicit clear (null): an own `undefined` key overrides the stored value in the merge and

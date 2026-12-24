@@ -65,6 +65,19 @@ Medicoach by the v2 ref alone. Their canonical ref there is always the v1 one.
    Smart Club cannot see Medicoach's count: setting the switch is the operator's statement that
    both read clean. Even then, only acknowledged people go v2-only.
 
+   The switch changes only through the guarded script. It runs the `--verify` gate itself, and
+   writes only with `APPLY=1` and `CONFIRM_TABLE` set to the table name. It reads the row back
+   and records an audit entry in the tenant's feed. The operator portal shows both switches read
+   only, and every config save keeps their stored values (a save that changes one is refused):
+
+   ```sh
+   sst shell --stage <stage> -- npx tsx packages/api/scripts/set-sync-ref-flags.ts \
+     --stage <stage> --tenant <t> --flag syncRefV2Only --on --by <you>       # dry run + gate
+   APPLY=1 CONFIRM_TABLE=<table> sst shell --stage <stage> -- npx tsx \
+     packages/api/scripts/set-sync-ref-flags.ts --stage <stage> --tenant <t> \
+     --flag syncRefV2Only --on --by <you>
+   ```
+
 ## Squads and `captainRef`
 
 Squads move to v2 together with the player push (chosen over blocking step 5):
@@ -166,9 +179,25 @@ Nothing marks a person by itself: the mark is written only by the admin route.
 
 ## Rollback
 
-Set `features.syncRefV2Only` to `false`; no deploy is needed. This is safe at any point. Every
-person's canonical ref on Medicoach is v1, and an acknowledged person keeps getting `refV2` next
-to it (from the stored key, even without a pepper), so no alias is lost or repointed.
+Rolling back step 5 (`syncRefV2Only` off) is safe only while Medicoach holds nobody under a v2
+ref alone. Before Phase B, every person's canonical ref on Medicoach is v1. An acknowledged person
+keeps getting `refV2` next to it (from the stored key, even without a pepper), so no alias is lost
+or repointed.
+
+Once anyone is held under a v2 ref alone (Medicoach reports `smartclub-sync-ref-v2-unaliased`;
+this is always true after Phase B has run), the rollback is UNSAFE. Their dual-write entries
+answer `REF_ALIAS_REFUSED: own-row` (contract §11, "Rolling back step 4"). Fix forward instead.
+If the rollback has already happened, Smart Club sends each such person's v2 ref as `ref`, with
+no `refV2`, for every op.
+
+The script refuses `syncRefV2Only` off while `syncRefV1Off` is on. Otherwise it asks for
+`--i-know-v2-rollback-is-unsafe`, so the rollback is a decision, not a slip:
+
+```sh
+APPLY=1 CONFIRM_TABLE=<table> sst shell --stage <stage> -- npx tsx \
+  packages/api/scripts/set-sync-ref-flags.ts --stage <stage> --tenant <t> \
+  --flag syncRefV2Only --off --by <you> --i-know-v2-rollback-is-unsafe
+```
 
 Erasure is unaffected. An acknowledged person's erase goes out v2-only and Medicoach resolves it
 through the alias. Once the erase is applied, the acknowledgement is deleted, so a re-registration
@@ -213,13 +242,19 @@ Order (each only after the previous one reads clean):
    (everyone acknowledged or marked, opted-out people included; no outbox row parked for an
    alias refusal or waiting for a dual-write resend; no owed erase for a person neither
    acknowledged nor marked), AND Medicoach's `backfill-smartclub-ref-v2-aliases.ts --verify` reads 0.
-3. Switch `features.syncRefV1Off: true` for the tenant.
+3. Switch `features.syncRefV1Off: true` for the tenant:
+   `set-sync-ref-flags.ts --stage <stage> --tenant <t> --flag syncRefV1Off --on --by <you>`,
+   first as a dry run, then with `APPLY=1 CONFIRM_TABLE=<table>`. It refuses unless
+   `syncRefV2Only` is already on and the `--verify --phase-b` gate passes when it runs. It cannot
+   check Medicoach's `--verify`, so that one stays yours.
 4. Wait at least 48 hours, then Medicoach's `verify-smartclub-ref-v1-off.ts` must exit 0 (no v1
    ref seen from the tenant in the window, alias coverage complete).
 5. Medicoach adds the tenant to `smartclub-sync-ref-v1` `refuseTenants`.
 
 Rollback: Medicoach FIRST (remove the tenant from `refuseTenants`; v1 is accepted again at
-once), then switch `features.syncRefV1Off` off here. Marked people stay v2-only; everyone else
+once), then switch `features.syncRefV1Off` off here (`set-sync-ref-flags.ts … --flag
+syncRefV1Off --off`). This rollback does NOT undo Phase B: marked people stay v2-only, and that
+includes everyone the switch first sent v2-only (their system marks remain); everyone else
 returns to the step 5 behaviour. Never switch Smart Club back alone while Medicoach refuses v1:
 every unacknowledged person would be refused (`REF_V1_REFUSED`, retried, loud) until it is
 switched back on.

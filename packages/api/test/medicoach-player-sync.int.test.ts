@@ -136,6 +136,51 @@ const LEAGUES = [
     district: 'Test District',
   },
 ];
+/**
+ * Store the tenant's guarded sync ref switches as they would be after the gated script ran
+ * (scripts/set-sync-ref-flags.ts): a raw write to the stored row, because every CONFIG save
+ * carries these two from the stored row and refuses to change them (repo.putTenantConfig).
+ * An absent key is removed.
+ */
+async function storeSyncRefFlags(
+  tenant: string,
+  flags: { syncRefV2Only?: boolean; syncRefV1Off?: boolean },
+): Promise<void> {
+  const { DynamoDBClient } = await import('@aws-sdk/client-dynamodb');
+  const { DynamoDBDocumentClient, UpdateCommand } = await import('@aws-sdk/lib-dynamodb');
+  const { tenantConfigKey } = await import('../src/keys.js');
+  const doc = DynamoDBDocumentClient.from(
+    new DynamoDBClient({
+      endpoint: process.env.DYNAMO_ENDPOINT,
+      region: 'localhost',
+      credentials: { accessKeyId: 'local', secretAccessKey: 'local' },
+    }),
+  );
+  const sets: string[] = [];
+  const removes: string[] = [];
+  const values: Record<string, unknown> = {};
+  for (const k of ['syncRefV2Only', 'syncRefV1Off'] as const) {
+    if (flags[k] === undefined) removes.push(`features.${k}`);
+    else {
+      sets.push(`features.${k} = :${k}`);
+      values[`:${k}`] = flags[k];
+    }
+  }
+  await doc.send(
+    new UpdateCommand({
+      TableName: TABLE,
+      Key: tenantConfigKey(tenant),
+      UpdateExpression: [
+        sets.length ? `SET ${sets.join(', ')}` : '',
+        removes.length ? `REMOVE ${removes.join(', ')}` : '',
+      ]
+        .filter(Boolean)
+        .join(' '),
+      ...(Object.keys(values).length ? { ExpressionAttributeValues: values } : {}),
+    }),
+  );
+}
+
 const config = (playerSync: boolean, extra: Partial<TenantConfig> = {}): TenantConfig =>
   ({
     tenant: T,
@@ -1060,15 +1105,16 @@ describe('sync ref v2: acknowledged dual-write gates v2-only (contract §11)', (
   };
   const keyOf = (p: PlayerRegistration) => v2.syncRefV2Key(identity.playerIdentity(p), PEPPER);
   const v2Ref = (p: PlayerRegistration) => `smartclub:${T}:player:${keyOf(p)}`;
-  const v2OnlyConfig = (on: boolean) =>
-    repo.putTenantConfig(
-      config(true, { features: { medicoachSync: true, ...(on ? { syncRefV2Only: true } : {}) } }),
-    );
+  const v2OnlyConfig = async (on: boolean) => {
+    await repo.putTenantConfig(config(true, { features: { medicoachSync: true } }));
+    await storeSyncRefFlags(T, on ? { syncRefV2Only: true } : {});
+  };
   const cleanup = async () => {
     for (const nk of (await repo.listPlayerSyncRefV2Acks(T)).keys())
       await repo.deletePlayerSyncRefV2Ack(T, nk);
     await clearPlayerSync();
     await repo.putTenantConfig(config(true));
+    await storeSyncRefFlags(T, {});
   };
   const lastEntry = () => pushes.at(-1)!.players[0];
 
@@ -1329,6 +1375,7 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
       await repo.deletePlayerSyncRefV2Ack(T, nk);
     await clearPlayerSync();
     await repo.putTenantConfig(config(true));
+    await storeSyncRefFlags(T, {});
   };
   /** A person medicoach refused the alias of with `message` (dual-write entries only). */
   const refused = async (message: string, over: Partial<PlayerRegistration> = {}) => {
@@ -1675,9 +1722,8 @@ describe('§11.2 own-row: Send with v2 ref only (admin action)', () => {
       syncRefV2Key: keyOf(p),
       ackedAt: '2026-12-20T00:00:00.000Z',
     });
-    await repo.putTenantConfig(
-      config(true, { features: { medicoachSync: true, syncRefV2Only: true } }),
-    );
+    await repo.putTenantConfig(config(true, { features: { medicoachSync: true } }));
+    await storeSyncRefFlags(T, { syncRefV2Only: true });
     await call('POST', '/integrations/medicoach/players/retry', { scope: 'parked' });
     pushes.length = 0;
     answer = () => ({ status: 'updated' });
@@ -1881,8 +1927,9 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
     await repo.putTenantConfig({
       ...config(true),
       tenant: OTHER_T,
-      features: { medicoachSync: true, syncRefV1Off: true },
+      features: { medicoachSync: true },
     } as TenantConfig);
+    await storeSyncRefFlags(OTHER_T, { syncRefV2Only: true, syncRefV1Off: true });
   });
   after(() => {
     if (prevPepper === undefined) delete process.env.SYNC_REF_PEPPER;
@@ -1900,12 +1947,10 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
   };
   const keyOf = (p: PlayerRegistration) => v2.syncRefV2Key(identity.playerIdentity(p), PEPPER);
   const v2Ref = (p: PlayerRegistration) => `smartclub:${T}:player:${keyOf(p)}`;
-  const v1OffConfig = (on: boolean, extra: Record<string, boolean> = {}) =>
-    repo.putTenantConfig(
-      config(true, {
-        features: { medicoachSync: true, ...extra, ...(on ? { syncRefV1Off: true } : {}) },
-      }),
-    );
+  const v1OffConfig = async (on: boolean, extra: { syncRefV2Only?: boolean } = {}) => {
+    await repo.putTenantConfig(config(true, { features: { medicoachSync: true } }));
+    await storeSyncRefFlags(T, { ...extra, ...(on ? { syncRefV1Off: true } : {}) });
+  };
   const cleanup = async () => {
     players.setPlayerPushRefusalReporter(prevReporter);
     for (const nk of (await repo.listPlayerSyncV2OnlyMarks(T)).keys())
@@ -1914,6 +1959,7 @@ describe('§11.6 Phase B: features.syncRefV1Off (no v1 player ref leaves Smart C
       await repo.deletePlayerSyncRefV2Ack(T, nk);
     await clearPlayerSync();
     await repo.putTenantConfig(config(true));
+    await storeSyncRefFlags(T, {});
   };
   /** Every entry sent: a v2 ref as `ref`, and never a `refV2` (so never a v1 ref). */
   const assertNoV1Sent = () => {
