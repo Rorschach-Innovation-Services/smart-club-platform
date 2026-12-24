@@ -17,6 +17,7 @@ import type { Server } from 'node:http';
 import ExcelJS from 'exceljs';
 import type { Club, League, RequiredDoc, Series } from '../src/types.js';
 import { freePort, noIdleTimeout } from './dynalite-harness.js';
+import { makeZip } from './zip-fixture.js';
 
 // Env must be set BEFORE importing repo/app — repo reads TABLE_NAME at module load.
 const DDB_PORT = await freePort(); // OS-assigned: unique across suites running in parallel
@@ -213,6 +214,19 @@ describe('POST /platform/tenants/:slug/structure-intake/parse', () => {
       }),
     });
     assert.equal(res.status, 400);
+  });
+
+  test('a workbook that expands past the bound → 413 before exceljs opens it', async () => {
+    const bomb = makeZip([
+      { name: 'xl/worksheets/sheet1.xml', data: Buffer.alloc(26 * 1024 * 1024) },
+    ]);
+    const res = await app.request(`/platform/tenants/${TENANT}/structure-intake/parse`, {
+      method: 'POST',
+      headers: platformHeaders(OPERATOR),
+      body: JSON.stringify({ filename: 'x.xlsx', dataBase64: bomb.toString('base64') }),
+    });
+    assert.equal(res.status, 413);
+    assert.match(((await res.json()) as { error?: string }).error ?? '', /expands to more than/);
   });
 
   test('happy path: scans every sheet, returns bare sections (no league mapping, no club resolution)', async () => {

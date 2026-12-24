@@ -365,6 +365,7 @@ import { parseStructureWorkbookAllSheets } from './structure-parse.js';
 import { deriveTeamPlanCounts } from './team-plan.js';
 import { readUploadObject } from './uploads.js';
 import { isLegacyXlsBuffer, parseCommitteeWorkbookAllSheets } from './committee-parse.js';
+import { checkWorkbookZip } from './workbook-zip-guard.js';
 import {
   sendClubFixtures,
   sendStaffInvite,
@@ -3749,6 +3750,20 @@ app.post('/clubs/:id/players/batch', async (c) => {
 /** Byte cap on a chair-uploaded roster workbook (a 500-row sheet is ~50 KB). */
 const CHAIR_ROSTER_MAX_BYTES = 2 * 1024 * 1024;
 
+const UNREADABLE_XLSX = 'unable to read the workbook — check the file is a valid .xlsx';
+
+/**
+ * Refuse a workbook whose zip would expand past the bound (decompression bomb) or holds an
+ * absurd number of parts — 413 — BEFORE exceljs inflates it into memory; a file that is not
+ * a readable zip gets the route's usual 400. See workbook-zip-guard.ts.
+ */
+function assertWorkbookZipBounded(bytes: Buffer): void {
+  const check = checkWorkbookZip(bytes);
+  if (check.ok) return;
+  if (check.kind === 'unreadable') throw new HttpError(400, UNREADABLE_XLSX);
+  throw new HttpError(413, check.message);
+}
+
 /**
  * Read the uploaded workbook from a chair roster-parse request. Primary transport is
  * multipart/form-data (`file` = the .xlsx, optional `ageGroupMap` = a JSON string); the JSON
@@ -3846,6 +3861,7 @@ app.post('/clubs/:id/roster/parse', async (c) => {
   if (isLegacyXlsBuffer(bytes)) {
     throw new HttpError(400, 'legacy .xls workbook — save it as .xlsx and upload it again');
   }
+  assertWorkbookZipBounded(bytes);
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -9980,6 +9996,7 @@ async function planAppointmentsUpload(c: Context<HonoEnv>, tenant: string) {
   // Every .xlsx is a zip: anything else (an old .xls, a CSV renamed) is refused unread.
   if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50)
     throw new HttpError(400, 'that file is not an Excel .xlsx workbook');
+  assertWorkbookZipBounded(buffer);
   const imp = await import('./import-umpire-appointments.js');
   const wb = new ExcelJS.Workbook();
   try {
@@ -15809,6 +15826,17 @@ app.post('/platform/tenants/:slug/roster-intake/parse', async (c) => {
       reason: 'CSV file — save it as .xlsx and re-upload via document intake',
     });
   }
+  // Decompression-bomb guard before exceljs inflates the stored file (workbook-zip-guard.ts).
+  const zipCheck = checkWorkbookZip(bytes);
+  if (!zipCheck.ok) {
+    return noStore({
+      parseable: false,
+      reason:
+        zipCheck.kind === 'unreadable'
+          ? 'unable to read the workbook — the file may be corrupted'
+          : zipCheck.message,
+    });
+  }
   const wb = new ExcelJS.Workbook();
   try {
     // exceljs resolves its own nested @types/node, structurally incompatible with ours
@@ -16277,6 +16305,7 @@ app.post('/platform/tenants/:slug/structure-intake/parse', async (c) => {
     );
   }
   const buffer = Buffer.from(dataBase64, 'base64');
+  assertWorkbookZipBounded(buffer);
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -16827,6 +16856,17 @@ app.post('/platform/tenants/:slug/clubs/:clubId/committee-extract', async (c) =>
         "CSV file — it can't be read automatically; view the document and type the details in",
     });
   }
+  // Decompression-bomb guard before exceljs inflates the stored file (workbook-zip-guard.ts).
+  const zipCheck = checkWorkbookZip(bytes);
+  if (!zipCheck.ok) {
+    return noStore({
+      status: 'unparseable',
+      reason:
+        zipCheck.kind === 'unreadable'
+          ? 'unable to read the workbook — the file may be corrupted'
+          : zipCheck.message,
+    });
+  }
   const wb = new ExcelJS.Workbook();
   try {
     // See the roster-intake parse route for why this cast is needed.
@@ -17117,6 +17157,7 @@ async function planFixtureAmendmentsUpload(c: Context<HonoEnv>, slug: string) {
   // Every .xlsx is a zip: anything else (an old .xls, a CSV renamed) is refused unread.
   if (buffer.length < 4 || buffer.readUInt32LE(0) !== 0x04034b50)
     throw new HttpError(400, 'that file is not an Excel .xlsx workbook');
+  assertWorkbookZipBounded(buffer);
   const rf = await import('./reminder-fixtures.js');
   const wb = new ExcelJS.Workbook();
   try {
